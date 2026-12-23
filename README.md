@@ -1,4 +1,4 @@
-# bllama
+# llama.blood
 
 ![llama.blood: a drop of blood beside the name in dripping red letters](docs/images/banner.png)
 
