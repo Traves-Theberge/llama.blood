@@ -1,6 +1,6 @@
 # bllama
 
-![bllama.blood: a drop of blood beside the name in dripping red letters](docs/images/banner.png)
+![llama.blood: a drop of blood beside the name in dripping red letters](docs/images/banner.png)
 
 <div align="center">
 
@@ -27,8 +27,8 @@
 You need Linux or WSL, Clang and lld, and [Blood](https://github.com/anomalyco/blood) 0.0.19 in `~/.blood/bin`.
 
 ```sh
-git clone https://github.com/Traves-Theberge/bllama
-cd bllama
+git clone https://github.com/Traves-Theberge/llama.blood
+cd llama.blood
 
 # Get a small model (98 MB)
 mkdir -p models
