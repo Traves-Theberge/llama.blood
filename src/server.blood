@@ -412,8 +412,8 @@ pub enum Halt { Cancelled, TimedOut }
 
 /// Follows one generation from outside: it receives the text and can end the work early.
 pub trait Listener {
-    /// Asked before every token.
-    fn halt(l: Self) -> std.Option<Halt>;
+    /// Asked before every token. `now` is the time in nanoseconds.
+    fn halt(l: Self, now: u64) -> std.Option<Halt>;
     /// Takes the next piece of text, which is never empty.
     fn text(mut l: Self, piece: str);
 }
@@ -474,8 +474,8 @@ pub fn Engine.generate<L: Listener>(
 }
 
 fn Engine.step<L: Listener>(e: Engine, mut s: bllama.model.Session, id: u32, listener: L)
-needs { bllama.backend.ComputeBackend } fails { GenerateError } {
-    if listener.halt() is .Some(why) { fail .Halted { why } }
+needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
+    if listener.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
     e.model.forward(e.file, mut s, id) catch { why => fail .Failed { why: internal("Cannot run the model: $why") } }
 }
 

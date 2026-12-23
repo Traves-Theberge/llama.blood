@@ -1,0 +1,75 @@
+/// The `bllama-server` program: Checklist Item #15.
+namespace bllama_server
+
+/// Serves a GGUF model over an OpenAI-compatible HTTP API on 127.0.0.1.
+@derive(cli.Command)
+struct Args {
+    @cli.Command(short: "m", help: "Path to a GGUF model")
+    model: str,
+    @cli.Command(help: "Port on 127.0.0.1; 0 picks a free one", default: "8080")
+    port: u16,
+    @cli.Command(short: "c", help: "Context size of each request in tokens; 0 uses the model's own", default: "0")
+    ctx: u64,
+    @cli.Command(short: "a", help: "Name of the model in replies; the file name if empty", default: "")
+    alias: str,
+    @cli.Command(help: "How many requests to generate at once", default: "1")
+    parallel: u64,
+    @cli.Command(help: "How many more requests may wait", default: "16")
+    queue: u64,
+    @cli.Command(help: "Seconds until a request is given up", default: "600")
+    timeout: u64,
+    @cli.Command(help: "Largest request body in bytes", default: "1048576")
+    max_body: u64,
+}
+
+/// A failure to show the user.
+struct Failure { message: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, http.SseHub.None } {
+        try {
+            run(cli.parse<Args>(std.os.args())?)?
+            0
+        } catch {
+            std.sys.IoError { .. } => report("could not read the model or open the port"),
+            Failure { message } => report(message),
+            u => cli.report(u),
+        }
+    }
+}
+
+fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bllama-server: $message")
+    1
+}
+
+fn run(a: Args) -> ()
+needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
+} fails { std.sys.IoError, Failure } {
+    if a.parallel == 0 || a.parallel > 64 { fail Failure { message: "--parallel must be from 1 to 64" } }
+    if a.queue > 1024 { fail Failure { message: "--queue must be at most 1024" } }
+    if a.timeout == 0 || a.timeout > 86400 { fail Failure { message: "--timeout must be from 1 to 86400" } }
+    if a.ctx > 1048576 { fail Failure { message: "--ctx must be at most 1048576" } }
+    let name = if a.alias.is_empty() { file_name(a.model) } else { a.alias.clone() }
+    let file = std.sys.Fs.read(a.model)?
+    let engine = bllama.server.Engine.load(move file, name, a.ctx) catch {
+        why => fail Failure { message: "cannot load the model: $why" }
+    }
+    let options = Options { port: a.port, slots: a.parallel, queue: a.queue, timeout_ns: a.timeout * SECOND, max_body: a.max_body }
+    let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+    defer signals.close() ?? ()
+    let (server, handle) = bind(options)?
+    defer handle.release()
+    std.sys.Stdio.eprintln("bllama-server: $name is ready on http://127.0.0.1:${handle.port()}")
+    serve(engine, options, move server, handle, signals) catch { _ => fail Failure { message: "the server stopped unexpectedly" } }
+}
+
+fn file_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == 0x2F { start = i + 1 }
+    }
+    path[start..path.len()].clone()
+}

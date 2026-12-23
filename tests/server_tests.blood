@@ -140,7 +140,7 @@ test "errors have llama-server's shape" {
 struct Collector { text: str, pieces: u64, patience: u64 }
 
 impl bllama.server.Listener for Collector {
-    fn halt(l: Collector) -> std.Option<bllama.server.Halt> { if l.pieces >= l.patience { .Some(.Cancelled) } else { .None } }
+    fn halt(l: Collector, _now: u64) -> std.Option<bllama.server.Halt> { if l.pieces >= l.patience { .Some(.Cancelled) } else { .None } }
     fn text(mut l: Collector, piece: str) {
         l.text.push(piece)
         l.pieces += 1
@@ -149,14 +149,17 @@ impl bllama.server.Listener for Collector {
 
 const MODEL: str = "SmolLM2-135M-Instruct-Q4_K_M.gguf"
 
-fn engine(ctx: u64) -> bllama.server.Engine
+/// A small model without a chat template, which therefore gets ChatML.
+const SMALL: str = "stories15M-q4_0.gguf"
+
+fn engine(name: str, ctx: u64) -> bllama.server.Engine
 needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bllama.server.EngineError } {
-    bllama.server.Engine.load(bllama.testing_tests.model(MODEL)?, MODEL, ctx)?
+    bllama.server.Engine.load(bllama.testing_tests.model(name)?, name, ctx)?
 }
 
 test "generation obeys stop strings, limits and the listener" {
     provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } {
-        let e = engine(64)?
+        let e = engine(SMALL, 80)?
         let s = bllama.model.Session.new(e.model.config, e.ctx)
         let r = parse(with(r#""temperature":0,"max_tokens":12"#))?
         let prompt = e.prompt(r)?
@@ -198,7 +201,7 @@ test "generation obeys stop strings, limits and the listener" {
 
 test "a prompt that fills the context is refused, and a final assistant message is continued" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let e = engine(24)?
+        let e = engine(MODEL, 24)?
         let refused = try {
             let _ = e.prompt(parse(with(r#""model":"m""#))?)?
             ""
@@ -207,7 +210,7 @@ test "a prompt that fills the context is refused, and a final assistant message 
         assert refused.contains("exceeds the available context size (24 tokens), try increasing it")
         assert refused.contains("\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":") && refused.contains("\"n_ctx\":24")
 
-        let e = engine(0)?
+        let e = engine(MODEL, 0)?
         assert e.ctx == e.model.config.train_ctx
         let open = parse(r#"{"messages":[{"role":"system","content":"s"},{"role":"user","content":"hi"},{"role":"assistant","content":"Hel"}]}"#)?
         let want = "<|im_start|>system\ns<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nHel"

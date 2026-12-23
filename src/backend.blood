@@ -3,7 +3,7 @@
 /// Every kernel rounds exactly as ggml's CPU backend does on x86-64 with AVX2, one token at a time.
 namespace bllama.backend
 
-pub service ComputeBackend {
+pub shareable service ComputeBackend {
     /// `out[r] = dot(row r of w, x)` for a matrix stored as `out.len()` rows of ggml type `kind`.
     /// `scratch` holds the rounded copy of `x` and can be reused for any call.
     fn matvec(mut out: [f32], mut scratch: bllama.quant.Activations, kind: u32, w: [u8], x: [f32]) -> ()

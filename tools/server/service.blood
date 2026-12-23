@@ -1,0 +1,296 @@
+/// The HTTP side of the chat API.
+///
+/// One task runs all sockets and never computes. Chat requests go to worker tasks, which read them
+/// and compute replies that do not stream. Streams are computed by a decoder task that appends events
+/// to the call's buffer and wakes the socket task to send them. A call lives until its connection is
+/// done with it, so a client that leaves ends the computation before its next token.
+namespace bllama_server
+
+const SECOND: u64 = 1000000000
+const JSON: str = "application/json; charset=utf-8"
+
+const HEALTH: u32 = 1
+const MODELS: u32 = 2
+const CHAT: u32 = 3
+
+/// Most bytes handed to a connection at once.
+const MAX_SEND: u64 = 65536
+
+@derive(Copy)
+struct Options { port: u16, slots: u64, queue: u64, timeout_ns: u64, max_body: u64 }
+
+/// A chat request in progress, and the part of its stream that has not been sent.
+struct Call { id: u64, out: std.bytes.Bytes, finished: bool }
+
+struct Calls {
+    open: Vec<Call>,
+    /// Requests whose connection ended before a worker got to them.
+    gone: Vec<u64>,
+    stopping: bool,
+}
+
+/// A stream waiting for a decoder.
+struct Job { id: u64, request: bllama.server.Request, prompt: Vec<u32>, reply: bllama.server.Reply, deadline: u64 }
+
+/// What the tasks share.
+struct Desk {
+    calls: std.sync.Mutex<Calls>,
+    jobs: std.sync.Channel<Job>,
+    /// One session for each request that may compute at the same time.
+    sessions: std.sync.Channel<bllama.model.Session>,
+}
+
+fn Desk.new(e: bllama.server.Engine, o: Options) -> Desk {
+    let sessions: std.sync.Channel<bllama.model.Session> = std.sync.Channel.new(o.slots)
+    for _i in 0..o.slots { let _ = sessions.try_send(bllama.model.Session.new(e.model.config, e.ctx)) }
+    let calls = std.sync.Mutex.new(Calls { open: [], gone: [], stopping: false })
+    Desk { calls, jobs: std.sync.Channel.new(std.num.max(o.queue, 1)), sessions }
+}
+
+
+fn Desk.release(move d: Desk) {
+    let Desk { calls, jobs, sessions } = move d
+    let _ = calls.into_inner()
+    jobs.release()
+    sessions.release()
+}
+
+fn Calls.find(c: Calls, id: u64) -> std.Option<u64> {
+    for i in 0..c.open.len() {
+        if c.open[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Registers a request. Returns false if its connection has already ended.
+fn Desk.begin(d: Desk, id: u64) -> bool {
+    d.calls.with({ mut c =>
+        for i in 0..c.gone.len() {
+            if c.gone[i] == id {
+                let _ = try c.gone.swap_remove(i)
+                return false
+            }
+        }
+        c.open.push(Call { id, out: std.bytes.Bytes.new(), finished: false })
+        true
+    })
+}
+
+/// Forgets a request whose connection is done with it. `started` tells whether a worker has it or will.
+fn Desk.end(d: Desk, id: u64, started: bool) {
+    d.calls.with({ mut c =>
+        if c.find(id) is .Some(i) { let _ = try c.open.swap_remove(i) } else if started { c.gone.push(id) }
+    })
+}
+
+fn Desk.wanted(d: Desk, id: u64) -> bool { d.calls.with({ mut c => !c.stopping && c.find(id).is_some() }) }
+
+/// Makes every computation end before its next token, and the decoders with them.
+fn Desk.stop(d: Desk) {
+    d.calls.with({ mut c => c.stopping = true })
+    d.jobs.close()
+}
+
+/// Adds events to a stream; `last` ends it.
+fn Desk.append(d: Desk, handle: http.ServerHandle, id: u64, events: str, last: bool) {
+    d.calls.with({ mut c =>
+        if c.find(id) is .Some(i) {
+            c.open[i].out.push_str(events)
+            c.open[i].finished = last
+        }
+    })
+    handle.wake()
+}
+
+/// Moves the next part of a stream into `out`.
+fn Desk.take(d: Desk, id: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    d.calls.with({ mut c =>
+        let .Some(i) = c.find(id) else { return .Abort }
+        let ready = c.open[i].out.len()
+        let n = std.num.min(ready, MAX_SEND)
+        out.push_bytes(c.open[i].out.view_range(0, n))
+        c.open[i].out.consume(n)
+        if n < ready { .More } else if c.open[i].finished { .Done } else { .Wait }
+    })
+}
+
+/// The connection behind one generation.
+struct Caller {
+    desk: view Desk,
+    handle: view http.ServerHandle,
+    id: u64,
+    deadline: u64,
+    /// Set for a stream, whose text is sent at once. Otherwise `whole` collects it.
+    stream: std.Option<view bllama.server.Reply>,
+    whole: str,
+}
+
+impl bllama.server.Listener for Caller {
+    fn halt(c: Caller, now: u64) -> std.Option<bllama.server.Halt> {
+        if !c.desk.wanted(c.id) { return .Some(.Cancelled) }
+        if now >= c.deadline { .Some(.TimedOut) } else { .None }
+    }
+    fn text(mut c: Caller, piece: str) {
+        if c.stream is .Some(reply) {
+            c.desk.append(c.handle, c.id, reply.text_event(piece), false)
+        } else {
+            c.whole.push(piece)
+        }
+    }
+}
+
+/// Waits for a free session and generates with it.
+fn compute(e: bllama.server.Engine, r: bllama.server.Request, prompt: [u32], mut c: Caller) -> bllama.server.Ending
+needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.GenerateError } {
+    loop {
+        if c.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
+        // Waits briefly, so that a client that leaves the queue is noticed.
+        let .Ok(session) = c.desk.sessions.recv_timeout(SECOND / 50) else { continue }
+        defer { let _ = c.desk.sessions.try_send(move session) }
+        return e.generate(mut session, r, prompt, mut c)?
+    }
+}
+
+fn run_decoders(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle, count: u64)
+needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _i in 0..count { tasks.push_linear(fork { decode(e, d, handle) }) }
+        for t in move tasks { t.join_ok() }
+    }
+}
+
+/// Computes streams until the desk closes.
+fn decode(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle)
+needs { std.sys.Clock, bllama.backend.ComputeBackend } {
+    while (try d.jobs.recv()).ok() is .Some(job) {
+        let caller = Caller { desk: d, handle, id: job.id, deadline: job.deadline, stream: .Some(job.reply), whole: "" }
+        d.append(handle, job.id, job.reply.first_event(), false)
+        let last = try {
+            let ending = compute(e, job.request, job.prompt, mut caller)?
+            job.reply.last_events(ending, job.request.include_usage)
+        } catch { why => failure(why).event() }
+        d.append(handle, job.id, last, true)
+    }
+}
+
+fn failure(why: bllama.server.GenerateError) -> bllama.server.ApiError {
+    match why {
+        .Failed { why } => why.clone(),
+        .Halted { why: .TimedOut } => bllama.server.timed_out(),
+        .Halted { why: .Cancelled } => bllama.server.unavailable("The request was cancelled"),
+    }
+}
+
+fn refuse(e: bllama.server.ApiError) -> http.Response { json(e.status, e.json()) }
+
+fn json(status: u16, text: str) -> http.Response { http.Response.text(status, text.clone()).with_content_type(JSON) }
+
+/// Answers chat requests on the worker tasks.
+layer ChatWorker(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle, timeout_ns: u64): http.WorkerHandler
+needs { std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if !d.begin(meta.request_id) { return .Abort }
+        try {
+            chat(e, d, handle, meta.request_id, meta.start_ns + timeout_ns, req.body_bytes())?
+        } catch { why => .Reply(refuse(why)) }
+    }
+}
+
+fn chat(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle, id: u64, deadline: u64, body: [u8]) -> http.Outcome
+needs { std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend } fails { bllama.server.ApiError } {
+    let random = std.sys.Random.bytes(36) catch { _ => fail bllama.server.internal("No random numbers") }
+    let bits = std.bytes.Reader.new(random[32..36])
+    let seed = bits.u32_le() ?? 0
+    let request = bllama.server.Request.parse(body, e.ctx, seed)?
+    let prompt = e.prompt(request)?
+    let reply = bllama.server.Reply.new(e.name, now(), random[0..32])
+    if request.stream {
+        let job = Job { id, request, prompt, reply, deadline }
+        if d.jobs.try_send(move job) is .Err(_) { fail bllama.server.unavailable("Too many requests are waiting") }
+        return .Pull { head: http.ResponseHead.sse() }
+    }
+    let caller = Caller { desk: d, handle, id, deadline, stream: .None, whole: "" }
+    let ending = compute(e, request, prompt, mut caller) catch { why => fail failure(why) }
+    .Reply(json(200, reply.completion_json(caller.whole, ending)))
+}
+
+/// Seconds since 1970.
+fn now() -> u64 needs { std.sys.Clock } { std.time.wall_ns().to_u64() / SECOND }
+
+/// Routes requests, answers the cheap ones, and sends the streams.
+layer Site(e: bllama.server.Engine, d: Desk, max_body: u64): http.Exchange needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let plain = http.RoutePolicy { body_plan: .Discard }
+        b.add(.Get, "/health", HEALTH, plain)?
+        b.add(.Get, "/v1/health", HEALTH, plain)?
+        b.add(.Get, "/models", MODELS, plain)?
+        b.add(.Get, "/v1/models", MODELS, plain)?
+        let worker = http.RoutePolicy { body_plan: .Worker { max_bytes: .Some(max_body) } }
+        b.add(.Post, "/chat/completions", CHAT, worker)?
+        b.add(.Post, "/v1/chat/completions", CHAT, worker)?
+    }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(match meta.route_id {
+            HEALTH => json(200, "{\"status\":\"ok\"}"),
+            MODELS => json(200, e.models_json(now())),
+            _ => refuse(bllama.server.not_found()),
+        })
+    }
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        d.take(meta.request_id, mut out)
+    }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        // A request turned away because the workers are full ends with Overflow.
+        if meta.route_id == CHAT { d.end(meta.request_id, reason != .Overflow) }
+    }
+}
+
+/// Opens the port. Only programs on this computer can connect.
+fn bind(o: Options) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    // The tick makes sure that no stream waits long if a wake-up is missed.
+    http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: o.port, drain_ms: 1000, tick_ms: .Some(100) })?
+}
+
+/// Serves until a signal arrives or `handle` is shut down. Ends every computation before it returns.
+fn serve(
+    e: bllama.server.Engine, o: Options, move server: http.BoundServer, handle: http.ServerHandle, signals: std.sys.SignalWatcher,
+) needs {
+    std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let most = o.slots + o.queue
+    let pool = http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: most, retry_after_secs: .Some(1) },
+        workers: std.num.min(most, http.WorkerPool.max_workers()),
+    }) catch { why => {
+        server.close()
+        fail why
+    } }
+    defer pool.release()
+    let desk = Desk.new(e, o)
+    defer desk.release()
+    run_tasks(e, o, move server, handle, signals, desk, pool)?
+}
+
+fn run_tasks(
+    e: bllama.server.Engine, o: Options, move server: http.BoundServer, handle: http.ServerHandle, signals: std.sys.SignalWatcher,
+    desk: Desk, pool: http.WorkerPool,
+) needs {
+    std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
+} fails { std.sys.IoError, http.RouteConflict } {
+    scope {
+        let workers = fork { provide { ChatWorker(e, desk, handle, o.timeout_ns) } { pool.run() } }
+        let decoders = fork { run_decoders(e, desk, handle, o.slots) }
+        defer {
+            desk.stop()
+            pool.close()
+            move workers.join_ok()
+            move decoders.join_ok()
+        }
+        provide { http.WorkerLane.FromPool(pool), Site(e, desk, o.max_body), http.Ticker.None, http.PipeLane.None } {
+            server.run_on_signals(signals)?
+        }
+    }
+}
