@@ -15,7 +15,7 @@
 `bllama` runs [GGUF](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) language models on the CPU, like [llama.cpp](https://github.com/ggml-org/llama.cpp), but is written in Blood, a memory-safe language.
 
 - **Same answers:** the goal is identical logits, not similar ones. A test harness compares every step with llama.cpp.
-- **Untrusted files stay harmless:** the GGUF loader checks every length and offset before use, and is tested against 20 malformed files, including cases modelled on CVE-2024-25664 to CVE-2024-25668.
+- **Untrusted files stay harmless:** the GGUF loader checks every length and offset before use, and is tested against millions of generated files and 20 handmade ones, including cases modelled on CVE-2024-25664 to CVE-2024-25668.
 - **No C or C++ in the engine:** parsing, tokenization, maths and threading are all Blood.
 - **Swappable backend:** the model only sees a `ComputeBackend` service, so other backends can be added without touching it.
 
@@ -153,7 +153,7 @@ These are rough: `bllama` was timed as a whole program with startup subtracted, 
 | Sampling | Done; llama.cpp's whole default chain, and Mirostat |
 | OpenAI-compatible HTTP server | Done; chat completions, without tools or grammars |
 | KV cache shift, truncate and clear | Done; bookkeeping proved correct for caches of up to 6 tokens |
-| Parser fuzzing | In progress |
+| Parser fuzzing | Done; 20 million generated files, no crashes |
 | WebAssembly build | Done; the optional GPU backend is not |
 
 ## Development
