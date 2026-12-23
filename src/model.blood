@@ -20,29 +20,25 @@ pub struct Config {
     pub theta: f32,
 }
 
-/// A checked matrix: where its rows are and how they are stored.
-@derive(Copy)
-struct Matrix { span: gguf.Span, kind: u32 }
-
 struct Layer {
     attn_norm: gguf.Span,
-    q: Matrix,
-    k: Matrix,
-    v: Matrix,
-    attn_out: Matrix,
+    q: bllama.weights.Matrix,
+    k: bllama.weights.Matrix,
+    v: bllama.weights.Matrix,
+    attn_out: bllama.weights.Matrix,
     ffn_norm: gguf.Span,
-    gate: Matrix,
-    up: Matrix,
-    down: Matrix,
+    gate: bllama.weights.Matrix,
+    up: bllama.weights.Matrix,
+    down: bllama.weights.Matrix,
 }
 
 /// Where each weight lives in the model file. The file itself is passed to `forward`.
 pub struct Model {
     pub config: Config,
     priv layers: Vec<Layer>,
-    priv embedding: Matrix,
+    priv embedding: bllama.weights.Matrix,
     priv output_norm: gguf.Span,
-    priv output: Matrix,
+    priv output: bllama.weights.Matrix,
 }
 
 /// Reads the shape of a file already accepted by `bllama.loader.open`.
@@ -53,25 +49,25 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
     let layers: Vec<Layer> = []
     for l in 0..config.layers {
         layers.push(Layer {
-            attn_norm: norm(file, info, "blk.$l.attn_norm.weight", dim)?,
-            q: matrix(file, info, "blk.$l.attn_q.weight", dim, dim)?,
-            k: matrix(file, info, "blk.$l.attn_k.weight", dim, kv_dim)?,
-            v: matrix(file, info, "blk.$l.attn_v.weight", dim, kv_dim)?,
-            attn_out: matrix(file, info, "blk.$l.attn_output.weight", dim, dim)?,
-            ffn_norm: norm(file, info, "blk.$l.ffn_norm.weight", dim)?,
-            gate: matrix(file, info, "blk.$l.ffn_gate.weight", dim, config.hidden)?,
-            up: matrix(file, info, "blk.$l.ffn_up.weight", dim, config.hidden)?,
-            down: matrix(file, info, "blk.$l.ffn_down.weight", config.hidden, dim)?,
+            attn_norm: bllama.weights.norm(file, info, "blk.$l.attn_norm.weight", dim)?,
+            q: bllama.weights.matrix(file, info, "blk.$l.attn_q.weight", dim, dim)?,
+            k: bllama.weights.matrix(file, info, "blk.$l.attn_k.weight", dim, kv_dim)?,
+            v: bllama.weights.matrix(file, info, "blk.$l.attn_v.weight", dim, kv_dim)?,
+            attn_out: bllama.weights.matrix(file, info, "blk.$l.attn_output.weight", dim, dim)?,
+            ffn_norm: bllama.weights.norm(file, info, "blk.$l.ffn_norm.weight", dim)?,
+            gate: bllama.weights.matrix(file, info, "blk.$l.ffn_gate.weight", dim, config.hidden)?,
+            up: bllama.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, config.hidden)?,
+            down: bllama.weights.matrix(file, info, "blk.$l.ffn_down.weight", config.hidden, dim)?,
         })
     }
-    let embedding = matrix(file, info, "token_embd.weight", dim, config.vocab)?
+    let embedding = bllama.weights.matrix(file, info, "token_embd.weight", dim, config.vocab)?
     let tied = gguf.find_tensor(file, info, "output.weight").is_none()
     Model {
         config,
         layers,
         embedding,
-        output_norm: norm(file, info, "output_norm.weight", dim)?,
-        output: if tied { embedding } else { matrix(file, info, "output.weight", dim, config.vocab)? },
+        output_norm: bllama.weights.norm(file, info, "output_norm.weight", dim)?,
+        output: if tied { embedding } else { bllama.weights.matrix(file, info, "output.weight", dim, config.vocab)? },
     }
 }
 
@@ -118,22 +114,6 @@ fn size(file: [u8], key: str) -> u64 fails { ModelError } {
 fn size_or(file: [u8], key: str, default: u64) -> u64 fails { ModelError } {
     if gguf.find_kv(file, key).is_none() { return default }
     size(file, key)?
-}
-
-/// Finds a tensor and checks it has exactly `cols` by `rows` elements in a format we can read.
-fn matrix(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Matrix fails { ModelError } {
-    let .Some(t) = gguf.find_tensor(file, info, name) else { fail .MissingTensor }
-    if !bllama.quant.is_supported(t.elem_type) { fail .Unsupported }
-    if t.dims[0] != cols || t.dims[1] != rows || t.dims[2] != 1 || t.dims[3] != 1 { fail .BadShape }
-    let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
-    Matrix { span, kind: t.elem_type }
-}
-
-/// Finds a normalization vector, which ggml always stores as F32.
-fn norm(file: [u8], info: gguf.Info, name: str, len: u64) -> gguf.Span fails { ModelError } {
-    let m = matrix(file, info, name, len, 1)?
-    if m.kind != bllama.quant.F32 { fail .Unsupported }
-    m.span
 }
 
 /// One sequence's KV cache and scratch space, allocated once.
@@ -196,15 +176,15 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
 
     for l in 0..c.layers {
         let w: view Layer = m.layers[l]
-        bllama.backend.ComputeBackend.rmsnorm(mut s.normed, s.x, bytes(file, w.attn_norm), c.eps)
+        bllama.backend.ComputeBackend.rmsnorm(mut s.normed, s.x, bllama.weights.bytes(file, w.attn_norm), c.eps)
 
         let base = l * s.ctx * kv_dim
         let slot = base + s.pos * kv_dim
-        bllama.backend.ComputeBackend.matvec(mut s.q, mut s.rounded, w.q.kind, bytes(file, w.q.span), s.normed)
+        bllama.backend.ComputeBackend.matvec(mut s.q, mut s.rounded, w.q.kind, bllama.weights.bytes(file, w.q.span), s.normed)
         bllama.backend.ComputeBackend.rope(mut s.q, s.pos, c.head_dim, c.theta)
-        bllama.backend.ComputeBackend.matvec(mut s.keys.slice_mut(slot, slot + kv_dim), mut s.rounded, w.k.kind, bytes(file, w.k.span), s.normed)
+        bllama.backend.ComputeBackend.matvec(mut s.keys.slice_mut(slot, slot + kv_dim), mut s.rounded, w.k.kind, bllama.weights.bytes(file, w.k.span), s.normed)
         bllama.backend.ComputeBackend.rope(mut s.keys.slice_mut(slot, slot + kv_dim), s.pos, c.head_dim, c.theta)
-        bllama.backend.ComputeBackend.matvec(mut s.values.slice_mut(slot, slot + kv_dim), mut s.rounded, w.v.kind, bytes(file, w.v.span), s.normed)
+        bllama.backend.ComputeBackend.matvec(mut s.values.slice_mut(slot, slot + kv_dim), mut s.rounded, w.v.kind, bllama.weights.bytes(file, w.v.span), s.normed)
 
         for h in 0..c.heads {
             let at = h * c.head_dim
@@ -219,21 +199,18 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
                 kv_dim,
             )
         }
-        bllama.backend.ComputeBackend.matvec(mut s.projected, mut s.rounded, w.attn_out.kind, bytes(file, w.attn_out.span), s.attn)
+        bllama.backend.ComputeBackend.matvec(mut s.projected, mut s.rounded, w.attn_out.kind, bllama.weights.bytes(file, w.attn_out.span), s.attn)
         for i in 0..c.dim { s.x[i] += s.projected[i] }
 
-        bllama.backend.ComputeBackend.rmsnorm(mut s.normed, s.x, bytes(file, w.ffn_norm), c.eps)
-        bllama.backend.ComputeBackend.matvec(mut s.gate, mut s.rounded, w.gate.kind, bytes(file, w.gate.span), s.normed)
-        bllama.backend.ComputeBackend.matvec(mut s.up, mut s.rounded, w.up.kind, bytes(file, w.up.span), s.normed)
+        bllama.backend.ComputeBackend.rmsnorm(mut s.normed, s.x, bllama.weights.bytes(file, w.ffn_norm), c.eps)
+        bllama.backend.ComputeBackend.matvec(mut s.gate, mut s.rounded, w.gate.kind, bllama.weights.bytes(file, w.gate.span), s.normed)
+        bllama.backend.ComputeBackend.matvec(mut s.up, mut s.rounded, w.up.kind, bllama.weights.bytes(file, w.up.span), s.normed)
         bllama.backend.ComputeBackend.silu_mul(mut s.gate, s.up)
-        bllama.backend.ComputeBackend.matvec(mut s.projected, mut s.rounded, w.down.kind, bytes(file, w.down.span), s.gate)
+        bllama.backend.ComputeBackend.matvec(mut s.projected, mut s.rounded, w.down.kind, bllama.weights.bytes(file, w.down.span), s.gate)
         for i in 0..c.dim { s.x[i] += s.projected[i] }
     }
 
-    bllama.backend.ComputeBackend.rmsnorm(mut s.normed, s.x, bytes(file, m.output_norm), c.eps)
-    bllama.backend.ComputeBackend.matvec(mut s.logits, mut s.rounded, m.output.kind, bytes(file, m.output.span), s.normed)
+    bllama.backend.ComputeBackend.rmsnorm(mut s.normed, s.x, bllama.weights.bytes(file, m.output_norm), c.eps)
+    bllama.backend.ComputeBackend.matvec(mut s.logits, mut s.rounded, m.output.kind, bllama.weights.bytes(file, m.output.span), s.normed)
     s.pos += 1
 }
-
-/// The bytes of a span checked by `Model.load`.
-fn bytes(file: [u8], span: gguf.Span) -> [u8] { file[span.offset..span.offset + span.len] }

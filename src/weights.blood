@@ -8,9 +8,25 @@ pub fn slice(file: [u8], offset: u64, len: u64) -> [u8] fails { bllama.loader.Lo
     file[offset..end]
 }
 
-/// Borrows the raw bytes of the tensor called `name`.
-pub fn tensor(file: [u8], info: gguf.Info, name: str) -> [u8] fails { bllama.loader.LoadError } {
+/// A checked matrix: where its rows are and how they are stored.
+@derive(Copy)
+pub struct Matrix { pub span: gguf.Span, pub kind: u32 }
+
+/// Finds a tensor and checks it has exactly `cols` by `rows` elements in a format we can read.
+pub fn matrix(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Matrix fails { bllama.model.ModelError } {
     let .Some(t) = gguf.find_tensor(file, info, name) else { fail .MissingTensor }
-    let .Some(span) = gguf.tensor_data_span(info, t) else { fail .OutOfBounds }
-    slice(file, span.offset, span.len)?
+    if !bllama.quant.is_supported(t.elem_type) { fail .Unsupported }
+    if t.dims[0] != cols || t.dims[1] != rows || t.dims[2] != 1 || t.dims[3] != 1 { fail .BadShape }
+    let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
+    Matrix { span, kind: t.elem_type }
 }
+
+/// Finds a normalization vector, which ggml always stores as F32.
+pub fn norm(file: [u8], info: gguf.Info, name: str, len: u64) -> gguf.Span fails { bllama.model.ModelError } {
+    let m = matrix(file, info, name, len, 1)?
+    if m.kind != bllama.quant.F32 { fail .Unsupported }
+    m.span
+}
+
+/// Borrows the bytes of a span found by `matrix` or `norm`.
+pub fn bytes(file: [u8], span: gguf.Span) -> [u8] { file[span.offset..span.offset + span.len] }

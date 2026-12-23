@@ -106,6 +106,8 @@ GGML_TYPES: dict[int, tuple[str, int, int]] = {
 }
 
 PARITY_TIERS: dict[str, dict[str, float]] = {
+    # Every logit has the same value. bllama reaches this for every supported tensor type.
+    "exact": {"max_abs_diff": 0.0, "kl_divergence": 1e-15, "top1_match_rate": 1.0, "cosine_sim": 1.0 - 1e-12},
     "f32": {
         "max_abs_diff": 1e-4,
         "kl_divergence": 1e-7,
@@ -1088,7 +1090,9 @@ def cmd_dump_ref(args: argparse.Namespace) -> int:
     )
     prompt_tokens = llm.tokenize(args.prompt.encode("utf-8"), add_bos=True)
     llm.reset()
-    llm.eval(prompt_tokens)
+    # One token per call, as bllama does; see cmd_parity_suite.
+    for token in prompt_tokens:
+        llm.eval([token])
     step0_logits = [float(v) for v in llm._scores[len(prompt_tokens) - 1]]
 
     # rows[i] holds the logits that selected gen_tokens[i].
@@ -1256,6 +1260,8 @@ def cmd_parity_suite(args: argparse.Namespace) -> int:
     jobs, refs = [], []
     for prompt in SUITE_PROMPTS:
         tokens = llm.tokenize(prompt.encode("utf-8"), add_bos=True, special=False)
+        if not tokens:
+            continue  # an empty prompt for a model without a BOS token: nothing to evaluate
         llm.reset()
         # One token per call, as bllama does. llama.cpp uses other kernels for batches, and its own
         # results then change: by up to 0.49 in a Q4_K_M logit.

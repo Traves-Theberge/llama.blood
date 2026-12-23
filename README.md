@@ -70,9 +70,7 @@ Each model gets 8 prompts and 48 greedy steps per prompt. Both engines are fed t
 | stories110M | Q8_0 | 0.0 | 100% |
 | stories110M | Q6_K | 0.0 | 100% |
 | stories110M | Q4_K_M | 0.0 | 100% |
-| stories110M | F16 | 0.00001 | 25% |
-
-`F16` picks the same token at every step, but one rounding difference is still being tracked down.
+| stories110M | F16 | 0.0 | 100% |
 
 What "the same as llama.cpp" means here:
 
@@ -83,7 +81,7 @@ To run the comparison yourself, in a Python environment with `llama-cpp-python` 
 
 ```sh
 ./blood.sh build parity_tool.main -o "$HOME/bllama-parity"
-python3 parity/bllama_parity.py parity-suite -m models/stories15M.gguf --tool "$HOME/bllama-parity"
+python3 parity/bllama_parity.py parity-suite -m models/stories15M.gguf --tool "$HOME/bllama-parity" --tier exact
 ```
 
 ## Status
@@ -94,7 +92,7 @@ python3 parity/bllama_parity.py parity-suite -m models/stories15M.gguf --tool "$
 | SentencePiece tokenizer | Done; matches llama.cpp on all 336 test cases |
 | Llama transformer, KV cache, multithreaded CPU backend | Done |
 | Greedy streaming CLI | Done |
-| Quantized models | Done for `Q8_0`, `Q4_0`, `Q4_K` and `Q6_K` |
+| Quantized models (`Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`) | Done |
 | GPT-2 BPE tokenizer, chat templates | Not started |
 | Sampling (temperature, top-k, top-p, min-p, repetition penalty) | Not started |
 | OpenAI-compatible HTTP server | Not started |

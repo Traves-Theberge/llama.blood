@@ -292,23 +292,27 @@ fn dot_f32(w: [u8], x: [f32]) -> f32 {
     total
 }
 
+/// Dot product of little-endian F16 bytes with `x`. ggml pairs its totals differently here than for F32.
 fn dot_f16(w: [u8], x: [f32]) -> f32 {
     let s0 = std.simd.f32x8.splat(0.0)
     let s1 = s0
     let s2 = s0
     let s3 = s0
-    let whole = x.len() / 32 * 32
     let i: u64 = 0
-    while i < whole {
+    while i + 32 <= x.len() {
         s0 = std.simd.f32x8.fma(std.simd.f16x8.load(w, i * 2).to_f32(), std.simd.f32x8.load_slice(x, i), s0)
         s1 = std.simd.f32x8.fma(std.simd.f16x8.load(w, i * 2 + 16).to_f32(), std.simd.f32x8.load_slice(x, i + 8), s1)
         s2 = std.simd.f32x8.fma(std.simd.f16x8.load(w, i * 2 + 32).to_f32(), std.simd.f32x8.load_slice(x, i + 16), s2)
         s3 = std.simd.f32x8.fma(std.simd.f16x8.load(w, i * 2 + 48).to_f32(), std.simd.f32x8.load_slice(x, i + 24), s3)
         i += 32
     }
-    // Unlike the F32 kernel, ggml's F16 kernel adds the tail in F64.
-    let total = sum_vectors(s0, s1, s2, s3).to_f64()
-    for j in whole..x.len() { total += (f16_le(w, j * 2) * x[j]).to_f64() }
+    while i + 8 <= x.len() {
+        s0 = std.simd.f32x8.fma(std.simd.f16x8.load(w, i * 2).to_f32(), std.simd.f32x8.load_slice(x, i), s0)
+        i += 8
+    }
+    let sums = std.simd.f32x8.add(std.simd.f32x8.add(s0, s1), std.simd.f32x8.add(s2, s3))
+    let total = bllama.mathf.sum8(std.simd.f32x8.to_array(sums)).to_f64()
+    for j in i..x.len() { total += (f16_le(w, j * 2) * x[j]).to_f64() }
     total.to_f32()
 }
 
