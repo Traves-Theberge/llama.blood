@@ -74,20 +74,30 @@ pub fn attend_cells(
     mix(mut out, scores, values, stride)
 }
 
+/// Vectors of 8 values that `mix` works on at once.
+const MIX_WIDTH: u64 = 8
+
 /// `out[i] = sum over t of scores[t] * values[t * stride + i]`, kept as 32 running totals by `t`
 /// because ggml stores each value dimension as a row and multiplies it like any other.
 fn mix(mut out: [f32], scores: [f32], values: [f32], stride: u64) {
     let whole = out.len() / 8 * 8
-    let i: u64 = 0
-    while i < whole {
-        let zero = std.simd.f32x8.splat(0.0)
-        let acc: [simd<f32, 8>; 32] = [zero; 32]
+    let start: u64 = 0
+    while start < whole {
+        let width = std.num.min(MIX_WIDTH, (whole - start) / 8)
+        // Going through the cells in the outer loop reads memory in order.
+        let acc: [simd<f32, 8>; 256] = [std.simd.f32x8.splat(0.0); 256]
         for t in 0..scores.len() {
-            acc[t % 32] = bllama.fma.x8(
-                std.simd.f32x8.splat(scores[t]), std.simd.f32x8.load_slice(values, t * stride + i), acc[t % 32])
+            let score = std.simd.f32x8.splat(scores[t])
+            let row = values[t * stride + start..t * stride + start + width * 8]
+            let base = t % 32 * MIX_WIDTH
+            for k in 0..width { acc[base + k] = bllama.fma.x8(score, std.simd.f32x8.load_slice(row, k * 8), acc[base + k]) }
         }
-        std.simd.f32x8.store_slice(sum_totals(acc), mut out, i)
-        i += 8
+        for k in 0..width {
+            let totals: [simd<f32, 8>; 32] = [acc[k]; 32]
+            for t in 1..32u64 { totals[t] = acc[t * MIX_WIDTH + k] }
+            std.simd.f32x8.store_slice(sum_totals(totals), mut out, start + k * 8)
+        }
+        start += width * 8
     }
     for d in whole..out.len() {
         let acc: [simd<f32, 8>; 32] = [std.simd.f32x8.splat(0.0); 32]

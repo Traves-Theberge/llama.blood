@@ -6,20 +6,6 @@
 namespace bllama.fma
 
 @inline(always)
-pub fn x4(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>) -> simd<f32, 4> {
-    if std.os.target() is .Wasm { paired_x4(a, b, c) } else { std.simd.f32x4.fma(a, b, c) }
-}
-
-/// `x4` for WebAssembly.
-@inline(always)
-pub fn paired_x4(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>) -> simd<f32, 4> {
-    let p = Pair.of([a.lane(0), a.lane(1)], [b.lane(0), b.lane(1)], [c.lane(0), c.lane(1)])
-    let q = Pair.of([a.lane(2), a.lane(3)], [b.lane(2), b.lane(3)], [c.lane(2), c.lane(3)])
-    if p.rounds_twice() || q.rounds_twice() { return exact_x4(a, b, c) }
-    std.simd.f32x4.from_array([p.lane(0), p.lane(1), q.lane(0), q.lane(1)])
-}
-
-@inline(always)
 pub fn x8(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> {
     if std.os.target() is .Wasm { paired_x8(a, b, c) } else { std.simd.f32x8.fma(a, b, c) }
 }
@@ -34,9 +20,6 @@ pub fn paired_x8(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32,
     if p.rounds_twice() || q.rounds_twice() || r.rounds_twice() || s.rounds_twice() { return exact_x8(a, b, c) }
     std.simd.f32x8.from_array([p.lane(0), p.lane(1), q.lane(0), q.lane(1), r.lane(0), r.lane(1), s.lane(0), s.lane(1)])
 }
-
-@cold
-fn exact_x4(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.fma(a, b, c) }
 
 @cold
 fn exact_x8(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(a, b, c) }

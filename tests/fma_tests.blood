@@ -12,13 +12,10 @@ fn random(mut state: u32, low: u32, span: u32, bits: u32) -> f32 {
 /// Compares the WebAssembly version with this machine's instruction, lane by lane.
 fn agrees(a: [f32; 8], b: [f32; 8], c: [f32; 8]) -> bool {
     let (x, y, z) = (std.simd.f32x8.from_array(a), std.simd.f32x8.from_array(b), std.simd.f32x8.from_array(c))
-    let whole = bllama.fma.paired_x8(x, y, z).to_array()
-    let half = bllama.fma.paired_x4(
-        std.simd.f32x4.load_slice(a, 0), std.simd.f32x4.load_slice(b, 0), std.simd.f32x4.load_slice(c, 0)).to_array()
+    let got = bllama.fma.paired_x8(x, y, z).to_array()
     let same = true
     for i in 0..8u64 {
-        let wanted = std.f32.fma(a[i], b[i], c[i]).to_bits()
-        if whole[i].to_bits() != wanted || (i < 4 && half[i].to_bits() != wanted) { same = false }
+        if got[i].to_bits() != std.f32.fma(a[i], b[i], c[i]).to_bits() { same = false }
     }
     same
 }
