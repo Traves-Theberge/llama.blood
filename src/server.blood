@@ -8,6 +8,9 @@ pub const MAX_MESSAGES: u64 = 1024
 pub const MAX_STOPS: u64 = 64
 pub const MAX_STOP_LEN: u64 = 1024
 
+/// Largest accepted context, in tokens.
+pub const MAX_CTX: u64 = 1048576
+
 const MAX_I32: i64 = 2147483647
 const FINGERPRINT: str = "bllama"
 
@@ -70,6 +73,11 @@ pub struct Request {
     /// Most tokens to generate; `None` fills the context.
     pub max_tokens: std.Option<u64>,
     pub settings: bllama.sampler.Settings,
+    /// Whether to continue from what the last prompt shares with this one.
+    pub reuse: bool,
+    /// For context shifts: how many tokens to keep, and to drop. See `bllama.kv.server_shift`.
+    pub keep: i64,
+    pub discard: i64,
     /// Which of the names for `max_tokens` was used; a lower one wins.
     priv limit_rank: u64,
     priv has_messages: bool,
@@ -82,7 +90,7 @@ pub fn Request.parse(body: [u8], ctx: u64, seed: u32) -> Request fails { ApiErro
     if !root.is_object() { fail invalid("The body must be a JSON object") }
     let r = Request {
         messages: [], stream: false, include_usage: false, stops: [], max_tokens: .None,
-        settings: bllama.sampler.Settings.standard(), limit_rank: std.u64.MAX, has_messages: false,
+        settings: bllama.sampler.Settings.standard(), reuse: true, keep: 0, discard: 0, limit_rank: std.u64.MAX, has_messages: false,
     }
     r.settings.seed = seed
     let it = root.fields()
@@ -142,9 +150,13 @@ fn Request.read_field(mut r: Request, key: str, v: std.json.DocNode, ctx: u64) f
         "mirostat_tau" => r.settings.mirostat_tau = number(key, v)?,
         "mirostat_eta" => r.settings.mirostat_eta = number(key, v)?,
 
+        "cache_prompt" => r.reuse = flag(key, v)?,
+        "n_keep" => r.keep = whole(key, v, -1, MAX_I32)?,
+        "n_discard" => r.discard = whole(key, v, 0, MAX_I32)?,
+
         // These never change the text.
         "model" | "user" | "metadata" | "store" | "service_tier" | "safety_identifier" | "prompt_cache_key"
-        | "cache_prompt" | "id_slot" | "n_cache_reuse" | "n_keep" | "n_discard" | "parallel_tool_calls"
+        | "id_slot" | "n_cache_reuse" | "parallel_tool_calls"
         | "sse_ping_interval" | "backend_sampling" => (),
 
         // These may only say what bllama does anyway.
@@ -282,6 +294,8 @@ pub struct Engine {
     pub template: bllama.chat.Template,
     pub name: str,
     pub ctx: u64,
+    /// Whether a full context makes room by dropping old tokens instead of ending the reply.
+    pub shift: bool,
     priv params: u64,
     priv size: u64,
 }
@@ -292,10 +306,11 @@ pub enum EngineError {
     Vocabulary { why: bllama.tokenizer.TokenizerError },
     Weights { why: bllama.model.ModelError },
     ChatTemplate,
+    Context,
 }
 
-/// Loads a GGUF file. A `ctx` of 0 uses the model's own context size.
-pub fn Engine.load(move file: Vec<u8>, name: str, ctx: u64) -> Engine fails { EngineError } {
+/// Loads a GGUF file. `ctx` is rounded up to a multiple of 256, as in llama.cpp; 0 uses the model's own.
+pub fn Engine.load(move file: Vec<u8>, name: str, ctx: u64, shift: bool) -> Engine fails { EngineError } {
     let info = bllama.loader.open(file) catch { why => fail .File { why } }
     let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch { why => fail .Vocabulary { why } }
     let model = bllama.model.Model.load(file, info) catch { why => fail .Weights { why } }
@@ -308,7 +323,8 @@ pub fn Engine.load(move file: Vec<u8>, name: str, ctx: u64) -> Engine fails { En
         size += t.byte_len
     }
     let ctx = if ctx == 0 { model.config.train_ctx } else { ctx }
-    Engine { file, tokenizer, model, template, name: name.clone(), ctx, params, size }
+    if ctx > MAX_CTX { fail .Context }
+    Engine { file, tokenizer, model, template, name: name.clone(), ctx: (ctx + 255) / 256 * 256, shift, params, size }
 }
 
 /// The reply to `GET /v1/models`.
@@ -424,6 +440,8 @@ pub struct Ending {
     /// Whether the model or a stop string ended it, rather than a limit.
     pub natural: bool,
     pub prompt_tokens: u64,
+    /// How many of the prompt's tokens were still in the session.
+    pub cached: u64,
     pub generated: u64,
     pub prompt_time: u64,
     pub generation_time: u64,
@@ -432,19 +450,39 @@ pub struct Ending {
 @derive(Show)
 pub enum GenerateError { Halted { why: Halt }, Failed { why: ApiError } }
 
-/// Runs `prompt` and generates the reply. `s` may hold an earlier conversation; it is overwritten.
+/// A session and the tokens at its start that a later prompt can share.
+pub struct Slot { pub session: bllama.model.Session, priv tokens: Vec<u32> }
+
+pub fn Slot.new(e: Engine) -> Slot { Slot { session: bllama.model.Session.new(e.model.config, e.ctx), tokens: [] } }
+
+/// Drops everything after the longest start shared with `prompt`, except that at least one token of
+/// `prompt` is left to run. Returns how many tokens stay.
+fn Slot.rewind(mut s: Slot, prompt: [u32], reuse: bool) -> u64 {
+    let n: u64 = 0
+    if reuse {
+        let most = std.num.min(s.tokens.len(), prompt.len() - 1)
+        while n < most && s.tokens[n] == prompt[n] { n += 1 }
+    }
+    s.tokens.truncate(n)
+    s.session.truncate(n)
+    n
+}
+
+/// Runs `prompt`, which must not be empty, and generates the reply. What `s` holds never changes the reply.
 pub fn Engine.generate<L: Listener>(
-    e: Engine, mut s: bllama.model.Session, r: Request, prompt: [u32], mut listener: L,
+    e: Engine, mut s: Slot, r: Request, prompt: [u32], mut listener: L,
 ) -> Ending needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
     let start = std.sys.Clock.now()
     let sampler = bllama.sampler.Sampler.new(r.settings, e.tokenizer) catch {
         why => fail .Failed { why: unusable(why) }
     }
-    s.pos = 0
-    for id in prompt {
-        e.step(mut s, id, listener)?
-        sampler.accept(id)
+    let cached = s.rewind(prompt, r.reuse)
+    for i in 0..prompt.len() {
+        if i >= cached { e.step(mut s, prompt[i], listener)? }
+        sampler.accept(prompt[i])
     }
+    // Shifted tokens were computed at other positions, so they are never shared with a later prompt.
+    let shifted = false
     let prompt_end = std.sys.Clock.now()
 
     let decoder = bllama.tokenizer.StreamDecoder.new()
@@ -453,10 +491,10 @@ pub fn Engine.generate<L: Listener>(
     let natural = false
     let open = r.max_tokens != .Some(0)
     while open {
-        let id = sampler.pick(s.logits)
+        let id = sampler.pick(s.session.logits)
         generated += 1
         natural = e.tokenizer.is_end(id)
-        open = !natural && r.max_tokens != .Some(generated) && s.pos + 1 < s.ctx
+        open = !natural && r.max_tokens != .Some(generated) && (e.shift || s.session.pos + 1 < e.ctx)
         let text = decoder.push(e.tokenizer, id) catch { why => fail .Failed { why: internal("Cannot decode token $id: $why") } }
         if !open { text.push(decoder.finish()) }
         let ready = filter.push(text, !open)
@@ -465,18 +503,26 @@ pub fn Engine.generate<L: Listener>(
             natural = true
             open = false
         }
-        if open { e.step(mut s, id, listener)? }
+        if !open { break }
+        if bllama.kv.server_shift(s.session.pos, e.ctx, prompt.len(), r.keep, r.discard, e.tokenizer.add_bos) is .Some(shift) {
+            s.session.shift(shift.keep, shift.discard)
+            s.tokens.truncate(shift.keep)
+            shifted = true
+        }
+        e.step(mut s, id, listener)?
+        if shifted { s.tokens.truncate(s.tokens.len() - 1) }
     }
     Ending {
-        natural, generated, prompt_tokens: prompt.len(),
+        natural, generated, cached, prompt_tokens: prompt.len(),
         prompt_time: prompt_end - start, generation_time: std.sys.Clock.now() - prompt_end,
     }
 }
 
-fn Engine.step<L: Listener>(e: Engine, mut s: bllama.model.Session, id: u32, listener: L)
+fn Engine.step<L: Listener>(e: Engine, mut s: Slot, id: u32, listener: L)
 needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
     if listener.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
-    e.model.forward(e.file, mut s, id) catch { why => fail .Failed { why: internal("Cannot run the model: $why") } }
+    e.model.forward(e.file, mut s.session, id) catch { why => fail .Failed { why: internal("Cannot run the model: $why") } }
+    s.tokens.push(id)
 }
 
 /// What every part of one reply repeats.
@@ -497,11 +543,11 @@ pub fn Reply.new(model: str, created: u64, random: [u8]) -> Reply {
 fn finish_reason(e: Ending) -> str { if e.natural { "stop" } else { "length" } }
 
 fn usage(e: Ending) -> str {
-    "{\"completion_tokens\":${e.generated},\"prompt_tokens\":${e.prompt_tokens},\"total_tokens\":${e.generated + e.prompt_tokens},\"prompt_tokens_details\":{\"cached_tokens\":0}}"
+    "{\"completion_tokens\":${e.generated},\"prompt_tokens\":${e.prompt_tokens},\"total_tokens\":${e.generated + e.prompt_tokens},\"prompt_tokens_details\":{\"cached_tokens\":${e.cached}}}"
 }
 
 fn timings(e: Ending) -> str {
-    "{\"cache_n\":0,${pace("prompt", e.prompt_tokens, e.prompt_time)},${pace("predicted", e.generated, e.generation_time)}}"
+    "{\"cache_n\":${e.cached},${pace("prompt", e.prompt_tokens - e.cached, e.prompt_time)},${pace("predicted", e.generated, e.generation_time)}}"
 }
 
 fn pace(name: str, count: u64, time: u64) -> str {

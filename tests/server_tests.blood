@@ -152,15 +152,15 @@ const MODEL: str = "SmolLM2-135M-Instruct-Q4_K_M.gguf"
 /// A small model without a chat template, which therefore gets ChatML.
 const SMALL: str = "stories15M-q4_0.gguf"
 
-fn engine(name: str, ctx: u64) -> bllama.server.Engine
+fn engine(name: str, ctx: u64, shift: bool) -> bllama.server.Engine
 needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bllama.server.EngineError } {
-    bllama.server.Engine.load(bllama.testing_tests.model(name)?, name, ctx)?
+    bllama.server.Engine.load(bllama.testing_tests.model(name)?, name, ctx, shift)?
 }
 
 test "generation obeys stop strings, limits and the listener" {
     provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } {
-        let e = engine(SMALL, 80)?
-        let s = bllama.model.Session.new(e.model.config, e.ctx)
+        let e = engine(SMALL, 0, false)?
+        let s = bllama.server.Slot.new(e)
         let r = parse(with(r#""temperature":0,"max_tokens":12"#))?
         let prompt = e.prompt(r)?
         let whole = Collector { text: "", pieces: 0, patience: 1000 }
@@ -187,7 +187,7 @@ test "generation obeys stop strings, limits and the listener" {
         let r = parse(with(r#""max_tokens":0"#))?
         let none = Collector { text: "", pieces: 0, patience: 1000 }
         let end = e.generate(mut s, r, prompt, mut none)?
-        assert end.generated == 0 && none.text == "" && s.pos == prompt.len()
+        assert end.generated == 0 && none.text == "" && s.session.pos == prompt.len()
 
         let r = parse(with(r#""temperature":0"#))?
         let brief = Collector { text: "", pieces: 0, patience: 2 }
@@ -195,25 +195,75 @@ test "generation obeys stop strings, limits and the listener" {
             let _ = e.generate(mut s, r, prompt, mut brief)?
             false
         } catch { bllama.server.GenerateError.Halted { why } => why == .Cancelled, _ => false }
-        assert halted && s.pos < prompt.len() + 4
+        assert halted && s.session.pos < prompt.len() + 4
     }
 }
 
 test "a prompt that fills the context is refused, and a final assistant message is continued" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let e = engine(MODEL, 24)?
+        let e = engine(MODEL, 200, false)?
         let refused = try {
-            let _ = e.prompt(parse(with(r#""model":"m""#))?)?
+            let _ = e.prompt(parse("{\"messages\":[{\"role\":\"user\",\"content\":\"${"word ".repeat(300)}\"}]}")?)?
             ""
         } catch { why => why.json() }
         assert refused.contains("\"code\":400,\"message\":\"request (")
-        assert refused.contains("exceeds the available context size (24 tokens), try increasing it")
-        assert refused.contains("\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":") && refused.contains("\"n_ctx\":24")
+        assert refused.contains("exceeds the available context size (256 tokens), try increasing it")
+        assert refused.contains("\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":") && refused.contains("\"n_ctx\":256")
 
-        let e = engine(MODEL, 0)?
+        let e = engine(MODEL, 0, false)?
         assert e.ctx == e.model.config.train_ctx
         let open = parse(r#"{"messages":[{"role":"system","content":"s"},{"role":"user","content":"hi"},{"role":"assistant","content":"Hel"}]}"#)?
         let want = "<|im_start|>system\ns<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nHel"
         assert e.prompt(open)? == e.tokenizer.encode(want, true)
+    }
+}
+
+/// Runs `r` on `s` and returns the text, the tokens reused, and the final logits as bits.
+fn run(e: bllama.server.Engine, mut s: bllama.server.Slot, r: bllama.server.Request) -> (str, u64, Vec<u32>)
+needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.ApiError, bllama.server.GenerateError } {
+    let c = Collector { text: "", pieces: 0, patience: 1000 }
+    let end = e.generate(mut s, r, e.prompt(r)?, mut c)?
+    let bits: Vec<u32> = []
+    for v in s.session.logits { bits.push(v.to_bits()) }
+    (c.text.clone(), end.cached, bits)
+}
+
+test "a slot that is used again replies like a new one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } {
+        let e = engine(SMALL, 0, true)?
+        let s = bllama.server.Slot.new(e)
+        // The second request continues the first, the third shares only its start, the fourth
+        // overflows the context, and the last two repeat the first with and without reuse.
+        let first = r#"{"role":"user","content":"Tell me a story."}"#
+        for (messages, fields, shares) in [
+            (first.clone(), r#""temperature":0,"max_tokens":8"#, false),
+            ("$first,{\"role\":\"assistant\",\"content\":\"No.\"},$first", r#""temperature":0,"max_tokens":8"#, true),
+            (r#"{"role":"user","content":"Tell a joke."}"#, r#""seed":3,"max_tokens":8"#, true),
+            (first.clone(), r#""seed":5,"temperature":1.5,"max_tokens":300,"n_keep":20"#, true),
+            (first.clone(), r#""temperature":0,"max_tokens":8"#, true),
+            (first.clone(), r#""temperature":0,"max_tokens":8,"cache_prompt":false"#, false),
+        ] {
+            let r = parse("{\"messages\":[$messages],$fields}")?
+            let fresh = bllama.server.Slot.new(e)
+            let (want, none, want_bits) = run(e, mut fresh, r)?
+            let (got, cached, bits) = run(e, mut s, r)?
+            assert got == want && bits == want_bits
+            assert none == 0 && (cached > 0) == shares
+        }
+    }
+}
+
+test "a full context ends the reply, or drops old tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } {
+        let r = parse(with(r#""seed":5,"temperature":1.5,"max_tokens":300"#))?
+        for shift in [false, true] {
+            let e = engine(SMALL, 0, shift)?
+            let s = bllama.server.Slot.new(e)
+            let prompt = e.prompt(r)?
+            let c = Collector { text: "", pieces: 0, patience: 1000 }
+            let end = e.generate(mut s, r, prompt, mut c)?
+            assert !end.natural
+            assert end.generated == (if shift { 300 } else { e.ctx - prompt.len() })
+        }
     }
 }

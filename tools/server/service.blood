@@ -40,23 +40,22 @@ struct Job { id: u64, request: bllama.server.Request, prompt: Vec<u32>, reply: b
 struct Desk {
     calls: std.sync.Mutex<Calls>,
     jobs: std.sync.Channel<Job>,
-    /// One session for each request that may compute at the same time.
-    sessions: std.sync.Channel<bllama.model.Session>,
+    /// One slot for each request that may compute at the same time.
+    slots: std.sync.Channel<bllama.server.Slot>,
 }
 
 fn Desk.new(e: bllama.server.Engine, o: Options) -> Desk {
-    let sessions: std.sync.Channel<bllama.model.Session> = std.sync.Channel.new(o.slots)
-    for _i in 0..o.slots { let _ = sessions.try_send(bllama.model.Session.new(e.model.config, e.ctx)) }
+    let slots: std.sync.Channel<bllama.server.Slot> = std.sync.Channel.new(o.slots)
+    for _i in 0..o.slots { let _ = slots.try_send(bllama.server.Slot.new(e)) }
     let calls = std.sync.Mutex.new(Calls { open: [], gone: [], stopping: false })
-    Desk { calls, jobs: std.sync.Channel.new(std.num.max(o.queue, 1)), sessions }
+    Desk { calls, jobs: std.sync.Channel.new(std.num.max(o.queue, 1)), slots }
 }
 
-
 fn Desk.release(move d: Desk) {
-    let Desk { calls, jobs, sessions } = move d
+    let Desk { calls, jobs, slots } = move d
     let _ = calls.into_inner()
     jobs.release()
-    sessions.release()
+    slots.release()
 }
 
 fn Calls.find(c: Calls, id: u64) -> std.Option<u64> {
@@ -143,15 +142,15 @@ impl bllama.server.Listener for Caller {
     }
 }
 
-/// Waits for a free session and generates with it.
+/// Waits for a free slot and generates with it.
 fn compute(e: bllama.server.Engine, r: bllama.server.Request, prompt: [u32], mut c: Caller) -> bllama.server.Ending
 needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.GenerateError } {
     loop {
         if c.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
         // Waits briefly, so that a client that leaves the queue is noticed.
-        let .Ok(session) = c.desk.sessions.recv_timeout(SECOND / 50) else { continue }
-        defer { let _ = c.desk.sessions.try_send(move session) }
-        return e.generate(mut session, r, prompt, mut c)?
+        let .Ok(slot) = c.desk.slots.recv_timeout(SECOND / 50) else { continue }
+        defer { let _ = c.desk.slots.try_send(move slot) }
+        return e.generate(mut slot, r, prompt, mut c)?
     }
 }
 
