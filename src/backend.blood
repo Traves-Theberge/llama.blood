@@ -19,8 +19,11 @@ pub service ComputeBackend {
     fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64) -> ()
 }
 
-/// Matrices with fewer elements than this are multiplied on one thread.
-const PARALLEL_ELEMENTS: u64 = 65536
+/// Handing work to another thread costs about as much as multiplying this many elements, so smaller
+/// matrices stay on one thread. Measured on a 16-thread x86-64 machine.
+const PARALLEL_ELEMENTS: u64 = 1000000
+/// Fewest elements worth giving each thread.
+const ELEMENTS_PER_THREAD: u64 = 250000
 
 pub layer Cpu: ComputeBackend needs { std.tasks.Tasks } {
     fn matvec(mut out: [f32], mut scratch: bllama.quant.Activations, kind: u32, w: [u8], x: [f32]) -> () {
@@ -28,7 +31,10 @@ pub layer Cpu: ComputeBackend needs { std.tasks.Tasks } {
         let rows = out.len()
         let row_bytes = w.len() / rows
         let interleaved = bllama.quant.is_interleaved(kind, rows)
-        let width = if rows * x.len() < PARALLEL_ELEMENTS { 1 } else { std.tasks.Tasks.width() }
+        let elements = rows * x.len()
+        let width = if elements < PARALLEL_ELEMENTS { 1 } else {
+            std.num.min(std.tasks.Tasks.width(), elements / ELEMENTS_PER_THREAD)
+        }
         if width <= 1 {
             for r in 0..rows { out[r] = scratch.dot(kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes]) }
             return
