@@ -1,0 +1,121 @@
+/// Context shifts, truncation and clearing leave exactly the logits llama.cpp computes.
+namespace bllama.kv_cache_tests
+
+@derive(std.Json)
+struct Step { op: str, a: u64, b: u64, tokens: Vec<u32>, logits_sha256: str }
+
+@derive(std.Json)
+struct Run { model: str, ctx: u64, steps: Vec<Step> }
+
+@derive(std.Json)
+struct Golden { runs: Vec<Run> }
+
+test "stories15M F32 after cache edits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } { replay("stories15M.gguf")? }
+}
+
+test "stories15M Q8_0 after cache edits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } { replay("stories15M-q8_0.gguf")? }
+}
+
+test "stories15M Q4_0 after cache edits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } { replay("stories15M-q4_0.gguf")? }
+}
+
+test "SmolLM2 Q4_K_M after cache edits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } { replay("SmolLM2-135M-Instruct-Q4_K_M.gguf")? }
+}
+
+test "stories110M F16 after cache edits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } { replay("llama2.c-stories110M.f16.gguf")? }
+}
+
+/// Repeats every step recorded for one model and compares a hash of all logits after each.
+fn replay(name: str) -> ()
+needs { std.sys.Env, std.sys.Fs, std.test.Asserts, bllama.backend.ComputeBackend }
+fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, bllama.model.ModelError } {
+    let golden = std.json.decode<Golden>(std.sys.Fs.read_text("parity/fixtures/golden/ref_cache.json")?)?
+    let evals: u64 = 0
+    for run in golden.runs {
+        if run.model != name { continue }
+        let file = bllama.testing_tests.model(run.model)?
+        let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
+        let s = bllama.model.Session.new(model.config, run.ctx)
+        for i in 0..run.steps.len() {
+            let step: view Step = run.steps[i]
+            match step.op {
+                "clear" => s.clear(),
+                "truncate" => s.truncate(step.a),
+                "shift" => s.shift(step.a, step.b),
+                _ => {
+                    let hash = std.crypto.Sha256.new()
+                    for id in step.tokens {
+                        model.forward(file, mut s, id)?
+                        let bytes = std.bytes.Bytes.with_capacity(s.logits.len() * 4)
+                        for v in s.logits { bytes.push_u32_le(v.to_bits()) }
+                        hash.update(bytes)
+                    }
+                    std.test.assert_eq("step $i", hex(hash.finish()), step.logits_sha256)
+                    evals += step.tokens.len()
+                }
+            }
+        }
+    }
+    assert evals > 15
+}
+
+fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        out.push(digits[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
+        out.push(digits[(b & 15).to_u64()..(b & 15).to_u64() + 1])
+    }
+    out
+}
+
+test "the layout and rotations after a shift" {
+    let c = bllama.kv.Cells.new(6)
+    for i in 0..6u64 { assert c.place() == .Some(i) }
+    assert c.place().is_none()
+
+    // Positions 0 3 4 5 become 0 1 2 3 without leaving their cells.
+    c.shift(1, 2)
+    assert c.len() == 4 && c.end() == 6
+    assert c.holes() == [1u64, 2]
+    assert c.get(3).pos == .Some(1u64)
+    c.shift(2, 1)
+    // The two shifts are applied as one rotation.
+    assert c.settle() == [bllama.kv.Turn { from: 3, to: 4, by: 2 }, bllama.kv.Turn { from: 5, to: 6, by: 3 }]
+    assert c.settle().is_empty()
+
+    // New tokens fill the holes from the start.
+    assert c.place() == .Some(1u64)
+    assert c.get(1).pos == .Some(3u64)
+    c.truncate(3)
+    assert c.holes() == [1u64, 2, 4]
+    c.shift(1, 99)
+    assert c.len() == 1 && c.end() == 1
+    c.clear()
+    assert c.len() == 0 && c.place() == .Some(0u64)
+}
+
+fn shift(keep: u64, discard: u64) -> Option<bllama.kv.Shift> { .Some(bllama.kv.Shift { keep, discard }) }
+
+test "shift sizes follow llama-server and llama-completion" {
+    // Nothing to do while another token still fits with one cell to spare.
+    assert bllama.kv.server_shift(254, 256, 10, 0, 0, true).is_none()
+    assert bllama.kv.server_shift(255, 256, 10, 0, 0, true) == shift(1, 127)
+    assert bllama.kv.server_shift(255, 256, 10, 0, 0, false) == shift(0, 127)
+    assert bllama.kv.server_shift(255, 256, 10, -1, 0, true) == shift(11, 122)
+    assert bllama.kv.server_shift(255, 256, 10, 999, 0, true) == shift(252, 1)
+    assert bllama.kv.server_shift(255, 256, 10, 5, 9, true) == shift(6, 9)
+    assert bllama.kv.server_shift(255, 256, 10, 5, 999, true) == shift(6, 248)
+
+    assert bllama.kv.completion_shift(254, 256, 1, 10, 0, true).is_none()
+    assert bllama.kv.completion_shift(255, 256, 1, 10, 0, true) == shift(1, 127)
+    // Unlike the server, keeping the whole prompt adds nothing for BOS, which the prompt includes.
+    assert bllama.kv.completion_shift(255, 256, 1, 10, -1, true) == shift(10, 122)
+    assert bllama.kv.completion_shift(255, 256, 1, 10, 11, true) == shift(10, 122)
+    assert bllama.kv.completion_shift(255, 256, 1, 10, 5, false) == shift(5, 125)
+}

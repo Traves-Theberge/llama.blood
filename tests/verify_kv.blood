@@ -1,6 +1,190 @@
-// ARCHITECTURAL SCAFFOLD — Checklist Item #16 (Gate G6)
-// Use Blood's `verify.spec(...)` / `try_explore` model checker on a small KV model (cap=4, sink=1).
-// Invariants across all reachable append / shift / clear states:
-//   1. len <= cap
-//   2. sink slots (0..sink) are never overwritten or dropped
-//   3. relative logical positions remain strictly monotonic
+/// Checklist Item #16: model checks of the KV cache bookkeeping in `bllama.kv`.
+///
+/// Each step calls the shipped `Cells` and mirrors what `Model.forward` does with the result, next to
+/// a simple record of which token each cell should hold. The number of reachable states is finite, so
+/// `.Proved` covers every sequence of appends, shifts, truncations and clears, however long, for the
+/// cache sizes tested here. It says nothing directly about larger caches.
+namespace bllama.verify_kv
+
+/// What was really written to one cell.
+@derive(Copy, Eq, Hash)
+struct Written {
+    /// How many live tokens were appended before this one.
+    rank: u64,
+    /// The position the stored key is rotated for.
+    angle: i64,
+}
+
+@derive(Eq, Hash)
+struct State {
+    cells: bllama.kv.Cells,
+    written: Vec<Option<Written>>,
+    /// The cell each protected first token was written to.
+    sinks: Vec<u64>,
+}
+
+@derive(Copy, Eq)
+enum Act { Append, Shift { keep: u64, discard: u64 }, Truncate(u64), Clear }
+
+/// Mistakes that must break one invariant each.
+@derive(Copy, Eq)
+enum Bug { Nothing, ExtraCell, DropSink, LeaveGap, SkipRotation, AttendHoles }
+
+@derive(Copy)
+struct Cache { cap: u64, sink: u64, bug: Bug }
+
+impl verify.Named<Act> for Cache {
+    fn action_name(_m: Cache, a: Act) -> str {
+        match a {
+            .Append => "append",
+            .Shift { keep, discard } => "shift($keep, $discard)",
+            .Truncate(len) => "truncate($len)",
+            .Clear => "clear",
+        }
+    }
+}
+
+impl verify.Model<State, Act> for Cache {
+    fn init(m: Cache, mut out: Vec<State>) {
+        let size = if m.bug == .ExtraCell { m.cap + 1 } else { m.cap }
+        let written: Vec<Option<Written>> = []
+        for _i in 0..size { written.push(.None) }
+        out.push(State { cells: bllama.kv.Cells.new(size), written, sinks: [] })
+    }
+
+    fn actions(m: Cache, s: State, mut out: Vec<Act>) {
+        let len = s.cells.len()
+        if len < s.written.len() { out.push(.Append) }
+        for keep in m.sink..std.num.max(m.sink, len) {
+            for discard in 1..len - keep + 1 { out.push(.Shift { keep, discard }) }
+        }
+        for n in 0..len { out.push(.Truncate(n)) }
+        out.push(.Clear)
+    }
+
+    fn step(m: Cache, s: State, a: Act) -> Option<State> {
+        let next = s.clone()
+        match a {
+            .Append => {
+                for turn in next.cells.settle() {
+                    if m.bug == .SkipRotation { continue }
+                    for i in turn.from..turn.to {
+                        let .Some(w) = next.written[i] else { return .None }
+                        next.written[i] = .Some(Written { rank: w.rank, angle: w.angle - turn.by.to_i64() })
+                    }
+                }
+                let pos = next.cells.len()
+                let .Some(i) = next.cells.place() else { return .None }
+                next.written[i] = .Some(Written { rank: pos, angle: pos.to_i64() })
+                if pos < m.sink { next.sinks.push(i) }
+            }
+            .Shift { keep, discard } => {
+                if m.bug == .LeaveGap {
+                    next.cells.remove(keep, keep + discard)
+                } else {
+                    next.cells.shift(if m.bug == .DropSink { 0 } else { keep }, discard)
+                }
+                forget(mut next, keep, keep + discard)
+            }
+            .Truncate(len) => {
+                next.cells.truncate(len)
+                forget(mut next, len, s.cells.len())
+                next.sinks = s.sinks.slice(0, std.num.min(len, s.sinks.len()))
+            }
+            .Clear => {
+                next.cells.clear()
+                forget(mut next, 0, s.cells.len())
+                next.sinks.clear()
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(m: Cache, s: State, mut broken: Vec<verify.FailureId>) {
+        let c: view bllama.kv.Cells = s.cells
+        let len = c.len()
+        let live: u64 = 0
+        let ordered = true
+        let rotated = true
+        for i in 0..s.written.len() {
+            let .Some(pos) = c.get(i).pos else { continue }
+            live += 1
+            let .Some(w) = s.written[i] else { ordered = false; continue }
+            if pos >= len { ordered = false }
+            if w.angle - c.get(i).owed.to_i64() != pos.to_i64() { rotated = false }
+            for j in 0..s.written.len() {
+                let .Some(other) = c.get(j).pos else { continue }
+                let .Some(v) = s.written[j] else { continue }
+                if v.rank < w.rank && other >= pos { ordered = false }
+                if i != j && v.rank == w.rank { ordered = false }
+            }
+        }
+        if len > m.cap || live != len { fails(mut broken, "capacity") }
+
+        let kept = s.sinks.len() == std.num.min(m.sink, len)
+        for p in 0..s.sinks.len() {
+            let i = s.sinks[p]
+            let .Some(w) = s.written[i] else { kept = false; continue }
+            if c.get(i).pos != .Some(p) || w.rank != p { kept = false }
+        }
+        if !kept { fails(mut broken, "sink") }
+        if !ordered { fails(mut broken, "order") }
+        if !rotated { fails(mut broken, "rotation") }
+
+        // Attention reads cells `0..end` except the holes: exactly the live ones.
+        let holes = if m.bug == .AttendHoles { [] } else { c.holes() }
+        let seen = true
+        for i in 0..s.written.len() {
+            let attended = i < c.end() && !holes.contains(i)
+            if attended != c.get(i).pos.is_some() { seen = false }
+        }
+        if !seen { fails(mut broken, "attention") }
+    }
+}
+
+fn fails(mut broken: Vec<verify.FailureId>, name: str) {
+    broken.push(verify.FailureId.invariant(name, .Custom(name.clone())))
+}
+
+/// Removes the tokens ranked `from..to` and ranks the remaining ones again by age.
+fn forget(mut s: State, from: u64, to: u64) {
+    for w in mut s.written {
+        let .Some(old) = w else { continue }
+        if old.rank >= from && old.rank < to { w = .None }
+    }
+    let before = s.written.clone()
+    for w in mut s.written {
+        let .Some(old) = w else { continue }
+        let older: u64 = 0
+        for b in before {
+            let .Some(b) = b else { continue }
+            if b.rank < old.rank { older += 1 }
+        }
+        w = .Some(Written { rank: older, angle: old.angle })
+    }
+}
+
+fn explore(cap: u64, sink: u64, bug: Bug) -> verify.Proof<Act> {
+    verify.spec<Cache, State, Act>(Cache { cap, sink, bug }).try_explore(.{ name: "kv" }).verdict
+}
+
+test "every reachable cache state keeps the invariants" {
+    for cap in 1..7u64 {
+        for sink in 0..std.num.min(cap, 3u64) { explore(cap, sink, .Nothing).assert_proved() }
+    }
+    // The counts show that the search went everywhere.
+    assert explore(4, 1, .Nothing) is .Proved { stats: .Graph { states: 40, .. } }
+    assert explore(6, 0, .Nothing) is .Proved { stats: .Graph { states: 13844, .. } }
+}
+
+test "planted bugs are caught" {
+    for (bug, invariant) in [
+        (Bug.ExtraCell, "capacity"),
+        (Bug.DropSink, "sink"),
+        (Bug.LeaveGap, "order"),
+        (Bug.SkipRotation, "rotation"),
+        (Bug.AttendHoles, "attention"),
+    ] {
+        verify.breaks(invariant, explore(4, 1, bug), .{ op: .Some(invariant.clone()) }).assert_caught()
+    }
+}

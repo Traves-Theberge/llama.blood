@@ -9,14 +9,14 @@ pub service ComputeBackend {
     fn matvec(mut out: [f32], mut scratch: bllama.quant.Activations, kind: u32, w: [u8], x: [f32]) -> ()
     /// `out[i] = w[i] * x[i] / sqrt(mean(x * x) + eps)` for a little-endian F32 vector `w`.
     fn rmsnorm(mut out: [f32], x: [f32], w: [u8], eps: f32) -> ()
-    /// Rotates adjacent pairs in every `head_dim`-long run of `x` for sequence position `pos`.
-    fn rope(mut x: [f32], pos: u64, head_dim: u64, theta: f32) -> ()
+    /// Rotates adjacent pairs in every `head_dim`-long run of `x` by `pos` positions.
+    fn rope(mut x: [f32], pos: i64, head_dim: u64, theta: f32) -> ()
     fn softmax(mut x: [f32]) -> ()
     /// `gate[i] = silu(gate[i]) * up[i]`.
     fn silu_mul(mut gate: [f32], up: [f32]) -> ()
-    /// Scaled dot-product attention for one head over `scores.len()` cached positions, whose keys
-    /// and values start `stride` floats apart.
-    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64) -> ()
+    /// Scaled dot-product attention for one head over `scores.len()` cache cells, whose keys and
+    /// values start `stride` floats apart. The cells listed in `holes` take no part.
+    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64, holes: [u64]) -> ()
 }
 
 /// Handing work to another thread costs about as much as multiplying this many elements, so smaller
@@ -56,7 +56,7 @@ pub layer Cpu: ComputeBackend needs { std.tasks.Tasks } {
         for i in 0..x.len() { out[i] = x[i] * scale * bllama.quant.f32_le(w, i * 4) }
     }
 
-    fn rope(mut x: [f32], pos: u64, head_dim: u64, theta: f32) -> () {
+    fn rope(mut x: [f32], pos: i64, head_dim: u64, theta: f32) -> () {
         let step = std.f64.pow(theta.to_f64(), (-2.0f32 / head_dim.to_f32()).to_f64()).to_f32()
         let angle = pos.to_f32()
         for pair in 0..head_dim / 2 {
@@ -81,10 +81,11 @@ pub layer Cpu: ComputeBackend needs { std.tasks.Tasks } {
         }
     }
 
-    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64) -> () {
+    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64, holes: [u64]) -> () {
         let n = q.len()
         let scale = 1.0f32 / std.f32.sqrt(n.to_f32())
         for t in 0..scores.len() { scores[t] = dot(q, keys[t * stride..t * stride + n]) * scale }
+        for t in holes { scores[t] = std.f32.NEG_INFINITY }
         softmax_in_place(mut scores)
         mix(mut out, scores, values, stride)
     }

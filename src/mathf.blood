@@ -14,14 +14,19 @@ const FOUR_OVER_PI: [u32; 24] = [
     0x34ddc0db, 0xddc0db62, 0xc0db6295, 0xdb629599, 0x6295993c, 0x95993c43, 0x993c4390, 0x3c439041,
 ]
 
-/// `(sin(x), cos(x))` for finite `x >= 0`, bit for bit what glibc's `sinf` and `cosf` return.
+/// `(sin(x), cos(x))` for finite `x`, bit for bit what glibc's `sinf` and `cosf` return.
 pub fn sin_cos(x: f32) -> (f32, f32) {
-    let bits = x.to_bits()
+    let bits = x.to_bits() & 0x7fffffff
     if bits < 0x39800000 { return (x, 1.0) }
     // glibc compares only the exponent and top three fraction bits with those of pi/4 and 120.
     if bits < 0x3f400000 {
         let y = x.to_f64()
         return (sin_poly(y, y * y).to_f32(), cos_poly(y * y).to_f32())
+    }
+    // Only this last range reduces the absolute value.
+    if bits >= 0x42f00000 && x < 0.0 {
+        let (s, c) = sin_cos(-x)
+        return (-s, c)
     }
     let (y, quadrant) = if bits < 0x42f00000 { reduce_fast(x.to_f64()) } else { reduce_large(bits) }
     let s = sin_poly(y, y * y)
@@ -45,7 +50,7 @@ fn cos_poly(x2: f64) -> f64 {
 /// Distance from the nearest multiple of pi/2, and that multiple modulo 4.
 fn reduce_fast(x: f64) -> (f64, u64) {
     let n = ((x * 10680707.430881744).to_i64() + 0x800000) >> 24
-    (x - n.to_f64() * 1.5707963267948966, n.to_u64() & 3)
+    (x - n.to_f64() * 1.5707963267948966, (n & 3).to_u64())
 }
 
 fn reduce_large(bits: u32) -> (f64, u64) {
