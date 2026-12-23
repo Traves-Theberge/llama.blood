@@ -1139,9 +1139,19 @@ TOKENIZER_CASES = [
 ]
 
 
+# Also tokenized with special tokens recognized.
+SPECIAL_CASES = [
+    "<|im_start|>user\nHello there<|im_end|>\n<|im_start|>assistant\n", "<|im_end|>", " <|im_end|> ", "a<|im_end|><|im_end|>b",
+    "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi!<|eot_id|>", "<|endoftext|>x<|endoftext|>",
+    "<s>[INST] Hi there [/INST] yes </s>", "<s> x", "x<unk>y", "<|im_start|", "WE'RE they'll I'M you'Ve 'tis'S",
+    "12345678 1 22 333 4444 x1y22", "a\r\n\r\n  b \n c\t\t\td\n\n\n", "!!!\n\n??? \n.\n", "x  \n  y   z    ", "\u00a0\u00a0a\u3000b\u2028c\x85d",
+    "\u0660\u0661\u0662\u0663 \u2167 \u00bd\u00b2", "e\u0301e\u0301 \u0e01\u0e33 \u0915\u094d\u0937", "\x00\x01\x1c\x1f \x7f\x80", "\ue000 \U000e0001 \U0010ffff",
+]
+
+
 def random_tokenizer_cases(count: int = 300, seed: int = 20261223) -> list[str]:
     rng = random.Random(seed)
-    words = ["the", "ing", "Once", "ther", "token", "  ", " ", "\n", "\t", ".", ",", "'s", "12", "://", "\u2581"]
+    words = ["the", "ing", "Once", "ther", "token", "  ", " ", "\n", "\t", ".", ",", "'s", "'RE", "'Ll", "1", "12", "3456", "\r\n", "://", "\u2581"]
     ranges = [(0x20, 0x7E), (0xA0, 0x24F), (0x400, 0x4FF), (0x4E00, 0x4FFF), (0x1F300, 0x1F6FF)]
     cases = []
     for _ in range(count):
@@ -1168,13 +1178,19 @@ def cmd_dump_tokenizer(args: argparse.Namespace) -> int:
         return buf.raw[:n]
 
     cases = []
-    for text in TOKENIZER_CASES + random_tokenizer_cases():
-        ids = llm.tokenize(text.encode("utf-8"), add_bos=True, special=False)
-        cases.append({"text": text, "tokens": ids, "decoded_hex": b"".join(map(piece, ids)).hex()})
-    out = {"model_sha256": hashlib.sha256(Path(args.model).read_bytes()).hexdigest(), "cases": cases}
+    for text in TOKENIZER_CASES + SPECIAL_CASES + random_tokenizer_cases():
+        raw = text.encode("utf-8")
+        ids = llm.tokenize(raw, add_bos=True, special=False)
+        case = {"text": text, "tokens": ids, "decoded_hex": b"".join(map(piece, ids)).hex()}
+        case["special_tokens"] = llm.tokenize(raw, add_bos=True, special=True)
+        cases.append(case)
+    n_vocab = llama_cpp.llama_vocab_n_tokens(vocab)
+    ends = [i for i in range(n_vocab) if llama_cpp.llama_vocab_is_eog(vocab, i)]
+    digest = hashlib.sha256(Path(args.model).read_bytes()).hexdigest()
+    out = {"model_sha256": digest, "end_tokens": ends, "cases": cases}
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(out, indent=1) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(out, separators=(",", ":")) + "\n", encoding="utf-8")
     print(f"Wrote {len(cases)} tokenizer cases to {out_path}")
     return 0
 
@@ -1209,7 +1225,7 @@ def cmd_dump_kernels(args: argparse.Namespace) -> int:
 
     rng = random.Random(20261223)
     cases = []
-    for kind in (0, 1, 2, 8, 12, 14):
+    for kind in (0, 1, 2, 6, 8, 12, 14):
         traits = cpu.ggml_get_type_traits_cpu(kind)[0]
         for n in (256, 768):
             # The widely spread sizes give every block a different scale.

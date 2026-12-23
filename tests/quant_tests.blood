@@ -10,7 +10,7 @@ struct KernelFile { cases: Vec<KernelCase> }
 test "row dot products match ggml" {
     provide { std.sys.Host } {
         let golden = std.json.decode<KernelFile>(std.sys.Fs.read_text("parity/fixtures/golden/ref_kernels.json")?)?
-        assert golden.cases.len() == 12
+        assert golden.cases.len() == 14
         let a = bllama.quant.Activations.new()
         for case in golden.cases {
             let row = std.enc.hex_decode_vec(case.row_hex)?
