@@ -41,6 +41,14 @@ pub fn internal(message: str) -> ApiError {
     ApiError { status: 500, kind: "server_error", message: message.clone(), sizes: .None }
 }
 
+fn unusable(why: bllama.sampler.SettingsError) -> ApiError {
+    invalid(match why {
+        .NotFinite => "Sampling settings must be finite 32-bit numbers",
+        .BadRepeatPenalty => "Field 'repeat_penalty': Value must be above 0",
+        .BadMirostat => "Field 'mirostat': Value must be 0, 1 or 2",
+    })
+}
+
 pub fn ApiError.json(e: ApiError) -> str {
     let sizes = if e.sizes is .Some((prompt, ctx)) { ",\"n_prompt_tokens\":$prompt,\"n_ctx\":$ctx" } else { "" }
     "{\"error\":{\"code\":${e.status},\"message\":${quote(e.message)},\"type\":${quote(e.kind)}$sizes}}"
@@ -54,7 +62,7 @@ fn quote(s: str) -> str {
 
 /// A checked chat request.
 pub struct Request {
-    pub messages: Vec<bllama.stand_in.Message>,
+    pub messages: Vec<bllama.chat.Message>,
     pub stream: bool,
     /// Whether a stream ends with a chunk that counts the tokens.
     pub include_usage: bool,
@@ -87,7 +95,7 @@ pub fn Request.parse(body: [u8], ctx: u64, seed: u32) -> Request fails { ApiErro
     if n >= 2 && r.messages[n - 1].role == "assistant" && r.messages[n - 2].role == "assistant" {
         fail invalid("Cannot have 2 or more assistant messages at the end of the list.")
     }
-    r.settings.check() catch { e => fail invalid("Cannot use these sampling settings: $e") }
+    r.settings.check() catch { why => fail unusable(why) }
     r
 }
 
@@ -221,7 +229,7 @@ fn Request.read_messages(mut r: Request, v: std.json.DocNode) fails { ApiError }
     while it.next(v) is .Some(m) { r.messages.push(read_message(m)?) }
 }
 
-fn read_message(m: std.json.DocNode) -> bllama.stand_in.Message fails { ApiError } {
+fn read_message(m: std.json.DocNode) -> bllama.chat.Message fails { ApiError } {
     if !m.is_object() { fail invalid("Each message must be an object") }
     let role: std.Option<str> = .None
     let content: std.Option<str> = .None
@@ -243,7 +251,7 @@ fn read_message(m: std.json.DocNode) -> bllama.stand_in.Message fails { ApiError
         if role == "assistant" { fail invalid("Assistant message must contain either 'content' or 'tool_calls'!") }
         fail invalid("All non-assistant messages must contain 'content'")
     }
-    bllama.stand_in.Message { role: if role == "developer" { "system" } else { role }, content }
+    bllama.chat.Message { role: if role == "developer" { "system" } else { role }, content }
 }
 
 /// A message's text: a string, or a list of text parts.
@@ -271,7 +279,7 @@ pub struct Engine {
     pub file: Vec<u8>,
     pub tokenizer: bllama.tokenizer.Tokenizer,
     pub model: bllama.model.Model,
-    pub template: bllama.stand_in.Template,
+    pub template: bllama.chat.Template,
     pub name: str,
     pub ctx: u64,
     priv params: u64,
@@ -291,7 +299,7 @@ pub fn Engine.load(move file: Vec<u8>, name: str, ctx: u64) -> Engine fails { En
     let info = bllama.loader.open(file) catch { why => fail .File { why } }
     let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch { why => fail .Vocabulary { why } }
     let model = bllama.model.Model.load(file, info) catch { why => fail .Weights { why } }
-    let .Some(template) = bllama.stand_in.from_file(file) else { fail .ChatTemplate }
+    let .Some(template) = bllama.chat.from_file(file) else { fail .ChatTemplate }
     let params: u64 = 0
     let size: u64 = 0
     let it = gguf.TensorIter.new(info)
@@ -340,11 +348,14 @@ fn file_type_name(id: std.Option<u32>) -> str {
 pub fn Engine.prompt(e: Engine, r: Request) -> Vec<u32> fails { ApiError } {
     let n = r.messages.len()
     let tokens = if n > 0 && r.messages[n - 1].role == "assistant" {
-        let text = bllama.stand_in.render(e.template, r.messages[0..n - 1], true)
+        let text = bllama.chat.build(e.template, r.messages[0..n - 1], true).text
         text.push(r.messages[n - 1].content)
-        e.tokenizer.encode(text, true)
+        let all = e.tokenizer.encode(text, true)
+        // The template and the tokenizer may each have written a BOS.
+        if all.len() > 1 && all[0] == e.tokenizer.bos && all[1] == e.tokenizer.bos { return all[1..all.len()].to_vec() }
+        all
     } else {
-        bllama.stand_in.encode(e.tokenizer, e.template, r.messages, true)
+        bllama.chat.encode(e.tokenizer, e.template, r.messages, true)
     }
     let count = tokens.len()
     if count == 0 { fail invalid("The prompt is empty") }
@@ -372,7 +383,7 @@ pub fn StopFilter.push(mut f: StopFilter, text: str, last: bool) -> str {
     f.held.push(text)
     let end = f.held.len()
     for s in f.stops {
-        if f.held.find(s) is .Some(at) {
+        if f.held.find_sub_in(0, f.held.len(), s) is .Some(at) {
             f.stopped = true
             end = std.num.min(end, at)
         }
@@ -380,15 +391,16 @@ pub fn StopFilter.push(mut f: StopFilter, text: str, last: bool) -> str {
     if !f.stopped && !last {
         for s in f.stops { end = std.num.min(end, f.held.len() - overlap(f.held, s)) }
     }
-    let out: str = f.held[0..end].to_owned()
-    f.held = if f.stopped { "" } else { f.held[end..f.held.len()].to_owned() }
+    let out: str = f.held[0..end].clone()
+    let rest: str = if f.stopped { "" } else { f.held[end..f.held.len()].clone() }
+    f.held = rest
     out
 }
 
 /// Length of the longest end of `text` that starts `stop`.
 fn overlap(text: str, stop: str) -> u64 {
-    let t = text.as_bytes()
-    let s = stop.as_bytes()
+    let t: [u8] = text
+    let s: [u8] = stop
     let n = std.num.min(t.len(), s.len())
     while n > 0 && t[t.len() - n..t.len()] != s[0..n] { n -= 1 }
     n
@@ -426,7 +438,7 @@ pub fn Engine.generate<L: Listener>(
 ) -> Ending needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
     let start = std.sys.Clock.now()
     let sampler = bllama.sampler.Sampler.new(r.settings, e.tokenizer) catch {
-        why => fail .Failed { why: invalid("Cannot use these sampling settings: $why") }
+        why => fail .Failed { why: unusable(why) }
     }
     s.pos = 0
     for id in prompt {
