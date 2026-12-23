@@ -15,6 +15,10 @@ const KIND_USER: u32 = 4
 const KIND_UNUSED: u32 = 5
 const KIND_BYTE: u32 = 6
 
+/// Longest BPE piece, in bytes, that may contain characters standing for no byte. Each of those
+/// decodes to a copy of the whole piece, so a long one would decode to far more text than the file.
+const MAX_UNSPELLABLE: u64 = 256
+
 /// Tokens that end a reply, whatever the file says about them. The list is llama.cpp's.
 const END_PIECES: [str; 24] = [
     "<|eot_id|>", "<|eot|>", "<|im_end|>", "<|end|>", "<|return|>", "<|call|>", "<|flush|>", "<|calls|>",
@@ -124,6 +128,11 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
         }
     }
 
+    for id in 0..count {
+        let piece: view str = pieces[id]
+        if is_bpe && piece.len() > MAX_UNSPELLABLE && is_spelled(kinds[id]) && !bllama.bpe.is_spellable(piece) { fail .BadVocab }
+    }
+
     let special: Vec<u32> = []
     for id in 0..count {
         let kind = kinds[id]
@@ -168,6 +177,11 @@ fn load_bpe(file: [u8]) -> Bpe fails { TokenizerError } {
     // Ranks are compared as F32, which is exact up to 2^24.
     if rank > 16777216 { fail .BadVocab }
     Bpe { splitter, ranks, byte_chars: bllama.bpe.byte_chars() }
+}
+
+/// Whether a BPE token of this kind is decoded character by character.
+fn is_spelled(kind: u32) -> bool {
+    kind != KIND_CONTROL && kind != KIND_UNKNOWN && kind != KIND_UNUSED && kind != KIND_USER
 }
 
 /// Whether generation stops at `id`.

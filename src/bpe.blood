@@ -168,6 +168,12 @@ pub fn byte_chars() -> Vec<str> {
     out
 }
 
+/// Whether every character of `piece` stands for a byte.
+pub fn is_spellable(piece: str) -> bool {
+    for code: u32 in piece.chars() { if char_byte(code).is_none() { return false } }
+    true
+}
+
 /// The byte a vocabulary character stands for, if it stands for one.
 pub fn char_byte(code: u32) -> std.Option<u8> {
     if code < 256 { return if is_plain(code) { .Some(code.to_u8()) } else { .None } }
