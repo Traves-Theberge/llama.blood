@@ -49,7 +49,7 @@ Check off items only after passing their corresponding parity gate in `docs/HAND
 
 **#12 and G4 passed 2026-12-23.** `./blood.sh bench tests/kernel_bench.blood`, median time for one 768-value row: F32 21 ns, F16 22 ns, Q8_0 21 ns, Q4_0 46 ns, Q4_K 24 ns, Q6_K 36 ns. ggml's `vec_dot` over one long row (so partly limited by memory), per 768 values: 60, 42, 26, 30, 63 and 63 ns.
 
-**P5 passed 2026-12-23.** `bench-suite` times prompts of 512 tokens (`pp`) and 128 generated tokens (`tg`), after 0 and 512 tokens of context, on 1 and 8 threads, in turns with `llama-bench` from the same llama.cpp commit as the parity reference. `parity/bench_history.jsonl` holds five commits, from before the first speed work (`b169430`, one thread) to `79558a3`; the first three were measured with the bench tool adapted to their older code. The last run: `{"passed": true, "measured": 32, "recorded": true}`. All 3 KV invariants in `tests/verify_kv.blood` are proved.
+**P5 passed 2026-12-23.** `bench-suite` times prompts of 512 tokens (`pp`) and 128 generated tokens (`tg`), after 0 and 512 tokens of context, on 1 and 8 threads, in turns with `llama-bench` from the same llama.cpp commit as the parity reference. `parity/bench_history.jsonl` holds five commits, from before the first speed work (`b169430`, one thread) to `79558a3`; the first three were measured with the bench tool adapted to their older code. The last run: `{"passed": true, "measured": 32, "recorded": true}`. Two later commits, `9c2725e` (attention shared among threads) and `88ce1c3` (four prompt tokens per row), passed the same way. All 3 KV invariants in `tests/verify_kv.blood` are proved.
 
 ## 5. Sampling, CLI & Server
 

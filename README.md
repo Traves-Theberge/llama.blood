@@ -134,16 +134,16 @@ Tokens per second on an 8-core laptop CPU (Ryzen AI 7 350, under WSL), for a 512
 
 | Model | Threads | Prompt: bllama | Prompt: llama.cpp | Generation: bllama | Generation: llama.cpp |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| stories15M F32 | 1 | 2,234 | 5,033 | 762 | 714 |
-| stories15M F32 | 8 | 9,627 | 23,183 | 817 | 821 |
-| stories15M Q8_0 | 1 | 2,778 | 5,004 | 1,610 | 1,503 |
-| stories15M Q8_0 | 8 | 11,188 | 19,752 | 2,480 | 2,564 |
-| stories110M Q8_0 | 1 | 315 | 584 | 244 | 228 |
-| stories110M Q8_0 | 8 | 1,314 | 2,244 | 281 | 304 |
-| stories110M Q4_K_M | 1 | 270 | 648 | 204 | 208 |
-| stories110M Q4_K_M | 8 | 1,294 | 2,945 | 369 | 438 |
+| stories15M F32 | 1 | 2,753 | 4,979 | 763 | 690 |
+| stories15M F32 | 8 | 10,978 | 20,824 | 770 | 768 |
+| stories15M Q8_0 | 1 | 3,286 | 4,996 | 1,589 | 1,413 |
+| stories15M Q8_0 | 8 | 13,311 | 20,548 | 2,651 | 2,675 |
+| stories110M Q8_0 | 1 | 399 | 586 | 248 | 230 |
+| stories110M Q8_0 | 8 | 1,889 | 2,387 | 308 | 324 |
+| stories110M Q4_K_M | 1 | 434 | 647 | 199 | 210 |
+| stories110M Q4_K_M | 8 | 2,005 | 2,784 | 387 | 419 |
 
-Generation runs at about llama.cpp's speed on one thread, and at 84% to 100% of it on eight. Prompts run at 42% to 59%: llama.cpp has special kernels for batches, whose results differ slightly from its own one-token-at-a-time results, while a batch in `bllama` gives exactly the same bits. After 512 tokens of context, eight-thread generation drops to 52% to 82%, because attention for a single token uses one thread.
+Generation runs at 95% to 113% of llama.cpp's speed on one thread and at 93% to 100% on eight. After 512 tokens of context, that is 92% to 103% and 87% to 99%. Prompts run at 50% to 79%: llama.cpp has special kernels for batches, whose results differ slightly from its own one-token-at-a-time results, while a batch in `bllama` gives exactly the same bits.
 
 `llama-bench` can't use the `F32` KV cache of the parity tests, so it ran with its default, `F16`. [`parity/bench_history.jsonl`](parity/bench_history.jsonl) has every measurement, by commit. To add one, build `llama-bench` from llama.cpp and run:
 
