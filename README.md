@@ -90,11 +90,12 @@ Greedy decoding on a 16-thread x86-64 machine, in tokens per second:
 
 | Model | bllama | llama.cpp, 1 thread | llama.cpp, 8 threads |
 | :--- | ---: | ---: | ---: |
-| stories15M F32 | 751 | 563 | 644 |
-| stories15M Q8_0 | 943 | 1059 | 1940 |
-| stories110M Q4_K_M | 59 | 180 | 347 |
+| stories15M F32 | 662 | 563 | 644 |
+| stories15M Q8_0 | 925 | 1059 | 1940 |
+| stories110M Q8_0 | 100 | 196 | 269 |
+| stories110M Q4_K_M | 103 | 198 | 374 |
 
-These are rough: `bllama` was timed as a whole program with startup subtracted, llama.cpp through its Python bindings, which add overhead. `bllama` is still well behind on larger quantized models.
+These are rough: `bllama` was timed as a whole program with startup subtracted, llama.cpp through its Python bindings, which add overhead. `bllama` is 2.7 to 3.6 times slower on the 110M models.
 
 ## Status
 
@@ -117,6 +118,7 @@ These are rough: `bllama` was timed as a whole program with startup subtracted, 
 ./blood.sh check               # types and ownership
 ./blood.sh test                # unit and golden tests; needs models/stories15M.gguf
 ./blood.sh lint
+./blood.sh bench tests/kernel_bench.blood
 bash parity/run_parity.sh      # checks the harness and its fixtures; Python 3.10+ only
 ```
 
