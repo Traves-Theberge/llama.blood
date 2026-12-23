@@ -43,7 +43,7 @@ fails {
     let input = std.json.decode<Jobs>(std.sys.Fs.read_text(a.jobs)?)?
     let out = std.bytes.Bytes.new()
     for job in input.jobs {
-        if tokenizer.encode(job.prompt) != job.prompt_tokens {
+        if tokenizer.encode(job.prompt, false) != job.prompt_tokens {
             fail Mismatch { prompt: job.prompt.clone() }
         }
         let s = bllama.model.Session.new(model.config, job.prompt_tokens.len() + job.generated_tokens.len())

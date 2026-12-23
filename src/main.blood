@@ -33,7 +33,7 @@ fails { std.sys.IoError, Failure } {
     let model = bllama.model.Model.load(file, info) catch { e => fail Failure { message: "cannot use the weights: $e" } }
     let session = bllama.model.Session.new(model.config, if a.ctx == 0 { model.config.train_ctx } else { a.ctx })
 
-    let dump = TokenDump { prompt_tokens: tokenizer.encode(a.prompt), generated_tokens: [] }
+    let dump = TokenDump { prompt_tokens: tokenizer.encode(a.prompt, false), generated_tokens: [] }
     let logits = std.bytes.Bytes.new()
     for id in dump.prompt_tokens { step(model, file, mut session, id)? }
 
@@ -44,7 +44,7 @@ fails { std.sys.IoError, Failure } {
         }
         let id = bllama.sampler.argmax(session.logits)
         dump.generated_tokens.push(id)
-        if id == tokenizer.eos { break }
+        if tokenizer.is_end(id) { break }
         std.sys.Stdio.write_out(text.push(tokenizer, id) catch { e => fail Failure { message: "cannot decode token $id: $e" } })?
         if dump.generated_tokens.len() == a.max_tokens || session.pos == session.ctx { break }
         step(model, file, mut session, id)?

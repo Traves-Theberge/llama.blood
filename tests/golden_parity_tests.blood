@@ -18,7 +18,7 @@ test "stories15M matches the golden run" {
         assert golden.generated_tokens.len() == 32
         assert expected.len() == 32 * golden.vocab_size * 4
 
-        let prompt = tokenizer.encode(golden.prompt)
+        let prompt = tokenizer.encode(golden.prompt, false)
         assert prompt == golden.prompt_tokens
         let s = bllama.model.Session.new(model.config, 64)
         for id in prompt { model.forward(file, mut s, id)? }

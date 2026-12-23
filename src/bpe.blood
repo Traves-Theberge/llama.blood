@@ -1,0 +1,181 @@
+/// GPT-2 style byte-level BPE: how text is split into words, and how bytes are spelled in vocabularies.
+///
+/// The splitters give the same words as llama.cpp's hand-written versions of the usual regular expressions.
+namespace bllama.bpe
+
+/// How a model splits text into words before merging.
+@derive(Copy, Eq, Show)
+pub enum Splitter {
+    /// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
+    Gpt2,
+    /// GPT-2 after cutting out every digit on its own.
+    SmolLm,
+    /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+    Llama3,
+    /// Llama 3 with one digit at a time.
+    Qwen2,
+}
+
+/// The splitter for a `tokenizer.ggml.pre` value, or none if we don't have it.
+pub fn splitter(name: str) -> std.Option<Splitter> {
+    if name == "gpt-2" || name == "phi-2" { return .Some(.Gpt2) }
+    if name == "smollm" || name == "starcoder" || name == "refact" || name == "command-r" || name == "codeshell" {
+        return .Some(.SmolLm)
+    }
+    if name == "llama-bpe" || name == "llama3" || name == "llama-v3" || name == "falcon3" { return .Some(.Llama3) }
+    if name == "qwen2" || name == "deepseek-r1-qwen" { return .Some(.Qwen2) }
+    .None
+}
+
+/// Past the end of the text. No class and no character has this value.
+const END: u32 = std.u32.MAX
+
+const APOSTROPHE: u32 = 39
+const SPACE: u32 = 32
+
+/// Text as code points, limited to one segment while it is being split.
+struct Chars { code: Vec<u32>, class: Vec<u32>, at: Vec<u64>, end: u64 }
+
+fn Chars.code_at(c: Chars, i: u64) -> u32 { if i < c.end { c.code[i] } else { END } }
+
+fn Chars.class_at(c: Chars, i: u64) -> u32 { if i < c.end { c.class[i] } else { END } }
+
+/// Splits `text` into words and returns the byte offset where each one ends.
+pub fn split(kind: Splitter, text: str) -> Vec<u64> {
+    let c = Chars { code: [], class: [], at: [], end: 0 }
+    let byte: u64 = 0
+    while byte < text.len() {
+        let d = std.text.decode_char(text, byte)
+        let code: u32 = d.c
+        c.at.push(byte)
+        c.code.push(code)
+        c.class.push(bllama.unicode.class_of(code))
+        byte += d.len
+    }
+    c.at.push(byte)
+    let count = c.code.len()
+
+    let ends: Vec<u64> = []
+    let pos: u64 = 0
+    while pos < count {
+        // With SmolLM's rule a digit is always a word, so nothing may look past the next one.
+        c.end = count
+        if kind == .SmolLm {
+            c.end = pos
+            while c.end < count && c.class[c.end] != bllama.unicode.NUMBER { c.end += 1 }
+            if c.end == pos {
+                pos += 1
+                ends.push(c.at[pos])
+                continue
+            }
+        }
+        while pos < c.end {
+            pos = if kind == .Gpt2 || kind == .SmolLm { next_gpt2(c, pos) } else { next_llama3(c, pos, if kind == .Llama3 { 3 } else { 1 }) }
+            ends.push(c.at[pos])
+        }
+    }
+    ends
+}
+
+fn lower(code: u32) -> u32 { if code >= 65 && code <= 90 { code + 32 } else { code } }
+
+/// Length of an English contraction such as `'ll` at `pos`, or 0.
+fn contraction(c: Chars, pos: u64, any_case: bool) -> u64 {
+    if c.code_at(pos) != APOSTROPHE { return 0 }
+    let a = c.code_at(pos + 1)
+    let b = c.code_at(pos + 2)
+    if any_case {
+        a = lower(a)
+        b = lower(b)
+    }
+    // s t m d
+    if a == 115 || a == 116 || a == 109 || a == 100 { return 2 }
+    // re ve ll
+    if (a == 114 && b == 101) || (a == 118 && b == 101) || (a == 108 && b == 108) { return 3 }
+    0
+}
+
+/// End of the run of characters of `class` that starts at `pos`.
+fn run(c: Chars, pos: u64, class: u32) -> u64 {
+    let i = pos
+    while c.class_at(i) == class { i += 1 }
+    i
+}
+
+/// End of a run of whitespace, leaving its last character to the word that follows.
+fn spaces(c: Chars, pos: u64) -> u64 {
+    let end = run(c, pos, bllama.unicode.SPACE)
+    if end - pos > 1 && end < c.end { end - 1 } else { end }
+}
+
+fn next_gpt2(c: Chars, pos: u64) -> u64 {
+    let short = contraction(c, pos, false)
+    if short > 0 { return pos + short }
+    let start = if c.code_at(pos) == SPACE { pos + 1 } else { pos }
+    let class = c.class_at(start)
+    if class != END && class != bllama.unicode.SPACE { return run(c, start, class) }
+    spaces(c, pos)
+}
+
+fn next_llama3(c: Chars, pos: u64, max_digits: u64) -> u64 {
+    let short = contraction(c, pos, true)
+    if short > 0 { return pos + short }
+    let code = c.code_at(pos)
+    let class = c.class_at(pos)
+    if class == bllama.unicode.NUMBER { return std.num.min(run(c, pos, class), pos + max_digits) }
+    let line_end = is_line_end(code)
+    if class == bllama.unicode.LETTER || (!line_end && c.class_at(pos + 1) == bllama.unicode.LETTER) {
+        return run(c, pos + 1, bllama.unicode.LETTER)
+    }
+    let start = if code == SPACE { pos + 1 } else { pos }
+    if c.class_at(start) == bllama.unicode.OTHER {
+        let end = run(c, start, bllama.unicode.OTHER)
+        while is_line_end(c.code_at(end)) { end += 1 }
+        return end
+    }
+    let end = run(c, pos, bllama.unicode.SPACE)
+    let i = end
+    while i > pos {
+        if is_line_end(c.code_at(i - 1)) { return i }
+        i -= 1
+    }
+    spaces(c, pos)
+}
+
+fn is_line_end(code: u32) -> bool { code == 10 || code == 13 }
+
+/// Whether a byte is spelled as the character with the same number.
+fn is_plain(b: u32) -> bool { (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || b >= 0xAE }
+
+/// The character that stands for each byte in a vocabulary.
+pub fn byte_chars() -> Vec<str> {
+    let out: Vec<str> = []
+    let extra: u32 = 256
+    for b in 0..256u32 {
+        let code = b
+        if !is_plain(b) {
+            code = extra
+            extra += 1
+        }
+        // Every such character is below U+0800, so it takes one or two bytes of UTF-8.
+        let utf8: Vec<u8> = []
+        if code < 128 { utf8.push(code.to_u8()) } else {
+            utf8.push((0xC0 | code >> 6).to_u8())
+            utf8.push((0x80 | code & 63).to_u8())
+        }
+        out.push(std.text.from_utf8_lossy(utf8))
+    }
+    out
+}
+
+/// The byte a vocabulary character stands for, if it stands for one.
+pub fn char_byte(code: u32) -> std.Option<u8> {
+    if code < 256 { return if is_plain(code) { .Some(code.to_u8()) } else { .None } }
+    let n: u32 = 256
+    for b in 0..256u32 {
+        if is_plain(b) { continue }
+        if n == code { return .Some(b.to_u8()) }
+        n += 1
+    }
+    .None
+}

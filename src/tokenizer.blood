@@ -1,7 +1,8 @@
-/// SentencePiece tokenizer read from GGUF metadata: Checklist Item #5.
+/// Tokenizers read from GGUF metadata: Checklist Item #5.
 ///
-/// Matches llama.cpp's `llama` vocabulary type: the text is split into characters, then the
-/// adjacent pair whose merged piece scores highest is joined until no pair forms a known piece.
+/// Matches llama.cpp's SentencePiece (`llama`) and byte-level BPE (`gpt2`) vocabularies. Both split
+/// text into characters and then keep joining the best neighbouring pair: the pair whose piece
+/// scores highest for SentencePiece, or the pair that comes first in the merge list for BPE.
 namespace bllama.tokenizer
 
 const SPACE: str = "\u{2581}"
@@ -10,65 +11,180 @@ const NONE: u64 = std.u64.MAX
 // Values of `tokenizer.ggml.token_type`.
 const KIND_UNKNOWN: u32 = 2
 const KIND_CONTROL: u32 = 3
+const KIND_USER: u32 = 4
+const KIND_UNUSED: u32 = 5
 const KIND_BYTE: u32 = 6
+
+/// Tokens that end a reply, whatever the file says about them. The list is llama.cpp's.
+const END_PIECES: [str; 24] = [
+    "<|eot_id|>", "<|eot|>", "<|im_end|>", "<|end|>", "<|return|>", "<|call|>", "<|flush|>", "<|calls|>",
+    "<end_of_turn>", "<|endoftext|>", "</s>", "<|eom_id|>", "<EOT>", "_<EOT>", "[EOT]", "[EOS]",
+    "<|end_of_text|>", "<end_of_utterance>", "<eos>", "<turn|>", "<|tool_response>",
+    "<\u{FF5C}end\u{2581}of\u{2581}sentence\u{FF5C}>", "[e~[", "<|ifm|im_end|>",
+]
 
 @derive(Copy, Eq, Show)
 pub enum TokenizerError { Unsupported, BadVocab, UnknownToken }
+
+/// More tokens that end a reply: file-level markers used for code completion.
+const PAD_PIECES: [str; 5] = ["<|fim_pad|>", "<fim-pad>", "<fim_pad>", "<PAD>", "[PAD]"]
+const REPO_PIECES: [str; 5] = ["<|fim_repo|>", "<|repo_name|>", "<fim-repo>", "<REPO>", "<reponame>"]
+const FILE_PIECES: [str; 1] = ["<|file_sep|>"]
+
+// Not end markers, but control tokens even if the file says otherwise.
+const BEFORE_PIECES: [str; 8] = [
+    "<|fim_prefix|>", "<fim-prefix>", "<fim_prefix>", "<\u{FF5C}fim\u{2581}begin\u{FF5C}>", "<PRE>", "\u{2581}<PRE>", "<|code_prefix|>", "<|prefix|>",
+]
+const AFTER_PIECES: [str; 8] = [
+    "<|fim_suffix|>", "<fim-suffix>", "<fim_suffix>", "<\u{FF5C}fim\u{2581}hole\u{FF5C}>", "<SUF>", "\u{2581}<SUF>", "<|code_suffix|>", "<|suffix|>",
+]
+const MIDDLE_PIECES: [str; 8] = [
+    "<|fim_middle|>", "<fim-middle>", "<fim_middle>", "<\u{FF5C}fim\u{2581}end\u{FF5C}>", "<MID>", "\u{2581}<MID>", "<|code_middle|>", "<|middle|>",
+]
 
 pub struct Tokenizer {
     priv pieces: Vec<str>,
     priv scores: Vec<f32>,
     priv kinds: Vec<u32>,
     priv ids: Map<str, u32>,
+    /// SentencePiece only: the token for each byte.
     priv byte_ids: Vec<u32>,
+    priv bpe: std.Option<Bpe>,
+    /// Control, unknown and user-defined tokens, longest first.
+    priv special: Vec<u32>,
     pub bos: u32,
     pub eos: u32,
+    priv ends: Vec<u32>,
     priv add_bos: bool,
+    priv add_eos: bool,
     priv add_space_prefix: bool,
+}
+
+struct Bpe {
+    splitter: bllama.bpe.Splitter,
+    /// Rank of each `left right` pair; lower ranks merge first.
+    ranks: Map<str, u32>,
+    byte_chars: Vec<str>,
 }
 
 /// Reads the vocabulary of a file already accepted by `bllama.loader.open`.
 pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
-    if (gguf.get_str(file, "tokenizer.ggml.model") ?? "") != "llama" { fail .Unsupported }
+    let model = gguf.get_str(file, "tokenizer.ggml.model") ?? ""
+    if model != "llama" && model != "gpt2" { fail .Unsupported }
+    let is_bpe = model == "gpt2"
 
-    let .Some(tokens) = gguf.get_array_info(file, "tokenizer.ggml.tokens") else { fail .BadVocab }
-    if tokens.elem_type != .String || tokens.count == 0 { fail .BadVocab }
-    let pieces: Vec<str> = []
+    let pieces = strings(file, "tokenizer.ggml.tokens")?
+    let count = pieces.len()
+    if count == 0 { fail .BadVocab }
     let ids: Map<str, u32> = Map.new()
-    let pos = tokens.data_offset
-    for id in 0..tokens.count {
-        let .Some(read) = gguf.read_str_span(file, pos, gguf.MAX_STR_LEN) else { fail .BadVocab }
-        let .Some(piece) = read.span.to_str(file) else { fail .BadVocab }
-        ids.insert(piece.clone(), id.to_u32())
-        pieces.push(piece)
-        pos = read.next
-    }
+    for id in 0..count { ids.insert(pieces[id].clone(), id.to_u32()) }
+    let kinds = words(file, "tokenizer.ggml.token_type", .Int32, count)?
 
     let scores: Vec<f32> = []
-    for bits in words(file, "tokenizer.ggml.scores", .Float32, tokens.count)? {
-        let score = std.f32.from_bits(bits)
-        if !score.is_finite() { fail .BadVocab }
-        scores.push(score)
-    }
-    let kinds = words(file, "tokenizer.ggml.token_type", .Int32, tokens.count)?
-
     let byte_ids: Vec<u32> = []
-    for b in 0..256u64 {
-        let name = "<0x"
-        name.push(std.enc.hex_str_in([b.to_u8()], .Upper))
-        name.push(">")
-        let .Some(id) = ids.lookup_str(name) else { fail .BadVocab }
-        byte_ids.push(id)
+    if !is_bpe {
+        for bits in words(file, "tokenizer.ggml.scores", .Float32, count)? {
+            let score = std.f32.from_bits(bits)
+            if !score.is_finite() { fail .BadVocab }
+            scores.push(score)
+        }
+        for b in 0..256u64 {
+            let name = "<0x"
+            name.push(std.enc.hex_str_in([b.to_u8()], .Upper))
+            name.push(">")
+            let .Some(id) = ids.lookup_str(name) else { fail .BadVocab }
+            byte_ids.push(id)
+        }
     }
 
-    let bos = gguf.get_u32(file, "tokenizer.ggml.bos_token_id") ?? 1
-    let eos = gguf.get_u32(file, "tokenizer.ggml.eos_token_id") ?? 2
-    if bos.to_u64() >= tokens.count || eos.to_u64() >= tokens.count { fail .BadVocab }
-    Tokenizer {
-        pieces, scores, kinds, ids, byte_ids, bos, eos,
-        add_bos: gguf.get_bool(file, "tokenizer.ggml.add_bos_token") ?? true,
-        add_space_prefix: gguf.get_bool(file, "tokenizer.ggml.add_space_prefix") ?? true,
+    let bos = gguf.get_u32(file, "tokenizer.ggml.bos_token_id") ?? (if is_bpe { 11 } else { 1 })
+    let eos = gguf.get_u32(file, "tokenizer.ggml.eos_token_id") ?? (if is_bpe { 11 } else { 2 })
+    if bos.to_u64() >= count || eos.to_u64() >= count { fail .BadVocab }
+    let ends: Vec<u32> = [eos]
+    let named = [
+        marker(file, ids, mut kinds, "tokenizer.ggml.fim_pad_token_id", PAD_PIECES),
+        marker(file, ids, mut kinds, "tokenizer.ggml.fim_rep_token_id", REPO_PIECES),
+        marker(file, ids, mut kinds, "tokenizer.ggml.fim_sep_token_id", FILE_PIECES),
+        marker(file, ids, mut kinds, "tokenizer.ggml.eot_token_id", []),
+        marker(file, ids, mut kinds, "tokenizer.ggml.eom_token_id", []),
+    ]
+    for found in named {
+        if found is .Some(id) {
+            if id.to_u64() >= count { fail .BadVocab }
+            if !ends.contains(id) { ends.push(id) }
+        }
     }
+    let _before = marker(file, ids, mut kinds, "tokenizer.ggml.fim_pre_token_id", BEFORE_PIECES)
+    let _after = marker(file, ids, mut kinds, "tokenizer.ggml.fim_suf_token_id", AFTER_PIECES)
+    let _middle = marker(file, ids, mut kinds, "tokenizer.ggml.fim_mid_token_id", MIDDLE_PIECES)
+    for piece in END_PIECES {
+        if ids.lookup_str(piece) is .Some(id) {
+            kinds[id.to_u64()] = KIND_CONTROL
+            if !ends.contains(id) { ends.push(id) }
+        }
+    }
+
+    let special: Vec<u32> = []
+    for id in 0..count {
+        let kind = kinds[id]
+        let marked = kind == KIND_CONTROL || kind == KIND_USER || kind == KIND_UNKNOWN
+        if marked && !pieces[id].is_empty() { special.push(id.to_u32()) }
+    }
+    special.sort_by({ a, b => pieces[b.to_u64()].len().cmp(pieces[a.to_u64()].len()) })
+
+    let bpe: std.Option<Bpe> = if is_bpe { .Some(load_bpe(file)?) } else { .None }
+    let bos_by_default = if bpe is .Some(b) { b.splitter == .Llama3 } else { true }
+    Tokenizer {
+        pieces, scores, kinds, ids, byte_ids, bpe, special, bos, eos, ends,
+        add_bos: gguf.get_bool(file, "tokenizer.ggml.add_bos_token") ?? bos_by_default,
+        add_eos: gguf.get_bool(file, "tokenizer.ggml.add_eos_token") ?? false,
+        add_space_prefix: gguf.get_bool(file, "tokenizer.ggml.add_space_prefix") ?? !is_bpe,
+    }
+}
+
+/// The token named by metadata `key`, or else the first of `pieces` in the vocabulary.
+/// One found by name counts as a control token, whatever its type says.
+fn marker(file: [u8], ids: Map<str, u32>, mut kinds: Vec<u32>, key: str, pieces: [str]) -> std.Option<u32> {
+    if gguf.get_u32(file, key) is .Some(id) { return .Some(id) }
+    for piece in pieces {
+        if ids.lookup_str(piece) is .Some(id) {
+            kinds[id.to_u64()] = KIND_CONTROL
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+fn load_bpe(file: [u8]) -> Bpe fails { TokenizerError } {
+    // A wrong splitter gives slightly wrong tokens, so refuse the ones we don't know.
+    let .Some(splitter) = bllama.bpe.splitter(gguf.get_str(file, "tokenizer.ggml.pre") ?? "") else { fail .Unsupported }
+    let ranks: Map<str, u32> = Map.new()
+    let rank: u32 = 0
+    for merge in strings(file, "tokenizer.ggml.merges")? {
+        if ranks.lookup_str(merge).is_none() { ranks.insert(merge.clone(), rank) }
+        rank += 1
+    }
+    // Ranks are compared as F32, which is exact up to 2^24.
+    if rank > 16777216 { fail .BadVocab }
+    Bpe { splitter, ranks, byte_chars: bllama.bpe.byte_chars() }
+}
+
+/// Whether generation stops at `id`.
+pub fn Tokenizer.is_end(t: Tokenizer, id: u32) -> bool { t.ends.contains(id) }
+
+/// Reads a metadata array of strings.
+fn strings(file: [u8], key: str) -> Vec<str> fails { TokenizerError } {
+    let .Some(info) = gguf.get_array_info(file, key) else { fail .BadVocab }
+    if info.elem_type != .String { fail .BadVocab }
+    let out: Vec<str> = []
+    let pos = info.data_offset
+    for _i in 0..info.count {
+        let .Some(read) = gguf.read_str_span(file, pos, gguf.MAX_STR_LEN) else { fail .BadVocab }
+        let .Some(piece) = read.span.to_str(file) else { fail .BadVocab }
+        out.push(piece)
+        pos = read.next
+    }
+    out
 }
 
 /// Reads a metadata array of `count` 32-bit values as raw bits.
@@ -104,15 +220,74 @@ impl std.Ord for Merge {
     fn unordered(_m: Merge) -> bool { false }
 }
 
-/// Converts `text` to token IDs. Special tokens written in `text` are treated as plain text.
-pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> {
+/// Part of a text: either one special token, or plain text to split up.
+@derive(Copy)
+struct Fragment { start: u64, len: u64, token: std.Option<u32> }
+
+/// Converts `text` to token IDs. Control tokens written in `text`, such as `<|im_end|>`, are
+/// recognized only if `special` is set, so leave it off for text from users.
+pub fn Tokenizer.encode(t: Tokenizer, text: str, special: bool) -> Vec<u32> {
     let out: Vec<u32> = []
     if t.add_bos { out.push(t.bos) }
-    if text.is_empty() { return out }
+    let after_special = true
+    for f in t.fragments(text, special) {
+        if f.token is .Some(id) {
+            out.push(id)
+            after_special = true
+            continue
+        }
+        let part: view str = text[f.start..f.start + f.len]
+        if t.bpe is .Some(bpe) {
+            let start: u64 = 0
+            for end in bllama.bpe.split(bpe.splitter, part) {
+                let word = ""
+                for i in start..end { word.push(bpe.byte_chars[part.byte(i).to_u64()]) }
+                t.join(word, mut out)
+                start = end
+            }
+        } else {
+            let escaped = if t.add_space_prefix && after_special { SPACE.clone() } else { "" }
+            escaped.push(part.to_owned().replace(" ", SPACE))
+            t.join(escaped, mut out)
+        }
+        after_special = false
+    }
+    if t.add_eos { out.push(t.eos) }
+    out
+}
 
-    let escaped = if t.add_space_prefix { SPACE.clone() } else { "" }
-    escaped.push(text.replace(" ", SPACE))
+/// Cuts special tokens out of `text`, longest first.
+fn Tokenizer.fragments(t: Tokenizer, text: str, special: bool) -> Vec<Fragment> {
+    let parts: Vec<Fragment> = []
+    if text.is_empty() { return parts }
+    parts.push(Fragment { start: 0, len: text.len(), token: .None })
+    for id in t.special {
+        // User-defined tokens are always recognized.
+        if !special && t.kinds[id.to_u64()] != KIND_USER { continue }
+        let piece: view str = t.pieces[id.to_u64()]
+        if text.find_sub_in(0, text.len(), piece).is_none() { continue }
+        let next: Vec<Fragment> = []
+        for f in parts {
+            if f.token.is_some() {
+                next.push(f)
+                continue
+            }
+            let at = f.start
+            let end = f.start + f.len
+            while text.find_sub_in(at, end, piece) is .Some(found) {
+                if found > at { next.push(Fragment { start: at, len: found - at, token: .None }) }
+                next.push(Fragment { start: found, len: piece.len(), token: .Some(id) })
+                at = found + piece.len()
+            }
+            if at < end { next.push(Fragment { start: at, len: end - at, token: .None }) }
+        }
+        parts = next
+    }
+    parts
+}
 
+/// Splits `escaped` into characters, joins pairs until none can be joined, and appends the tokens.
+fn Tokenizer.join(t: Tokenizer, escaped: str, mut out: Vec<u32>) {
     let symbols: Vec<Symbol> = []
     let at: u64 = 0
     while at < escaped.len() {
@@ -144,19 +319,30 @@ pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> {
         let piece: view str = escaped[s.start..s.start + s.len]
         if t.ids.lookup_str(piece) is .Some(id) {
             out.push(id)
+        } else if t.bpe.is_some() {
+            // A byte the vocabulary has no token for. Like llama.cpp, keep only ASCII characters.
+            for i in 0..piece.len() {
+                if piece.byte(i) < 128 && t.ids.lookup_str(piece[i..i + 1]) is .Some(id) { out.push(id) }
+            }
         } else {
             for i in 0..piece.len() { out.push(t.byte_ids[piece.byte(i).to_u64()]) }
         }
     }
-    out
 }
 
-/// Queues the merge of two neighbouring symbols if it forms a known piece.
+/// Queues the merge of two neighbouring symbols if the vocabulary allows it.
 fn Tokenizer.propose(
     t: Tokenizer, text: str, symbols: [Symbol], left: u64, right: u64, mut queue: std.BinaryHeap<Merge>,
 ) {
     let start = symbols[left].start
     let len = symbols[left].len + symbols[right].len
+    if t.bpe is .Some(bpe) {
+        let pair = text[start..start + symbols[left].len]
+        pair.push(" ")
+        pair.push(text[symbols[right].start..start + len])
+        if bpe.ranks.lookup_str(pair) is .Some(rank) { queue.push(Merge { score: -rank.to_f32(), left, right, len }) }
+        return
+    }
     let piece: view str = text[start..start + len]
     if t.ids.lookup_str(piece) is .Some(id) {
         queue.push(Merge { score: t.scores[id.to_u64()], left, right, len })
@@ -168,7 +354,22 @@ pub fn Tokenizer.push_piece(t: Tokenizer, id: u32, mut out: std.bytes.Bytes) fai
     let i = id.to_u64()
     if i >= t.pieces.len() { fail .UnknownToken }
     let kind = t.kinds[i]
-    if kind == KIND_CONTROL || kind == KIND_UNKNOWN { return }
+    if kind == KIND_CONTROL || kind == KIND_UNKNOWN || kind == KIND_UNUSED { return }
+    if kind == KIND_USER {
+        out.push_str(t.pieces[i])
+        return
+    }
+    if t.bpe.is_some() {
+        for code: u32 in t.pieces[i].chars() {
+            if bllama.bpe.char_byte(code) is .Some(b) {
+                out.push_byte(b)
+            } else {
+                // llama.cpp prints this for a character that stands for no byte.
+                out.push_str("[UNK_BYTE_0x${std.enc.hex_str(std.text.from_scalar(std.text.Char(code)))}${t.pieces[i]}]")
+            }
+        }
+        return
+    }
     if kind == KIND_BYTE {
         for b in 0..256u64 {
             if t.byte_ids[b] == id { out.push_byte(b.to_u8()) }
