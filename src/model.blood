@@ -138,6 +138,7 @@ pub struct Session {
     /// Scores for the next token, valid after `forward`.
     pub logits: Vec<f32>,
     priv cells: bllama.kv.Cells,
+    /// By layer, then head, then cell, so that a head reads its cells in memory order.
     priv keys: Vec<f32>,
     priv values: Vec<f32>,
     priv groups: Vec<Group>,
@@ -272,11 +273,16 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     m.check(s, tokens)?
     let c: view Config = m.config
     let kv_dim = c.kv_heads * c.head_dim
+    // Values one head keeps per layer.
+    let room = s.ctx * c.head_dim
     for turn in s.cells.settle() {
         for l in 0..c.layers {
-            let base = l * s.ctx * kv_dim
-            bllama.backend.ComputeBackend.rope(
-                mut s.keys.slice_mut(base + turn.from * kv_dim, base + turn.to * kv_dim), -turn.by.to_i64(), c.head_dim, c.theta)
+            for h in 0..c.kv_heads {
+                let base = (l * c.kv_heads + h) * room
+                bllama.backend.ComputeBackend.rope(
+                    mut s.keys.slice_mut(base + turn.from * c.head_dim, base + turn.to * c.head_dim), -turn.by.to_i64(),
+                    c.head_dim, c.theta)
+            }
         }
     }
     let start = s.cells.len()
@@ -304,10 +310,13 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         let base = l * s.ctx * kv_dim
         for g in s.groups {
             for i in 0..g.count {
-                let slot = base + places[g.first + i] * kv_dim
-                for d in 0..kv_dim {
-                    s.keys[slot + d] = g.k[i * kv_dim + d]
-                    s.values[slot + d] = g.v[i * kv_dim + d]
+                for h in 0..c.kv_heads {
+                    let from = i * kv_dim + h * c.head_dim
+                    let slot = base + h * room + places[g.first + i] * c.head_dim
+                    for d in 0..c.head_dim {
+                        s.keys[slot + d] = g.k[from + d]
+                        s.values[slot + d] = g.v[from + d]
+                    }
                 }
             }
         }

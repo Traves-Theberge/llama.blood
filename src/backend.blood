@@ -46,10 +46,11 @@ pub fn multiply(
 }
 
 /// Scaled dot-product attention of one layer. `q` and `out` hold one vector per token, and `reach`
-/// says which cells of the cache in `keys` and `values` each token looks at.
+/// says which cells of the cache each token looks at. `keys` and `values` hold every cell of the first
+/// head, then of the second, and so on.
 pub fn attend(mut out: [f32], q: [f32], keys: [f32], values: [f32], heads: Heads, reach: [Reach]) {
     let dim = heads.count * heads.dim
-    let stride = heads.kv_count * heads.dim
+    let room = keys.len() / heads.kv_count
     let scores: Vec<f32> = []
     for k in 0..reach.len() {
         let r: view Reach = reach[k]
@@ -58,10 +59,10 @@ pub fn attend(mut out: [f32], q: [f32], keys: [f32], values: [f32], heads: Heads
         while scores.len() < r.cells { scores.push(0.0) }
         for h in 0..heads.count {
             let at = k * dim + h * heads.dim
-            let kv_at = h / (heads.count / heads.kv_count) * heads.dim
+            let kv_at = h / (heads.count / heads.kv_count) * room
             attend_cells(
                 mut out[at..at + heads.dim], mut scores, q[at..at + heads.dim],
-                keys[kv_at..r.cells * stride], values[kv_at..r.cells * stride], stride, r.holes)
+                keys[kv_at..kv_at + r.cells * heads.dim], values[kv_at..kv_at + r.cells * heads.dim], r.holes)
         }
     }
 }
@@ -100,25 +101,25 @@ pub fn gate_silu(mut gate: [f32], up: [f32]) {
     }
 }
 
-/// Attention for one head over `scores.len()` cache cells, whose keys and values start `stride`
-/// floats apart. The cells listed in `holes` take no part.
+/// Attention for one head over `scores.len()` cache cells. The cells listed in `holes` take no part.
 fn attend_cells(
-    mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64, holes: [u64],
+    mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], holes: [u64],
 ) {
     let n = q.len()
     let scale = 1.0f32 / std.f32.sqrt(n.to_f32())
-    for t in 0..scores.len() { scores[t] = dot(q, keys[t * stride..t * stride + n]) * scale }
+    for t in 0..scores.len() { scores[t] = dot(q, keys[t * n..(t + 1) * n]) * scale }
     for t in holes { scores[t] = std.f32.NEG_INFINITY }
     softmax(mut scores)
-    mix(mut out, scores, values, stride)
+    mix(mut out, scores, values)
 }
 
 /// Vectors of 8 values that `mix` works on at once.
 const MIX_WIDTH: u64 = 8
 
-/// `out[i] = sum over t of scores[t] * values[t * stride + i]`, kept as 32 running totals by `t`
+/// `out[i] = sum over t of scores[t] * values[t * out.len() + i]`, kept as 32 running totals by `t`
 /// because ggml stores each value dimension as a row and multiplies it like any other.
-fn mix(mut out: [f32], scores: [f32], values: [f32], stride: u64) {
+fn mix(mut out: [f32], scores: [f32], values: [f32]) {
+    let stride = out.len()
     let whole = out.len() / 8 * 8
     let start: u64 = 0
     while start < whole {
