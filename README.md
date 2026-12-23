@@ -114,7 +114,7 @@ Each model gets 8 prompts (7 for SmolLM2, which can't take an empty one) and 48 
 What "the same as llama.cpp" means here:
 
 - The reference is llama.cpp's CPU backend on x86-64 with AVX2, as built by `llama-cpp-python` 0.3.38, with an `F32` KV cache.
-- The reference evaluates one token at a time, as `bllama` does. llama.cpp uses different kernels for batched prompts, so its own results change with batching: by up to 0.49 for one `Q4_K_M` logit.
+- The reference evaluates one token at a time. `bllama` gives the same bits however it splits a prompt, but llama.cpp uses different kernels for batches, so its own results change with batching: by up to 0.49 for one `Q4_K_M` logit.
 
 - Seeded sampling picks the same tokens too, with two exceptions: llama.cpp leaves the order of exactly equal logits to the C++ library, and its typical sampler produces NaN scores when top-n-sigma has masked tokens.
 
@@ -130,16 +130,30 @@ python3 parity/bllama_parity.py sampler-suite -m models/stories15M.gguf --cli "$
 
 ## Performance
 
-Greedy decoding on an 8-core laptop CPU (Ryzen AI 7 350, under WSL), in tokens per second. Each number is the median of five runs, alternating between the two programs:
+Tokens per second on an 8-core laptop CPU (Ryzen AI 7 350, under WSL), for a 512-token prompt and for generating 128 tokens. llama.cpp was timed by its own `llama-bench`, in turns with `bllama`; each number is the median of six runs.
 
-| Model | bllama, 1 thread | llama.cpp, 1 thread | bllama, 8 threads | llama.cpp, 8 threads |
-| :--- | ---: | ---: | ---: | ---: |
-| stories15M F32 | 629 | 624 | 682 | 756 |
-| stories15M Q8_0 | 1300 | 1245 | 1899 | 2377 |
-| stories110M Q8_0 | 236 | 202 | 281 | 302 |
-| stories110M Q4_K_M | 184 | 202 | 325 | 389 |
+| Model | Threads | Prompt: bllama | Prompt: llama.cpp | Generation: bllama | Generation: llama.cpp |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| stories15M F32 | 1 | 2,234 | 5,033 | 762 | 714 |
+| stories15M F32 | 8 | 9,627 | 23,183 | 817 | 821 |
+| stories15M Q8_0 | 1 | 2,778 | 5,004 | 1,610 | 1,503 |
+| stories15M Q8_0 | 8 | 11,188 | 19,752 | 2,480 | 2,564 |
+| stories110M Q8_0 | 1 | 315 | 584 | 244 | 228 |
+| stories110M Q8_0 | 8 | 1,314 | 2,244 | 281 | 304 |
+| stories110M Q4_K_M | 1 | 270 | 648 | 204 | 208 |
+| stories110M Q4_K_M | 8 | 1,294 | 2,945 | 369 | 438 |
 
-These are rough: `bllama` was timed as a whole program with startup subtracted, llama.cpp through its Python bindings, which add overhead. Prompts are slower than in llama.cpp, because `bllama` reads them one token at a time instead of in batches.
+Generation runs at about llama.cpp's speed on one thread, and at 84% to 100% of it on eight. Prompts run at 42% to 59%: llama.cpp has special kernels for batches, whose results differ slightly from its own one-token-at-a-time results, while a batch in `bllama` gives exactly the same bits. After 512 tokens of context, eight-thread generation drops to 52% to 82%, because attention for a single token uses one thread.
+
+`llama-bench` can't use the `F32` KV cache of the parity tests, so it ran with its default, `F16`. [`parity/bench_history.jsonl`](parity/bench_history.jsonl) has every measurement, by commit. To add one, build `llama-bench` from llama.cpp and run:
+
+```sh
+./blood.sh build bllama_bench.main -o "$HOME/bllama-bench"
+python3 parity/bllama_parity.py bench-suite -m models/stories15M.gguf --tool "$HOME/bllama-bench" \
+    --llama-bench /path/to/llama-bench --commit $(git rev-parse --short HEAD) --record
+```
+
+It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in the last record on the same CPU.
 
 ## Status
 
@@ -177,7 +191,7 @@ The tests read these files from `models/`:
 | :--- | :--- |
 | `src/` | The engine: loader, tokenizer, kernels, model, CLI |
 | `tests/` | Blood tests |
-| `tools/parity/` | Runs saved token sequences through `bllama` for the harness |
+| `tools/parity/`, `tools/bench/` | Run saved token sequences and speed measurements for the harness |
 | `parity/` | Python harness, reference data and malformed files |
 | `docs/` | [Design and parity plan](docs/HANDOFF_AND_PARITY.md), [checklist](docs/CHECKLIST.md), [references](docs/UPSTREAM_REFERENCES.md) |
 | `AGENTS.md` | Rules for coding agents working here |

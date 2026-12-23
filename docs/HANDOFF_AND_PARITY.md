@@ -49,7 +49,7 @@ bllama/
 │   ├── quant.blood         # Kernels for F32, F16, Q8_0, Q5_0, Q4_0, Q4_K and Q6_K
 │   ├── fma.blood, mathf.blood # Exact fused multiply-add, exp, log, pow, sin and cos
 │   ├── kv.blood            # Which token each KV cache cell holds; shift, truncate, clear
-│   ├── model.blood         # Llama transformer, one token at a time
+│   ├── model.blood         # Llama transformer, prompts in batches
 │   ├── sampler.blood       # llama.cpp's sampler chain and Mirostat
 │   └── mt19937.blood       # `std::mt19937`, so that seeds give the same tokens
 ├── tests/                  # Unit, golden, fuzz and proof tests
@@ -137,7 +137,7 @@ bllama/
 2. **Output Head:** `xb = rmsnorm(x, output_norm.weight, rms_eps)`, project via `output.weight` (fallback to `token_embd.weight` when tied).
 3. **Flat Pre-Allocated KV Cache:**
    - Contiguous `[f32]` buffers sized `n_layers * max_seq_len * n_kv_heads * head_dim` (zero per-token heap allocation).
-   - Prefill tokens `0..prompt_len-1` sequentially; decode one token at a time using `0..=pos`.
+   - Prefill the prompt in batches that give each token the same bits as alone; then decode one token at a time using `0..=pos`.
 4. **Hard Gate — Golden Parity Test (`tests/golden_parity.blood`):**
    - Must match `ref_step0_logits.f32` and `ref_golden.json` from `llama.cpp` within **G3** thresholds before starting Phase 4.
 
