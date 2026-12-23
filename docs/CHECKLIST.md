@@ -18,28 +18,34 @@ Check off items only after passing their corresponding parity gate in `docs/HAND
 
 ## 2. Tokenizer & F32 Math
 
-- [ ] **#5 — Implement BPE / SentencePiece tokenizer**
+- [x] **#5 — Implement BPE / SentencePiece tokenizer**
   - Read vocab and merge scores directly from GGUF metadata; verify encode/decode round-trips against llama.cpp
-- [ ] **#6 — Define a ComputeBackend effect interface**
+- [x] **#6 — Define a ComputeBackend effect interface**
   - Use Blood's needs/provide so the forward pass is decoupled from CPU, Wasm, or FFI GPU implementations
-- [ ] **#7 — Implement core F32 tensor primitives**
+- [x] **#7 — Implement core F32 tensor primitives**
   - Matrix-vector multiply (GEMV), RMSNorm, Softmax, SiLU, and Rotary Positional Embeddings (RoPE)
+
+**G2 passed 2026-12-23.** All 336 tokenizer cases in `ref_tokenizer.json` encode exactly as llama.cpp does and decode back; `compare-tokens --field prompt` exits 0. This covers SentencePiece; GPT-2 BPE is still to do.
 
 ## 3. Transformer & KV Cache
 
-- [ ] **#8 — Build the Llama Transformer block**
+- [x] **#8 — Build the Llama Transformer block**
   - Attention (Q/K/V projections + Grouped-Query Attention) and SwiGLU feed-forward network
-- [ ] **#9 — Implement the KV Cache & Prefill/Decode loop**
+- [x] **#9 — Implement the KV Cache & Prefill/Decode loop**
   - Store past K/V projections per layer so decode generates one token at a time without recomputing history
-- [ ] **#10 — Pass the Golden Parity Test**
+- [x] **#10 — Pass the Golden Parity Test**
   - Confirm logits and greedy-decoded text match llama.cpp token-for-token on your reference F32 model
+
+**G3 passed 2026-12-23.** `compare-logits --tier exact`: `passed: true`, 32 steps, `max_abs_diff 0.0`. `compare-tokens`: 32 of 32 tokens and the prompt match.
 
 ## 4. Quantization & Speed
 
-- [ ] **#11 — Add Q8_0 and Q4_K_M dequantization kernels**
+- [x] **#11 — Add Q8_0 and Q4_K_M dequantization kernels**
   - Start with Q8_0 (simplest block format), then Q4_K_M; fuse dequantize + dot-product in the inner loop
 - [ ] **#12 — Parallelize matrix-vector multiplies**
   - Split output rows across CPU threads and lean on Blood's compiler-proven bounds checks for SIMD vectorization
+
+**#11 passed 2026-12-23.** `quant_vectors.json` tests pass, and `parity-suite --tier exact` passes over 384 steps each (`max_abs_diff 0.0`) for stories15M (`F32`, `Q8_0`, `Q4_0`) and stories110M (`F16`, `Q8_0`, `Q6_K`, `Q4_K_M`). Logits are the same with 1, 3 and 16 threads. **G4 stays open** until the `blood bench` and llama.cpp speeds are logged (#12).
 
 ## 5. Sampling, CLI & Server
 
