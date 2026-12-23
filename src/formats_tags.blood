@@ -1,0 +1,604 @@
+/// Formats whose calls have each argument between tags.
+namespace bllama.template
+
+fn section(name: str) -> str { "<|open|>$name<|sep|>" }
+
+fn section_end(name: str) -> str { "<|close|>$name<|sep|>" }
+
+fn kimi_k3(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, j)?
+    f.preserve(["<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"])
+    f.thinking(section("think"), [section_end("think")])
+    f.mark(.Assistant, "<|open|>message role=\"assistant\"<|sep|>")
+    f.mark(.User, "<|open|>message role=\"user\"<|sep|>")
+    f.mark(.Tool, "<|open|>message role=\"tool\"")
+    f.mark(.System, "<|open|>message role=\"system\"")
+    let message = "<|open|>message role=\"assistant\"<|sep|>"
+    f.go_on(j, "$message${section("think")}", "${section_end("think")}${section("response")}")?
+
+    let p = bllama.peg.Parser.new(Map.new())
+    let end = p.end()
+    let start = p.one(message)
+    // The prompt has already opened this section, so it is always there.
+    let thoughts = p.until_texts([section_end("think"), section("response")])
+    let thoughts = if j.reasoning { p.reasoning(thoughts) } else { p.content(thoughts) }
+    let reasoning = p.maybe(p.seq([p.one(section("think")), thoughts, p.one(section_end("think"))]))
+    let answer = p.content(p.until_texts([section_end("response"), section("tools"), section_end("message")]))
+    let response = p.seq([p.one(section("response")), answer, p.one(section_end("response"))])
+    let trailer = p.seq([p.one(section_end("message")), p.one("<|end_of_msg|>")])
+    if !j.may_call() {
+        let root = p.seq([start, reasoning, response, trailer, end])
+        f.read_with(p, root)?
+        return f
+    }
+    let arg_end = section_end("argument")
+    let ways: Vec<u32> = []
+    for f in bllama.peg.functions(j.tools)? {
+        let kinds: Vec<u32> = []
+        if f.parameters.get("properties") is .Some(properties) {
+            if properties is .Object(fields) {
+                for i in 0..fields.len() {
+                    let is_text = if fields[i].value.get("type") is .Some(kind) { !(kind is .Text(s) && s != "string") } else { true }
+                    let value = p.until_str(arg_end)
+                    let value = if is_text { p.tool_arg_text(value) } else { p.tool_arg_value(value) }
+                    let arg = p.seq([
+                        p.tool_arg_open(p.lit("<|open|>argument key=\"")), p.named_arg(fields[i].key), p.lit("\""), p.until_str("<|sep|>"),
+                        p.lit("<|sep|>"), value, p.tool_arg_close(p.lit(arg_end)),
+                    ])
+                    kinds.push(p.rule("kimi-k3-arg-${f.index}-$i", p.tool_arg(arg)))
+                }
+            }
+        }
+        let args = if kinds.is_empty() { p.eps() } else { p.many(p.choice(kinds)) }
+        let open = p.tool_open(p.seq([p.lit("<|open|>call tool=\""), p.named_tool(f.name), p.lit("\""), p.until_str("<|sep|>"), p.lit("<|sep|>")]))
+        ways.push(p.rule("kimi-k3-tool-${f.index}", p.tool(p.seq([open, p.tool_args(args), p.tool_close(p.lit(section_end("call")))]))))
+    }
+    // The end of the message is in here too, or a lazy grammar would refuse it.
+    let calls = p.trigger_rule(
+        "kimi-k3-tool-call",
+        p.seq([p.lit(section("tools")), p.some(p.choice(ways)), p.lit(section_end("tools")), p.one(section_end("message")), p.one("<|end_of_msg|>")]),
+    )
+    if j.choice != .Required { calls = p.maybe(calls) }
+    let root = p.seq([start, reasoning, response, calls, trailer, end])
+    f.read_with(p, root)?
+    f.lazy = j.choice != .Required
+    f.constrain(f.lazy)?
+    f.word(section("tools"))
+    f
+}
+
+fn k2_horizon(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    // The template wants reasoning in every message of the assistant.
+    let items = items_of(j)
+    for i in 0..items.len() {
+        if text_in(items[i], "role") == "assistant" && !items[i].has("reasoning_content") { items[i].set("reasoning_content", text("")) }
+    }
+    let f = Format.of(t, j.with(items))?
+    let effort = context_text(j, "reasoning_effort", "high")?
+    let call_format = context_text(j, "tool_call_format", "xml")?
+    let off = !j.thinking && t.program.source.contains("enable_thinking")
+    let think = if off { "ifm|think" } else {
+        match effort {
+            "medium" => "ifm|think_fast",
+            "low" => "ifm|think_faster",
+            _ => "ifm|think",
+        }
+    }
+    let ends: Vec<str> = ["</$think>"]
+    if think != "ifm|think" { ends.push("</ifm|think>") }
+    f.thinking("<$think>", ends)
+    f.preserve(ends)
+    f.preserve([
+        "<$think>", "<ifm|tool_calls>", "</ifm|tool_calls>", "<ifm|tool_call>", "</ifm|tool_call>", "<ifm|arg_key>", "</ifm|arg_key>",
+        "<ifm|arg_type>", "</ifm|arg_type>", "<ifm|arg_value>", "</ifm|arg_value>",
+    ])
+    f.mark(.Assistant, "<|ifm|im_start|>assistant")
+    f.mark(.User, "<|ifm|im_start|>user")
+    f.mark(.Tool, "<|ifm|im_start|>tool")
+    f.mark(.System, "<|ifm|im_start|>system")
+    f.go_on(j, "<|ifm|im_start|>assistant\n<$think>\n", "</$think>")?
+    let p = bllama.peg.Parser.new(Map.new())
+    let root = k2_horizon_reply(mut p, j, think, ends, call_format)?
+    f.read_with(p, root)?
+    if j.has_full_schema() || j.may_call() {
+        f.lazy = !(j.has_full_schema() || j.choice == .Required)
+        f.constrain(f.lazy)?
+        if f.lazy { f.word("<ifm|tool_calls>") }
+    }
+    f
+}
+
+fn k2_horizon_reply(mut p: bllama.peg.Parser, j: Job, think: str, ends: [str], call_format: str) -> u32 fails { bllama.peg.PegError } {
+    let start = p.lit("<|ifm|im_start|>assistant\n")
+    let think_end = p.one_of(ends)
+    let thoughts = p.until_texts(ends)
+    let kept = if j.reasoning { p.reasoning(thoughts) } else { thoughts }
+    let block = p.maybe(p.seq([p.lit("<$think>"), p.space(), p.through(kept, think_end)]))
+    let reasoning = if j.reasoning { block } else { p.eps() }
+    if j.has_full_schema() { return p.seq([start, p.spaced([block, schema_content(mut p, j, "response-format")?])]) }
+    if !j.may_call() { return p.seq([start, p.spaced([reasoning, p.content(p.rest())])]) }
+    let required = j.choice == .Required
+    let one = if call_format == "json" {
+        p.json_calls(j.tools, bllama.peg.JsonCalls.new(std.bytes.of_str("<ifm|tool_call>"), std.bytes.of_str("</ifm|tool_call>"), false, true))?
+    } else {
+        k2_horizon_calls(mut p, j, call_format == "xml_typed")?
+    }
+    let calls = parallel(mut p, j, one, [p.space()])
+    let section = p.spaced([p.lit("<ifm|tool_calls>"), calls, p.lit("</ifm|tool_calls>")])
+    let calls = p.trigger_rule("tool-calls", p.repeat(section, if required { 1 } else { 0 }, 1))
+    if required && !j.reasoning { reasoning = p.content(block) }
+    let content = if required { p.eps() } else { p.content(p.until_str("<ifm|tool_calls>")) }
+    p.seq([start, p.spaced([reasoning, content, calls])])
+}
+
+fn k2_horizon_calls(mut p: bllama.peg.Parser, j: Job, typed: bool) -> u32 fails { bllama.peg.PegError } {
+    let close = p.tool_arg_close(p.lit("</ifm|arg_value>"))
+    let any_text = p.rule("xml-arg-string", p.through(p.tool_arg_text(p.until_str("</ifm|arg_value>")), close))
+    let kind = p.eps()
+    if typed { kind = p.maybe(p.seq([p.lit("<ifm|arg_type>"), p.until_str("</ifm|arg_type>"), p.lit("</ifm|arg_type>"), p.space()])) }
+    let ways: Vec<u32> = []
+    for f in bllama.peg.functions(j.tools)? {
+        let (required, others): (Vec<u32>, Vec<u32>) = ([], [])
+        for a in p.arguments(f)? {
+            let name = "tool-${f.index}-arg-${a.index}"
+            let value = typed_value(mut p, a, name, any_text, close, "xml-arg-string")
+            let open = p.tool_arg_open(p.seq([p.lit("<ifm|arg_key>"), p.named_arg(a.name), p.lit("</ifm|arg_key>")]))
+            let arg = p.tool_arg(p.spaced([open, p.seq([kind, p.lit("<ifm|arg_value>"), value])]))
+            let rule = p.rule(name, p.seq([p.space(), arg]))
+            if a.required { required.push(rule) } else { others.push(rule) }
+        }
+        let args = in_any_order(mut p, "tool-${f.index}-args", required, others)
+        let open = p.tool_open(p.seq([p.lit("<ifm|tool_call>"), p.named_tool(f.name), p.lit("\n")]))
+        ways.push(p.rule("tool-${f.index}", p.tool(p.spaced([p.seq([open, p.tool_args(args)]), p.tool_close(p.lit("</ifm|tool_call>"))]))))
+    }
+    p.choice(ways)
+}
+
+fn last_place(text: [u8], what: str) -> i64 { if std.bytes.rfind(text, std.bytes.of_str(what)) is .Some(at) { at.to_i64() } else { -1 } }
+
+fn ling(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, j)?
+    f.preserve([
+        "<think>", "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>", "<|role_end|>",
+    ])
+    f.thinking("<think>", ["</think>", "<tool_call>"])
+    f.mark(.Assistant, "<role>ASSISTANT</role>")
+    f.mark(.User, "<role>HUMAN</role>")
+    f.mark(.Tool, "<role>OBSERVATION</role>")
+    f.mark(.System, "<role>SYSTEM</role>")
+    // The model sometimes writes the end of its turn as plain text.
+    f.stops.push(std.bytes.of_str("<|role_end|>"))
+    f.go_on(j, "<role>ASSISTANT</role>\n<think>", "</think>")?
+    let open = if j.continues() { j.continuation != .Content } else { last_place(f.opening, "<think>") > last_place(f.opening, "</think>") }
+    let p = bllama.peg.Parser.new(Map.new())
+    let root = ling_reply(mut p, j, open)?
+    f.read_with(p, root)?
+    if j.has_full_schema() || j.may_call() {
+        f.lazy = !j.has_full_schema() && j.choice != .Required
+        f.constrain(f.lazy)?
+        f.word("<tool_call>")
+    }
+    f
+}
+
+fn ling_reply(mut p: bllama.peg.Parser, j: Job, open: bool) -> u32 fails { bllama.peg.PegError } {
+    let end = p.end()
+    let opener = p.maybe(p.seq([p.lit("<role>ASSISTANT</role>"), p.maybe(p.space())]))
+    let thoughts = if open { p.until_texts(["</think>", "<tool_call>"]) } else { p.until_texts(["</think>"]) }
+    let thoughts = if j.reasoning { p.reasoning(thoughts) } else { p.content(thoughts) }
+    let reasoning = p.maybe(p.seq([p.one("<think>"), thoughts, p.one("</think>")]))
+    let content = p.maybe(p.content(p.until_texts(["<tool_call>"])))
+    let tail = p.seq([p.maybe(p.content(p.until_str("<|role_end|>"))), p.one("<|role_end|>")])
+    if j.has_full_schema() {
+        // The reasoning has to end before the answer.
+        let closed = p.seq([p.lit("<think>"), thoughts, p.lit("</think>")])
+        return p.seq([opener, p.spaced([closed, schema_content(mut p, j, "response-format")?]), end])
+    }
+    if !j.may_call() { return p.seq([opener, reasoning, tail, end]) }
+    let close = p.tool_arg_close(p.lit("</arg_value>"))
+    let any_text = p.rule("ling3-arg-string", p.seq([p.tool_arg_text(p.until_str("</arg_value>")), close]))
+    let ways: Vec<u32> = []
+    for f in bllama.peg.functions(j.tools)? {
+        let (required, others): (Vec<u32>, Vec<u32>) = ([], [])
+        for a in p.arguments(f)? {
+            let name = "ling3-arg-${f.index}-${a.index}"
+            let value = any_text
+            if a.types != bllama.schema.TEXT {
+                value = p.seq([p.json_arg("$name-schema", a), close])
+                if a.types & bllama.schema.TEXT != 0 { value = p.gbnf(p.choice([p.atomic(value), any_text]), "ling3-arg-string") }
+            }
+            let open = p.tool_arg_open(p.seq([p.lit("<arg_key>"), p.named_arg(a.name), p.lit("</arg_key>")]))
+            let arg = p.tool_arg(p.seq([open, p.maybe(p.space()), p.lit("<arg_value>"), value]))
+            let rule = p.rule(name, p.seq([p.maybe(p.space()), arg]))
+            if a.required { required.push(rule) } else { others.push(rule) }
+        }
+        let args = in_any_order(mut p, "ling3-${f.index}-args", required, others)
+        let open = p.tool_open(p.seq([p.lit("<tool_call>"), p.named_tool(f.name), p.maybe(p.space())]))
+        let done = p.tool_close(p.seq([p.maybe(p.space()), p.lit("</tool_call>")]))
+        ways.push(p.rule("ling3-tool-${f.index}", p.tool(p.seq([open, p.tool_args(args), done]))))
+    }
+    let calls = parallel(mut p, j, p.choice(ways), [p.space()])
+    let after = p.seq([p.maybe(p.content(p.until_str("<|role_end|>"))), p.one("<|role_end|>")])
+    let section = p.trigger_rule("ling3-tool-call", p.seq([calls, p.space(), after]))
+    if j.choice != .Required { section = p.maybe(section) }
+    p.seq([opener, reasoning, content, section, tail, end])
+}
+
+fn minicpm(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, j)?
+    f.preserve(["<function", "<param", "</function>", "</param>", "<think>", "</think>"])
+    f.thinking("<think>", ["</think>"])
+    f.mark(.Assistant, "<|im_start|>assistant")
+    f.mark(.Tool, "<|im_start|>user\n<tool_response>")
+    f.mark(.User, "<|im_start|>user")
+    f.mark(.System, "<|im_start|>system")
+    f.go_on(j, "<|im_start|>assistant\n<think>\n", "\n</think>\n\n")?
+    let p = bllama.peg.Parser.new(Map.new())
+    let start = p.lit("<|im_start|>assistant\n")
+    let reasoning = p.eps()
+    if j.reasoning { reasoning = p.seq([p.spaced([p.lit("<think>"), p.reasoning(p.until_str("</think>")), p.lit("</think>")]), p.space()]) }
+    let root = if j.has_full_schema() {
+        p.seq([start, reasoning, schema_content(mut p, j, "response-format")?])
+    } else if j.may_call() {
+        // CDATA is for values that have a closing tag in them.
+        let close = p.tool_arg_close(p.lit("</param>"))
+        let data = p.seq([p.lit("<![CDATA["), p.through(p.tool_arg_text(p.until_str("]]>")), p.lit("]]>")), close])
+        let plain = p.seq([p.not(p.lit("<![CDATA[")), p.through(p.tool_arg_text(p.until_str("</param>")), close)])
+        let any_text = p.choice([data, plain])
+        let ways: Vec<u32> = []
+        for f in bllama.peg.functions(j.tools)? {
+            let args = named_tags(mut p, f, "<param name=\"", "</param>", any_text)?
+            let open = p.tool_open(p.seq([p.lit("<function name=\""), p.named_tool(f.name), p.lit("\">")]))
+            ways.push(p.rule("tool-${f.index}", p.tool(p.spaced([open, p.tool_args(args), p.tool_close(p.lit("</function>"))]))))
+        }
+        let calls = p.trigger_rule("tool-call", p.repeat(p.seq([p.choice(ways), p.space()]), 1, most_calls(j)))
+        p.seq([start, reasoning, p.content(p.until_str("<function")), calls, p.end()])
+    } else {
+        p.seq([start, reasoning, p.content(p.rest()), p.end()])
+    }
+    f.read_with(p, root)?
+    if j.has_full_schema() || j.may_call() {
+        f.lazy = !(j.has_full_schema() || j.has_tools() && j.choice == .Required)
+        f.constrain(f.lazy)?
+        f.word("<function")
+    }
+    f
+}
+
+fn qwen3_coder(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, j)?
+    let reasons = t.program.source.contains("<think>")
+    f.preserve(["<tool_call>", "</tool_call>"])
+    if reasons {
+        f.thinking("<think>", ["\n</think>", "</think>", "<tool_call>"])
+        f.preserve(["<think>", "</think>"])
+    }
+    f.mark(.Assistant, "<|im_start|>assistant")
+    f.mark(.Tool, "<|im_start|>user\n<tool_response>")
+    f.mark(.Tool, "<|im_start|>tool_response")
+    f.mark(.User, "<|im_start|>user")
+    f.mark(.System, "<|im_start|>system")
+    if j.continues() {
+        let start = "<|im_start|>assistant\n"
+        if reasons {
+            start.push("<think>\n${j.last.reasoning}")
+            if j.continuation == .Content { start.push("\n</think>\n\n") }
+        }
+        if j.continuation == .Content { start.push(j.last.text()?) }
+        f.start_with(std.bytes.of_str(start))
+    }
+    let p = bllama.peg.Parser.new(j.specials)
+    let root = qwen3_coder_reply(mut p, j, reasons)?
+    f.read_with(p, root)?
+    if j.has_full_schema() || j.may_call() { f.constrain(!j.has_full_schema() && j.choice == .Auto)? }
+    f
+}
+
+fn qwen3_coder_reply(mut p: bllama.peg.Parser, j: Job, reasons: bool) -> u32 fails { bllama.peg.PegError } {
+    let start = p.lit("<|im_start|>assistant\n")
+    let think_end = p.choice([p.seq([p.lit("\n"), p.token("</think>")]), p.token("</think>")])
+    let thoughts = p.until_part(p.choice([think_end, p.token("<tool_call>")]))
+    let think_close = p.choice([think_end, p.peek(p.token("<tool_call>"))])
+    let kept = if j.reasoning { p.reasoning(thoughts) } else { thoughts }
+    let block = p.maybe(p.seq([p.token("<think>"), p.space(), kept, think_close]))
+    // An answer for a schema is only JSON, so the reasoning before it is dropped.
+    let reasoning = if reasons && (j.reasoning || j.has_full_schema()) { block } else { p.eps() }
+    if j.has_full_schema() { return p.seq([start, p.spaced([reasoning, schema_content(mut p, j, "response-format")?])]) }
+    if !j.may_call() { return p.seq([start, p.spaced([reasoning, p.content(p.rest())])]) }
+
+    let close = p.tool_arg_close(p.lit("\n</parameter>\n"))
+    let any_text = p.rule("xml-arg-string", p.through(p.tool_arg_text(p.until_str("\n</parameter>\n")), close))
+    let more = if j.parallel { p.many(p.ref("tool-call")) } else { p.eps() }
+    let starts: Vec<u32> = [p.token("<tool_call>")]
+    let (ways, calls): (Vec<u32>, Vec<u32>) = ([], [])
+    for f in bllama.peg.functions(j.tools)? {
+        let (required, others): (Vec<u32>, Vec<u32>) = ([], [])
+        for a in p.arguments(f)? {
+            let name = "tool-${f.index}-arg-${a.index}"
+            let open = p.tool_arg_open(p.seq([p.lit("<parameter="), p.named_arg(a.name), p.lit(">\n")]))
+            let value = typed_value(mut p, a, name, any_text, close, "xml-arg-string")
+            let rule = p.rule(name, p.tool_arg(p.seq([open, value])))
+            if a.required { required.push(rule) } else { others.push(rule) }
+        }
+        // The model does not always keep to the order of the arguments.
+        let args = in_any_order(mut p, "tool-${f.index}-args", required, others)
+        let opener = p.tool_open(p.seq([p.lit("<function="), p.named_tool(f.name), p.lit(">")]))
+        let body = p.seq([p.lit("\n"), p.tool_args(args), p.tool_close(p.lit("</function>\n"))])
+        ways.push(p.rule("tool-${f.index}", p.tool(p.seq([opener, body]))))
+        if !reasons {
+            // Qwen3-Coder sometimes leaves out `<tool_call>`.
+            let rest = p.seq([body, p.token("</tool_call>"), p.space(), more])
+            calls.push(p.trigger_start("tool-calls-${f.index}", opener, rest))
+            starts.push(opener)
+        }
+    }
+    let body = p.seq([p.choice(ways), p.token("</tool_call>"), p.space()])
+    let _call = p.rule("tool-call", p.seq([p.token("<tool_call>"), p.lit("\n"), body]))
+    calls.push(p.trigger_start("tool-calls", p.token("<tool_call>"), p.seq([p.lit("\n"), body, more])))
+    // One or two line breaks before the calls are not content.
+    let any_start = p.choice(starts)
+    let content_end = p.choice([p.seq([p.lit("\n\n"), any_start]), p.seq([p.lit("\n"), any_start]), any_start])
+    p.seq([start, p.spaced([reasoning, p.content(p.until_part(content_end)), p.repeat(p.choice(calls), least_calls(j), 1)])])
+}
+
+/// The required parts in their order, then any of the others, with optional space between.
+fn in_order(mut p: bllama.peg.Parser, required: [u32], others: [u32]) -> u32 {
+    let all: Vec<u32> = [p.eps()]
+    for i in 0..required.len() {
+        if i > 0 { all.push(p.space()) }
+        all.push(required[i])
+    }
+    if !others.is_empty() { all.push(p.many(p.seq([p.space(), p.choice(others)]))) }
+    p.seq(all)
+}
+
+/// Calls between `start` and `end`.
+fn call_section(mut p: bllama.peg.Parser, j: Job, start: str, call: u32, end: str) -> u32 {
+    let all: Vec<u32> = [p.lit(start), p.space(), call]
+    if j.parallel { all.push(p.many(p.seq([p.space(), call]))) }
+    all.push(p.space())
+    all.push(p.lit(end))
+    p.trigger_rule("tool-call", p.seq(all))
+}
+
+/// An answer for a schema with a fence around it.
+fn fenced(mut p: bllama.peg.Parser, j: Job) -> u32 fails { bllama.peg.PegError } {
+    p.rule(
+        "response-format",
+        p.seq([p.lit("```json"), p.space(), schema_content(mut p, j, "response-format-schema")?, p.space(), p.lit("```")]),
+    )
+}
+
+const NS: str = "]<]minimax[>["
+
+fn minimax_m3(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, j)?
+    f.style = .MinimaxM3
+    f.thinking("<mm:think>", ["</mm:think>"])
+    f.preserve([NS, "<tool_call>", "</tool_call>", "<mm:think>", "</mm:think>"])
+    f.mark(.Assistant, "]~b]ai")
+    f.mark(.User, "]~b]user")
+    f.mark(.Tool, "]~b]tool")
+    f.mark(.System, "]~b]developer")
+    f.mark(.System, "]~b]system")
+    let opening = f.opening.clone()
+    if j.continues() {
+        let start = opening.clone()
+        start.push_str("<mm:think>${j.last.reasoning}")
+        if j.continuation == .Content { start.push_str("</mm:think>${j.last.text()?}") }
+        f.start_with(start)
+    }
+    let p = bllama.peg.Parser.new(Map.new())
+    let root = minimax_m3_reply(mut p, j, opening)?
+    f.read_with(p, root)?
+    if j.has_schema() || j.may_call() {
+        f.lazy = !(j.has_schema() || j.has_tools() && j.choice == .Required)
+        f.constrain(f.lazy)?
+        f.word("$NS<tool_call>")
+    }
+    f
+}
+
+fn minimax_m3_reply(mut p: bllama.peg.Parser, j: Job, opening: [u8]) -> u32 fails { bllama.peg.PegError } {
+    let start = p.prefix(opening, std.bytes.of_str("<mm:think>"))
+    let end = p.end()
+    let reasoning = p.eps()
+    if j.reasoning {
+        let thoughts = p.until_str("</mm:think>")
+        let block = if j.thinking {
+            p.seq([p.lit("<mm:think>"), p.space(), p.through(p.reasoning(thoughts), p.lit("</mm:think>"))])
+        } else {
+            p.seq([p.lit("<mm:think>"), p.through(thoughts, p.lit("</mm:think>"))])
+        }
+        // Without reasoning there is only the closing tag.
+        reasoning = p.maybe(p.choice([block, p.lit("</mm:think>")]))
+    }
+    if j.has_schema() { return p.seq([start, reasoning, fenced(mut p, j)?, end]) }
+    if !j.may_call() { return p.seq([start, reasoning, p.content(p.rest()), end]) }
+    let ways: Vec<u32> = []
+    for f in bllama.peg.functions(j.tools)? {
+        let doc = bllama.schema.Document.read(f.parameters) catch { e => fail bllama.peg.PegError { why: e.why.clone() } }
+        let root = doc.root
+        let id = p.document(doc)
+        let body = if p.docs[id].shape(root) is .Object(_) { mm3_members(mut p, id, root, "tool-${f.index}-arg") } else { p.eps() }
+        let open = p.tool_open(p.seq([p.lit("$NS<invoke name=\""), p.named_tool(f.name), p.lit("\">")]))
+        ways.push(p.rule("tool-${f.index}", p.tool(p.seq([open, p.space(), body, p.space(), p.tool_close(p.lit("$NS</invoke>"))]))))
+    }
+    let calls = call_section(mut p, j, "$NS<tool_call>", p.choice(ways), "$NS</tool_call>")
+    if j.choice != .Required { calls = p.maybe(calls) }
+    p.seq([start, reasoning, p.content(p.until_str("$NS<tool_call>")), calls, end])
+}
+
+/// The properties of an object, each in a tag with its name.
+fn mm3_members(mut p: bllama.peg.Parser, doc: u64, node: u64, prefix: str) -> u32 {
+    let (required, others): (Vec<u32>, Vec<u32>) = ([], [])
+    let properties = p.docs[doc].properties(node)
+    for i in 0..properties.len() {
+        let (tag, name) = (properties[i].name.clone(), "$prefix-$i")
+        let open = p.tool_arg_open(p.seq([p.lit("$NS<"), p.named_arg(tag), p.lit(">")]))
+        let element = p.rule(name, p.tool_arg(p.seq([open, mm3_value(mut p, doc, properties[i].node, name, "$NS</$tag>")])))
+        if properties[i].required { required.push(element) } else { others.push(element) }
+    }
+    in_order(mut p, required, others)
+}
+
+fn mm3_value(mut p: bllama.peg.Parser, doc: u64, node: u64, name: str, close: str) -> u32 {
+    let close_tag = p.tool_arg_close(p.lit(close))
+    if p.docs[doc].may_be_text(node) { return p.through(p.tool_arg_text(p.until_str(close)), close_tag) }
+    match p.docs[doc].shape(node) {
+        .AnyOf(children) => {
+            let ways: Vec<u32> = []
+            for i in 0..children.len() { ways.push(mm3_value(mut p, doc, children[i], "$name-$i", close)) }
+            return p.choice(ways)
+        },
+        .Object(_) => {
+            if !p.docs[doc].properties(node).is_empty() {
+                return p.seq([p.tag("tool-arg-object", mm3_members(mut p, doc, node, name)), p.space(), close_tag])
+            }
+        },
+        .List(inner) => {
+            let value = p.seq([p.lit("$NS<item>"), mm3_value(mut p, doc, inner, "$name-item", "$NS</item>")])
+            let item = p.rule("$name-item", p.tag("tool-arg-item", value))
+            return p.seq([p.tag("tool-arg-array", p.many(p.seq([p.space(), item]))), p.space(), close_tag])
+        },
+        _ => {},
+    }
+    p.seq([p.tool_arg_value(p.schema_part(p.json(), "$name-schema", doc, node, false)), close_tag])
+}
+
+/// Results of tools go in the order of their calls.
+fn sort_results(mut items: Vec<bllama.json.Json>) {
+    let order: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    while i < items.len() {
+        let role = text_in(items[i], "role")
+        if role == "assistant" && items[i].get("tool_calls") is .Some(given) && given is .List(calls) && !calls.is_empty() {
+            order = Map.new()
+            for k in 0..calls.len() {
+                let id = text_in(calls[k], "id")
+                if !id.is_empty() { order.insert(id, k) }
+            }
+        }
+        if role != "user" && role != "tool" {
+            i += 1
+            continue
+        }
+        let places: Vec<u64> = []
+        while i < items.len() {
+            let role = text_in(items[i], "role")
+            if role == "tool" { places.push(i) } else if role != "user" { break }
+            i += 1
+        }
+        if places.len() < 2 || order.is_empty() { continue }
+        let results: Vec<(u64, bllama.json.Json)> = []
+        for at in places { results.push((order.lookup(text_in(items[at], "tool_call_id")) ?? 0, items[at].clone())) }
+        results.sort_by({ a, b => a.0.cmp(b.0) })
+        for k in 0..places.len() { items[places[k]] = results[k].1.clone() }
+    }
+}
+
+/// How a version of DeepSeek marks calls.
+struct Dsml { section: str, section_end: str, invoke: str, invoke_end: str, param: str, param_end: str, v4: bool, v41: bool }
+
+fn deepseek(t: Template, given: Job) -> Format fails { bllama.peg.PegError } {
+    let source = t.program.source
+    let v4 = !source.contains("function_calls")
+    let v41 = v4 && source.contains("｜DSML｜ calls>")
+    let j = given.clone()
+    if v4 {
+        let items = items_of(j)
+        sort_results(mut items)
+        j.messages = .List(items)
+        j.adjusted = true
+    }
+    if v4 && j.has_schema() { j.context.set("response_format", j.schema.clone()) }
+    if v41 && j.context.get("reasoning_effort") is .Some(effort) && effort is .Text(effort) {
+        // The template knows only some of the levels.
+        let mapped: std.Option<bllama.json.Json> = match effort {
+            "minimal" => .Some(text("low")),
+            "xhigh" => .Some(text("max")),
+            "medium" => .Some(.Null),
+            _ => .None,
+        }
+        if mapped is .Some(value) { j.context.set("reasoning_effort", value) }
+    }
+    let f = Format.of(t, j)?
+    if v41 && !j.has_tools() {
+        // Tools can also be in a system message.
+        let tools: Vec<bllama.json.Json> = []
+        for m in items_of(given) {
+            if text_in(m, "role") != "system" { continue }
+            if m.get("tools") is .Some(more) { if more is .List(more) { for tool in more { tools.push(tool.clone()) } } }
+        }
+        if !tools.is_empty() { j.tools = .List(tools) }
+    }
+    let gap = if v41 { " " } else { "" }
+    let block = if v41 { "calls" } else if v4 { "tool_calls" } else { "function_calls" }
+    let d = Dsml {
+        section: "<｜DSML｜$gap$block>",
+        section_end: "</｜DSML｜$gap$block>",
+        invoke: "<｜DSML｜${gap}invoke",
+        invoke_end: "</｜DSML｜${gap}invoke>",
+        param: "<｜DSML｜${gap}parameter",
+        param_end: "</｜DSML｜${gap}parameter>",
+        v4,
+        v41,
+    }
+    f.mark(.Assistant, "<｜Assistant｜>")
+    f.mark(.User, "<｜User｜>")
+    f.thinking("<think>", ["</think>", d.section.clone()])
+    f.preserve(["｜DSML｜", "<think>", "</think>"])
+    if v4 && j.last.reasoning.is_empty() {
+        f.go_on(j, "<｜Assistant｜></think>", "")?
+    } else {
+        f.go_on(j, "<｜Assistant｜><think>", "</think>")?
+    }
+    let p = bllama.peg.Parser.new(Map.new())
+    let root = deepseek_reply(mut p, j, d)?
+    f.read_with(p, root)?
+    if j.has_schema() || j.may_call() {
+        f.lazy = !j.has_schema() && j.has_tools() && j.choice != .Required
+        f.constrain(f.lazy)?
+        f.word(d.section)
+    }
+    f
+}
+
+fn deepseek_reply(mut p: bllama.peg.Parser, j: Job, d: Dsml) -> u32 fails { bllama.peg.PegError } {
+    let start = p.lit("<｜Assistant｜>")
+    let end = p.end()
+    let ways: Vec<u32> = []
+    if j.may_call() {
+        for f in bllama.peg.functions(j.tools)? {
+            let (required, others): (Vec<u32>, Vec<u32>) = ([], [])
+            for a in p.arguments(f)? {
+                let name = "tool-${f.index}-arg-${a.index}"
+                let open = p.seq([p.lit("${d.param} name=\""), p.named_arg(a.name), p.lit("\" string=\"${a.is_text}\">")])
+                let value = if a.is_text { p.tool_arg_text(p.until_str(d.param_end)) } else { p.json_arg("$name-schema", a) }
+                let rule = p.rule(name, p.tool_arg(p.seq([p.tool_arg_open(open), value, p.tool_arg_close(p.lit(d.param_end))])))
+                if a.required { required.push(rule) } else { others.push(rule) }
+            }
+            let body = in_order(mut p, required, others)
+            let open = p.tool_open(p.seq([p.lit("${d.invoke} name=\""), p.named_tool(f.name), p.lit("\">\n")]))
+            ways.push(p.rule("tool-${f.index}", p.tool(p.seq([open, body, p.space(), p.tool_close(p.lit(d.invoke_end))]))))
+        }
+    }
+    let must_call = call_section(mut p, j, d.section, p.choice(ways), d.section_end)
+    let calls = if j.choice == .Required { must_call } else { p.maybe(must_call) }
+    let reasoning = p.eps()
+    let with_calls: std.Option<u32> = .None
+    if j.reasoning && j.thinking {
+        let block = p.seq([p.lit("<think>"), p.reasoning(p.until_str("</think>")), p.lit("</think>")])
+        // V4.1 can also have the closing tag alone.
+        reasoning = p.maybe(if d.v41 { p.choice([block, p.lit("</think>")]) } else { block })
+        let thoughts = p.reasoning(p.until_texts(["\n\n${d.section}", d.section.clone(), "</think>"]))
+        with_calls = .Some(p.seq([p.lit("<think>"), thoughts, p.space(), must_call]))
+    } else if j.reasoning {
+        reasoning = p.maybe(if d.v4 { p.lit("</think>") } else { p.seq([p.lit("<think>"), p.until_str("</think>"), p.lit("</think>")]) })
+    }
+    if j.has_schema() { return p.seq([start, reasoning, fenced(mut p, j)?, end]) }
+    if !j.may_call() { return p.seq([start, reasoning, p.content(p.rest()), end]) }
+    let content = p.seq([p.not(p.lit("<think>")), p.content(p.until_texts(["\n\n${d.section}", d.section.clone()])), p.space()])
+    if with_calls is .Some(first) { return p.seq([start, p.choice([first, p.seq([reasoning, content, calls])]), end]) }
+    p.seq([start, reasoning, content, calls, end])
+}

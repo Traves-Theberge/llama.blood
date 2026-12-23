@@ -1,0 +1,245 @@
+/// Gemma 4, whose calls have a notation of their own: `<|tool_call>call:name{key:<|"|>text<|"|>}<tool_call|>`.
+namespace bllama.template
+
+/// How deep a schema can be.
+const MAX_SCHEMA: u64 = 128
+
+const QUOTE: str = "<|\"|>"
+
+fn ends_turn(f: Format) -> bool { std.bytes.ends_with(whole(f.prompt), std.bytes.of_str("<turn|>\n")) }
+
+fn gemma4(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, j)?
+    f.style = .Gemma4
+    // After content and a call, the template doesn't start a turn.
+    if j.add_prompt && ends_turn(f) { f.start_with(std.bytes.of_str("<|turn>model\n")) }
+    f.mark(.User, "<|turn>user")
+    f.mark(.Assistant, "<|turn>model")
+    f.thinking("<|channel>thought", ["<channel|>", "<|tool_call>"])
+    f.preserve(["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|turn>"])
+    f.go_on(j, "${if ends_turn(f) { "<|turn>model\n" } else { "" }}<|channel>thought\n", "<channel|>")?
+    let p = bllama.peg.Parser.new(j.specials)
+    let root = gemma4_reply(mut p, j)?
+    f.read_with(p, root)?
+    if j.has_schema() || j.may_call() { f.constrain(!(j.has_schema() || j.has_tools() && j.choice == .Required))? }
+    f
+}
+
+fn gemma4_reply(mut p: bllama.peg.Parser, j: Job) -> u32 fails { bllama.peg.PegError } {
+    let start = p.rule("start", p.maybe(p.seq([p.token("<|turn>"), p.lit("model\n")])))
+    let channel_start = p.token("<|channel>")
+    let channel_end = p.token("<channel|>")
+    let think_start = p.seq([channel_start, p.lit("thought")])
+    let call_start = p.token("<|tool_call>")
+    // A call may start before the thoughts end.
+    let think_end = p.choice([channel_end, p.peek(call_start)])
+    let thoughts = p.until_part(p.choice([channel_end, call_start]))
+    let _thought = if j.reasoning {
+        p.rule("thought", p.seq([think_start, p.space(), p.reasoning(thoughts), think_end]))
+    } else {
+        p.rule("thought", p.content(p.seq([think_start, p.space(), thoughts, think_end])))
+    }
+    let empty = p.gbnf(p.many(p.seq([channel_start, p.not(p.lit("thought"))])), "")
+    let thought = p.choice([p.seq([p.peek(channel_start), empty, p.ref("thought")]), p.not(channel_start)])
+    if j.has_schema() {
+        let answer = p.spaced([p.lit("```json"), schema_content(mut p, j, "response-format-schema")?, p.lit("```")])
+        return p.seq([start, p.maybe(thought), answer])
+    }
+    if !j.may_call() {
+        // There may be one more empty thought after the content.
+        let content = p.rule("content", p.content(p.until_part(p.choice([channel_start, channel_end]))))
+        return p.seq([start, p.some(p.rule("message", p.seq([thought, content])))])
+    }
+    gemma4_values(mut p)
+    let ways: Vec<u32> = []
+    for f in bllama.peg.functions(j.tools)? {
+        let args = p.ref("gemma4-dict")
+        // A schema that can't be followed is no error here.
+        let doc = bllama.schema.Document.read(f.parameters) catch { _ => bllama.schema.Document.read(.Object([])) catch { e => fail bllama.peg.PegError { why: e.why.clone() } } }
+        let root = doc.root
+        let id = p.document(doc)
+        if p.docs[id].shape(root) is .Object(_) {
+            let g = Gemma { doc: id, root: "tool-${f.index}-args", depth: 0, refs: Map.new() }
+            args = g.visit(mut p, root, "tool-${f.index}-args") catch { _ => args }
+        }
+        let open = p.tool_open(p.seq([p.named_tool(f.name), p.peek(p.lit("{"))]))
+        ways.push(p.rule("tool-${f.index}", p.tool(p.seq([open, p.tool_args(args)]))))
+    }
+    let rest = p.seq([p.lit("call:"), p.choice(ways), p.token("<tool_call|>")])
+    let call = p.rule("tool-call", p.seq([call_start, rest]))
+    let more = if j.parallel { p.many(call) } else { p.eps() }
+    let calls = p.trigger_start("tool-calls", call_start, p.seq([rest, more]))
+    if j.choice == .Required { return p.seq([start, thought, calls]) }
+    let scan = p.rule("scan-to-toolcall", p.until_part(call_start))
+    let content = p.rule("content", p.content(p.until_part(p.choice([channel_start, channel_end, call_start]))))
+    let message = p.rule("message", p.seq([thought, content]))
+    p.seq([start, p.many(message), scan, p.maybe(calls)])
+}
+
+/// Rules for values of any kind.
+fn gemma4_values(mut p: bllama.peg.Parser) {
+    let quote = p.token(QUOTE)
+    let inside = p.tag("gemma4-string-content", p.until_part(quote))
+    let _string = p.rule("gemma4-string", p.tag("gemma4-string", p.seq([quote, inside, quote])))
+    let _bool = p.rule("gemma4-bool", p.tag("gemma4-bool", p.json_bool()))
+    let _null = p.rule("gemma4-null", p.tag("gemma4-null", p.json_null()))
+    let _number = p.rule("gemma4-number", p.tag("gemma4-number", p.json_number()))
+    // Keys should be bare, but the model sometimes quotes them.
+    let ways: Vec<u32> = [p.seq([quote, p.tag("gemma4-dict-key-name", p.until_part(quote)), quote])]
+    for (mark, class) in [("\"", "[^\"]"), ("'", "[^']")] {
+        ways.push(p.seq([p.lit(mark), p.tag("gemma4-dict-key-name", p.chars(class, 1, bllama.peg.MANY)), p.lit(mark)]))
+    }
+    ways.push(p.tag("gemma4-dict-key-name", p.chars("[^:}]", 1, bllama.peg.MANY)))
+    let _key = p.rule("gemma4-dict-key", p.tag("gemma4-dict-key", p.seq([p.choice(ways), p.lit(":")])))
+    let _pair = p.rule("gemma4-dict-kv", p.tag("gemma4-dict-kv", p.seq([p.ref("gemma4-dict-key"), p.space(), p.ref("gemma4-value")])))
+    let pair = p.ref("gemma4-dict-kv")
+    let _dict = p.rule("gemma4-dict", p.tag("gemma4-dict", p.listed("{", pair, "}", false)))
+    let value = p.ref("gemma4-value")
+    let _array = p.rule("gemma4-array", p.tag("gemma4-array", p.listed("[", value, "]", false)))
+    let kinds: Vec<u32> = [
+        p.ref("gemma4-string"), p.ref("gemma4-dict"), p.ref("gemma4-array"), p.ref("gemma4-number"), p.ref("gemma4-bool"), p.ref("gemma4-null"),
+    ]
+    let _value = p.rule("gemma4-value", p.choice(kinds))
+}
+
+/// Makes parts that hold arguments to the properties of a schema.
+struct Gemma {
+    doc: u64,
+    root: str,
+    depth: u64,
+    /// The rules of the nodes that a `$ref` led to.
+    refs: Map<u64, str>,
+}
+
+fn lower(name: str) -> Vec<u8> {
+    let out = std.bytes.of_str(name)
+    for i in 0..out.len() { if out[i] >= 'A' && out[i] <= 'Z' { out[i] += 32 } }
+    out
+}
+
+/// Whether a node says more than that there is a value.
+fn shaped(d: bllama.schema.Document, node: u64) -> bool {
+    match d.shape(node) {
+        .Ref(target) => target.is_some(),
+        .AnyOf(children) => {
+            for c in children { if shaped(d, c) { return true } }
+            false
+        },
+        .AllOf(children) => children.len() == 1 && shaped(d, children[0]),
+        .Other => false,
+        _ => true,
+    }
+}
+
+fn Gemma.visit(mut g: Gemma, mut p: bllama.peg.Parser, node: u64, name: str) -> u32 fails { bllama.peg.PegError } {
+    g.depth += 1
+    if g.depth > MAX_SCHEMA { fail bllama.peg.PegError { why: "JSON schema is nested more than $MAX_SCHEMA levels deep" } }
+    let out = match p.docs[g.doc].shape(node) {
+        .Ref(target) => g.reference(mut p, target)?,
+        .AnyOf(children) => g.any_of(mut p, children, name)?,
+        .AllOf(children) => if children.len() == 1 { g.visit(mut p, children[0], name)? } else { p.ref("gemma4-value") },
+        .List(item) => {
+            let value = if shaped(p.docs[g.doc], item) { g.visit(mut p, item, "$name-item")? } else { p.ref("gemma4-value") }
+            p.rule(name, p.tag("gemma4-array", p.listed("[", value, "]", false)))
+        },
+        .Tuple(items) => {
+            let all: Vec<u32> = [p.lit("["), p.space()]
+            for i in 0..items.len() {
+                if i > 0 {
+                    all.push(p.lit(","))
+                    all.push(p.space())
+                }
+                all.push(g.visit(mut p, items[i], "$name-$i")?)
+            }
+            all.push(p.space())
+            all.push(p.lit("]"))
+            p.rule(name, p.tag("gemma4-array", p.seq(all)))
+        },
+        .Object(open) => g.object(mut p, node, open, name)?,
+        .Other => p.ref("gemma4-value"),
+    }
+    g.depth -= 1
+    out
+}
+
+fn Gemma.reference(mut g: Gemma, mut p: bllama.peg.Parser, target: std.Option<u64>) -> u32 fails { bllama.peg.PegError } {
+    let .Some(target) = target else { return p.ref("gemma4-value") }
+    if g.refs.lookup(target) is .Some(rule) { return p.ref(rule) }
+    let rule = "${g.root}-ref-${g.refs.len()}"
+    g.refs.insert(target, rule.clone())
+    if p.known(rule) is .Some(known) { return known }
+    let body = g.visit(mut p, target, "$rule-value")?
+    p.rule(rule, body)
+}
+
+fn Gemma.any_of(mut g: Gemma, mut p: bllama.peg.Parser, children: [u64], name: str) -> u32 fails { bllama.peg.PegError } {
+    let some = false
+    for c in children { if shaped(p.docs[g.doc], c) { some = true } }
+    if !some { return p.ref("gemma4-value") }
+    if children.len() == 1 { return g.visit(mut p, children[0], name)? }
+    let ways: Vec<u32> = []
+    let loose = false
+    for i in 0..children.len() {
+        if shaped(p.docs[g.doc], children[i]) { ways.push(g.visit(mut p, children[i], "$name-$i")?) } else { loose = true }
+    }
+    if loose { ways.push(p.ref("gemma4-value")) }
+    p.rule(name, p.choice(ways))
+}
+
+fn Gemma.object(mut g: Gemma, mut p: bllama.peg.Parser, node: u64, open: bool, name: str) -> u32 fails { bllama.peg.PegError } {
+    let properties = p.docs[g.doc].properties(node)
+    let ws = p.space()
+    if properties.is_empty() {
+        if open { return p.ref("gemma4-dict") }
+        return p.rule(name, p.tag("gemma4-dict", p.seq([p.lit("{"), ws, p.lit("}")])))
+    }
+    // The template sorts them.
+    properties.sort_by({ a, b => lower(a.name).cmp(lower(b.name)) })
+    // What can follow a property, and what can be in front of all.
+    let rest: Vec<u32> = []
+    let first: std.Option<u32> = .None
+    if open {
+        let pair = p.ref("gemma4-dict-kv")
+        rest = [p.many(p.seq([p.lit(","), ws, pair]))]
+        first = .Some(p.maybe(p.seq([pair, rest[0]])))
+    }
+    for back in 0..properties.len() {
+        let i = properties.len() - 1 - back
+        let key = gemma4_key(mut p, properties[i].name)
+        let value = g.visit(mut p, properties[i].node, "$name-$i")?
+        let pair = p.tag("gemma4-dict-kv", p.seq([key, ws, value]))
+        let next = p.seq([p.lit(","), ws, pair])
+        let (rest_i, first_i): (Vec<u32>, Vec<u32>) = ([], [pair])
+        rest_i.push(if properties[i].required { next } else { p.maybe(next) })
+        for r in rest {
+            rest_i.push(r)
+            first_i.push(r)
+        }
+        let here = if first_i.len() == 1 { first_i[0] } else { p.seq(first_i) }
+        if !properties[i].required { here = if first is .Some(other) { p.choice([here, other]) } else { p.maybe(here) } }
+        if i > 0 { rest = [p.rule("$name-rest-$i", if rest_i.len() == 1 { rest_i[0] } else { p.seq(rest_i) })] }
+        first = .Some(here)
+    }
+    p.rule(name, p.tag("gemma4-dict", p.seq([p.lit("{"), ws, first ?? ws, ws, p.lit("}")])))
+}
+
+/// A key as the model may write it: bare if it is a word, otherwise mostly in quotes.
+fn gemma4_key(mut p: bllama.peg.Parser, key: str) -> u32 {
+    let bytes = std.bytes.of_str(key)
+    let word = !bytes.is_empty() && !(bytes[0] >= '0' && bytes[0] <= '9')
+    let (single, double, special) = (false, false, false)
+    for b in bytes {
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_') { word = false }
+        if b == '\'' { single = true }
+        if b == '"' { double = true }
+        if b == ':' || b == '}' { special = true }
+    }
+    let tag = "gemma4-dict-key-name"
+    if word { return p.tag("gemma4-dict-key", p.seq([p.tag(tag, p.lit(key)), p.lit(":")])) }
+    let ways: Vec<u32> = []
+    if !bytes.is_empty() && !special && bytes[0] != '\'' && bytes[0] != '"' && bytes[0] != '<' { ways.push(p.tag(tag, p.lit(key))) }
+    ways.push(p.seq([p.token(QUOTE), p.tag(tag, p.lit(key)), p.token(QUOTE)]))
+    if !single { ways.push(p.seq([p.lit("'"), p.tag(tag, p.lit(key)), p.lit("'")])) }
+    if !double { ways.push(p.seq([p.lit("\""), p.tag(tag, p.lit(key)), p.lit("\"")])) }
+    p.tag("gemma4-dict-key", p.seq([p.choice(ways), p.lit(":")]))
+}

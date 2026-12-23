@@ -1,0 +1,1196 @@
+/// Finds out how a model writes its replies by trying its template with messages that differ in one thing.
+///
+/// The same as llama.cpp's `chat-diff-analyzer.cpp` and `chat-auto-parser-generator.cpp`. A "marker" is a text in
+/// angle or square brackets.
+namespace bllama.template
+
+const FIRST_TOOL: str = "FFF_FIRST_FUN_F"
+const SECOND_TOOL: str = "SSS_SECOND_FUN_S"
+const FIRST_ARG: str = "AA_ARG_FST_AA"
+const SECOND_ARG: str = "BB_ARG_SND_BB"
+const ASKED: str = "U_USER_MSG Hello END_U"
+const ASKED_FIRST: str = "V_USER_MSG Hello END_V"
+const SAID: str = "A_ASST_MSG I can help END_A"
+const THOUGHT: str = "REASON_PART I am thinking END_R"
+const FIRST_ID: str = "call00001"
+const SECOND_ID: str = "call00002"
+const OTHER_ID: str = "call99999"
+/// What the IDs have in common.
+const ID_START: str = "call"
+
+@derive(Copy, Eq, Show)
+pub enum Wrapping { Plain, Always, WithReasoning }
+
+/// How calls look: all JSON, tags with JSON arguments, or tags with an argument in each.
+@derive(Copy, Eq, Show)
+pub enum Calls { None, Json, TagJson, Tags }
+
+@derive(Copy, Eq, Show)
+pub enum IdPlace { None, BeforeName, BeforeArgs, AfterArgs }
+
+pub struct Analysis {
+    pub thinks: bool,
+    pub think_start: Vec<u8>,
+    pub think_end: Vec<u8>,
+    pub wrapping: Wrapping,
+    pub content_start: Vec<u8>,
+    pub content_end: Vec<u8>,
+    pub calls: Calls,
+    /// Around all calls.
+    pub section_start: Vec<u8>,
+    pub section_end: Vec<u8>,
+    /// Around each call.
+    pub call_start: Vec<u8>,
+    pub call_end: Vec<u8>,
+    // For calls as JSON.
+    pub name_is_key: bool,
+    pub in_list: bool,
+    pub wrapper: bool,
+    pub function_key: str,
+    pub name_key: str,
+    pub args_key: str,
+    pub id_key: str,
+    pub count_key: str,
+    pub order: Vec<str>,
+    // For calls with tags.
+    pub name_prefix: Vec<u8>,
+    pub name_suffix: Vec<u8>,
+    pub before_args: Vec<u8>,
+    pub close: Vec<u8>,
+    pub arg_prefix: Vec<u8>,
+    pub arg_suffix: Vec<u8>,
+    pub value_prefix: Vec<u8>,
+    pub value_suffix: Vec<u8>,
+    /// Allows space between the last argument and the end of the call.
+    pub loose: bool,
+    pub id_place: IdPlace,
+    pub id_prefix: Vec<u8>,
+    pub id_suffix: Vec<u8>,
+    pub assistant_start: Vec<u8>,
+    pub user_start: Vec<u8>,
+    pub preserved: Vec<Vec<u8>>,
+    pub stops: Vec<Vec<u8>>,
+}
+
+pub fn Analysis.new() -> Analysis {
+    Analysis {
+        thinks: false,
+        think_start: [],
+        think_end: [],
+        wrapping: .Plain,
+        content_start: [],
+        content_end: [],
+        calls: .None,
+        section_start: [],
+        section_end: [],
+        call_start: [],
+        call_end: [],
+        name_is_key: false,
+        in_list: false,
+        wrapper: false,
+        function_key: "function",
+        name_key: "name",
+        args_key: "arguments",
+        id_key: "",
+        count_key: "",
+        order: [],
+        name_prefix: [],
+        name_suffix: [],
+        before_args: [],
+        close: [],
+        arg_prefix: [],
+        arg_suffix: [],
+        value_prefix: [],
+        value_suffix: [],
+        loose: false,
+        id_place: .None,
+        id_prefix: [],
+        id_suffix: [],
+        assistant_start: [],
+        user_start: [],
+        preserved: [],
+        stops: [],
+    }
+}
+
+// Texts.
+
+fn raw(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+fn trim_left(s: [u8]) -> Vec<u8> {
+    let from: u64 = 0
+    while from < s.len() && is_blank(s[from]) { from += 1 }
+    s[from..].to_vec()
+}
+
+fn trim(s: [u8]) -> Vec<u8> {
+    let out = trim_left(s)
+    while !out.is_empty() && is_blank(out[out.len() - 1]) { out.truncate(out.len() - 1) }
+    out
+}
+
+fn find_in(s: [u8], what: [u8]) -> std.Option<u64> {
+    if what.is_empty() { return .Some(0) }
+    let at = std.bytes.find(s, 0, s.len(), what)
+    if at < s.len() { .Some(at) } else { .None }
+}
+
+fn find_last(s: [u8], what: [u8]) -> std.Option<u64> { if what.is_empty() { .Some(s.len()) } else { std.bytes.rfind(s, what) } }
+
+/// The part before `what`, or all.
+fn before(s: [u8], what: [u8]) -> Vec<u8> { if find_in(s, what) is .Some(at) { s[..at].to_vec() } else { s.to_vec() } }
+
+fn without_first(s: [u8], what: [u8]) -> Vec<u8> {
+    if what.is_empty() { return s.to_vec() }
+    let .Some(at) = find_in(s, what) else { return s.to_vec() }
+    joined_bytes(s[..at], s[at + what.len()..])
+}
+
+fn joined_bytes(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = a.to_vec()
+    out.push_bytes(b)
+    out
+}
+
+@derive(Eq)
+struct Segment { marker: bool, text: Vec<u8> }
+
+fn segments(s: [u8]) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    let from: u64 = 0
+    let closer: u8 = 0
+    for i in 0..s.len() {
+        if closer == 0 && (s[i] == '<' || s[i] == '[') {
+            if from < i { out.push(Segment { marker: false, text: s[from..i].to_vec() }) }
+            from = i
+            closer = if s[i] == '<' { '>' } else { ']' }
+        } else if closer != 0 && s[i] == closer {
+            out.push(Segment { marker: true, text: s[from..i + 1].to_vec() })
+            from = i + 1
+            closer = 0
+        }
+    }
+    if from < s.len() { out.push(Segment { marker: false, text: s[from..].to_vec() }) }
+    out
+}
+
+fn full_segments(s: [u8]) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    for g in segments(s) { if !trim(g.text).is_empty() { out.push(g.clone()) } }
+    out
+}
+
+/// How two texts differ.
+struct Diff { prefix: Vec<u8>, suffix: Vec<u8>, left: Vec<u8>, right: Vec<u8> }
+
+/// Compares whole segments first, from both ends, and then the rest by bytes.
+fn differ(left: [u8], right: [u8]) -> Diff {
+    let d = Diff { prefix: [], suffix: [], left: [], right: [] }
+    let (l, r) = (segments(left), segments(right))
+    if l.is_empty() {
+        d.right = right.to_vec()
+        return d
+    }
+    if r.is_empty() {
+        d.left = left.to_vec()
+        return d
+    }
+    // The first and the last segment that are left over.
+    let (l0, l1, r0, r1): (u64, u64, u64, u64) = (0, l.len() - 1, 0, r.len() - 1)
+    let (l_used, r_used) = (false, false)
+    while l0 != l1 && r0 != r1 {
+        let moved = false
+        if l[l0] == r[r0] {
+            d.prefix.push_bytes(l[l0].text)
+            l0 += 1
+            r0 += 1
+            moved = true
+        }
+        if l[l1] == r[r1] {
+            d.suffix = joined_bytes(l[l1].text, d.suffix)
+            if l0 != l1 { l1 -= 1 } else { l_used = true }
+            if r0 != r1 { r1 -= 1 } else { r_used = true }
+            moved = true
+        }
+        if !moved { break }
+    }
+    if l0 == l1 && r0 != r1 {
+        if l[l0] == r[r1] {
+            d.suffix = joined_bytes(r[r1].text, d.suffix)
+            r1 -= 1
+            l_used = true
+        } else if l[l0] == r[r0] {
+            d.prefix.push_bytes(r[r0].text)
+            r0 += 1
+            l_used = true
+        }
+    } else if r0 == r1 && l0 != l1 {
+        if l[l1] == r[r0] {
+            d.suffix = joined_bytes(l[l1].text, d.suffix)
+            l1 -= 1
+            r_used = true
+        } else if l[l0] == r[r0] {
+            d.prefix.push_bytes(l[l0].text)
+            l0 += 1
+            r_used = true
+        }
+    } else if l0 == l1 && r0 == r1 && l[l0] == r[r0] && l[l0].marker {
+        d.prefix.push_bytes(r[r0].text)
+        l_used = true
+        r_used = true
+    }
+    let text_ends = !l[l1].marker && !r[r1].marker
+    let text_starts = !l[l0].marker && !r[r0].marker
+    let a = texts_of(l, l0, if l_used { l1 } else { l1 + 1 })
+    let b = texts_of(r, r0, if r_used { r1 } else { r1 + 1 })
+    let least = if a.len() < b.len() { a.len() } else { b.len() }
+    let (head, tail): (u64, u64) = (0, 0)
+    if text_ends { while tail < least && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 } }
+    if text_starts { while head < least - tail && a[head] == b[head] { head += 1 } }
+    d.prefix.push_bytes(a[..head])
+    d.suffix = joined_bytes(a[a.len() - tail..], d.suffix)
+    d.left = a[head..a.len() - tail].to_vec()
+    d.right = b[head..b.len() - tail].to_vec()
+    if d.left.is_empty() && d.right.is_empty() {
+        d.prefix = left.to_vec()
+        d.suffix = []
+    }
+    // Segments at the end of the left text may be there twice in the right one.
+    if d.left.is_empty() && !d.right.is_empty() && std.bytes.starts_with(right, left) {
+        d.prefix = left.to_vec()
+        d.suffix = []
+        d.right = right[left.len()..].to_vec()
+    }
+    d
+}
+
+fn texts_of(all: [Segment], from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in from..to { out.push_bytes(all[i].text) }
+    out
+}
+
+// Finding parts of texts.
+
+/// What the tags of a parser have matched, if it fits.
+struct Found { tags: Map<str, Vec<u8>> }
+
+fn Found.tag(f: Found, name: str) -> Vec<u8> { f.tags.lookup(name) ?? [] }
+
+fn collect_tags(p: bllama.peg.Parser, c: bllama.peg.Input, mut f: Found, id: u32) {
+    let i = id.to_u64()
+    let tag = p.tag_of(c.nodes[i])
+    if !tag.is_empty() { let _old = f.tags.insert(tag, c.text_of(c.nodes[i]).to_vec()) }
+    for child in c.nodes[i].children { collect_tags(p, c, mut f, child) }
+}
+
+/// Tries the parser at the start of a text, or if `anywhere`, at each place until it fits.
+fn search(move p: bllama.peg.Parser, root: u32, text: [u8], anywhere: bool) -> std.Option<Found> fails { bllama.peg.PegError } {
+    p.finish(root)?
+    let c = bllama.peg.Input.new(text.to_vec(), [], false, true)
+    let last = if anywhere && !text.is_empty() { text.len() - 1 } else { 0 }
+    for at in 0..last + 1 {
+        c.nodes = []
+        let m = p.parse(mut c, at)?
+        if m.state != .Done { continue }
+        let f = Found { tags: Map.new() }
+        for id in m.nodes { collect_tags(p, c, mut f, id) }
+        return .Some(f)
+    }
+    .None
+}
+
+fn finder() -> bllama.peg.Parser { bllama.peg.Parser.new(Map.new()) }
+
+/// A marker and the space after it.
+fn marker_space(mut p: bllama.peg.Parser) -> u32 { p.seq([p.marker(), p.space()]) }
+
+/// Bytes up to a marker.
+fn no_markers(mut p: bllama.peg.Parser) -> u32 { p.many(p.seq([p.not(p.marker()), p.any()])) }
+
+/// The last marker, with what follows it.
+fn last_marker(mut p: bllama.peg.Parser) -> u32 { p.seq([p.marker(), no_markers(mut p), p.end()]) }
+
+/// The text from the last marker on, or all of it.
+fn from_last_marker(s: [u8]) -> Vec<u8> fails { bllama.peg.PegError } {
+    let p = finder()
+    let last = last_marker(mut p)
+    let root = p.seq([p.many(p.seq([p.not(last), p.any()])), p.tag("m", last)])
+    if search(p, root, s, false)? is .Some(f) { f.tag("m") } else { s.to_vec() }
+}
+
+fn only_last_marker(s: [u8]) -> Vec<u8> fails { bllama.peg.PegError } {
+    let p = finder()
+    let last = last_marker(mut p)
+    let root = p.seq([p.many(p.seq([p.not(last), p.any()])), p.tag("m", p.marker())])
+    if search(p, root, s, true)? is .Some(f) { f.tag("m") } else { [] }
+}
+
+fn first_marker(s: [u8]) -> Vec<u8> fails { bllama.peg.PegError } {
+    let p = finder()
+    let root = p.tag("m", p.marker())
+    if search(p, root, s, true)? is .Some(f) { f.tag("m") } else { [] }
+}
+
+// Trying the template.
+
+fn user(content: str) -> bllama.json.Json { .Object([field("role", text("user")), field("content", text(content))]) }
+
+fn assistant(content: str) -> bllama.json.Json { .Object([field("role", text("assistant")), field("content", text(content))]) }
+
+fn assistant_reasons(content: str) -> bllama.json.Json {
+    let m = assistant(content)
+    m.set("reasoning_content", text(THOUGHT))
+    m
+}
+
+fn assistant_calls(calls: [bllama.json.Json]) -> bllama.json.Json {
+    let m = assistant("")
+    m.set("tool_calls", .List(calls.to_vec()))
+    m
+}
+
+fn call_of(name: str, id: str, args: [(str, str)]) -> bllama.json.Json {
+    let given: Vec<bllama.json.Field> = []
+    for a in args { given.push(field(a.0, text(a.1))) }
+    let function: bllama.json.Json = .Object([field("name", text(name)), field("arguments", .Object(given))])
+    .Object([field("id", text(id)), field("type", text("function")), field("function", function)])
+}
+
+fn first_call() -> bllama.json.Json { call_of(FIRST_TOOL, FIRST_ID, [(FIRST_ARG, "XXXX"), (SECOND_ARG, "YYYY")]) }
+
+fn second_call() -> bllama.json.Json { call_of(SECOND_TOOL, SECOND_ID, [(FIRST_ARG, "XXXX"), (SECOND_ARG, "YYYY")]) }
+
+fn sample_tools() -> bllama.json.Json {
+    let out: Vec<bllama.json.Json> = []
+    for (name, about) in [(FIRST_TOOL, "Test function foo"), (SECOND_TOOL, "Test function bar")] {
+        let first: bllama.json.Json = .Object([field("type", text("string")), field("description", text("First argument"))])
+        let second: bllama.json.Json = .Object([field("type", text("string")), field("description", text("Second argument"))])
+        let parameters: bllama.json.Json = .Object([
+            field("type", text("object")), field("properties", .Object([field(FIRST_ARG, first), field(SECOND_ARG, second)])),
+            field("required", .List([])),
+        ])
+        let function: bllama.json.Json = .Object([field("name", text(name)), field("description", text(about)), field("parameters", parameters)])
+        out.push(.Object([field("type", text("function")), field("function", function)]))
+    }
+    .List(out)
+}
+
+/// Two outputs of a template.
+struct Pair { diff: Diff, a: Vec<u8>, b: Vec<u8> }
+
+fn try_job(now: bllama.strftime.Moment, messages: [bllama.json.Json], tools: bool) -> Job {
+    let j = Job.new(now)
+    j.messages = .List(messages.to_vec())
+    if tools { j.tools = sample_tools() }
+    j
+}
+
+/// None if the template refuses one of the jobs.
+fn compare(t: Template, a: Job, b: Job) -> std.Option<Pair> {
+    let failed = false
+    let first = t.render(a) catch { _ => {
+        failed = true
+        []
+    } }
+    let second = t.render(b) catch { _ => {
+        failed = true
+        []
+    } }
+    if failed { return .None }
+    let (first, second) = (whole(first), whole(second))
+    .Some(Pair { diff: differ(first, second), a: first, b: second })
+}
+
+fn compare_messages(t: Template, now: bllama.strftime.Moment, tools: bool, a: [bllama.json.Json], b: [bllama.json.Json]) -> std.Option<Pair> {
+    compare(t, try_job(now, a, tools), try_job(now, b, tools))
+}
+
+/// Replies with calls to compare, after the same question.
+fn compare_calls(t: Template, now: bllama.strftime.Moment, a: [bllama.json.Json], b: [bllama.json.Json]) -> std.Option<Pair> {
+    compare_messages(t, now, true, [user(ASKED), assistant_calls(a)], [user(ASKED), assistant_calls(b)])
+}
+
+pub fn Analysis.of(t: Template, now: bllama.strftime.Moment) -> Analysis fails { bllama.peg.PegError } {
+    let a = Analysis.new()
+    a.find_reasoning(t, now)?
+    a.find_switch(t, now)
+    if t.caps.tool_calls { a.find_call_reasoning(t, now)? }
+    a.find_content(t, now)?
+    if t.caps.tool_calls { a.find_calls(t, now)? }
+    a.find_assistant(t, now)
+    a.find_user(t, now)
+    let markers = [
+        a.think_start.clone(), a.think_end.clone(), a.content_start.clone(), a.content_end.clone(), a.section_start.clone(), a.section_end.clone(),
+        a.call_start.clone(), a.call_end.clone(), a.name_prefix.clone(), a.name_suffix.clone(), a.before_args.clone(), a.close.clone(),
+        a.arg_prefix.clone(), a.arg_suffix.clone(), a.value_prefix.clone(), a.value_suffix.clone(), a.id_prefix.clone(), a.id_suffix.clone(),
+    ]
+    for m in markers {
+        let m = trim(m)
+        let known = m.is_empty()
+        for old in a.preserved { if old == m { known = true } }
+        if !known { a.preserved.push(m) }
+    }
+    a.patch(t.program.source)
+    a
+}
+
+// Reasoning.
+
+fn Analysis.set_thinking(mut a: Analysis, start: [u8], end: [u8]) {
+    a.thinks = true
+    a.think_start = start.to_vec()
+    a.think_end = end.to_vec()
+}
+
+/// Compares replies with and without reasoning.
+fn Analysis.find_reasoning(mut a: Analysis, t: Template, now: bllama.strftime.Moment) fails { bllama.peg.PegError } {
+    let .Some(c) = compare_messages(t, now, false, [user(ASKED), assistant(SAID)], [user(ASKED), assistant_reasons(SAID)]) else { return }
+    if find_in(c.diff.right, raw(THOUGHT)).is_none() { return }
+    let p = finder()
+    let (pre, post) = (p.tag("pre", marker_space(mut p)), p.tag("post", p.seq([p.space(), marker_space(mut p)])))
+    let root = p.seq([pre, p.lit(THOUGHT), post, p.rest()])
+    let result = search(p, root, c.b, true)?
+    if result.is_none() {
+        let p = finder()
+        let post = p.tag("post", marker_space(mut p))
+        let root = p.seq([p.lit(THOUGHT), p.space(), p.maybe(p.seq([post, p.rest()]))])
+        result = search(p, root, c.b, true)?
+    }
+    let .Some(f) = result else { return }
+    if !f.tag("post").is_empty() { a.set_thinking(f.tag("pre"), f.tag("post")) }
+}
+
+/// Compares prompts with reasoning turned on and off.
+fn Analysis.find_switch(mut a: Analysis, t: Template, now: bllama.strftime.Moment) {
+    let off = try_job(now, [user(ASKED)], false)
+    off.add_prompt = true
+    off.thinking = false
+    let on = off.clone()
+    on.thinking = true
+    let .Some(c) = compare(t, off, on) else { return }
+    let (left, right) = (trim(c.diff.left), trim(c.diff.right))
+    if left.is_empty() && !c.diff.right.is_empty() {
+        if !right.is_empty() && std.bytes.ends_with(c.b, right) && a.think_start.is_empty() {
+            a.think_start = c.diff.right.clone()
+            a.thinks = true
+        }
+    } else if right.is_empty() && !c.diff.left.is_empty() {
+        if !left.is_empty() && std.bytes.ends_with(c.a, left) && a.think_end.is_empty() {
+            let all = full_segments(c.a)
+            let n = all.len()
+            if n >= 2 && all[n - 1].text == left && all[n - 2].marker { a.think_start = all[n - 2].text.clone() }
+            a.think_end = c.diff.left.clone()
+            a.thinks = true
+        }
+    } else if !left.is_empty() && !right.is_empty() {
+        // The system message may differ too. Then one text may end like the other, but with markers added.
+        for (base, extended) in [(c.b.clone(), c.a.clone()), (c.a.clone(), c.b.clone())] {
+            let anchor = if base.len() > 64 { base[base.len() - 64..].to_vec() } else { base.clone() }
+            let .Some(at) = find_last(extended, anchor) else { continue }
+            let extra = full_segments(trim(extended[at + anchor.len()..]))
+            if extra.len() == 2 && extra[0].marker && extra[1].marker {
+                if a.think_start.is_empty() { a.think_start = extra[0].text.clone() }
+                if a.think_end.is_empty() { a.think_end = extra[1].text.clone() }
+                a.thinks = true
+                break
+            }
+        }
+    }
+    if a.think_start.is_empty() && !a.think_end.is_empty() { a.thinks = true }
+}
+
+/// Some templates show reasoning only next to calls.
+fn Analysis.find_call_reasoning(mut a: Analysis, t: Template, now: bllama.strftime.Moment) fails { bllama.peg.PegError } {
+    let calls = assistant_calls([call_of(FIRST_TOOL, FIRST_ID, [(FIRST_ARG, "VVVV"), (SECOND_ARG, "XXXX")])])
+    calls.set("content", .Null)
+    calls.set("reasoning_content", text(THOUGHT))
+    let .Some(c) = compare_messages(t, now, true, [user(ASKED), assistant_reasons(SAID)], [user(ASKED), calls]) else { return }
+    let thought = raw(THOUGHT)
+    if find_in(c.a, thought).is_some() || find_in(c.b, thought).is_none() { return }
+    a.thinks = true
+    let p = finder()
+    let (pre, post) = (p.tag("pre", marker_space(mut p)), p.tag("post", marker_space(mut p)))
+    let root = p.seq([pre, p.lit(THOUGHT), p.space(), post])
+    if search(p, root, c.b, true)? is .Some(f) {
+        a.set_thinking(f.tag("pre"), f.tag("post"))
+        return
+    }
+    let p = finder()
+    let post = p.maybe(p.tag("post", marker_space(mut p)))
+    let root = p.seq([p.lit(THOUGHT), p.space(), post])
+    if search(p, root, c.b, true)? is .Some(f) { a.think_end = f.tag("post") } else { a.thinks = false }
+}
+
+// Content.
+
+fn Analysis.find_content(mut a: Analysis, t: Template, now: bllama.strftime.Moment) fails { bllama.peg.PegError } {
+    let plain = [user(ASKED), assistant(SAID)]
+    let calls = assistant_calls([call_of("test_func", FIRST_ID, [("arg1", "value1")])])
+    let .Some(with_calls) = compare_messages(t, now, true, plain, [user(ASKED), calls]) else { return }
+    let .Some(with_reasoning) = compare_messages(t, now, true, plain, [user(ASKED), assistant_reasons("")]) else { return }
+    let shown = with_reasoning.diff.left.clone()
+    if trim(with_calls.diff.left) == raw(SAID) {
+        let p = finder()
+        let root = p.seq([p.space(), p.bytes(shown), p.space(), p.maybe(p.marker()), p.space(), p.end()])
+        if search(p, root, shown, false)?.is_some() { return }
+        if a.thinks && !a.think_end.is_empty() {
+            let p = finder()
+            let root = p.seq([p.bytes(a.think_end), p.space(), p.lit(SAID)])
+            if search(p, root, shown, true)?.is_some() { return }
+        }
+    }
+    if !a.think_end.is_empty() { if find_in(shown, a.think_end) is .Some(at) { shown = shown[at + a.think_end.len()..].to_vec() } }
+    if shown.len() <= with_calls.diff.left.len() { shown = with_calls.diff.left.clone() }
+    let p = finder()
+    let (pre, post) = (p.tag("pre", marker_space(mut p)), p.tag("post", marker_space(mut p)))
+    let root = p.seq([pre, p.lit(SAID), p.space(), post, p.rest()])
+    let .Some(f) = search(p, root, shown, true)? else { return }
+    a.content_start = f.tag("pre")
+    a.content_end = f.tag("post")
+    a.wrapping = .Always
+}
+
+// Calls.
+
+/// Whether a name is in quotes after a brace or a colon.
+fn is_json_key(s: [u8], name: str) -> bool fails { bllama.peg.PegError } {
+    let p = finder()
+    let root = p.spaced([p.choice([p.lit("{"), p.lit(":")]), p.lit("\"$name\"")])
+    search(p, root, s, true)?.is_some()
+}
+
+fn Analysis.find_calls(mut a: Analysis, t: Template, now: bllama.strftime.Moment) fails { bllama.peg.PegError } {
+    let .Some(c) = compare_messages(t, now, true, [user(ASKED), assistant(SAID)], [user(ASKED), assistant_calls([first_call()])]) else { return }
+    if c.diff.right.is_empty() { return }
+    a.calls = if is_json_key(c.diff.right, FIRST_TOOL)? { .Json } else if is_json_key(c.diff.right, FIRST_ARG)? { .TagJson } else { .Tags }
+    let shown = without_first(without_first(c.diff.right, a.think_start), a.think_end)
+    if a.calls == .Json {
+        a.find_json(shown)?
+        if t.caps.parallel_tool_calls {
+            if compare_calls(t, now, [first_call()], [first_call(), second_call()]) is .Some(c) {
+                if !a.section_start.is_empty() && find_in(c.diff.right, a.section_start).is_some() { a.section_is_call() }
+            }
+        }
+    } else {
+        a.find_sections(shown)?
+    }
+    a.section_end = trim(a.section_end)
+    a.call_end = trim(a.call_end)
+    if a.calls == .Json { return }
+    if t.caps.parallel_tool_calls { a.find_call_marks(t, now) }
+    a.find_function(t, now)?
+    if a.calls == .Tags {
+        a.find_arg_names(t, now)?
+        a.find_values(t, now)?
+    }
+    // llama.cpp also looks for a separator of arguments and for marks around all of them, but can never find any.
+    a.find_ids(t, now)?
+}
+
+/// The marks around all calls are in fact around each.
+fn Analysis.section_is_call(mut a: Analysis) {
+    a.call_start = std.mem.replace(mut a.section_start, [])
+    a.call_end = std.mem.replace(mut a.section_end, [])
+}
+
+fn no_place(at: str, len: u64) -> bllama.peg.PegError {
+    bllama.peg.PegError { why: "basic_string::substr: __pos (which is $at) > this->size() (which is $len)" }
+}
+
+/// Finds the keys of a call in JSON, and what is around it.
+fn Analysis.find_json(mut a: Analysis, shown: [u8]) fails { bllama.peg.PegError } {
+    let .Some(from) = find_in(shown, ['{']) else { fail no_place("18446744073709551615", shown.len()) }
+    let to = if find_last(shown, ['}']) is .Some(at) { at + 1 } else { 0 }
+    let cut = if to > from { shown[from..to].to_vec() } else { shown[from..].to_vec() }
+    let source = std.text.from_utf8_lossy(cut)
+    let call = bllama.json.Json.parse(source) catch { _ => fail bllama.peg.PegError { why: bllama.json.why_not(source) } }
+    let .Object(fields) = call else { return }
+    for f in fields {
+        if f.key == FIRST_TOOL {
+            a.name_is_key = true
+            a.name_key = ""
+            a.args_key = ""
+            continue
+        }
+        if f.value is .Object(inner) {
+            if !f.value.dump().contains(FIRST_ARG) {
+                a.function_key = f.key.clone()
+                for g in inner { a.see_field("${f.key}.${g.key}", g.key, g.value) }
+            }
+        }
+        a.see_field(f.key, f.key, f.value)
+    }
+    let p = finder()
+    let root = p.seq([p.tag("pre", p.seq([p.lit("["), p.space()])), p.bytes(cut), p.tag("post", p.seq([p.space(), p.lit("]")]))])
+    if search(p, root, shown, true)? is .Some(f) {
+        a.in_list = true
+        from -= f.tag("pre").len()
+        to += f.tag("post").len()
+    }
+    let places: Vec<(u64, str)> = []
+    for key in [a.name_key.clone(), a.args_key.clone(), a.id_key.clone(), a.count_key.clone()] {
+        if !key.is_empty() { places.push((find_in(shown, raw(key)) ?? 18446744073709551615, key.clone())) }
+    }
+    places.sort_by({ x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } })
+    for place in places { a.order.push(place.1.clone()) }
+    a.section_start = trim_left(shown[..from])
+    a.section_end = trim(shown[to..])
+    if a.in_list && a.section_end == raw("]") { a.section_end = [] }
+}
+
+fn Analysis.see_field(mut a: Analysis, path: str, key: str, value: bllama.json.Json) {
+    let said = if value is .Text(s) { s.clone() } else { "" }
+    if said.contains("call0000") {
+        a.id_key = path.clone()
+    } else if said == FIRST_TOOL {
+        a.name_key = path.clone()
+    } else if value.dump().contains(FIRST_ARG) {
+        a.args_key = path.clone()
+    } else if key.contains("id") {
+        a.count_key = path.clone()
+    }
+}
+
+/// Finds the markers around calls that are not JSON.
+fn Analysis.find_sections(mut a: Analysis, shown: [u8]) fails { bllama.peg.PegError } {
+    // The marker that has the function's name, if it is in one.
+    let p = finder()
+    let after = p.seq([p.not(p.seq([p.space(), p.lit("<")])), p.until_str(">"), p.lit(">")])
+    let sharp = p.seq([p.tag("pre", p.seq([p.lit("<"), p.until_texts([">", FIRST_TOOL])])), p.lit(FIRST_TOOL), p.tag("post", after), p.space()])
+    let after = p.seq([p.not(p.seq([p.space(), p.lit("["), p.until_str("]"), p.lit("]")])), p.space()])
+    let square = p.seq([p.tag("pre", p.seq([p.lit("["), p.until_texts(["]", FIRST_TOOL])])), p.lit(FIRST_TOOL), p.tag("post", after)])
+    let root = p.tag("marker", p.choice([sharp, square]))
+    let (name, name_start) = (raw(FIRST_TOOL), raw(""))
+    if search(p, root, shown, true)? is .Some(f) {
+        name = f.tag("marker")
+        name_start = f.tag("pre")
+    }
+    // Two markers before the name, or else one.
+    let p = finder()
+    let (section, call) = (p.tag("section", marker_space(mut p)), p.tag("call", marker_space(mut p)))
+    let root = p.seq([section, call, p.until(name), p.bytes(name), p.tag("rest", p.rest())])
+    let two = true
+    let result = search(p, root, shown, true)?
+    if result.is_some() {
+        a.name_prefix = name_start
+    } else {
+        two = false
+        let p = finder()
+        let root = p.seq([p.tag("section", marker_space(mut p)), p.bytes(name), p.tag("rest", p.rest())])
+        result = search(p, root, shown, true)?
+    }
+    let f = result ?? Found { tags: Map.new() }
+    a.section_start = f.tag("section")
+    a.call_start = f.tag("call")
+    let p = finder()
+    let ends: Vec<u32> = []
+    if two { ends.push(p.tag("call", marker_space(mut p))) }
+    ends.push(p.tag("section", marker_space(mut p)))
+    ends.push(p.end())
+    let root = p.seq(ends)
+    let ends = search(p, root, f.tag("rest"), true)? ?? Found { tags: Map.new() }
+    a.section_end = ends.tag("section")
+    a.call_end = ends.tag("call")
+}
+
+fn count_of(s: [u8], what: [u8]) -> u64 {
+    let (at, n): (u64, u64) = (0, 0)
+    while at < s.len() {
+        at = std.bytes.find(s, at, s.len(), what)
+        if at < s.len() {
+            n += 1
+            at += what.len()
+        }
+    }
+    n
+}
+
+/// With two calls it shows which marks are around each.
+fn Analysis.find_call_marks(mut a: Analysis, t: Template, now: bllama.strftime.Moment) {
+    let .Some(c) = compare_calls(t, now, [first_call()], [first_call(), second_call()]) else { return }
+    let second = trim_left(differ(c.diff.suffix, c.diff.right).right)
+    if !a.section_start.is_empty() && std.bytes.starts_with(second, a.section_start) { a.section_is_call() }
+    if a.call_end.is_empty() { return }
+    let one = count_of(c.a, a.call_end)
+    if one > 0 && one == count_of(c.b, a.call_end) { a.section_end = std.mem.replace(mut a.call_end, []) }
+}
+
+/// Finds what is around a function's name by calling another one.
+fn Analysis.find_function(mut a: Analysis, t: Template, now: bllama.strftime.Moment) fails { bllama.peg.PegError } {
+    let .Some(c) = compare_calls(t, now, [first_call()], [second_call()]) else { return }
+    let d = c.diff.clone()
+    if find_in(d.left, raw(FIRST_TOOL)).is_none() || find_in(d.right, raw(SECOND_TOOL)).is_none() { return }
+    let start = if a.call_start.is_empty() { a.section_start.clone() } else { a.call_start.clone() }
+    if !start.is_empty() { if find_last(d.prefix, start) is .Some(at) { a.name_prefix = d.prefix[at + start.len()..].to_vec() } }
+    let p = finder()
+    let root = p.seq([p.tag("pre", p.until_str(FIRST_TOOL)), p.lit(FIRST_TOOL), p.tag("post", no_markers(mut p))])
+    if search(p, root, d.left, false)? is .Some(f) {
+        a.name_prefix.push_bytes(f.tag("pre"))
+        a.name_suffix = f.tag("post")
+    }
+    if a.calls == .TagJson {
+        // Up to the arguments, with the markers before them.
+        let p = finder()
+        let other = p.seq([p.not(p.lit("{")), p.not(p.lit("[")), p.any()])
+        let root = p.seq([p.tag("ext", p.many(p.choice([p.marker(), other]))), no_markers(mut p), p.marker()])
+        if search(p, root, d.suffix, false)? is .Some(f) { a.name_suffix.push_bytes(f.tag("ext")) }
+    } else {
+        // Up to the first marker. If that is not an argument's, there is something in between.
+        let p = finder()
+        let root = p.tag("ext", no_markers(mut p))
+        if search(p, root, d.suffix, false)? is .Some(f) {
+            a.name_suffix.push_bytes(f.tag("ext"))
+            let p = finder()
+            let arg = p.seq([marker_space(mut p), p.choice([p.lit(FIRST_ARG), p.lit(SECOND_ARG)])])
+            let root = p.seq([p.tag("sep", p.many(p.seq([p.not(arg), p.any()]))), arg])
+            if search(p, root, d.suffix[f.tag("ext").len()..], false)? is .Some(f) { a.before_args = trim(f.tag("sep")) }
+        }
+    }
+    a.find_close(t, now, d.suffix)?
+}
+
+/// Finds what is between the last argument and the end of a call.
+fn Analysis.find_close(mut a: Analysis, t: Template, now: bllama.strftime.Moment, suffix: [u8]) fails { bllama.peg.PegError } {
+    let end = if a.call_end.is_empty() { a.section_end.clone() } else { a.call_end.clone() }
+    let rest: Vec<u8> = []
+    if !end.is_empty() {
+        rest = before(suffix, end)
+    } else if compare_messages(t, now, true, [user(ASKED), assistant_calls([first_call()])], [user(ASKED), assistant(SAID)]) is .Some(c) {
+        // If it isn't there, llama.cpp adds 4 to -1.
+        let at = if find_in(c.diff.left, raw("YYYY")) is .Some(at) { at + 4 } else { 3 }
+        if at > c.diff.left.len() { fail no_place("$at", c.diff.left.len()) }
+        rest = c.diff.left[at..].to_vec()
+    }
+    if !rest.is_empty() {
+        let p = finder()
+        let value = p.seq([p.until_str("YYYY"), p.lit("YYYY")])
+        if a.calls == .Tags {
+            let root = p.seq([value, p.space(), marker_space(mut p), p.tag("close", p.rest())])
+            if search(p, root, rest, false)? is .Some(f) { a.close = f.tag("close") }
+        } else {
+            let root = p.seq([value, p.tag("post", p.rest())])
+            if search(p, root, rest, false)? is .Some(f) {
+                let post = f.tag("post")
+                let to = post.len()
+                while to > 0 && post[to - 1] != '}' && post[to - 1] != ']' { to -= 1 }
+                if to > 0 && to < post.len() { a.close = post[to..].to_vec() }
+            }
+        }
+    }
+    a.close = trim_left(a.close)
+}
+
+fn one_arg(name: str, value: str) -> bllama.json.Json { call_of(FIRST_TOOL, FIRST_ID, [(name.clone(), value.clone())]) }
+
+fn around_arg(s: [u8], name: str, value: str) -> std.Option<Found> fails { bllama.peg.PegError } {
+    let p = finder()
+    let root = p.seq([p.tag("pre", p.until_str(name)), p.lit(name), p.tag("suffix", p.until_texts(["\"", value.clone()]))])
+    search(p, root, s, true)?
+}
+
+fn Analysis.find_arg_names(mut a: Analysis, t: Template, now: bllama.strftime.Moment) fails { bllama.peg.PegError } {
+    let .Some(c) = compare_calls(t, now, [one_arg(FIRST_ARG, "XXXX")], [one_arg(SECOND_ARG, "YYYY")]) else { return }
+    let d = c.diff.clone()
+    if d.left.is_empty() || d.right.is_empty() { return }
+    let first = around_arg(d.left, FIRST_ARG, "X")?
+    let second = around_arg(d.right, SECOND_ARG, "Y")?
+    if first is .Some(f) && second is .Some(g) {
+        let (pre, suffix) = (f.tag("pre"), f.tag("suffix"))
+        if !pre.is_empty() && pre == g.tag("pre") && suffix == g.tag("suffix") {
+            a.arg_prefix = pre
+            a.arg_suffix = suffix
+            return
+        }
+    }
+    if !std.bytes.starts_with(d.left, raw(FIRST_ARG)) || !std.bytes.starts_with(d.right, raw(SECOND_ARG)) { return }
+    a.arg_prefix = from_last_marker(d.prefix)?
+    let p = finder()
+    let root = p.tag("suffix", p.seq([no_markers(mut p), marker_space(mut p)]))
+    if search(p, root, joined_bytes(d.left[FIRST_ARG.len()..], d.suffix), true)? is .Some(f) { a.arg_suffix = f.tag("suffix") }
+}
+
+fn Analysis.find_values(mut a: Analysis, t: Template, now: bllama.strftime.Moment) fails { bllama.peg.PegError } {
+    let .Some(c) = compare_calls(t, now, [one_arg(FIRST_ARG, "XXXX")], [one_arg(FIRST_ARG, "YYYY")]) else { return }
+    let d = c.diff.clone()
+    if d.left != raw("XXXX") || d.right != raw("YYYY") { return }
+    let name_end = joined_bytes(raw(FIRST_ARG), a.arg_suffix)
+    let prefix = if find_last(d.prefix, name_end) is .Some(at) { d.prefix[at + name_end.len()..].to_vec() } else { d.prefix.clone() }
+    if !prefix.is_empty() { a.value_prefix = from_last_marker(prefix)? }
+    let end = if !a.close.is_empty() { a.close.clone() } else if !a.call_end.is_empty() { a.call_end.clone() } else { a.section_end.clone() }
+    let suffix = if end.is_empty() { d.suffix.clone() } else { before(d.suffix, end) }
+    if !trim(suffix).is_empty() { a.value_suffix = suffix }
+}
+
+/// Finds where a call's ID is by changing it.
+fn Analysis.find_ids(mut a: Analysis, t: Template, now: bllama.strftime.Moment) fails { bllama.peg.PegError } {
+    let other = call_of(FIRST_TOOL, OTHER_ID, [(FIRST_ARG, "XXXX"), (SECOND_ARG, "YYYY")])
+    let .Some(c) = compare_calls(t, now, [first_call()], [other]) else { return }
+    let d = c.diff.clone()
+    if d.left.is_empty() && d.right.is_empty() { return }
+    let name = raw(FIRST_TOOL)
+    let (in_prefix, in_suffix) = (find_last(d.prefix, name), find_in(d.suffix, name))
+    if in_prefix is .Some(at) && in_suffix.is_none() {
+        let after = d.prefix[at..].to_vec()
+        if find_in(after, ['{']) is .Some(brace) {
+            a.id_place = .AfterArgs
+            let args = after[brace..].to_vec()
+            if find_last(args, ['}']) is .Some(end) { a.id_prefix = only_last_marker(args[end + 1..])? }
+            a.id_suffix = first_marker(d.suffix)?
+        } else if find_in(d.suffix, ['{']).is_some() {
+            a.id_place = .BeforeArgs
+            let after = after[name.len()..].to_vec()
+            let p = finder()
+            let between = p.many(p.seq([p.not(p.marker()), p.not(p.lit(ID_START)), p.any()]))
+            let root = p.seq([p.tag("prefix", p.marker()), between, p.lit(ID_START)])
+            a.id_prefix = if search(p, root, after, true)? is .Some(f) { f.tag("prefix") } else { only_last_marker(after)? }
+            let p = finder()
+            let between = p.many(p.seq([p.not(p.marker()), p.not(p.lit("{")), p.any()]))
+            let root = p.seq([between, p.tag("suffix", p.marker())])
+            if search(p, root, d.suffix, true)? is .Some(f) { a.id_suffix = f.tag("suffix") }
+        }
+    } else if in_suffix is .Some(at) && in_prefix.is_none() {
+        a.id_place = .BeforeName
+        a.id_prefix = only_last_marker(d.prefix)?
+        a.id_suffix = first_marker(d.suffix[..at])?
+    }
+    // The end of the call may have been taken for what is after the ID.
+    if a.id_place != .None && !a.id_suffix.is_empty() && std.bytes.starts_with(a.call_end, a.id_suffix) { a.call_end = [] }
+}
+
+// Messages.
+
+fn Analysis.find_assistant(mut a: Analysis, t: Template, now: bllama.strftime.Moment) {
+    let .Some(c) = compare_messages(t, now, false, [user(ASKED)], [user(ASKED), assistant(SAID)]) else { return }
+    let start = before(c.diff.right, raw(SAID))
+    for mark in [trim(a.think_start), trim(a.think_end)] { if !mark.is_empty() { start = before(start, mark) } }
+    a.assistant_start = trim(start)
+}
+
+fn Analysis.find_user(mut a: Analysis, t: Template, now: bllama.strftime.Moment) {
+    let c = compare_messages(t, now, false, [], [user(ASKED)])
+    if c.is_none() {
+        let first = [user(ASKED_FIRST), assistant(SAID)]
+        c = compare_messages(t, now, false, first, [user(ASKED_FIRST), assistant(SAID), user(ASKED)])
+    }
+    let .Some(c) = c else { return }
+    let shown = c.diff.right.clone()
+    if find_in(shown, raw(SAID)) is .Some(at) { shown = shown[at + SAID.len()..].to_vec() }
+    let out: Vec<u8> = []
+    let started = false
+    for g in segments(before(shown, raw(ASKED))) {
+        if !started {
+            // What ends the message before isn't part of it.
+            let small = g.text.clone()
+            for i in 0..small.len() { if small[i] >= 'A' && small[i] <= 'Z' { small[i] += 32 } }
+            if g.marker && (find_in(small, raw("end")).is_some() || find_in(small, raw("close")).is_some()) { continue }
+            if !g.marker && trim(g.text).is_empty() { continue }
+        }
+        if g.marker { started = true }
+        out.push_bytes(g.text)
+    }
+    a.user_start = trim(out)
+}
+
+// Templates that need corrections.
+
+fn Analysis.keep(mut a: Analysis, texts: [str]) { for t in texts { a.preserved.push(raw(t)) } }
+
+fn Analysis.patch(mut a: Analysis, source: str) {
+    // Old templates of Qwen, which remove reasoning.
+    if source.contains("content.split('</think>')") && !source.contains("reasoning_content") && !source.contains("<SPECIAL_12>") && !a.thinks {
+        a.set_thinking(raw("<think>"), raw("</think>"))
+        a.keep(["<think>", "</think>"])
+    }
+    // Granite 3.3
+    if source.contains("Write your thoughts between <think></think> and write your response between <response></response>") {
+        a.set_thinking(raw("<think>"), raw("</think>"))
+        a.wrapping = .WithReasoning
+        a.content_start = raw("<response>")
+        a.content_end = raw("</response>")
+        a.keep(["<think>", "</think>", "<response>", "</response>"])
+    }
+    // Command R+
+    if has_all(source, ["<|CHATBOT_TOKEN|>", "<|END_OF_TURN_TOKEN|>"]) && a.content_start.is_empty() {
+        a.wrapping = .Always
+        a.content_start = raw("<|CHATBOT_TOKEN|>")
+        a.content_end = raw("<|END_OF_TURN_TOKEN|>")
+        a.keep(["<|CHATBOT_TOKEN|>", "<|END_OF_TURN_TOKEN|>"])
+        a.user_start = raw("<|START_OF_TURN_TOKEN|><|USER_TOKEN|>")
+    }
+    // Functionary 3.1
+    if source.contains("set has_code_interpreter = tools | selectattr(\"type\", \"equalto\", \"code_interpreter\") | list | length > 0") {
+        a.wrapping = .Plain
+        a.content_end = []
+        a.name_prefix = []
+        a.section_start = []
+        a.section_end = []
+        a.call_start = raw("<function=")
+        a.call_end = raw("</function>")
+        a.close = []
+        a.preserved = []
+        a.keep(["<|eot_id|>", "<|eom_id|>", "<function=", ">", "</function>"])
+    }
+    // DeepSeek-R1-Distill-Qwen
+    if source.contains("{{'<｜Assistant｜><｜tool▁calls▁begin｜><｜tool▁call▁begin｜>' + tool['type'] + '<｜tool▁sep｜>'") {
+        a.section_start = raw("<｜tool▁calls▁begin｜>")
+        a.section_end = raw("<｜tool▁calls▁end｜>")
+        a.call_start = raw("<｜tool▁call▁begin｜>function")
+        a.name_prefix = raw("<｜tool▁sep｜>")
+        a.call_end = raw("<｜tool▁call▁end｜>")
+        a.close = raw("```")
+    }
+    // Nemotron Nano v2
+    if has_all(source, ["<SPECIAL_10>", "<SPECIAL_11>", "<SPECIAL_12>", "<TOOL_RESPONSE>"]) {
+        a.calls = .Json
+        a.section_start = []
+        a.section_end = []
+        a.call_start = raw("<TOOLCALL>")
+        a.call_end = raw("</TOOLCALL>")
+        a.in_list = true
+        a.wrapping = .Plain
+        a.content_start = []
+        a.content_end = []
+        a.set_thinking(raw("<think>\n"), raw("</think>"))
+        a.assistant_start = raw("<SPECIAL_11>Assistant")
+        a.user_start = raw("<SPECIAL_11>User")
+        a.preserved = []
+        a.keep(["<SPECIAL_11>", "</think>", "<TOOLCALL>", "</TOOLCALL>"])
+    }
+    // Fireworks
+    if source.contains(r#"{%- set system_prompt = '<|start_header_id|>' + 'system' + '<|end_header_id|>\n\n' + message['content'] | trim + '\n' + system_prompt_suffix + '<|eot_id|>' -%}"#) {
+        a.assistant_start = raw("<|start_header_id|>assistant<|end_header_id|>")
+        a.user_start = raw("<|start_header_id|>user<|end_header_id|>")
+    }
+    // Solar Open
+    if source.contains("<|begin|>assistant<|think|><|end|>") { a.assistant_start = raw("<|begin|>assistant") }
+    // Apriel 1.6
+    if source.contains("if not loop.last and '[BEGIN FINAL RESPONSE]' in asst_text") {
+        a.user_start = raw("<|begin_user|>")
+        a.assistant_start = raw("<|begin_assistant|>")
+    }
+    // The prompt asks for only a name and parameters, but the model writes more around them.
+    if has_all(source, ["Respond in the format {\"name\": function name", "Do not use variables."]) { a.wrapper = true }
+    // Laguna's template has line breaks that the model doesn't write, and the model may write its end as plain text.
+    if source.contains("laguna_glm_thinking") {
+        a.think_start = trim(a.think_start)
+        a.think_end = trim(a.think_end)
+        a.value_prefix = trim(a.value_prefix)
+        a.value_suffix = trim(a.value_suffix)
+        a.loose = true
+        a.stops.push(raw("</assistant>"))
+    }
+    if source.contains("Bailing V3 chat template") {
+        a.value_suffix = trim(a.value_suffix)
+        a.loose = true
+    }
+}
+
+// Parsers.
+
+/// What starts the calls. Empty if nothing does.
+fn Analysis.start_mark(a: Analysis) -> Vec<u8> { if a.section_start.is_empty() { a.call_start.clone() } else { a.section_start.clone() } }
+
+/// The start of a call in JSON that has no marker before it.
+fn Analysis.start_pattern(a: Analysis) -> str {
+    if a.calls != .Json || a.name_is_key || a.in_list || !(a.function_key.is_empty() || a.function_key == "function") || a.name_key.contains(".") { return "" }
+    let key: Vec<u8> = []
+    for b in std.bytes.of_str(a.name_key) {
+        for special in std.bytes.of_str(".^$|()*+?[]{}\\") { if b == special { key.push('\\') } }
+        key.push(b)
+    }
+    let out = r#"\{\s*""#
+    out.push(std.text.from_utf8_lossy(key))
+    out.push(r#""\s*:"#)
+    out
+}
+
+pub fn Analysis.build(a: Analysis, t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, j)?
+    f.preserved = a.preserved.clone()
+    f.stops = a.stops.clone()
+    f.thinks = a.thinks
+    if a.thinks {
+        f.think_start = trim(a.think_start)
+        let end = trim(a.think_end)
+        if !end.is_empty() { f.think_ends = [end] }
+    }
+    if !a.assistant_start.is_empty() { f.marks.push(Mark { role: .Assistant, text: a.assistant_start.clone() }) }
+    if !a.user_start.is_empty() { f.marks.push(Mark { role: .User, text: a.user_start.clone() }) }
+    let opening = f.opening.clone()
+    if j.continues() {
+        let start = opening.clone()
+        let content = j.continuation == .Content
+        if !a.think_start.is_empty() {
+            start = before(start, a.think_start)
+            start.push_bytes(a.think_start)
+            start.push_str(j.last.reasoning)
+            if content { start.push_bytes(a.think_end) }
+        }
+        if content { start.push_str(j.last.text()?) }
+        f.start_with(start)
+    }
+    let p = bllama.peg.Parser.new(Map.new())
+    let reasoning = a.reasoning_part(mut p, j)
+    let pure = !a.thinks
+    let body = if j.has_full_schema() {
+        pure = false
+        let answer = p.rule("response-format", schema_content(mut p, j, "response-format-schema")?)
+        let fenced = p.seq([p.lit("```json"), p.space(), answer, p.space(), p.lit("```")])
+        p.seq([reasoning, p.space(), p.choice([fenced, p.seq([p.space(), answer, p.space()])]), p.end()])
+    } else if j.may_call() && t.caps.tool_calls {
+        pure = false
+        match a.calls {
+            .Json => a.json_part(mut p, j, reasoning)?,
+            .TagJson | .Tags => a.tags_part(mut p, j, reasoning)?,
+            .None => p.eps(),
+        }
+    } else {
+        a.content_part(mut p, j, reasoning)
+    }
+    let start = p.prefix(opening, trim(a.think_start))
+    let root = if pure { p.seq([start, body]) } else { p.spaced([start, body]) }
+    f.read_with(p, root)?
+
+    let calls = a.calls != .None && j.has_tools()
+    let (mark, pattern) = (a.start_mark(), "")
+    if mark.is_empty() { pattern = a.start_pattern() }
+    let auto = j.choice == .Auto
+    if j.has_full_schema() || calls && (auto && !(mark.is_empty() && pattern.is_empty()) || j.choice == .Required) {
+        f.lazy = !j.has_full_schema() && auto
+        f.constrain(f.lazy)?
+        if f.lazy {
+            if mark.is_empty() { f.pattern(pattern) } else { f.triggers.push(.Word(mark)) }
+            if a.wrapper { f.word("{\"type\": \"function\",") }
+        }
+    }
+    f
+}
+
+fn Analysis.reasoning_part(a: Analysis, mut p: bllama.peg.Parser, j: Job) -> u32 {
+    if !j.reasoning || !a.thinks || a.think_end.is_empty() { return p.eps() }
+    let thoughts = p.reasoning(p.until(trim(a.think_end)))
+    let end = p.optspace(a.think_end)
+    p.maybe(if a.think_start.is_empty() { p.seq([thoughts, end]) } else { p.seq([p.optspace(a.think_start), thoughts, end]) })
+}
+
+fn Analysis.is_wrapped(a: Analysis) -> bool { a.wrapping == .Always && !a.content_start.is_empty() && !a.content_end.is_empty() }
+
+fn Analysis.wrapped(a: Analysis, mut p: bllama.peg.Parser) -> u32 {
+    p.seq([p.bytes(a.content_start), p.content(p.until(a.content_end)), p.bytes(a.content_end)])
+}
+
+fn Analysis.content_part(a: Analysis, mut p: bllama.peg.Parser, j: Job, reasoning: u32) -> u32 {
+    if !a.is_wrapped() { return p.seq([reasoning, p.content(p.rest()), p.end()]) }
+    let first = if j.reasoning && a.thinks { reasoning } else { p.content(p.until(a.content_start)) }
+    p.seq([first, a.wrapped(mut p), p.end()])
+}
+
+fn Analysis.json_part(a: Analysis, mut p: bllama.peg.Parser, j: Job, reasoning: u32) -> u32 fails { bllama.peg.PegError } {
+    let each = a.section_start.is_empty() && !a.call_start.is_empty()
+    let (start, end) = if each { (a.call_start.clone(), a.call_end.clone()) } else { (a.section_start.clone(), a.section_end.clone()) }
+    let c = bllama.peg.JsonCalls.new(start, end, j.parallel, j.choice == .Required)
+    c.name_key = a.name_key.clone()
+    c.args_key = a.args_key.clone()
+    if !a.function_key.is_empty() && a.function_key != "function" && !a.name_key.contains(".") {
+        c.name_key = "${a.function_key}.${a.name_key}"
+        c.args_key = "${a.function_key}.${a.args_key}"
+    }
+    c.in_list = a.in_list
+    c.name_is_key = a.name_is_key
+    c.id_key = a.id_key.clone()
+    c.count_key = a.count_key.clone()
+    c.order = a.order.clone()
+    c.wrapper = a.wrapper
+    let calls = p.json_calls(j.tools, c)?
+    if each { calls = p.trigger_rule("tool-calls", p.some(p.seq([calls, p.space()]))) }
+    if a.is_wrapped() { return p.seq([reasoning, p.maybe(a.wrapped(mut p)), calls, p.end()]) }
+    let mark = a.start_mark()
+    if mark.is_empty() { mark = raw("{") }
+    p.seq([reasoning, p.maybe(p.content(p.until(mark))), calls, p.end()])
+}
+
+fn Analysis.tags_part(a: Analysis, mut p: bllama.peg.Parser, j: Job, reasoning: u32) -> u32 fails { bllama.peg.PegError } {
+    // A text needs something that ends it. Without that, it has to be JSON.
+    let texts = !a.value_suffix.is_empty()
+    let any_text = if a.calls == .Tags && texts { p.rule("until-suffix", p.until(a.value_suffix)) } else { p.eps() }
+    let ways: Vec<u32> = []
+    for f in bllama.peg.functions(j.tools)? {
+        let peek: std.Option<u32> = .None
+        let args = if a.calls == .TagJson {
+            p.json_args(f)?
+        } else {
+            let (required, others): (Vec<u32>, Vec<u32>) = ([], [])
+            for g in p.arguments(f)? {
+                let name = "tool-${f.index}-arg-${g.index}"
+                let open = p.tool_arg_open(p.seq([p.bytes(a.arg_prefix), p.named_arg(g.name), p.bytes(a.arg_suffix)]))
+                let close = p.tool_arg_close(p.bytes(a.value_suffix))
+                let value = if texts && g.is_text { p.through(p.tool_arg_text(any_text), close) } else { p.seq([p.json_arg("$name-schema", g), close]) }
+                let rule = p.rule(name, p.tool_arg(p.seq([open, p.bytes(a.value_prefix), value])))
+                if g.required { required.push(rule) } else { others.push(rule) }
+            }
+            // If all are optional, there may be none.
+            if !a.arg_prefix.is_empty() && !required.is_empty() { peek = .Some(p.peek(p.bytes(a.arg_prefix))) }
+            in_order(mut p, required, others)
+        }
+        ways.push(p.rule("tool-${f.index}", a.function_part(mut p, f.name, args, peek)))
+    }
+    let call = p.choice(ways)
+    // Tags may have space between them.
+    let gap = if a.calls == .Tags { p.space() } else { p.eps() }
+    let calls = if !a.call_start.is_empty() {
+        let one = p.seq([p.bytes(a.call_start), gap, call, gap, p.bytes(a.call_end)])
+        let all: Vec<u32> = [one]
+        if j.parallel { all.push(p.many(p.seq([p.space(), one]))) }
+        if a.calls == .Tags { all.push(p.space()) }
+        let calls = p.trigger_rule("tool-call", p.seq(all))
+        if !a.section_start.is_empty() {
+            let end = if a.section_end.is_empty() { p.end() } else if a.calls == .Tags { p.seq([p.bytes(a.section_end), p.space()]) } else { p.bytes(a.section_end) }
+            calls = p.trigger_rule("tool-calls", p.seq([p.bytes(a.section_start), p.space(), calls, p.space(), end]))
+        }
+        calls
+    } else {
+        let all: Vec<u32> = [p.bytes(a.section_start), gap, call]
+        if j.parallel { all.push(p.many(p.seq([p.lit(", "), call]))) }
+        all.push(gap)
+        all.push(p.bytes(a.section_end))
+        p.trigger_rule("tool-call", p.seq(all))
+    }
+    if j.choice != .Required { calls = p.maybe(calls) }
+    let mark = a.start_mark()
+    let content = if mark.is_empty() { p.eps() } else { p.until(mark) }
+    p.seq([reasoning, p.maybe(p.content(content)), calls, p.end()])
+}
+
+/// A call of a function, without the markers around it.
+fn Analysis.function_part(a: Analysis, mut p: bllama.peg.Parser, name: str, args: u32, peek: std.Option<u32>) -> u32 {
+    let open = p.tool_open(p.seq([p.bytes(a.name_prefix), p.named_tool(name), p.bytes(a.name_suffix)]))
+    if !a.before_args.is_empty() { open = p.seq([open, p.space(), p.bytes(a.before_args)]) }
+    let has_id = a.id_place == .BeforeArgs && !a.id_prefix.is_empty() && !a.id_suffix.is_empty()
+    let id = p.eps()
+    if has_id {
+        let (start, end) = (p.seq([p.bytes(a.id_prefix), p.tool_id(p.until(a.id_suffix))]), p.bytes(a.id_suffix))
+        id = if a.calls == .TagJson { p.seq([p.maybe(start), end]) } else { p.maybe(p.seq([start, end])) }
+    }
+    let whole = false
+    let body = if !a.name_suffix.is_empty() {
+        p.seq([open, id, p.space(), args])
+    } else if has_id {
+        p.seq([p.atomic(p.seq([open, id])), p.space(), args])
+    } else if peek is .Some(next) {
+        p.seq([p.atomic(p.seq([open, id, p.space(), next])), args])
+    } else {
+        whole = true
+        p.seq([open, id, p.space(), args])
+    }
+    let close = if !a.close.is_empty() {
+        p.seq([p.space(), p.tool_close(p.bytes(a.close))])
+    } else if !a.call_end.is_empty() {
+        // The call is over only once its end is there.
+        p.tool_close(p.peek(if a.loose { p.seq([p.space(), p.bytes(a.call_end)]) } else { p.bytes(a.call_end) }))
+    } else {
+        p.tool_close(p.space())
+    }
+    let all = p.seq([body, close])
+    if whole { p.atomic(all) } else { all }
+}

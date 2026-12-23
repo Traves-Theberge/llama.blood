@@ -1,0 +1,400 @@
+/// Formats whose calls have their arguments as JSON.
+namespace bllama.template
+
+fn ministral(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    // The template wants reasoning and content as blocks.
+    let items = items_of(j)
+    for i in 0..items.len() {
+        let role = text_in(items[i], "role")
+        if role != "system" && role != "assistant" { continue }
+        let blocks: Vec<bllama.json.Json> = []
+        if items[i].get("reasoning_content") is .Some(given) {
+            if given is .Text(s) { blocks.push(.Object([field("type", text("thinking")), field("thinking", .Text(s.clone()))])) }
+        }
+        if items[i].get("content") is .Some(given) {
+            match given {
+                .Text(s) => blocks.push(.Object([field("type", text("text")), field("text", .Text(s.clone()))])),
+                .List(parts) => { for part in parts { blocks.push(part.clone()) } },
+                _ => {},
+            }
+        }
+        items[i].set("content", .List(blocks))
+        items[i].remove("reasoning_content")
+    }
+    let f = Format.of(t, j.with(items))?
+    f.thinking("[THINK]", ["[/THINK]", "[TOOL_CALLS]"])
+    f.preserve(["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"])
+    f.go_on(j, "[THINK]", "[/THINK]")?
+
+    let p = bllama.peg.Parser.new(Map.new())
+    let reasoning = p.eps()
+    if j.reasoning {
+        let thoughts = p.reasoning(p.until_texts(["[/THINK]", "[TOOL_CALLS]"]))
+        reasoning = p.maybe(p.seq([p.lit("[THINK]"), thoughts, p.choice([p.lit("[/THINK]"), p.peek(p.lit("[TOOL_CALLS]"))])]))
+    }
+    let root = if j.has_full_schema() {
+        p.spaced([reasoning, p.lit("```json"), schema_content(mut p, j, "response-format")?, p.lit("```")])
+    } else if j.may_call() {
+        let ways: Vec<u32> = []
+        for f in bllama.peg.functions(j.tools)? {
+            let open = p.tool_open(p.seq([p.named_tool(f.name), p.lit("[ARGS]")]))
+            ways.push(p.rule("tool-${f.index}", p.seq([open, p.json_args(f)?])))
+        }
+        let one = p.seq([p.lit("[TOOL_CALLS]"), p.choice(ways)])
+        let calls = p.trigger_rule("tool-call", p.repeat(one, least_calls(j), most_calls(j)))
+        p.spaced([reasoning, p.content(p.until_str("[TOOL_CALLS]")), calls])
+    } else {
+        p.spaced([reasoning, p.content(p.rest())])
+    }
+    let root = p.seq([p.eps(), root])
+    f.read_with(p, root)?
+    if j.has_full_schema() || j.may_call() {
+        f.lazy = !j.has_full_schema() && j.has_tools() && j.choice == .Auto
+        f.constrain(f.lazy)?
+        f.word("[TOOL_CALLS]")
+    }
+    f
+}
+
+fn least_calls(j: Job) -> i64 { if j.choice == .Required { 1 } else { 0 } }
+
+fn most_calls(j: Job) -> i64 { if j.parallel { bllama.peg.MANY } else { 1 } }
+
+/// `>>>all\n` and the content, or `>>>name\n` and the arguments.
+fn functionary(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, j)?
+    f.preserve([">>>all"])
+    if j.continues() { f.start_with(std.bytes.of_str("<|start_header_id|>assistant<|end_header_id|>\n\n>>>all\n${j.last.text()?}")) }
+    let p = bllama.peg.Parser.new(Map.new())
+    let until_tool = p.seq([p.lit("all\n"), p.content(p.until_str(">>>"))])
+    let until_end = p.seq([p.lit("all\n"), p.content(p.rest())])
+    let start = p.lit("<|start_header_id|>assistant<|end_header_id|>\n\n>>>")
+    if !j.may_call() {
+        let root = p.seq([start, until_end, p.end()])
+        f.read_with(p, root)?
+        return f
+    }
+    let ways: Vec<u32> = []
+    for f in bllama.peg.functions(j.tools)? {
+        let open = p.tool_open(p.seq([p.named_tool(f.name), p.lit("\n")]))
+        ways.push(p.rule("tool-${f.index}", p.tool(p.seq([open, p.json_args(f)?]))))
+    }
+    let one = p.choice(ways)
+    let only = p.trigger_rule("tools", p.some(one))
+    let both = p.seq([until_tool, only])
+    let ways: Vec<u32> = if j.choice == .Required {
+        if j.parallel { [both, only] } else { [p.seq([until_tool, one]), only] }
+    } else if j.parallel {
+        [both, until_end, only]
+    } else {
+        [p.seq([until_tool, one]), until_end, one]
+    }
+    let root = p.seq([start, p.choice(ways), p.end()])
+    f.read_with(p, root)?
+    f.lazy = j.choice == .Auto
+    f.constrain(f.lazy)?
+    f.pattern(">>>(?!all)")
+    f
+}
+
+/// Calls have an ID such as `functions.name:0`.
+fn kimi_k2(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, j)?
+    f.preserve([
+        "<|tool_calls_section_begin|>", "<|tool_calls_section_end|>", "<|tool_call_begin|>", "<|tool_call_argument_begin|>", "<|tool_call_end|>",
+        "<think>", "</think>",
+    ])
+    f.thinking("<think>", ["</think>"])
+    f.go_on(j, "<|im_assistant|>assistant<|im_middle|><think>", "</think>")?
+    let p = bllama.peg.Parser.new(Map.new())
+    let end = p.end()
+    // The model sometimes calls tools while it still reasons.
+    let reasoning = p.eps()
+    if j.reasoning {
+        let thoughts = p.reasoning(p.until_texts(["</think>", "<|tool_calls_section_begin|>", "<|tool_call_begin|>"]))
+        reasoning = p.maybe(p.seq([p.lit("<think>"), thoughts, p.one("</think>")]))
+    }
+    let start = p.lit("<|im_assistant|>assistant<|im_middle|>")
+    if !j.may_call() {
+        let root = p.seq([start, reasoning, p.content(p.rest()), end])
+        f.read_with(p, root)?
+        return f
+    }
+    let ways: Vec<u32> = []
+    for f in bllama.peg.functions(j.tools)? {
+        let id = p.tool_id(p.seq([p.lit("functions."), p.named_tool(f.name), p.lit(":"), p.chars("[0-9]", 1, bllama.peg.MANY)]))
+        let open = p.tool_open(p.seq([id, p.lit("<|tool_call_argument_begin|>")]))
+        ways.push(p.rule("tool-${f.index}", p.tool(p.seq([open, p.json_args(f)?, p.tool_close(p.one("<|tool_call_end|>"))]))))
+    }
+    let one = p.seq([p.lit("<|tool_call_begin|>"), p.choice(ways)])
+    let calls = p.trigger_rule("tool-call", p.seq([p.repeat(one, least_calls(j), most_calls(j)), p.one("<|tool_calls_section_end|>")]))
+    let calls = p.rule("tool-calls", p.seq([p.one("<|tool_calls_section_begin|>"), calls]))
+    let content = p.content(p.until_texts(["<|tool_calls_section_begin|>", "<|tool_call_begin|>"]))
+    let root = p.seq([start, reasoning, content, calls, end])
+    f.read_with(p, root)?
+    f.lazy = j.choice == .Auto
+    f.constrain(f.lazy)?
+    f.word("<|tool_call_begin|>")
+    f
+}
+
+/// Everything between markers: reasoning, then either content or calls.
+fn cohere(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, j)?
+    f.thinking("<|START_THINKING|>", ["<|END_THINKING|>"])
+    f.preserve([
+        "<|START_OF_TURN_TOKEN|>", "<|END_OF_TURN_TOKEN|>", "<|CHATBOT_TOKEN|>", "<|USER_TOKEN|>", "<|SYSTEM_TOKEN|>", "<|START_THINKING|>",
+        "<|END_THINKING|>", "<|START_TEXT|>", "<|END_TEXT|>", "<|START_ACTION|>", "<|END_ACTION|>", "<|START_TOOL_RESULT|>",
+        "<|END_TOOL_RESULT|>",
+    ])
+    f.mark(.Assistant, "<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>")
+    f.mark(.User, "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>")
+    f.mark(.Tool, "<|START_OF_TURN_TOKEN|><|SYSTEM_TOKEN|><|START_TOOL_RESULT|>")
+    f.mark(.System, "<|START_OF_TURN_TOKEN|><|SYSTEM_TOKEN|>")
+    f.go_on(j, "<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|><|START_THINKING|>", "<|END_THINKING|><|START_TEXT|>")?
+
+    let p = bllama.peg.Parser.new(Map.new())
+    let start = p.lit("<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>")
+    let end = p.end()
+    let (open, close) = (p.lit("<|START_THINKING|>"), p.one("<|END_THINKING|>"))
+    let thoughts = p.until_texts(["<|END_THINKING|>", "<|START_TEXT|>", "<|START_ACTION|>"])
+    let reasoning = p.maybe(if j.reasoning { p.seq([open, p.reasoning(thoughts), close]) } else { p.content(p.seq([open, thoughts, close])) })
+    let inside = if j.has_full_schema() { schema_content(mut p, j, "response-format-schema")? } else { p.content(p.until_str("<|END_TEXT|>")) }
+    let answer = p.seq([p.lit("<|START_TEXT|>"), inside, p.one("<|END_TEXT|>")])
+    let turn_end = p.one("<|END_OF_TURN_TOKEN|>")
+    let body = answer
+    if j.may_call() {
+        let c = bllama.peg.JsonCalls.new(std.bytes.of_str("<|START_ACTION|>"), std.bytes.of_str("<|END_ACTION|>"), j.parallel, true)
+        c.name_key = "tool_name"
+        c.args_key = "parameters"
+        c.in_list = true
+        c.count_key = "tool_call_id"
+        c.order = ["tool_call_id", "tool_name", "parameters"]
+        let calls = p.json_calls(j.tools, c)?
+        body = if j.choice == .Required { calls } else { p.choice([calls, answer]) }
+    }
+    let root = p.seq([start, reasoning, body, turn_end, end])
+    f.read_with(p, root)?
+    if j.has_full_schema() || j.may_call() {
+        f.lazy = !j.has_full_schema() && j.choice == .Auto
+        f.constrain(f.lazy)?
+        f.word("<|START_ACTION|>")
+    }
+    f
+}
+
+/// Calls as in Python: `<|tool_call_start|>[name(arg=1)]<|tool_call_end|>`. `list_tokens` for templates that mark the list of tools.
+fn lfm(t: Template, j: Job, list_tokens: bool) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, with_thinking(j, false))?
+    f.preserve(["<|tool_call_start|>", "<|tool_call_end|>", "<think>", "</think>"])
+    if list_tokens { f.preserve(["<|tool_list_start|>", "<|tool_list_end|>"]) }
+    f.thinking("<think>", ["</think>"])
+    f.go_on(j, "<|im_start|>assistant\n<think>", "</think>")?
+    let p = bllama.peg.Parser.new(Map.new())
+    let start = p.lit("<|im_start|>assistant\n")
+    let end = p.end()
+    let reasoning = p.eps()
+    if j.reasoning && t.program.source.contains("<think>") {
+        reasoning = p.maybe(p.seq([p.lit("<think>"), p.reasoning(p.until_str("</think>")), p.lit("</think>")]))
+    }
+    let root = if j.may_call() {
+        let calls = p.seq([p.lit("<|tool_call_start|>"), p.python_calls(j.tools, j.parallel, true)?, p.lit("<|tool_call_end|>")])
+        let calls = p.rule("tool-calls", p.trigger_rule("tool-call", calls))
+        p.seq([start, reasoning, p.content(p.until_str("<|tool_call_start|>")), calls, end])
+    } else if j.has_schema() {
+        p.seq([start, reasoning, schema_content(mut p, j, "response-format-schema")?, end])
+    } else {
+        p.seq([start, reasoning, p.content(p.rest()), end])
+    }
+    f.read_with(p, root)?
+    if j.has_schema() || j.may_call() {
+        f.lazy = !(j.has_schema() || j.has_tools() && j.choice == .Required)
+        f.constrain(f.lazy)?
+        f.word("<|tool_call_start|>")
+    }
+    f
+}
+
+fn gigachat(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, j)?
+    f.preserve(["<|message_sep|>\n\n", "<|role_sep|>\n"])
+    if j.continues() { f.start_with(std.bytes.of_str("assistant<|role_sep|>\n${j.last.text()?}")) }
+    let start_call = "<|message_sep|>\n\nfunction call<|role_sep|>\n"
+    let p = bllama.peg.Parser.new(Map.new())
+    let start = p.lit("assistant<|role_sep|>\n")
+    if !j.may_call() {
+        let root = p.seq([start, p.content(p.rest())])
+        f.read_with(p, root)?
+        return f
+    }
+    let ways: Vec<u32> = []
+    for f in bllama.peg.functions(j.tools)? {
+        let name = p.json_member("name", p.seq([p.lit("\""), p.named_tool(f.name), p.lit("\"")]))
+        let args = p.json_member("arguments", p.json_args(f)?)
+        let open = p.tool_open(p.spaced([p.lit("{"), name]))
+        ways.push(p.rule("tool-${f.index}", p.spaced([open, p.lit(","), args, p.lit("}")])))
+    }
+    let call = p.rule("tool-call", p.seq([p.lit(start_call), p.choice(ways)]))
+    let calls = p.trigger_rule("tool-call-root", p.repeat(call, least_calls(j), 1))
+    let root = p.seq([start, p.spaced([p.content(p.until_str("<|message_sep|>\n\n")), calls])])
+    f.read_with(p, root)?
+    f.lazy = j.choice == .Auto
+    f.constrain(f.lazy)?
+    f.word(start_call)
+    f
+}
+
+/// A template with no reasoning and no tools, whose messages must name two languages.
+fn translate_gemma(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let source = context_text(j, "source_lang_code", "en-GB")?
+    let target = context_text(j, "target_lang_code", "en-GB")?
+    let items = items_of(j)
+    for i in 0..items.len() {
+        if text_in(items[i], "role") != "user" { continue }
+        let whole = ""
+        if items[i].get("content") is .Some(given) {
+            match given {
+                .Text(s) => whole = s.clone(),
+                .List(parts) => {
+                    for part in parts {
+                        if !whole.is_empty() { whole.push("\n") }
+                        whole.push(text_in(part, "text"))
+                    }
+                },
+                _ => {},
+            }
+        }
+        let part: Vec<bllama.json.Field> = [
+            field("type", text("text")), field("text", .Text(whole)), field("source_lang_code", text(source)), field("target_lang_code", text(target)),
+        ]
+        items[i].set("content", .List([.Object(part)]))
+    }
+    let f = Format.of(t, j.with(items))?
+    if j.continues() { f.start_with(std.bytes.of_str("<start_of_turn>model\n${j.last.text()?}")) }
+    let p = bllama.peg.Parser.new(Map.new())
+    let root = p.spaced([p.bytes(f.opening), p.content(p.rest())])
+    f.read_with(p, root)?
+    f
+}
+
+/// A text among the template's variables.
+fn context_text(j: Job, key: str, absent: str) -> str fails { bllama.peg.PegError } {
+    let .Some(value) = j.context.get(key) else { return absent.clone() }
+    text_of(value) catch { e => fail bllama.peg.PegError { why: e.why.clone() } }
+}
+
+/// A list of blocks, each between `<|message_model|>` and `<|end_message|>`.
+fn inkling(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, j)?
+    f.prompt = split_media(f.prompt)
+    f.preserve(["<|message_model|>", "<|content_thinking|>", "<|content_text|>", "<|content_invoke_tool_json|>", "<|end_message|>"])
+    f.thinking("<|content_thinking|>", ["<|end_message|>"])
+    f.mark(.Assistant, "<|message_model|>")
+    f.mark(.User, "<|message_user|>")
+    f.mark(.System, "<|message_system|>")
+    f.mark(.Tool, "<|message_tool|>")
+    if j.continues() {
+        let start = if j.last.reasoning.is_empty() { "" } else { "<|message_model|><|content_thinking|>${j.last.reasoning}" }
+        if j.continuation == .Content {
+            if !start.is_empty() { start.push("<|end_message|>") }
+            start.push("<|message_model|><|content_text|>${j.last.text()?}")
+        }
+        f.start_with(std.bytes.of_str(start))
+    }
+    let p = bllama.peg.Parser.new(j.specials)
+    let root = inkling_reply(mut p, j)?
+    f.read_with(p, root)?
+    if j.has_schema() || j.may_call() { f.constrain(!j.has_schema() && j.choice == .Auto)? }
+    f
+}
+
+fn inkling_reply(mut p: bllama.peg.Parser, j: Job) -> u32 fails { bllama.peg.PegError } {
+    let header = p.token("<|message_model|>")
+    let end = p.token("<|end_message|>")
+    let think = p.token("<|content_thinking|>")
+    let thinking = p.rule(
+        "thinking",
+        if j.reasoning {
+            p.seq([think, p.reasoning(p.until_part(end)), end])
+        } else {
+            p.seq([p.atomic(p.content(think)), p.content(p.seq([p.until_part(end), end]))])
+        },
+    )
+    let answer = p.rule("text", p.seq([p.token("<|content_text|>"), p.content(p.until_part(end)), end]))
+    if j.has_schema() {
+        let response = p.rule("response-format", schema_content(mut p, j, "response-format-schema")?)
+        return p.seq([p.many(p.seq([header, thinking])), header, p.token("<|content_text|>"), response, end])
+    }
+    let blocks = p.many(p.seq([header, p.choice([thinking, answer])]))
+    if !j.may_call() { return blocks }
+    let tool_json = p.token("<|content_invoke_tool_json|>")
+    if j.choice == .Required {
+        let ways: Vec<u32> = []
+        for f in bllama.peg.functions(j.tools)? {
+            let quoted = bllama.json.quoted(f.name)
+            let name = p.lit(quoted[1..quoted.len() - 1])
+            let body = inkling_call(mut p, name, end)
+            ways.push(p.rule("tool-${f.index}", p.tool(p.seq([p.one(f.name), tool_json, body]))))
+        }
+        return p.seq([blocks, header, parallel(mut p, j, p.choice(ways), [header])])
+    }
+    let name = p.until_part(tool_json)
+    let body = inkling_call(mut p, p.quoted('"'), end)
+    let next = p.rule("tool-call", p.seq([header, p.tool(p.seq([name, tool_json, body]))]))
+    let more = if j.parallel { p.many(next) } else { p.eps() }
+    let calls = p.seq([header, name, p.trigger_start("tool-calls", tool_json, p.seq([body, more]))])
+    p.seq([blocks, p.maybe(calls)])
+}
+
+/// `{"name": "...", "args": {...}}` and the end of the block.
+fn inkling_call(mut p: bllama.peg.Parser, name: u32, end: u32) -> u32 {
+    let open = p.tool_open(p.lit("{"))
+    let name = p.json_member("name", p.seq([p.lit("\""), p.tool_name(name), p.lit("\"")]))
+    let args = p.json_member("args", p.tool_args(p.json()))
+    p.spaced([open, name, p.lit(","), args, p.seq([p.tool_close(p.lit("}")), end])])
+}
+
+/// The template makes one block for each part of the content, but media are inside a message's text.
+fn split_media(parts: [bllama.jinja.Part]) -> Vec<bllama.jinja.Part> {
+    let marker = std.bytes.of_str("<|content_text|>")
+    let end = std.bytes.of_str("<|end_message|>")
+    let (open, close) = (std.bytes.of_str("<__media_"), std.bytes.of_str("__>"))
+    let out: Vec<bllama.jinja.Part> = []
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let inside = part.input && has(part.text, open) && !out.is_empty() && !out[out.len() - 1].input && std.bytes.ends_with(out[out.len() - 1].text, marker)
+        if inside { inside = i + 1 < parts.len() && !parts[i + 1].input && std.bytes.starts_with(parts[i + 1].text, end) }
+        let header: Vec<u8> = []
+        if inside {
+            let before = out[out.len() - 1].text.clone()
+            if std.bytes.rfind(before, std.bytes.of_str("<|message_")) is .Some(at) { header = before[at..before.len() - marker.len()].to_vec() }
+        }
+        if header.is_empty() {
+            out.push(part.clone())
+            continue
+        }
+        let rest = part.text.clone()
+        let first = true
+        while !rest.is_empty() {
+            let from = std.bytes.find(rest, 0, rest.len(), open)
+            let to = std.bytes.find(rest, from, rest.len(), close)
+            let media = from == 0 && to < rest.len()
+            let len = if media { to + close.len() } else if to == rest.len() { rest.len() } else { from }
+            if !first {
+                let between = end.clone()
+                between.push_bytes(header)
+                if !media { between.push_bytes(marker) }
+                out.push(bllama.jinja.Part { input: false, text: between })
+            } else if media {
+                let last = out.len() - 1
+                out[last].text = out[last].text[..out[last].text.len() - marker.len()].to_vec()
+            }
+            out.push(bllama.jinja.Part { input: true, text: rest[..len].to_vec() })
+            rest = rest[len..].to_vec()
+            first = false
+        }
+    }
+    out
+}
+
+fn has(text: [u8], what: [u8]) -> bool { std.bytes.rfind(text, what).is_some() }

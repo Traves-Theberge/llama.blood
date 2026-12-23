@@ -1,0 +1,507 @@
+/// The formats of replies that need special care, each like its handler in llama.cpp's `common/parsers`.
+namespace bllama.template
+
+@derive(Copy, Eq, Show)
+pub enum Handler {
+    /// None; the template has to be tried.
+    Auto, Ministral, LlmJp, HarmonyXml, GptOss, MuseSpark, MuseGlimmer, Functionary, KimiK2, KimiK3, K2Horizon, Ling, Cohere, Lfm2, Lfm25,
+    GigaChat, MinimaxM3, DeepSeek, Gemma4, MiniCpm, TranslateGemma, Qwen3Coder, Inkling,
+}
+
+fn has_all(source: str, texts: [str]) -> bool {
+    for t in texts { if !source.contains(t) { return false } }
+    true
+}
+
+/// Which handler a template needs. The first that fits is taken.
+pub fn detect(source: str) -> Handler {
+    if has_all(source, ["[SYSTEM_PROMPT]", "[TOOL_CALLS]", "[ARGS]"]) && !source.contains("[CALL_ID]") { return .Ministral }
+    if source.contains("chat_format=llm-jp-harmony-v1") { return .LlmJp }
+    if has_all(source, ["<|channel|>", "<|constrain|>xml", "rfl:parameter"]) { return .HarmonyXml }
+    if source.contains("<|channel|>") { return .GptOss }
+    if has_all(source, ["to=commentary", "<|eom|>"]) { return .MuseSpark }
+    if has_all(source, ["<atem:function_calls>", "<|eom|>"]) { return .MuseGlimmer }
+    if has_all(source, [">>>all", r#">>>${recipient}"#]) { return .Functionary }
+    if has_all(source, ["<|tool_calls_section_begin|>", "<|tool_call_begin|>"]) { return .KimiK2 }
+    if has_all(source, ["<|open|>", "<|close|>", "<|end_of_msg|>"]) { return .KimiK3 }
+    if has_all(source, ["<|ifm|im_start|>", "<ifm|tool_calls>"]) { return .K2Horizon }
+    if has_all(source, ["<role>ASSISTANT</role>", "<arg_key>"]) { return .Ling }
+    if has_all(source, ["<|START_TEXT|>", "<|START_ACTION|>"]) { return .Cohere }
+    if has_all(source, ["<|tool_list_start|>", "<|tool_list_end|>"]) { return .Lfm2 }
+    if source.contains("List of tools: ") && !source.contains("<|tool_list_start|>") { return .Lfm25 }
+    if has_all(source, ["<|role_sep|>", "<|message_sep|>"]) && !source.contains("<|function_call|>") { return .GigaChat }
+    if has_all(source, ["]<]minimax[>[", "<tool_call>", "<invoke name="]) { return .MinimaxM3 }
+    if has_all(source, ["dsml_token", "DSML"]) && (source.contains("function_calls") || source.contains("tool_calls")) { return .DeepSeek }
+    if source.contains("｜DSML｜ calls>") { return .DeepSeek }
+    if source.contains("'<|tool_call>call:'") { return .Gemma4 }
+    if has_all(source, ["Tool usage guidelines:", "<function name=\"", "<param name=\""]) { return .MiniCpm }
+    if has_all(source, ["[source_lang_code]", "[target_lang_code]"]) { return .TranslateGemma }
+    if has_all(source, ["<tool_call>", "<function=", "<parameter="]) && !source.contains("'<tool_call><function=' ~ tool_call.name ~ '>'") { return .Qwen3Coder }
+    if has_all(source, ["<|message_user|>", "<|content_image|>"]) { return .Inkling }
+    .Auto
+}
+
+pub fn build(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    match t.handler {
+        .Ministral => ministral(t, j)?,
+        .LlmJp => llm_jp(t, j)?,
+        .HarmonyXml => harmony_xml(t, j)?,
+        .GptOss => gpt_oss(t, j)?,
+        .MuseSpark => muse_spark(t, j)?,
+        .MuseGlimmer => muse_glimmer(t, j)?,
+        .Functionary => functionary(t, j)?,
+        .KimiK2 => kimi_k2(t, j)?,
+        .KimiK3 => kimi_k3(t, j)?,
+        .K2Horizon => k2_horizon(t, j)?,
+        .Ling => ling(t, j)?,
+        .Cohere => cohere(t, j)?,
+        .Lfm2 => lfm(t, j, true)?,
+        .Lfm25 => lfm(t, j, false)?,
+        .GigaChat => gigachat(t, j)?,
+        .MinimaxM3 => minimax_m3(t, j)?,
+        .DeepSeek => deepseek(t, j)?,
+        .Gemma4 => gemma4(t, j)?,
+        .MiniCpm => minicpm(t, j)?,
+        .TranslateGemma => translate_gemma(t, j)?,
+        .Qwen3Coder => qwen3_coder(t, j)?,
+        .Inkling => inkling(t, j)?,
+        .Auto => fail bllama.peg.PegError { why: "no handler" },
+    }
+}
+
+// What several formats need.
+
+/// The job's messages, to change them.
+fn items_of(j: Job) -> Vec<bllama.json.Json> { values(j.messages) }
+
+fn Job.with(j: Job, move items: Vec<bllama.json.Json>) -> Job {
+    let out = j.clone()
+    out.messages = .List(items)
+    out.adjusted = true
+    out
+}
+
+/// Content that fits the job's schema.
+fn schema_content(mut p: bllama.peg.Parser, j: Job, name: str) -> u32 fails { bllama.peg.PegError } { p.content(p.json_of(name, j.schema)?) }
+
+/// An argument between tags. If it can be a text, everything up to the closing tag is one, but the parser first looks
+/// for a value of another type. `text_rule` is the name of `text`.
+fn typed_value(mut p: bllama.peg.Parser, a: bllama.peg.Argument, name: str, text: u32, close: u32, text_rule: str) -> u32 {
+    if a.types & bllama.schema.TEXT == 0 { return p.seq([p.json_arg("$name-schema", a), close]) }
+    if a.types == bllama.schema.TEXT { return text }
+    let other = p.atomic(p.seq([p.tool_arg_value(p.json_kinds(a)), close]))
+    p.gbnf(p.choice([other, text]), text_rule)
+}
+
+/// The required arguments in any order, then any of the others.
+fn in_any_order(mut p: bllama.peg.Parser, prefix: str, required: [u32], others: [u32]) -> u32 {
+    let args = p.permute(prefix, required)
+    if others.is_empty() { args } else { p.seq([args, p.many(p.choice(others))]) }
+}
+
+/// `item`, or several of them if the job allows parallel calls.
+fn parallel(mut p: bllama.peg.Parser, j: Job, item: u32, between: [u32]) -> u32 {
+    if !j.parallel { return item }
+    let all = between.to_vec()
+    all.push(item)
+    p.seq([item, p.many(p.seq(all))])
+}
+
+/// The last place of `text` in the template's own parts of the prompt gets replaced.
+fn Format.replace_last(mut f: Format, text: str, with: str) {
+    let old = std.bytes.of_str(text)
+    for back in 0..f.prompt.len() {
+        let i = f.prompt.len() - 1 - back
+        if f.prompt[i].input { continue }
+        if std.bytes.rfind(f.prompt[i].text, old) is .Some(at) {
+            let out = f.prompt[i].text[..at].to_vec()
+            out.push_str(with)
+            out.push_bytes(f.prompt[i].text[at + old.len()..])
+            f.prompt[i].text = out
+            return
+        }
+    }
+}
+
+// gpt-oss and its relatives: `<|start|>assistant<|channel|>analysis<|message|>...<|end|>`.
+
+/// These templates want the reasoning in `thinking`, and no content next to tool calls.
+fn with_thinking(j: Job, drop_content: bool) -> Job {
+    let items = items_of(j)
+    for i in 0..items.len() {
+        let thinking: std.Option<bllama.json.Json> = .None
+        if items[i].get("reasoning_content") is .Some(given) { if given is .Text(_) { thinking = .Some(given.to_owned()) } }
+        let .Some(value) = thinking else { continue }
+        items[i].set("thinking", value)
+        let calls = if items[i].get("tool_calls") is .Some(given) { given is .List(_) && !given.is_empty() } else { false }
+        if drop_content && calls { items[i].remove("content") }
+    }
+    j.with(items)
+}
+
+fn harmony(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, with_thinking(j, true))?
+    if !j.add_prompt { f.replace_last("<|return|>", "<|end|>") }
+    f.mark(.Assistant, "<|start|>assistant")
+    f.mark(.User, "<|start|>user")
+    f.mark(.System, "<|start|>developer")
+    f.mark(.System, "<|start|>system")
+    f.mark(.Tool, "<|start|>functions")
+    f.thinking("<|channel|>analysis<|message|>", ["<|end|>"])
+    f.preserve(["<|channel|>", "<|constrain|>", "<|message|>", "<|start|>", "<|end|>"])
+    f.go_on(j, "<|start|>assistant<|channel|>analysis<|message|>", "<|end|><|start|>assistant<|channel|>final<|message|>")?
+    f
+}
+
+fn gpt_oss(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = harmony(t, j)?
+    let p = bllama.peg.Parser.new(j.specials)
+    let root = gpt_oss_reply(mut p, j)?
+    f.read_with(p, root)?
+    // The grammar looks for the start of a call itself.
+    if j.has_schema() || j.may_call() { f.constrain(!j.has_schema() && j.choice == .Auto)? }
+    f
+}
+
+fn gpt_oss_reply(mut p: bllama.peg.Parser, j: Job) -> u32 fails { bllama.peg.PegError } {
+    let start_assistant = p.seq([p.token("<|start|>"), p.lit("assistant")])
+    let start = p.rule("start", start_assistant)
+    let end = p.rule("end", p.token("<|end|>"))
+    let content = p.rule("message-content", p.until_part(p.token("<|end|>")))
+    let channel = p.seq([p.token("<|channel|>"), p.choice([p.lit("commentary"), p.lit("analysis")])])
+    let kind = p.chars("[A-Za-z0-9_-]", 1, bllama.peg.MANY)
+    let constraint = p.maybe(p.seq([p.chars("[ ]", 1, bllama.peg.MANY), p.maybe(p.token("<|constrain|>")), kind]))
+    // Channels sometimes have this commentary in front.
+    let stray = p.maybe(p.seq([p.token("<|channel|>"), p.lit("commentary"), p.maybe(p.lit(" to=assistant"))]))
+    let start_analysis = p.seq([stray, p.token("<|channel|>"), p.lit("analysis"), p.token("<|message|>")])
+    let _analysis = if j.reasoning {
+        p.rule("analysis", p.seq([start_analysis, p.reasoning(content), end]))
+    } else {
+        p.rule("analysis", p.content(p.seq([start_analysis, content, end])))
+    }
+    let analysis = p.ref("analysis")
+    let preamble = p.rule("preamble", p.seq([p.token("<|channel|>"), p.lit("commentary"), p.token("<|message|>"), p.content(content), end]))
+    let last = p.rule("final", p.seq([stray, p.token("<|channel|>"), p.lit("final"), constraint, p.token("<|message|>"), p.content(content)]))
+    // Calls of functions that nobody offered.
+    let unsolicited = p.rule("unsolicited", p.atomic(p.seq([p.maybe(channel), p.lit(" to="), content, end])))
+    let any = p.rule("any", p.choice([preamble, analysis]))
+    if j.has_schema() {
+        let answer = schema_content(mut p, j, "response-format-schema")?
+        let response = p.rule("response-format", p.seq([p.token("<|channel|>"), p.lit("final"), constraint, p.token("<|message|>"), answer]))
+        return p.seq([p.many(p.seq([start, analysis])), start, response])
+    }
+    if !j.may_call() { return p.seq([p.many(p.seq([start, any])), start, p.choice([last, unsolicited])]) }
+    let (in_role, in_channel): (Vec<u32>, Vec<u32>) = ([], [])
+    for f in bllama.peg.functions(j.tools)? {
+        let name = p.named_tool(f.name)
+        let args = p.json_args(f)?
+        in_role.push(p.rule("tool-${f.index}-in-role", p.seq([p.atomic(p.seq([name, channel, constraint, p.token("<|message|>")])), args])))
+        in_channel.push(p.rule("tool-${f.index}-in-channel", p.seq([p.atomic(p.seq([name, constraint, p.token("<|message|>")])), args])))
+    }
+    let to_functions = p.tool_open(p.lit(" to=functions."))
+    let call = p.choice([
+        p.trigger_start("tool-call-in-role", p.seq([start_assistant, to_functions]), p.choice(in_role)),
+        p.trigger_start("tool-call-in-channel", p.seq([start_assistant, channel, to_functions]), p.choice(in_channel)),
+    ])
+    let before = p.many(p.seq([start, any]))
+    if j.choice == .Required { return p.seq([before, call]) }
+    p.seq([before, p.choice([call, p.seq([start, last])])])
+}
+
+fn llm_jp(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = harmony(t, j)?
+    let p = bllama.peg.Parser.new(Map.new())
+    let root = llm_jp_reply(mut p, j)?
+    f.read_with(p, root)?
+    if j.has_schema() || j.may_call() {
+        f.lazy = !(j.has_schema() || j.has_tools() && j.choice == .Required)
+        f.constrain(f.lazy)?
+        f.pattern(r#"^\s+to$"#)
+        f.pattern(r#"^<\|channel\|>\s*(?:commentary|analysis)\s+to=functions$"#)
+        f.pattern(r#"<\|start\|>\s*assistant(\s+to)"#)
+        f.pattern(r#"<\|start\|>\s*assistant(<\|channel\|>\s*(?:commentary|analysis)\s+to)"#)
+    }
+    f
+}
+
+fn llm_jp_reply(mut p: bllama.peg.Parser, j: Job) -> u32 fails { bllama.peg.PegError } {
+    // The tokenizer puts a space after special tokens.
+    let gap = p.chars("[ ]", 0, bllama.peg.MANY)
+    let channel_tag = p.seq([p.lit("<|channel|>"), gap])
+    let message = p.seq([p.lit("<|message|>"), p.one(" ")])
+    let start = p.rule("start", p.seq([p.lit("<|start|>"), gap, p.lit("assistant")]))
+    let end = p.rule("end", p.lit("<|end|>"))
+    let content = p.rule("message-content", p.until_str("<|end|>"))
+    let channel = p.seq([channel_tag, p.choice([p.lit("commentary"), p.lit("analysis")])])
+    let kind = p.chars("[A-Za-z0-9_-]", 1, bllama.peg.MANY)
+    let constraint = p.maybe(p.seq([p.space(), p.maybe(p.seq([p.lit("<|constrain|>"), gap])), kind]))
+    let start_analysis = p.seq([channel_tag, p.lit("analysis"), message])
+    let _analysis = if j.reasoning {
+        p.rule("analysis", p.seq([start_analysis, p.reasoning(content), end]))
+    } else {
+        p.rule("analysis", p.content(p.seq([start_analysis, content, end])))
+    }
+    let analysis = p.ref("analysis")
+    let preamble = p.rule("preamble", p.seq([channel_tag, p.lit("commentary"), message, p.content(content), end]))
+    let last = p.rule("final", p.seq([channel_tag, p.lit("final"), message, p.content(content)]))
+    let any = p.rule("any", p.choice([preamble, analysis]))
+    if j.has_schema() {
+        let answer = schema_content(mut p, j, "response-format-schema")?
+        let response = p.rule("response-format", p.seq([channel_tag, p.lit("final"), constraint, message, answer]))
+        return p.seq([p.many(p.seq([start, analysis])), start, response])
+    }
+    let before = p.many(p.seq([start, any]))
+    if !j.may_call() { return p.seq([before, start, last]) }
+    let ways: Vec<u32> = []
+    for f in bllama.peg.functions(j.tools)? {
+        let name = p.seq([p.lit(" to=functions."), p.named_tool(f.name)])
+        let args = p.json_args(f)?
+        let in_role = p.tool(p.seq([p.tool_open(p.seq([name, channel, constraint, message])), args]))
+        let in_channel = p.tool(p.seq([p.tool_open(p.seq([channel, name, constraint, message])), args]))
+        ways.push(p.rule("tool-${f.index}", p.choice([in_role, in_channel])))
+    }
+    let call = p.trigger_rule("tool-call", parallel(mut p, j, p.choice(ways), [end, start]))
+    if j.choice == .Required { return p.seq([before, start, call]) }
+    p.seq([before, start, p.choice([call, last])])
+}
+
+/// Tokens that end a reply, which has to be seen because a call has no end of its own.
+const ENDS: [str; 7] = ["<|call|>", "<|return|>", "<|endoftext|>", "<|im_end|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>"]
+
+const RFL_OPEN: str = "<rfl:parameter name=\""
+
+const RFL_CLOSE: str = "\n</rfl:parameter>"
+
+fn harmony_xml(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, j)?
+    f.mark(.Assistant, "<|start|>assistant")
+    f.mark(.User, "<|start|>user")
+    f.mark(.System, "<|start|>developer")
+    f.mark(.System, "<|start|>system")
+    f.thinking("<|channel|>analysis<|message|>", ["<|end|>"])
+    f.preserve(["<|channel|>", "<|constrain|>", "<|message|>", "<|start|>", "<|end|>"])
+    f.preserve(ENDS)
+    f.go_on(j, "<|start|>assistant<|channel|>analysis<|message|>", "<|end|><|start|>assistant<|channel|>final<|message|>")?
+    let p = bllama.peg.Parser.new(Map.new())
+    let root = harmony_xml_reply(mut p, j)?
+    f.read_with(p, root)?
+    if j.has_schema() || j.may_call() {
+        f.lazy = !(j.has_schema() || j.has_tools() && j.choice == .Required)
+        f.constrain(f.lazy)?
+        if f.lazy {
+            f.pattern(r#"^\s+to$"#)
+            f.pattern(r#"<\|start\|>assistant(\s+to)"#)
+        }
+    }
+    f
+}
+
+/// The texts, and all that end a reply.
+fn or_ends(texts: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in texts { out.push(t.clone()) }
+    for t in ENDS { out.push(t.clone()) }
+    out
+}
+
+fn harmony_xml_reply(mut p: bllama.peg.Parser, j: Job) -> u32 fails { bllama.peg.PegError } {
+    let start = p.rule("start", p.lit("<|start|>assistant"))
+    let over = p.one_of(ENDS)
+    let analysis_open = p.lit("<|channel|>analysis<|message|>")
+    let analysis_body = p.until_texts(or_ends(["<|end|>", "<|constrain|><|start|>assistant", "<|start|>assistant"]))
+    let analysis_close = p.maybe(p.choice([p.lit("<|end|>"), p.lit("<|constrain|>"), over]))
+    let _analysis = if j.reasoning {
+        p.rule("analysis", p.seq([analysis_open, p.reasoning(analysis_body), analysis_close]))
+    } else {
+        p.rule("analysis", p.seq([p.atomic(p.content(analysis_open)), p.content(p.seq([analysis_body, analysis_close]))]))
+    }
+    let analysis = p.ref("analysis")
+    let finished = p.maybe(p.choice([p.lit("<|end|>"), over]))
+    let last = p.rule("final", p.seq([p.lit("<|channel|>final<|message|>"), p.content(p.until_texts(or_ends(["<|end|>"]))), finished]))
+    let before = p.seq([start, p.many(p.seq([analysis, start]))])
+    if j.has_schema() {
+        let kind = p.chars("[A-Za-z0-9_-]", 1, bllama.peg.MANY)
+        let constraint = p.maybe(p.seq([p.space(), p.one("<|constrain|>"), kind]))
+        let answer = schema_content(mut p, j, "response-format-schema")?
+        let response = p.rule("response-format", p.seq([p.lit("<|channel|>final"), constraint, p.lit("<|message|>"), answer, finished]))
+        return p.seq([before, response])
+    }
+    if !j.may_call() {
+        let unsolicited = p.rule("unsolicited", p.atomic(p.seq([p.lit(" to="), p.rest()])))
+        return p.seq([before, p.choice([last, unsolicited, p.content(p.rest())])])
+    }
+    // A closing tag may be missing before what comes next.
+    let text_ends: Vec<str> = [RFL_CLOSE]
+    let value_ends = or_ends([RFL_OPEN, "<|end|>"])
+    for e in value_ends { text_ends.push("\n$e") }
+    let next = p.one_of(value_ends)
+    let not_closed = p.seq([p.lit("\n"), p.peek(p.seq([p.one("\n"), next]))])
+    let close_grammar = "${bllama.schema.literal("\n")} ${bllama.schema.literal("</rfl:parameter>")}?"
+    let close = p.tool_arg_close(p.gbnf(p.choice([p.lit(RFL_CLOSE), not_closed]), close_grammar))
+    let text = p.tool_arg_text(p.until_texts(text_ends))
+    let closed_text = p.rule("rfl-arg-string", p.through(text, p.tool_arg_close(p.lit(RFL_CLOSE))))
+    let open_text = p.seq([text, p.tool_arg_close(not_closed)])
+    let any_text = p.gbnf(p.choice([closed_text, open_text]), "rfl-arg-string")
+    let gap = p.one("\n")
+    let call_ends = bllama.schema.literal("<|end|>")
+    for e in ENDS { call_ends.push(" | ${bllama.schema.literal(e)}") }
+    let call_close = p.gbnf(p.choice([p.lit("<|end|>"), over, p.peek(p.lit("<|start|>assistant"))]), "($call_ends)?")
+    let ways: Vec<u32> = []
+    for f in bllama.peg.functions(j.tools)? {
+        let args: Vec<u32> = []
+        for a in p.arguments(f)? {
+            let name = "tool-${f.index}-arg-${a.index}"
+            let open = p.tool_arg_open(p.seq([p.lit(RFL_OPEN), p.named_arg(a.name), p.lit("\">\n")]))
+            let nested = a.types & bllama.schema.TEXT == 0 && a.types & (bllama.schema.OBJECT | bllama.schema.LIST) != 0
+            // A schema would fix the order of the keys, but the model has its own.
+            let value = if nested { p.seq([p.tool_arg_value(p.json()), close]) } else { typed_value(mut p, a, name, any_text, close, "rfl-arg-string") }
+            args.push(p.rule(name, p.tool_arg(p.seq([open, value]))))
+        }
+        if args.is_empty() {
+            let any_name = p.chars("[^\"\\n<]", 1, bllama.peg.MANY)
+            let open = p.tool_arg_open(p.seq([p.lit(RFL_OPEN), p.tool_arg_name(any_name), p.lit("\">\n")]))
+            args.push(p.rule("tool-${f.index}-arg-any", p.tool_arg(p.seq([open, any_text]))))
+        }
+        let all = p.many(p.seq([p.choice(args), gap]))
+        let open = p.tool_open(p.seq([p.lit(" to="), p.named_tool(f.name), p.lit("<|channel|>analysis <|constrain|>xml<|message|>")]))
+        ways.push(p.rule("tool-${f.index}", p.tool(p.seq([open, p.tool_args(all), p.tool_close(call_close)]))))
+    }
+    let call = p.trigger_rule("tool-call", parallel(mut p, j, p.choice(ways), [start]))
+    if j.choice == .Required { return p.seq([before, call]) }
+    p.seq([before, p.choice([call, last, p.content(p.rest())])])
+}
+
+// Muse: `<|start|>assistant to=self<|message|>...<|eom|>`, with calls in XML.
+
+fn muse(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, j)?
+    f.opening = std.bytes.of_str("<|start|>assistant")
+    f.thinks = true
+    f.mark(.Assistant, "<|start|>assistant")
+    f.mark(.User, "<|start|>user")
+    f.mark(.System, "<|start|>system")
+    f.mark(.Tool, "<|start|>tool")
+    f.go_on(j, "<|start|>assistant to=self<|message|>", "<|eom|><|start|>assistant to=user<|message|>")?
+    f
+}
+
+const ATEM: [str; 6] = ["<atem:function_calls>", "<atem:invoke", "<atem:parameter", "</atem:parameter>", "</atem:invoke>", "</atem:function_calls>"]
+
+/// The arguments of a call in a tag with a name: `open`, the name, `">`, the value and `close`.
+fn named_tags(mut p: bllama.peg.Parser, f: bllama.peg.Function, open: str, close: str, text: u32) -> u32 fails { bllama.peg.PegError } {
+    let args: Vec<u32> = []
+    for a in p.arguments(f)? {
+        let value = if a.is_text {
+            text
+        } else {
+            p.seq([p.json_arg("tool-${f.index}-arg-${a.index}-schema", a), p.tool_arg_close(p.lit(close))])
+        }
+        args.push(p.tool_arg(p.seq([p.tool_arg_open(p.seq([p.lit(open), p.named_arg(a.name), p.lit("\">")])), value])))
+    }
+    if args.is_empty() { p.eps() } else { p.many(p.seq([p.choice(args), p.space()])) }
+}
+
+/// An answer for a schema, with or without a fence around it.
+fn maybe_fenced(mut p: bllama.peg.Parser, j: Job) -> u32 fails { bllama.peg.PegError } {
+    let answer = schema_content(mut p, j, "response-format-schema")?
+    p.choice([p.seq([p.lit("```json"), p.space(), answer, p.space(), p.lit("```")]), answer])
+}
+
+fn muse_spark(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = muse(t, j)?
+    f.preserve(["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"])
+    f.preserve(ATEM)
+    let p = bllama.peg.Parser.new(Map.new())
+    let root = muse_spark_reply(mut p, j)?
+    f.read_with(p, root)?
+    if j.has_schema() || j.may_call() {
+        f.lazy = !(j.has_schema() || j.has_tools() && j.choice == .Required)
+        f.constrain(f.lazy)?
+        f.pattern(r#"<\|start\|>assistant( to=(?!self<\|message\|>)(?!commentary<\|message\|>)(?!user<\|message\|>)[^<]*?<\|message\|>)"#)
+    }
+    f
+}
+
+fn muse_spark_reply(mut p: bllama.peg.Parser, j: Job) -> u32 fails { bllama.peg.PegError } {
+    let start = p.rule("start", p.lit("<|start|>assistant"))
+    if !j.reasoning && !j.has_schema() && !j.may_call() { return p.seq([start, p.content(p.rest())]) }
+    let thoughts = p.until_str("<|eom|>")
+    let thoughts = if j.reasoning { p.reasoning(thoughts) } else { p.content(thoughts) }
+    let _analysis = p.rule("analysis", p.seq([p.lit(" to=self<|message|>"), thoughts, p.lit("<|eom|>")]))
+    let analysis = p.ref("analysis")
+    let preamble = p.rule("preamble", p.seq([p.lit(" to=commentary<|message|>"), p.content(p.until_str("<|eom|>")), p.lit("<|eom|>")]))
+    let aside = p.rule("aside", p.choice([analysis, preamble]))
+    let recipient = p.one(" to=user")
+    let last = p.rule("final", p.seq([recipient, p.lit("<|message|>"), p.content(p.until_texts(["<|eot|>", "<|eom|>"]))]))
+    if j.has_schema() {
+        let answer = maybe_fenced(mut p, j)?
+        let response = p.rule("response-format", p.seq([recipient, p.lit("<|message|>"), answer]))
+        return p.seq([p.many(p.seq([start, analysis])), start, response])
+    }
+    let before = p.many(p.seq([start, aside]))
+    if !j.may_call() { return p.seq([before, start, last]) }
+    let text = p.text_arg("</atem:parameter>")
+    let ways: Vec<u32> = []
+    for f in bllama.peg.functions(j.tools)? {
+        let args = named_tags(mut p, f, "<atem:parameter name=\"", "</atem:parameter>", text)?
+        let open = p.tool_open(p.seq([
+            p.lit(" to="), p.until_str("<|message|>"), p.lit("<|message|><atem:function_calls>"), p.space(), p.lit("<atem:invoke name=\""),
+            p.named_tool(f.name), p.lit("\">"), p.space(),
+        ]))
+        let close = p.tool_close(p.seq([p.lit("</atem:invoke>"), p.space(), p.lit("</atem:function_calls>")]))
+        ways.push(p.rule("tool-${f.index}", p.tool(p.spaced([open, p.tool_args(args), close]))))
+    }
+    let calls = p.trigger_rule("tool-call", parallel(mut p, j, p.choice(ways), [p.lit("<|eom|>"), start]))
+    if j.choice == .Required { return p.seq([before, start, calls]) }
+    let after = p.maybe(p.seq([p.lit("<|eom|>"), start, calls]))
+    p.seq([before, start, p.choice([calls, p.seq([last, after])])])
+}
+
+fn muse_glimmer(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = muse(t, j)?
+    f.preserve(["<|start|>", "<|message|>", "<|eom|>"])
+    f.preserve(ATEM)
+    let p = bllama.peg.Parser.new(j.specials)
+    let root = muse_glimmer_reply(mut p, j)?
+    f.read_with(p, root)?
+    // Every message starts with a recipient, which the grammar keeps to those that exist.
+    if j.has_schema() || j.may_call() { f.constrain(false)? }
+    f
+}
+
+fn muse_glimmer_reply(mut p: bllama.peg.Parser, j: Job) -> u32 fails { bllama.peg.PegError } {
+    let start_token = p.token("<|start|>")
+    let message = p.token("<|message|>")
+    let over = p.token("<|eom|>")
+    let start = p.rule("start", p.seq([start_token, p.lit("assistant")]))
+    if !j.reasoning && !j.has_schema() && !j.may_call() { return p.seq([start, p.content(p.rest())]) }
+    let thoughts = p.until_part(over)
+    let thoughts = if j.reasoning { p.reasoning(thoughts) } else { p.content(thoughts) }
+    let _analysis = p.rule("analysis", p.seq([p.lit(" to=self"), message, thoughts, over]))
+    let analysis = p.ref("analysis")
+    let recipient = p.one(" to=user")
+    let last = p.rule("final", p.seq([recipient, message, p.content(p.until_part(over))]))
+    let before = p.many(p.seq([start, analysis]))
+    if j.has_schema() {
+        let answer = maybe_fenced(mut p, j)?
+        let response = p.rule("response-format", p.seq([recipient, message, answer]))
+        return p.seq([before, start, response])
+    }
+    if !j.may_call() { return p.seq([before, start, last]) }
+    let text = p.text_arg("</atem:parameter>")
+    let ways: Vec<u32> = []
+    for f in bllama.peg.functions(j.tools)? {
+        let args = named_tags(mut p, f, "<atem:parameter name=\"", "</atem:parameter>", text)?
+        let open = p.tool_open(p.seq([start_token, p.lit("assistant to="), p.named_tool(f.name), message]))
+        let head = p.seq([p.lit("<atem:function_calls>"), p.space(), p.lit("<atem:invoke name=\"${f.name}\">"), p.space()])
+        let close = p.tool_close(p.seq([p.lit("</atem:invoke>"), p.space(), p.lit("</atem:function_calls>")]))
+        let body = p.rule("tool-${f.index}", p.spaced([head, p.tool_args(args), close]))
+        ways.push(p.seq([open, body]))
+    }
+    let call = p.choice(ways)
+    let more = if j.parallel { p.many(p.seq([over, call])) } else { p.eps() }
+    let calls = p.rule("tool-calls", p.seq([call, more]))
+    if j.choice == .Required { return p.seq([before, calls]) }
+    let after = p.maybe(p.seq([over, calls]))
+    p.seq([before, p.choice([calls, p.seq([start, last, after])])])
+}

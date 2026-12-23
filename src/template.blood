@@ -1,0 +1,796 @@
+/// Chat templates: turns messages and tools into a prompt, and finds out how to read the model's reply.
+///
+/// The same as llama.cpp's `common/chat.cpp`, with its error messages. The `formats` files know the formats that
+/// need special care. For all other templates, `analysis.blood` finds the format by trying the template.
+namespace bllama.template
+
+/// `invalid` is for what llama-server answers as a bad request.
+@derive(Eq, Show)
+pub struct ChatError { pub why: str, pub invalid: bool }
+
+pub struct ToolCall { pub name: str, pub args: str, pub id: str }
+
+/// A part of a message's content: a `text`, or a `tool_reference` with a name.
+pub struct Piece { pub kind: str, pub text: str, pub name: str }
+
+pub struct Message {
+    pub role: str,
+    pub content: str,
+    pub pieces: Vec<Piece>,
+    pub calls: Vec<ToolCall>,
+    pub reasoning: str,
+    pub name: str,
+    pub call_id: str,
+    /// What else the message had, for templates that look at it.
+    pub extra: bllama.json.Json,
+}
+
+/// How to go on with a last message of the assistant.
+@derive(Copy, Eq, Show)
+pub enum Continuation { No, Auto, Reasoning, Content }
+
+@derive(Copy, Eq, Show)
+pub enum Choice { Auto, Required, None }
+
+@derive(Copy, Eq, Show)
+pub enum Role { Unknown, System, Assistant, User, Tool }
+
+/// When a lazy grammar starts.
+@derive(Eq)
+pub enum Trigger { Word { text: Vec<u8> }, Pattern { text: str } }
+
+/// What a message of a role starts with.
+pub struct Mark { pub role: Role, pub text: Vec<u8> }
+
+/// What to make a prompt of.
+pub struct Request {
+    pub messages: Vec<Message>,
+    /// As `read_tools` gives them.
+    pub tools: bllama.json.Json,
+    pub choice: Choice,
+    pub parallel: bool,
+    pub grammar: str,
+    /// Null if there is none.
+    pub schema: bllama.json.Json,
+    /// Whether to put the reasoning in a field of its own.
+    pub reasoning: bool,
+    pub thinking: bool,
+    pub add_prompt: bool,
+    pub continuation: Continuation,
+    /// Variables for the template.
+    pub kwargs: bllama.json.Json,
+    /// Takes the whole reply as content.
+    pub pure_content: bool,
+}
+
+pub fn Request.new(move messages: Vec<Message>) -> Request {
+    Request {
+        messages,
+        tools: .Null,
+        choice: .Auto,
+        parallel: false,
+        grammar: "",
+        schema: .Null,
+        reasoning: false,
+        thinking: true,
+        add_prompt: true,
+        continuation: .No,
+        kwargs: .Null,
+        pure_content: false,
+    }
+}
+
+/// A request as a template sees it.
+pub struct Job {
+    pub messages: bllama.json.Json,
+    pub tools: bllama.json.Json,
+    pub choice: Choice,
+    pub parallel: bool,
+    pub schema: bllama.json.Json,
+    pub reasoning: bool,
+    pub thinking: bool,
+    pub add_prompt: bool,
+    pub continuation: Continuation,
+    /// The message to continue.
+    pub last: Message,
+    pub context: bllama.json.Json,
+    pub now: bllama.strftime.Moment,
+    pub specials: Map<str, u32>,
+    pub add_bos: bool,
+    pub add_eos: bool,
+    /// The messages are already as this template wants them.
+    pub adjusted: bool,
+}
+
+pub fn Job.new(now: bllama.strftime.Moment) -> Job {
+    Job {
+        messages: .List([]),
+        tools: .Null,
+        choice: .Auto,
+        parallel: true,
+        schema: .Null,
+        reasoning: true,
+        thinking: true,
+        add_prompt: false,
+        continuation: .No,
+        last: Message.new("", ""),
+        context: .Null,
+        now,
+        specials: Map.new(),
+        add_bos: false,
+        add_eos: false,
+        adjusted: false,
+    }
+}
+
+pub fn Job.has_tools(j: Job) -> bool { j.tools is .List(_) && !j.tools.is_empty() }
+
+/// Whether the reply can have tool calls.
+pub fn Job.may_call(j: Job) -> bool { j.has_tools() && j.choice != .None }
+
+pub fn Job.has_schema(j: Job) -> bool { j.schema.is_object() }
+
+/// Like `has_schema`, for the formats that take an empty schema for none.
+pub fn Job.has_full_schema(j: Job) -> bool { j.schema.is_object() && !j.schema.is_empty() }
+
+pub fn Job.continues(j: Job) -> bool { j.continuation != .No && !j.last.is_empty() }
+
+/// A prompt and how to read the reply to it.
+pub struct Format {
+    pub style: bllama.reply.Style,
+    pub prompt: Vec<bllama.jinja.Part>,
+    pub grammar: Vec<u8>,
+    /// The grammar starts at one of the triggers.
+    pub lazy: bool,
+    pub triggers: Vec<Trigger>,
+    /// The part of the prompt that starts the reply. The parser reads it too.
+    pub opening: Vec<u8>,
+    pub thinks: bool,
+    pub think_start: Vec<u8>,
+    pub think_ends: Vec<Vec<u8>>,
+    /// Special tokens to show as text.
+    pub preserved: Vec<Vec<u8>>,
+    pub stops: Vec<Vec<u8>>,
+    pub parser: bllama.peg.Parser,
+    pub marks: Vec<Mark>,
+}
+
+// Messages.
+
+pub fn Message.new(role: str, content: str) -> Message {
+    Message { role: role.clone(), content: content.clone(), pieces: [], calls: [], reasoning: "", name: "", call_id: "", extra: .Null }
+}
+
+pub fn Message.is_empty(m: Message) -> bool {
+    m.content.is_empty() && m.pieces.is_empty() && m.calls.is_empty() && m.reasoning.is_empty() && m.name.is_empty() && m.call_id.is_empty()
+}
+
+const BOTH: str = "Cannot specify both content and content_parts"
+
+/// The content as one text.
+pub fn Message.text(m: Message) -> str fails { bllama.peg.PegError } {
+    if m.content.is_empty() {
+        let out = ""
+        for piece in m.pieces {
+            if piece.kind != "text" { continue }
+            if !out.is_empty() { out.push("\n\n") }
+            out.push(piece.text)
+        }
+        return out
+    }
+    if !m.pieces.is_empty() { fail bllama.peg.PegError { why: BOTH } }
+    m.content.clone()
+}
+
+fn is_media(m: Message) -> bool {
+    for piece in m.pieces { if piece.kind == "media_marker" { return true } }
+    false
+}
+
+/// The pieces with a line break between, but not next to media.
+fn joined(pieces: [Piece]) -> str {
+    let out = ""
+    let after_media = false
+    for piece in pieces {
+        if piece.kind == "text" {
+            if !after_media && !out.is_empty() { out.push("\n") }
+            after_media = false
+        } else if piece.kind == "media_marker" {
+            after_media = true
+        } else {
+            continue
+        }
+        out.push(piece.text)
+    }
+    out
+}
+
+fn field(key: str, move value: bllama.json.Json) -> bllama.json.Field { bllama.json.Field { key: key.clone(), value } }
+
+fn text(s: str) -> bllama.json.Json { .Text(s.clone()) }
+
+pub fn Message.to_json(m: Message) -> bllama.json.Json fails { bllama.peg.PegError } {
+    if !m.content.is_empty() && !m.pieces.is_empty() { fail bllama.peg.PegError { why: BOTH } }
+    let out: Vec<bllama.json.Field> = [field("role", text(m.role))]
+    if m.pieces.is_empty() {
+        out.push(field("content", text(m.content)))
+    } else if is_media(m) {
+        out.push(field("content", .Text(joined(m.pieces))))
+    } else {
+        let parts: Vec<bllama.json.Json> = []
+        for piece in m.pieces {
+            let (key, value) = if piece.kind == "tool_reference" { ("name", piece.name.clone()) } else { ("text", piece.text.clone()) }
+            parts.push(.Object([field("type", text(piece.kind)), field(key, .Text(value))]))
+        }
+        out.push(field("content", .List(parts)))
+    }
+    if !m.reasoning.is_empty() { out.push(field("reasoning_content", text(m.reasoning))) }
+    if !m.name.is_empty() { out.push(field("name", text(m.name))) }
+    if !m.call_id.is_empty() { out.push(field("tool_call_id", text(m.call_id))) }
+    if !m.calls.is_empty() {
+        let calls: Vec<bllama.json.Json> = []
+        for c in m.calls {
+            let function: bllama.json.Json = .Object([field("name", text(c.name)), field("arguments", text(c.args))])
+            let call: Vec<bllama.json.Field> = [field("type", text("function")), field("function", function)]
+            if !c.id.is_empty() { call.push(field("id", text(c.id))) }
+            calls.push(.Object(call))
+        }
+        out.push(field("tool_calls", .List(calls)))
+    }
+    .Object(out)
+}
+
+// Reading requests, with the errors of nlohmann's JSON library.
+
+fn kind_of(j: bllama.json.Json) -> str {
+    match j {
+        .Null => "null",
+        .Bool(_) => "boolean",
+        .Text(_) => "string",
+        .List(_) => "array",
+        .Object(_) => "object",
+        _ => "number",
+    }
+}
+
+fn wrong(why: str) -> ChatError { ChatError { why: why.clone(), invalid: false } }
+
+pub fn text_of(j: bllama.json.Json) -> str fails { ChatError } {
+    if j is .Text(s) { return s.clone() }
+    fail wrong("[json.exception.type_error.302] type must be string, but is ${kind_of(j)}")
+}
+
+fn at(j: bllama.json.Json, key: str) -> view bllama.json.Json from { j } fails { ChatError } {
+    if j.get(key) is .Some(value) { return value }
+    if j.is_object() { fail wrong("[json.exception.out_of_range.403] key '$key' not found") }
+    fail wrong("[json.exception.type_error.304] cannot use at() with ${kind_of(j)}")
+}
+
+/// The values in a list or an object. Any other value but null is its only one.
+fn values(j: bllama.json.Json) -> Vec<bllama.json.Json> {
+    match j {
+        .Null => [],
+        .List(items) => items.clone(),
+        .Object(fields) => {
+            let out: Vec<bllama.json.Json> = []
+            for f in fields { out.push(f.value.clone()) }
+            out
+        },
+        _ => [j.clone()],
+    }
+}
+
+pub fn read_messages(j: bllama.json.Json) -> Vec<Message> fails { ChatError } {
+    let .List(items) = j else { fail wrong("Failed to parse messages: Expected 'messages' to be an array, got ${j.dump()}") }
+    let out: Vec<Message> = []
+    for item in items { out.push(read_message(item) catch { e => fail wrong("Failed to parse messages: ${e.why}") }) }
+    out
+}
+
+fn read_message(j: bllama.json.Json) -> Message fails { ChatError } {
+    let .Object(fields) = j else { fail wrong("Expected 'message' to be an object, got ${j.dump()}") }
+    let .Some(role) = j.get("role") else { fail wrong("Missing 'role' in message: ${j.dump()}") }
+    let m = Message.new(text_of(role)?, "")
+    if j.get("content") is .Some(content) {
+        match content {
+            .Text(s) => m.content = s.clone(),
+            .List(parts) => { for part in parts { m.pieces.push(read_piece(part)?) } },
+            .Null => {},
+            _ => fail wrong("Invalid 'content' type: expected string or array, got ${content.dump()} (ref: https://github.com/ggml-org/llama.cpp/issues/8367)"),
+        }
+    }
+    let calls: Vec<bllama.json.Json> = []
+    if j.get("tool_calls") is .Some(given) { calls = values(given) }
+    for call in calls { m.calls.push(read_call(call)?) }
+    if !j.has("content") && !j.has("tool_calls") {
+        fail wrong("Expected 'content' or 'tool_calls' (ref: https://github.com/ggml-org/llama.cpp/issues/8367 & https://github.com/ggml-org/llama.cpp/issues/12279)")
+    }
+    if j.get("reasoning_content") is .Some(given) { m.reasoning = text_of(given)? }
+    if j.get("name") is .Some(given) { m.name = text_of(given)? }
+    if j.get("tool_call_id") is .Some(given) { m.call_id = text_of(given)? }
+    let extra: Vec<bllama.json.Field> = []
+    for f in fields { if !is_one_of(["role", "content", "tool_calls", "reasoning_content", "name", "tool_call_id"], f.key) { extra.push(f.clone()) } }
+    let more: Vec<bllama.json.Json> = []
+    let any = false
+    for call in calls {
+        let e: Vec<bllama.json.Field> = []
+        if call is .Object(given) { for f in given { if !is_one_of(["type", "function", "id"], f.key) { e.push(f.clone()) } } }
+        let inner: Vec<bllama.json.Field> = []
+        if at(call, "function")? is .Object(given) { for f in given { if !is_one_of(["name", "arguments"], f.key) { inner.push(f.clone()) } } }
+        if !inner.is_empty() { e.push(field("function", .Object(inner))) }
+        if !e.is_empty() { any = true }
+        more.push(.Object(e))
+    }
+    if any { extra.push(field(CALL_EXTRAS, .List(more))) }
+    if !extra.is_empty() { m.extra = .Object(extra) }
+    m
+}
+
+const CALL_EXTRAS: str = "__tool_call_extras"
+
+fn is_one_of(all: [str], one: str) -> bool {
+    for a in all { if a == one { return true } }
+    false
+}
+
+fn read_piece(j: bllama.json.Json) -> Piece fails { ChatError } {
+    let .Some(kind) = j.get("type") else { fail wrong("Missing content part type: ${j.dump()}") }
+    let shown = kind.dump()
+    let kind = if kind is .Text(s) { s.clone() } else { "" }
+    match kind {
+        "text" | "media_marker" => Piece { kind, text: text_of(at(j, "text")?)?, name: "" },
+        "tool_reference" => Piece { kind, text: "", name: text_of(at(j, "name")?)? },
+        _ => fail wrong("Unsupported content part type: $shown"),
+    }
+}
+
+fn is_text(j: bllama.json.Json, wanted: str) -> bool { if j is .Text(s) { s == wanted } else { false } }
+
+fn read_call(j: bllama.json.Json) -> ToolCall fails { ChatError } {
+    let .Some(kind) = j.get("type") else { fail wrong("Missing tool call type: ${j.dump()}") }
+    if !is_text(kind, "function") { fail wrong("Unsupported tool call type: ${j.dump()}") }
+    let .Some(function) = j.get("function") else { fail wrong("Missing tool call function: ${j.dump()}") }
+    let .Some(name) = function.get("name") else { fail wrong("Missing tool call name: ${j.dump()}") }
+    let name = text_of(name)?
+    let given = at(function, "arguments")?
+    let args = if given is .Text(s) { s.clone() } else { given.dump() }
+    let id = if j.get("id") is .Some(id) { text_of(id)? } else { "" }
+    ToolCall { name, args, id }
+}
+
+/// Checks tools, and keeps the fields that templates get. Without tools, gives null.
+pub fn read_tools(j: bllama.json.Json) -> bllama.json.Json fails { ChatError } {
+    if j.is_null() { return .Null }
+    let out: Vec<bllama.json.Json> = []
+    let .List(items) = j else { fail wrong("Failed to parse tools: Expected 'tools' to be an array, got ${j.dump()}; tools = ${j.pretty()}") }
+    for item in items { out.push(read_tool(item) catch { e => fail wrong("Failed to parse tools: ${e.why}; tools = ${j.pretty()}") }) }
+    if out.is_empty() { .Null } else { .List(out) }
+}
+
+fn read_tool(j: bllama.json.Json) -> bllama.json.Json fails { ChatError } {
+    let .Some(kind) = j.get("type") else { fail wrong("Missing tool type: ${j.dump()}") }
+    if !is_text(kind, "function") { fail wrong("Unsupported tool type: ${j.dump()}") }
+    let .Some(function) = j.get("function") else { fail wrong("Missing tool function: ${j.dump()}") }
+    let deferred = false
+    for holder in [function, j] {
+        let .Some(given) = holder.get("defer_loading") else { continue }
+        let .Bool(on) = given else { fail wrong("Expected 'defer_loading' to be a boolean, got ${given.dump()}") }
+        deferred = on
+        break
+    }
+    let name = text_of(at(function, "name")?)?
+    let about = if function.get("description") is .Some(given) { text_of(given)? } else { "" }
+    let parameters: bllama.json.Json = if function.get("parameters") is .Some(given) { given.to_owned() } else { .Object([]) }
+    let fields: Vec<bllama.json.Field> = [field("name", .Text(name)), field("description", .Text(about)), field("parameters", parameters)]
+    if deferred { fields.push(field("defer_loading", .Bool(true))) }
+    .Object([field("type", text("function")), field("function", .Object(fields))])
+}
+
+pub fn read_choice(name: str) -> Choice fails { ChatError } {
+    match name {
+        "auto" => .Auto,
+        "none" => .None,
+        "required" => .Required,
+        _ => fail ChatError { why: "Invalid tool_choice: $name", invalid: true },
+    }
+}
+
+/// The request's `continue_final_message`.
+pub fn read_continuation(j: bllama.json.Json) -> Continuation fails { ChatError } {
+    if j.is_null() { return .No }
+    if j is .Bool(on) { return if on { .Auto } else { .No } }
+    if is_text(j, "reasoning_content") { return .Reasoning }
+    if is_text(j, "content") { return .Content }
+    fail ChatError { why: "Invalid continue_final_message: expected a boolean, \"content\" or \"reasoning_content\"", invalid: true }
+}
+
+// Making messages fit a template.
+
+/// Makes contents texts or lists of parts, if the template takes only one of them.
+fn normalize(mut messages: bllama.json.Json, caps: bllama.jinja.Caps) {
+    if caps.string_content == caps.typed_content { return }
+    let .List(items) = std.mem.replace(mut messages, .Null) else { return }
+    for i in 0..items.len() {
+        let changed: std.Option<bllama.json.Json> = .None
+        if items[i].get("content") is .Some(content) {
+            if caps.typed_content && content is .Text(s) {
+                changed = .Some(.List([.Object([field("type", text("text")), field("text", .Text(s.clone()))])]))
+            } else if caps.string_content && content is .List(parts) {
+                let pieces: Vec<Piece> = []
+                for part in parts { pieces.push(Piece { kind: text_in(part, "type"), text: text_in(part, "text"), name: "" }) }
+                changed = .Some(.Text(joined(pieces)))
+            }
+        }
+        if changed is .Some(value) { items[i].set("content", value) }
+    }
+    messages = .List(items)
+}
+
+/// A field's text, or an empty one.
+pub fn text_in(j: bllama.json.Json, key: str) -> str {
+    if j.get(key) is .Some(value) { if value is .Text(s) { return s.clone() } }
+    ""
+}
+
+/// DeepSeek V4.1 also reads fields that others don't, and wants media in parts of their own.
+fn deepseek_json(m: Message) -> bllama.json.Json fails { bllama.peg.PegError } {
+    let typed = m.clone()
+    if m.content.is_empty() && is_media(m) { for i in 0..typed.pieces.len() { typed.pieces[i].kind = "text" } }
+    let out = typed.to_json()?
+    let .Object(extra) = m.extra else { return out }
+    for f in extra {
+        if f.key != CALL_EXTRAS {
+            if !out.has(f.key) { out.set(f.key, f.value.clone()) }
+            continue
+        }
+        if !(f.value is .List(_)) { continue }
+        let calls: Vec<bllama.json.Json> = if out.get("tool_calls") is .Some(given) { values(given) } else { [] }
+        let more = values(f.value)
+        for i in 0..calls.len() {
+            if i >= more.len() { break }
+            let .Object(fields) = more[i] else { continue }
+            for g in fields {
+                if g.key == "function" && g.value is .Object(inner) {
+                    let function: bllama.json.Json = if calls[i].get("function") is .Some(given) { given.to_owned() } else { .Null }
+                    for h in inner { function.set(h.key, h.value.clone()) }
+                    calls[i].set("function", function)
+                } else {
+                    calls[i].set(g.key, g.value.clone())
+                }
+            }
+        }
+        if !calls.is_empty() { out.set("tool_calls", .List(calls)) }
+    }
+    out
+}
+
+fn message_json(m: Message, deepseek: bool) -> bllama.json.Json fails { bllama.peg.PegError } { if deepseek { deepseek_json(m)? } else { m.to_json()? } }
+
+fn is_blank(b: u8) -> bool { b == 32 || b >= 9 && b <= 13 }
+
+fn trimmed(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let (from, to): (u64, u64) = (0, bytes.len())
+    while from < to && is_blank(bytes[from]) { from += 1 }
+    while to > from && is_blank(bytes[to - 1]) { to -= 1 }
+    "${s[from..to]}"
+}
+
+/// Without space around the contents, which makes StepFun's model think in circles.
+fn trim_all(mut messages: Vec<Message>) {
+    for i in 0..messages.len() {
+        messages[i].content = trimmed(messages[i].content)
+        messages[i].reasoning = trimmed(messages[i].reasoning)
+        for k in 0..messages[i].pieces.len() {
+            if messages[i].pieces[k].kind == "text" { messages[i].pieces[k].text = trimmed(messages[i].pieces[k].text) }
+        }
+    }
+}
+
+/// Puts a system message into the next one.
+fn merge_system(mut items: Vec<bllama.json.Json>) fails { ChatError } {
+    if items.is_empty() || !is_text(at(items[0], "role")?, "system") { return }
+    if items.len() > 1 {
+        let whole = "${text_of(at(items[0], "content")?)?}\n${text_of(at(items[1], "content")?)?}"
+        items[1].set("content", .Text(whole))
+    }
+    let _system = items.remove(0) catch { _ => return }
+}
+
+/// Parses the arguments of tool calls for templates that want objects.
+fn parse_arguments(mut item: bllama.json.Json) fails { ChatError } {
+    let .Some(given) = item.get("tool_calls") else { return }
+    let calls = values(given)
+    for i in 0..calls.len() {
+        let .Some(function) = calls[i].get("function") else { continue }
+        let .Some(args) = function.get("arguments") else { continue }
+        let .Text(s) = args else { continue }
+        let parsed = bllama.json.Json.parse(s) catch { _ => fail wrong("Failed to parse tool call arguments as JSON: ${bllama.json.why_not(s)}") }
+        let function = function.to_owned()
+        function.set("arguments", parsed)
+        calls[i].set("function", function)
+    }
+    item.set("tool_calls", .List(calls))
+}
+
+// Templates.
+
+pub struct Template {
+    pub program: bllama.jinja.Template,
+    pub bos: str,
+    pub eos: str,
+    pub caps: bllama.jinja.Caps,
+    pub handler: Handler,
+    /// How replies look, if no handler knows it.
+    pub analysis: Analysis,
+    /// Why there is no analysis.
+    pub problem: str,
+}
+
+pub fn Template.new(source: str, bos: str, eos: str, now: bllama.strftime.Moment) -> Template fails { bllama.jinja.TemplateError } {
+    let program = bllama.jinja.Template.parse(source)?
+    let caps = bllama.jinja.Caps.of(program)?
+    let handler = detect(program.source)
+    let t = Template { program, bos: bos.clone(), eos: eos.clone(), caps, handler, analysis: Analysis.new(), problem: "" }
+    if handler == .Auto {
+        let problem = ""
+        let found = Analysis.of(t, now) catch { e => {
+            problem = e.why.clone()
+            Analysis.new()
+        } }
+        t.analysis = found
+        t.problem = problem
+    }
+    t
+}
+
+fn told(stop: bllama.jinja.Stop) -> bllama.peg.PegError { bllama.peg.PegError { why: bllama.jinja.reason(stop) } }
+
+/// What the template makes of the job.
+pub fn Template.render(t: Template, j: Job) -> Vec<bllama.jinja.Part> fails { bllama.peg.PegError } {
+    let r = bllama.jinja.Run.new(t.program, j.now, false)
+    let vars: bllama.json.Json = .Object([field("messages", j.messages.clone())])
+    if !j.adjusted { normalize_in(mut vars, t.caps) }
+    vars.set("enable_thinking", .Bool(j.thinking))
+    if !j.tools.is_empty() { vars.set("tools", j.tools.clone()) }
+    if j.context is .Object(fields) { for f in fields { vars.set(f.key, f.value.clone()) } }
+    if j.add_prompt { vars.set("add_generation_prompt", .Bool(true)) }
+    if vars.get("preserve_reasoning") is .Some(given) {
+        if given is .Bool(on) { r.preserve_reasoning(on) catch { e => fail told(e) } }
+    }
+    if vars.get("reasoning_effort") is .Some(given) {
+        if given is .Text(effort) { r.set_effort(effort) catch { e => fail told(e) } }
+    }
+    if vars is .Object(fields) { for f in fields { let _value = r.set_json(f.key, f.value, true) catch { e => fail told(e) } } }
+    // These come from the model, not from the user.
+    let _bos = r.set_json("bos_token", text(t.bos), false) catch { e => fail told(e) }
+    let _eos = r.set_json("eos_token", text(t.eos), false) catch { e => fail told(e) }
+    let parts = r.render(t.program) catch { e => fail told(e) }
+    if j.add_bos && !parts.is_empty() && !parts[0].input {
+        let bos = std.bytes.of_str(t.bos)
+        if std.bytes.starts_with(parts[0].text, bos) { parts[0].text = parts[0].text[bos.len()..].to_vec() }
+    }
+    if j.add_eos && !parts.is_empty() && !parts[parts.len() - 1].input {
+        let eos = std.bytes.of_str(t.eos)
+        let last = parts.len() - 1
+        if std.bytes.ends_with(parts[last].text, eos) { parts[last].text = parts[last].text[..parts[last].text.len() - eos.len()].to_vec() }
+    }
+    parts
+}
+
+fn normalize_in(mut vars: bllama.json.Json, caps: bllama.jinja.Caps) {
+    let messages: bllama.json.Json = if vars.get("messages") is .Some(given) { given.to_owned() } else { .Null }
+    normalize(mut messages, caps)
+    vars.set("messages", messages)
+}
+
+/// The text of a prompt.
+pub fn whole(parts: [bllama.jinja.Part]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { out.push_bytes(part.text) }
+    out
+}
+
+/// The prompt, and what the template adds to start a reply.
+pub fn Template.prompts(t: Template, j: Job) -> (Vec<bllama.jinja.Part>, Vec<u8>) fails { bllama.peg.PegError } {
+    let prompt = t.render(j)?
+    let other = j.clone()
+    other.add_prompt = !j.add_prompt
+    let text = whole(prompt)
+    let changed = whole(t.render(other)?)
+    let (without, with) = if j.add_prompt { (changed, text) } else { (text, changed) }
+    let same: u64 = 0
+    while same < without.len() && same < with.len() && without[same] == with[same] { same += 1 }
+    (prompt, with[same..].to_vec())
+}
+
+// Formats.
+
+/// Starts a format with the prompt of the job.
+pub fn Format.of(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let (prompt, opening) = t.prompts(j)?
+    Format {
+        style: .Native,
+        prompt,
+        grammar: [],
+        lazy: false,
+        triggers: [],
+        opening,
+        thinks: false,
+        think_start: [],
+        think_ends: [],
+        preserved: [],
+        stops: [],
+        parser: bllama.peg.Parser.new(Map.new()),
+        marks: [],
+    }
+}
+
+/// Adds the template's own text to the prompt.
+pub fn Format.append(mut f: Format, text: [u8]) {
+    if text.is_empty() { return }
+    if !f.prompt.is_empty() && !f.prompt[f.prompt.len() - 1].input {
+        f.prompt[f.prompt.len() - 1].text.push_bytes(text)
+    } else {
+        f.prompt.push(bllama.jinja.Part { input: false, text: text.to_vec() })
+    }
+}
+
+/// If the job continues a message, starts the reply with it: `open` and the reasoning, then `close` and the content.
+pub fn Format.go_on(mut f: Format, j: Job, open: str, close: str) fails { bllama.peg.PegError } {
+    if !j.continues() { return }
+    let start = "$open${j.last.reasoning}"
+    if j.continuation == .Content { start.push("$close${j.last.text()?}") }
+    f.start_with(std.bytes.of_str(start))
+}
+
+pub fn Format.start_with(mut f: Format, start: [u8]) {
+    f.opening = start.to_vec()
+    f.append(start)
+}
+
+pub fn Format.mark(mut f: Format, role: Role, start: str) { f.marks.push(Mark { role, text: std.bytes.of_str(start) }) }
+
+pub fn Format.preserve(mut f: Format, texts: [str]) { for t in texts { f.preserved.push(std.bytes.of_str(t)) } }
+
+pub fn Format.thinking(mut f: Format, start: str, ends: [str]) {
+    f.thinks = true
+    f.think_start = std.bytes.of_str(start)
+    for e in ends { f.think_ends.push(std.bytes.of_str(e)) }
+}
+
+pub fn Format.word(mut f: Format, text: str) { f.triggers.push(.Word(std.bytes.of_str(text))) }
+
+pub fn Format.pattern(mut f: Format, text: str) { f.triggers.push(.Pattern(text.clone())) }
+
+/// Finishes the parser.
+pub fn Format.read_with(mut f: Format, move p: bllama.peg.Parser, root: u32) fails { bllama.peg.PegError } {
+    p.finish(root)?
+    f.parser = p
+}
+
+/// Takes the parser's grammar, or if `calls`, that of its tool calls.
+pub fn Format.constrain(mut f: Format, calls: bool) fails { bllama.peg.PegError } {
+    f.grammar = f.parser.grammar(calls) catch {
+        bllama.peg.PegError { why } => fail bllama.peg.PegError { why },
+        bllama.schema.SchemaError { why } => fail bllama.peg.PegError { why },
+    }
+}
+
+/// The templates of a model.
+pub struct Templates {
+    pub usual: Template,
+    /// For requests with tools.
+    pub with_tools: std.Option<Template>,
+    pub add_bos: bool,
+    pub add_eos: bool,
+    pub specials: Map<str, u32>,
+}
+
+const CHATML: str = "{%- for message in messages -%}\n  {{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' -}}\n{%- endfor -%}\n{%- if add_generation_prompt -%}\n  {{- '<|im_start|>assistant\n' -}}\n{%- endif -%}"
+
+const CHANNEL_CHECK: str = "{%- if \"<|channel|>analysis<|message|>\" in message.content or \"<|channel|>final<|message|>\" in message.content %}"
+
+/// Reads the templates. Either can be empty.
+pub fn Templates.new(source: str, tool_source: str, bos: str, eos: str, now: bllama.strftime.Moment) -> Templates fails { bllama.jinja.TemplateError } {
+    let text = source.clone()
+    if text.is_empty() || text == "chatml" { text = if tool_source.is_empty() { CHATML } else { tool_source.clone() } }
+    // This template would refuse messages with its own markers.
+    if text.contains("<|channel|>") && text.contains("in message.content or") { text = text.replace(CHANNEL_CHECK, "{%- if false %}") }
+    let usual = Template.new(text, bos, eos, now)?
+    let with_tools: std.Option<Template> = .None
+    if !tool_source.is_empty() {
+        let read = true
+        let t = Template.new(tool_source, bos, eos, now) catch { _ => {
+            read = false
+            usual.clone()
+        } }
+        if read { with_tools = .Some(t) }
+    }
+    Templates { usual, with_tools, add_bos: false, add_eos: false, specials: Map.new() }
+}
+
+const NO_PARSER: str = "Unable to generate parser for this template. Automatic parser generation failed: "
+
+pub fn Templates.apply(ts: Templates, r: Request, now: bllama.strftime.Moment) -> Format fails { ChatError } {
+    if ts.with_tools is .Some(t) { if r.tools is .List(_) { return ts.apply_one(t, r, now)? } }
+    ts.apply_one(ts.usual, r, now)?
+}
+
+fn Templates.apply_one(ts: Templates, t: Template, r: Request, now: bllama.strftime.Moment) -> Format fails { ChatError } {
+    let j = ts.job(t, r, now)?
+    if r.tools is .List(_) && r.choice != .None && !r.grammar.is_empty() { fail wrong("Cannot specify grammar with tools") }
+    if r.pure_content { return pure(t, j) catch { e => fail wrong(e.why) } }
+    if t.handler != .Auto { return build(t, j) catch { e => fail wrong(e.why) } }
+    if !t.problem.is_empty() { fail ChatError { why: "$NO_PARSER${t.problem}", invalid: true } }
+    t.analysis.build(t, j) catch { e => fail ChatError { why: "$NO_PARSER${e.why}", invalid: true } }
+}
+
+fn pure(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+    let f = Format.of(t, j)?
+    let p = bllama.peg.Parser.new(Map.new())
+    let root = p.spaced([p.bytes(f.opening), p.content(p.rest())])
+    f.read_with(p, root)?
+    f
+}
+
+fn Templates.job(ts: Templates, t: Template, r: Request, now: bllama.strftime.Moment) -> Job fails { ChatError } {
+    let source = t.program.source
+    let messages = r.messages.clone()
+    if source.contains("You have access to the following functions in JSONSchema format") { trim_all(mut messages) }
+    let deepseek = source.contains("｜DSML｜ calls>")
+    let items: Vec<bllama.json.Json> = []
+    for m in messages { items.push(message_json(m, deepseek) catch { e => fail wrong(e.why) }) }
+    let list: bllama.json.Json = .List(items)
+    normalize(mut list, t.caps)
+    let items: Vec<bllama.json.Json> = values(list)
+
+    let j = Job.new(now)
+    j.tools = r.tools.clone()
+    j.choice = r.choice
+    j.parallel = r.parallel
+    j.schema = r.schema.clone()
+    j.reasoning = r.reasoning
+    j.thinking = r.thinking
+    j.add_prompt = r.add_prompt
+    j.add_bos = ts.add_bos
+    j.add_eos = ts.add_eos
+    j.specials = ts.specials.clone()
+    j.continuation = r.continuation
+    if r.continuation != .No {
+        j.add_prompt = false
+        if !r.messages.is_empty() {
+            let last = r.messages[r.messages.len() - 1].clone()
+            items.truncate(items.len() - 1)
+            if r.continuation == .Auto {
+                let only_reasons = !last.reasoning.is_empty() && last.content.is_empty() && last.pieces.is_empty()
+                j.continuation = if only_reasons { .Reasoning } else { .Content }
+            }
+            j.last = last
+        }
+    }
+    if !source.contains("<|channel|>") {
+        for i in 0..items.len() { if text_in(items[i], "role") == "developer" { items[i].set("role", text("system")) } }
+    }
+    if !t.caps.system_role { merge_system(mut items)? }
+    if t.caps.tool_calls {
+        for i in 0..items.len() { if items[i].has("tool_calls") && !items[i].has("content") { items[i].set("content", text("")) } }
+    }
+    if t.caps.object_arguments { for i in 0..items.len() { parse_arguments(mut items[i])? } }
+    j.messages = .List(items)
+    j.context = .Object([field("datetime", .Text(now.format("%b %d %Y"))), field("date_string", .Text(now.format("%d %b %Y")))])
+    if r.kwargs is .Object(fields) { for f in fields { j.context.set(f.key, f.value.clone()) } }
+    j
+}
+
+// Reading replies.
+
+/// What the parser makes of the text so far. `tokens` has the token at each byte where one starts.
+pub fn Format.read(f: Format, text: [u8], tokens: [u32], partial: bool) -> bllama.reply.Reply fails { ChatError } {
+    let c = bllama.peg.Input.new(text.to_vec(), tokens.to_vec(), true, !partial)
+    let m = f.parser.parse(mut c, 0) catch { e => fail wrong(e.why) }
+    if m.state == .Failed && !(partial && m.end > 0) {
+        fail wrong("The model produced output that does not match the expected ${f.style.name()} format")
+    }
+    bllama.reply.Reply.of(f.parser, c, m.nodes, f.style)
+}
