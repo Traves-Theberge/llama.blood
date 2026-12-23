@@ -55,12 +55,12 @@ curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15
 ## Supported models
 
 - **Architecture:** `llama`, including grouped-query attention and tied output weights. RoPE scaling is refused, not ignored.
-- **Tensor types:** `F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_K` and `Q6_K`, mixed freely within a file.
-- **Tokenizer:** SentencePiece. GPT-2 BPE is in progress.
+- **Tensor types:** `F32`, `F16`, `Q8_0`, `Q5_0`, `Q4_0`, `Q4_K` and `Q6_K`, mixed freely within a file.
+- **Tokenizer:** SentencePiece, and byte-level BPE with the GPT-2, SmolLM, Llama 3 or Qwen2 pre-tokenizer. Others are refused.
 
 ## Parity with llama.cpp
 
-Each model gets 8 prompts and 48 greedy steps per prompt. Both engines are fed the same tokens, and all 32,000 logits are compared at each of the 384 steps.
+Each model gets 8 prompts (7 for SmolLM2, which can't take an empty one) and 48 greedy steps per prompt. Both engines are fed the same tokens, and every logit is compared at every step.
 
 | Model | Type | Largest difference | Identical logits |
 | :--- | :--- | ---: | ---: |
@@ -71,6 +71,8 @@ Each model gets 8 prompts and 48 greedy steps per prompt. Both engines are fed t
 | stories110M | Q6_K | 0.0 | 100% |
 | stories110M | Q4_K_M | 0.0 | 100% |
 | stories110M | F16 | 0.0 | 100% |
+| SmolLM2-135M-Instruct | F16 | 0.0 | 100% |
+| SmolLM2-135M-Instruct | Q4_K_M | 0.0 | 100% |
 
 What "the same as llama.cpp" means here:
 
@@ -102,11 +104,11 @@ These are rough: `bllama` was timed as a whole program with startup subtracted, 
 | Part | State |
 | :--- | :--- |
 | GGUF v3 loader | Done |
-| SentencePiece tokenizer | Done; matches llama.cpp on all 336 test cases |
+| Tokenizers | Done; five vocabularies match llama.cpp on 356 texts each |
 | Llama transformer, KV cache, multithreaded CPU backend | Done |
 | Greedy streaming CLI | Done |
-| Quantized models (`Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`) | Done |
-| GPT-2 BPE tokenizer, chat templates | Not started |
+| Quantized models (`Q8_0`, `Q5_0`, `Q4_0`, `Q4_K`, `Q6_K`) | Done |
+| Chat templates | Not started |
 | Sampling (temperature, top-k, top-p, min-p, repetition penalty) | Not started |
 | OpenAI-compatible HTTP server | Not started |
 | Parser fuzzing, KV cache proofs | Not started |
@@ -116,11 +118,17 @@ These are rough: `bllama` was timed as a whole program with startup subtracted, 
 
 ```sh
 ./blood.sh check               # types and ownership
-./blood.sh test                # unit and golden tests; needs models/stories15M.gguf
+./blood.sh test                # unit and golden tests; needs the models listed below
 ./blood.sh lint
 ./blood.sh bench tests/kernel_bench.blood
 bash parity/run_parity.sh      # checks the harness and its fixtures; Python 3.10+ only
 ```
+
+The tests read these files from `models/`:
+
+- `stories15M.gguf`, from the quick start
+- `SmolLM2-135M-Instruct-Q4_K_M.gguf`, from [unsloth/SmolLM2-135M-Instruct-GGUF](https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF)
+- `vocab/gpt-2.gguf`, `vocab/llama-bpe.gguf` and `vocab/qwen2.gguf`: llama.cpp's [`models/ggml-vocab-*.gguf`](https://github.com/ggml-org/llama.cpp/tree/master/models) without the `ggml-vocab-` prefix
 
 | Path | Contents |
 | :--- | :--- |

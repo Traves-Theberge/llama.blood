@@ -25,7 +25,7 @@ Check off items only after passing their corresponding parity gate in `docs/HAND
 - [x] **#7 — Implement core F32 tensor primitives**
   - Matrix-vector multiply (GEMV), RMSNorm, Softmax, SiLU, and Rotary Positional Embeddings (RoPE)
 
-**G2 passed 2026-12-23.** All 336 tokenizer cases in `ref_tokenizer.json` encode exactly as llama.cpp does and decode back; `compare-tokens --field prompt` exits 0. This covers SentencePiece; GPT-2 BPE is still to do.
+**G2 passed 2026-12-23.** All 336 tokenizer cases in `ref_tokenizer.json` encode exactly as llama.cpp does and decode back; `compare-tokens --field prompt` exits 0. Byte-level BPE followed the same day: GPT-2, SmolLM, Llama 3 and Qwen2 vocabularies match on 356 texts each, with and without special tokens.
 
 ## 3. Transformer & KV Cache
 
