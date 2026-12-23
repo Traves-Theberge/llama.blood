@@ -30,7 +30,12 @@ async function load({ file, ctx }) {
 
 async function generate({ prompt, maxTokens }) {
   stopping = false
-  engine.start(prompt, maxTokens)
+  try {
+    engine.start(prompt, maxTokens)
+  } catch (error) {
+    if (error.cause) throw error
+    return postMessage({ type: 'refused', message: error.message })
+  }
   const started = performance.now()
   const promptTokens = engine.tokens().length
   for (let run = 0; !stopping; run++) {

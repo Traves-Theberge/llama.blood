@@ -51,13 +51,11 @@ const handlers = {
     running = false
     show(`${stopped ? 'Stopped' : 'Done'}: ${count} tokens in ${seconds.toFixed(1)} s.`)
   },
-  error({ message }) {
-    // A refused prompt leaves the model usable; anything else does not.
-    if (ready && output.dataset.started === 'no') {
-      running = false
-      show(message, true)
-    } else fail(message)
+  refused({ message }) {
+    running = false
+    show(message, true)
   },
+  error({ message }) { fail(message) },
 }
 
 file.addEventListener('change', () => {
@@ -71,7 +69,6 @@ file.addEventListener('change', () => {
   show('Reading the model…')
   worker = new Worker('worker.js', { type: 'module' })
   worker.onmessage = ({ data }) => {
-    if (data.type === 'text') output.dataset.started = 'yes'
     handlers[data.type](data)
     refresh()
   }
@@ -84,7 +81,6 @@ form.addEventListener('submit', event => {
   if (!ready || running) return
   running = true
   output.textContent = prompt.value
-  output.dataset.started = 'no'
   show('Reading the prompt…')
   refresh()
   worker.postMessage({ type: 'generate', prompt: prompt.value, maxTokens: max.valueAsNumber })

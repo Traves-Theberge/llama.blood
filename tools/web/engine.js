@@ -4,6 +4,7 @@ const TEXT_BYTES = 65536
 const MAX_FILE_BYTES = 2 ** 30
 const decoder = new TextDecoder()
 
+/** A problem to show the user. With a `cause`, the engine has crashed and must be dropped. */
 export class EngineError extends Error {}
 
 export class Engine {
