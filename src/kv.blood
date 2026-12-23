@@ -13,7 +13,7 @@ pub struct Cell {
     pub owed: u64,
 }
 
-const EMPTY: Cell = Cell { pos: .None, owed: 0 }
+pub const EMPTY: Cell = Cell { pos: .None, owed: 0 }
 
 @derive(Eq, Hash)
 pub struct Cells {
@@ -95,21 +95,29 @@ fn Cells.close_gap(mut c: Cells, from: u64, by: u64) {
 }
 
 /// Runs of cells whose keys owe a rotation, which the caller must now apply.
-pub fn Cells.settle(mut c: Cells) -> Vec<Turn> {
-    let turns: Vec<Turn> = []
-    if !c.moved { return turns }
+/// With `still` they also cover cells that did not move, once any cell did.
+/// llama.cpp then rotates the whole cache, which matters if its rotations also stretch the keys.
+pub fn Cells.settle(mut c: Cells, still: bool) -> Vec<Turn> {
+    if !c.moved { return [] }
     c.moved = false
+    let end = c.end
+    turns(mut c.cells.slice_mut(0, end), still)
+}
+
+/// Clears what `cells` owe and returns it as runs.
+pub fn turns(mut cells: [Cell], still: bool) -> Vec<Turn> {
+    let list: Vec<Turn> = []
     let i: u64 = 0
-    while i < c.end {
+    while i < cells.len() {
         let from = i
-        let by = c.cells[i].owed
-        while i < c.end && c.cells[i].owed == by {
-            c.cells[i].owed = 0
+        let by = cells[i].owed
+        while i < cells.len() && cells[i].owed == by {
+            cells[i].owed = 0
             i += 1
         }
-        if by != 0 { turns.push(Turn { from, to: i, by }) }
+        if by != 0 || still { list.push(Turn { from, to: i, by }) }
     }
-    turns
+    list
 }
 
 /// One past the last cell in use.

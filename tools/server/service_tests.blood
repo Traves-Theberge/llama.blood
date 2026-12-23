@@ -5,11 +5,12 @@ namespace bllama_server.service_tests
 /// reply takes seconds. A count that stands still shows that nothing is being computed.
 layer Slow(count: std.sync.Atomic<u64>): bllama.backend.ComputeBackend needs { bllama.backend.ComputeBackend } {
     fn project(
-        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config, start: u64,
+        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
+        rope: bllama.backend.Rope, start: u64,
     ) -> () {
         count.fetch_add(1, .Relaxed)
         pause(2)
-        bllama.backend.ComputeBackend.project(mut groups, file, w, c, start)
+        bllama.backend.ComputeBackend.project(mut groups, file, w, c, rope, start)
     }
     ..
 }

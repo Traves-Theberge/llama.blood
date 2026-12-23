@@ -170,8 +170,8 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
             return
         },
     }
-    seen.add("model: ok")
-    let ctx = std.num.min(model.config.train_ctx, 1 + t.pick(3))
+    seen.add("model: ${gguf.get_str(file, "general.architecture") ?? ""}")
+    let ctx = std.num.min(model.config.train_ctx, 1 + t.pick(8))
     let session = bllama.model.Session.new(model.config, ctx)
     within(start, limit * 4, "Model.load and Session.new")
     let samplers: Vec<bllama.sampler.Sampler> = []
@@ -179,7 +179,7 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
         let settings = any_settings(mut t)
         try { samplers.push(bllama.sampler.Sampler.new(settings, words)?) } catch { e => std.test.fail_msg("settings refused: $e") }
     }
-    for _i in 0..1 + t.pick(4) {
+    for _i in 0..1 + t.pick(8) {
         let change = t.pick(8)
         if change == 5 { session.shift(t.pick(3), t.pick(3)) }
         if change == 6 { session.truncate(t.pick(3)) }

@@ -92,14 +92,14 @@ bllama/
    - Compute `data_base = align_up(cursor_pos, alignment)` using checked math.
    - For every tensor: verify `ne0 % block_elems == 0`, `offset % alignment == 0`, and `data_base + offset + expected_bytes <= file_len`. Reject overlapping tensors and a file that ends before the final tensor's alignment padding.
 6. **Required Llama Metadata Keys:**
-   - `general.architecture` (require `"llama"` for v0.1), `general.alignment` (default `32`)
+   - `general.architecture` (one of those in `src/config.blood`), `general.alignment` (default `32`)
    - `llama.block_count` (`n_layers`), `llama.embedding_length` (`dim`), `llama.feed_forward_length` (`hidden_dim`)
    - `llama.attention.head_count` (`n_heads`), `llama.attention.head_count_kv` (`n_kv_heads`, defaults to `n_heads`)
    - `llama.attention.layer_norm_rms_epsilon` (`rms_eps`), `llama.rope.freq_base` (`rope_theta`)
 7. **Weight access (`src/weights.blood`):**
    - Functions take the whole file as a borrowed `[u8]` and return borrowed slices, with no copying. The caller decides where the bytes come from: an in-memory buffer now, OS `mmap` or a browser-fetched buffer later.
    - This is not a service because Blood rejects a layer op that returns a borrow of its own state (`view_escapes`).
-8. **Parser implementation:** `src/gguf.blood` uses `inspect_strict` from Blood's first-party `gguf` package, then requires version 3 and the `llama` architecture. The guards above still apply and are tested against `parity/fixtures/malformed/`.
+8. **Parser implementation:** `src/gguf.blood` uses `inspect_strict` from Blood's first-party `gguf` package, then requires version 3 and a known architecture. The guards above still apply and are tested against `parity/fixtures/malformed/`.
 
 ---
 

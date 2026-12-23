@@ -1,0 +1,138 @@
+/// KV cache cells of layers with a sliding window, which see only the latest positions.
+///
+/// llama.cpp keeps these layers in a cache of their own, whose cells can be reused once their token
+/// has left the window. That happens only after a context shift or a truncation, when the search for
+/// a cell starts again from the front. This follows its `find_slot` and `apply_ubatch` for one
+/// sequence fed one token at a time and a cache as large as the context (`swa_full`).
+namespace bllama.window
+
+pub struct Cells {
+    priv cells: Vec<bllama.kv.Cell>,
+    /// How many positions a token sees, counting its own.
+    priv window: u64,
+    /// Where the search for the next cell starts.
+    priv head: u64,
+    priv used: u64,
+    /// Whether any key may owe a rotation.
+    priv moved: bool,
+}
+
+pub fn Cells.new(size: u64, window: u64) -> Cells {
+    let cells: Vec<bllama.kv.Cell> = Vec.with_capacity(size)
+    for _i in 0..size { cells.push(bllama.kv.EMPTY) }
+    Cells { cells, window, head: 0, used: 0, moved: false }
+}
+
+pub fn Cells.clear(mut c: Cells) {
+    for cell in mut c.cells { cell = bllama.kv.EMPTY }
+    c.head = 0
+    c.used = 0
+    c.moved = false
+}
+
+/// Whether the model has no sliding window.
+pub fn Cells.is_unused(c: Cells) -> bool { c.cells.is_empty() }
+
+fn Cells.start(c: Cells) -> u64 { if c.head > c.used + 2 { 0 } else { c.head } }
+
+/// How many tokens can be placed before one takes a cell that others may still see: at least 1.
+pub fn Cells.free_run(c: Cells, most: u64) -> u64 {
+    let start = c.start()
+    let n: u64 = 0
+    while n < most && start + n < c.cells.len() && c.cells[start + n].pos.is_none() { n += 1 }
+    std.num.max(n, 1)
+}
+
+/// Gives position `pos` a cell and returns it, or nothing when every cell is in use.
+pub fn Cells.place(mut c: Cells, pos: u64) -> Option<u64> {
+    let i = c.start()
+    let next = c.next()
+    for _tested in 0..c.cells.len() + 1 {
+        if i >= c.cells.len() { i = 0 }
+        let old = c.cells[i].pos
+        let free = if old is .Some(p) { next - p >= c.window } else { true }
+        if free {
+            // The positions held must have no gap, so everything up to the lost one goes too.
+            if old is .Some(p) { let _first = c.free(0, p + 1) }
+            c.cells[i] = bllama.kv.Cell { pos: .Some(pos), owed: 0 }
+            c.used += 1
+            c.head = i + 1
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// One more than the highest position held.
+fn Cells.next(c: Cells) -> u64 {
+    let next: u64 = 0
+    for cell in c.cells { if cell.pos is .Some(p) { next = std.num.max(next, p + 1) } }
+    next
+}
+
+/// Frees the cells of positions `from..to` and returns the first one.
+fn Cells.free(mut c: Cells, from: u64, to: u64) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..c.cells.len() {
+        let .Some(pos) = c.cells[i].pos else { continue }
+        if pos < from || pos >= to { continue }
+        c.cells[i] = bllama.kv.EMPTY
+        c.used -= 1
+        if first.is_none() { first = .Some(i) }
+    }
+    first
+}
+
+/// Drops positions `from..to`.
+pub fn Cells.remove(mut c: Cells, from: u64, to: u64) {
+    if c.free(from, to) is .Some(i) { c.head = std.num.min(c.head, i) }
+}
+
+/// Drops the `discard` positions after the first `keep` of `len` and moves the rest down.
+pub fn Cells.shift(mut c: Cells, len: u64, keep: u64, discard: u64) {
+    if keep >= len { return }
+    let by = std.num.min(discard, len - keep)
+    c.remove(keep, keep + by)
+    if by == 0 || keep + by == len { return }
+    for cell in mut c.cells {
+        let .Some(pos) = cell.pos else { continue }
+        if pos < keep + by { continue }
+        cell = bllama.kv.Cell { pos: .Some(pos - by), owed: cell.owed + by }
+        c.moved = true
+    }
+    c.head = 0
+}
+
+/// Whether the first `len` positions can be continued: the next token must find all it sees.
+pub fn Cells.can_continue(c: Cells, len: u64) -> bool {
+    let first = if len + 1 > c.window { len + 1 - c.window } else { 0 }
+    let held: u64 = 0
+    for cell in c.cells { if cell.pos is .Some(p) { if p >= first && p < len { held += 1 } } }
+    held == len - std.num.min(first, len)
+}
+
+/// Runs of cells whose keys must now be rotated. With `still`, that includes those that did not move.
+pub fn Cells.settle(mut c: Cells, still: bool) -> Vec<bllama.kv.Turn> {
+    if !c.moved { return [] }
+    c.moved = false
+    let end = c.end()
+    bllama.kv.turns(mut c.cells.slice_mut(0, end), still)
+}
+
+/// One past the last cell in use.
+pub fn Cells.end(c: Cells) -> u64 {
+    let end = c.cells.len()
+    while end > 0 && c.cells[end - 1].pos.is_none() { end -= 1 }
+    end
+}
+
+/// Cells before `end` that the token at position `pos` does not see.
+pub fn Cells.hidden(c: Cells, pos: u64) -> Vec<u64> {
+    let list: Vec<u64> = []
+    for i in 0..c.end() {
+        let seen = if c.cells[i].pos is .Some(p) { p + c.window > pos } else { false }
+        if !seen { list.push(i) }
+    }
+    list
+}

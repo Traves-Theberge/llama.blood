@@ -67,6 +67,13 @@ test "F16 batches" {
     provide { std.sys.Host, std.tasks.PoolTasks } { compare("SmolLM2-135M-Instruct-F16.gguf", 40, [5], false)? }
 }
 
+// Tiny random models, one per kind of attention.
+test "batches of other architectures" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["llama-bias", "qwen3", "gemma", "gemma2", "gemma3", "phi3-long"] { compare("arch/$name.gguf", 180, PARTS, true)? }
+    }
+}
+
 test "a prompt longer than one batch" {
     provide { std.sys.Host, std.tasks.PoolTasks } { compare("stories15M-q8_0.gguf", 700, [bllama.model.BATCH + 5], false)? }
 }

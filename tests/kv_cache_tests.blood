@@ -11,30 +11,58 @@ struct Run { model: str, ctx: u64, steps: Vec<Step> }
 struct Golden { runs: Vec<Run> }
 
 test "stories15M F32 after cache edits" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { replay("stories15M.gguf")? }
+    provide { std.sys.Host, bllama.backend.SingleThread } { replay("ref_cache.json", "stories15M.gguf")? }
 }
 
 test "stories15M Q8_0 after cache edits" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { replay("stories15M-q8_0.gguf")? }
+    provide { std.sys.Host, bllama.backend.SingleThread } { replay("ref_cache.json", "stories15M-q8_0.gguf")? }
 }
 
 test "stories15M Q4_0 after cache edits" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { replay("stories15M-q4_0.gguf")? }
+    provide { std.sys.Host, bllama.backend.SingleThread } { replay("ref_cache.json", "stories15M-q4_0.gguf")? }
 }
 
 test "SmolLM2 Q4_K_M after cache edits" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { replay("SmolLM2-135M-Instruct-Q4_K_M.gguf")? }
+    provide { std.sys.Host, bllama.backend.SingleThread } { replay("ref_cache.json", "SmolLM2-135M-Instruct-Q4_K_M.gguf")? }
 }
 
 test "stories110M F16 after cache edits" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { replay("llama2.c-stories110M.f16.gguf")? }
+    provide { std.sys.Host, bllama.backend.SingleThread } { replay("ref_cache.json", "llama2.c-stories110M.f16.gguf")? }
+}
+
+// Tiny random models written by `parity/make_models.py`: one or more for each architecture.
+
+test "Gemma 3 with a sliding window" { provide { std.sys.Host, bllama.backend.SingleThread } { arch("gemma3")? } }
+
+test "Gemma" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["gemma", "gemma2", "gemma3-plain"] { arch(name)? } }
+}
+
+test "Llama with biases, head sizes and rope scaling" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["llama-bias", "llama-headdim", "llama-freqs", "llama-linear", "llama-yarn"] { arch(name)? }
+    }
+}
+
+test "Qwen" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["qwen2", "qwen2-yarn", "qwen3"] { arch(name)? } }
+}
+
+test "Phi-3" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["phi3", "phi3-short", "phi3-long"] { arch(name)? } }
+}
+
+fn arch(name: str) -> ()
+needs { std.sys.Env, std.sys.Fs, std.test.Asserts, bllama.backend.ComputeBackend }
+fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, bllama.model.ModelError } {
+    replay("ref_arch.json", "arch/$name.gguf")?
 }
 
 /// Repeats every step recorded for one model and compares a hash of all logits after each.
-fn replay(name: str) -> ()
+fn replay(reference: str, name: str) -> ()
 needs { std.sys.Env, std.sys.Fs, std.test.Asserts, bllama.backend.ComputeBackend }
 fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, bllama.model.ModelError } {
-    let golden = std.json.decode<Golden>(std.sys.Fs.read_text("parity/fixtures/golden/ref_cache.json")?)?
+    let golden = std.json.decode<Golden>(std.sys.Fs.read_text("parity/fixtures/golden/$reference")?)?
     let evals: u64 = 0
     for run in golden.runs {
         if run.model != name { continue }
@@ -86,8 +114,8 @@ test "the layout and rotations after a shift" {
     assert c.get(3).pos == .Some(1u64)
     c.shift(2, 1)
     // The two shifts are applied as one rotation.
-    assert c.settle() == [bllama.kv.Turn { from: 3, to: 4, by: 2 }, bllama.kv.Turn { from: 5, to: 6, by: 3 }]
-    assert c.settle().is_empty()
+    assert c.settle(false) == [bllama.kv.Turn { from: 3, to: 4, by: 2 }, bllama.kv.Turn { from: 5, to: 6, by: 3 }]
+    assert c.settle(false).is_empty()
 
     // New tokens fill the holes from the start.
     assert c.place() == .Some(1u64)

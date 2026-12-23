@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Writes tiny models with random weights, one or more per architecture, that use every feature the
+loader supports. Needs numpy and llama.cpp's gguf-py (put it on PYTHONPATH).
+
+    python3 parity/make_models.py models/stories15M.gguf models/arch
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+from gguf import GGUFReader, GGUFWriter
+
+VOCAB = 512
+SPECIAL = [b"<|endoftext|>", b"<|im_start|>", b"<|im_end|>"]
+
+BASE = {"dim": 48, "heads": 4, "kv": 2, "head_dim": 12, "hidden": 80, "layers": 3, "floats": {}, "ints": {}, "strs": {}}
+SWA = {"attention.sliding_window": 7}
+MODELS: dict[str, dict] = {
+    "llama-bias": {"arch": "llama", "bias": "qkvogud"},
+    "llama-headdim": {"arch": "llama", "head_dim": 16, "own_output": True},
+    "llama-freqs": {"arch": "llama", "factors": {"rope_freqs": (1.0, 9.0)}, "floats": {"rope.freq_base": 500000.0}},
+    "llama-linear": {"arch": "llama", "floats": {"rope.scaling.factor": 4.0}, "strs": {"rope.scaling.type": "linear"}},
+    "llama-yarn": {"arch": "llama", "floats": {"rope.scaling.factor": 4.0}, "strs": {"rope.scaling.type": "yarn"},
+                   "ints": {"rope.scaling.original_context_length": 64}},
+    "qwen2": {"arch": "qwen2", "bias": "qkv", "floats": {"rope.freq_base": 1000000.0}},
+    "qwen2-yarn": {"arch": "qwen2", "bias": "qkv", "floats": {"rope.freq_base": 1000000.0, "rope.scaling.factor": 8.0},
+                   "strs": {"rope.scaling.type": "yarn"}, "ints": {"rope.scaling.original_context_length": 32}},
+    "qwen3": {"arch": "qwen3", "head_dim": 16, "qk_norm": True, "own_output": True},
+    "gemma": {"arch": "gemma", "head_dim": 16, "kv": 1},
+    "gemma2": {"arch": "gemma2", "head_dim": 16, "post": True, "layers": 4, "ints": SWA,
+               "floats": {"attn_logit_softcapping": 5.0, "final_logit_softcapping": 3.0}},
+    "gemma3": {"arch": "gemma3", "head_dim": 16, "kv": 1, "post": True, "qk_norm": True, "layers": 7, "ints": SWA,
+               "floats": {"rope.freq_base": 1000000.0, "rope.scaling.factor": 8.0}, "strs": {"rope.scaling.type": "linear"}},
+    "gemma3-plain": {"arch": "gemma3", "head_dim": 16, "kv": 1, "post": True, "qk_norm": True},
+    "phi3": {"arch": "phi3", "kv": 4, "fused": True, "own_output": True},
+    "phi3-short": {"arch": "phi3", "kv": 4, "fused": True, "own_output": True,
+                  "factors": {"rope_factors_long": (1.0, 40.0), "rope_factors_short": (1.0, 2.0)},
+                  "floats": {"rope.scaling.attn_factor": 1.19}, "strs": {"rope.scaling.type": "longrope"},
+                  "ints": {"rope.scaling.original_context_length": 4096}},
+    "phi3-long": {"arch": "phi3", "fused": True, "own_output": True,
+                  "factors": {"rope_factors_long": (1.0, 40.0), "rope_factors_short": (1.0, 2.0)},
+                  "strs": {"rope.scaling.type": "longrope"}, "ints": {"rope.scaling.original_context_length": 128}},
+}
+
+
+def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
+    m = {**BASE, **spec}
+    rng = np.random.default_rng(sum(name.encode()))
+    w = GGUFWriter(path, m["arch"])
+    dim, heads, kv, hd, hidden = m["dim"], m["heads"], m["kv"], m["head_dim"], m["hidden"]
+    w.add_name(name)
+    w.add_context_length(256)
+    w.add_embedding_length(dim)
+    w.add_block_count(m["layers"])
+    w.add_feed_forward_length(hidden)
+    w.add_head_count(heads)
+    w.add_head_count_kv(kv)
+    w.add_layer_norm_rms_eps(1e-6)
+    if hd * heads != dim:
+        w.add_key_length(hd)
+        w.add_value_length(hd)
+        w.add_rope_dimension_count(hd)
+    for key, value in m["floats"].items():
+        w.add_float32(f"{m['arch']}.{key}", value)
+    for key, value in m["ints"].items():
+        w.add_uint32(f"{m['arch']}.{key}", value)
+    for key, value in m["strs"].items():
+        w.add_string(f"{m['arch']}.{key}", value)
+
+    def field(key: str) -> list:
+        f = vocab.fields[key]
+        return [f.parts[i] for i in f.data[:VOCAB]]
+
+    w.add_tokenizer_model("llama")
+    # These replace the last tokens. A Phi-3 file must have the first.
+    keep = VOCAB - len(SPECIAL)
+    w.add_token_list([bytes(p) for p in field("tokenizer.ggml.tokens")[:keep]] + SPECIAL)
+    w.add_token_scores([float(p[0]) for p in field("tokenizer.ggml.scores")[:keep]] + [0.0] * len(SPECIAL))
+    w.add_token_types([int(p[0]) for p in field("tokenizer.ggml.token_type")[:keep]] + [3] * len(SPECIAL))
+    w.add_bos_token_id(1)
+    w.add_eos_token_id(2)
+
+    def tensor(key: str, *shape: int, scale: float = 1.0, offset: float = 0.0) -> None:
+        w.add_tensor(key, (rng.standard_normal(shape) * scale + offset).astype(np.float32))
+
+    inner, kv_dim = heads * hd, kv * hd
+    tensor("token_embd.weight", VOCAB, dim)
+    if m.get("own_output"):
+        tensor("output.weight", VOCAB, dim)
+    tensor("output_norm.weight", dim, scale=0.2, offset=1.0)
+    for key, (low, high) in m.get("factors", {}).items():
+        w.add_tensor(f"{key}.weight", np.linspace(low, high, hd // 2, dtype=np.float32))
+    s = dim**-0.5
+    for i in range(m["layers"]):
+        b = f"blk.{i}."
+        for key in ["attn_norm", "ffn_norm"] + (["post_attention_norm", "post_ffw_norm"] if m.get("post") else []):
+            tensor(f"{b}{key}.weight", dim, scale=0.2, offset=1.0)
+        if m.get("qk_norm"):
+            tensor(f"{b}attn_q_norm.weight", hd, scale=0.2, offset=1.0)
+            tensor(f"{b}attn_k_norm.weight", hd, scale=0.2, offset=1.0)
+        if m.get("fused"):
+            tensor(f"{b}attn_qkv.weight", inner + 2 * kv_dim, dim, scale=s)
+            tensor(f"{b}ffn_up.weight", hidden * 2, dim, scale=s)
+        else:
+            tensor(f"{b}attn_q.weight", inner, dim, scale=s)
+            tensor(f"{b}attn_k.weight", kv_dim, dim, scale=s)
+            tensor(f"{b}attn_v.weight", kv_dim, dim, scale=s)
+            tensor(f"{b}ffn_gate.weight", hidden, dim, scale=s)
+            tensor(f"{b}ffn_up.weight", hidden, dim, scale=s)
+        tensor(f"{b}attn_output.weight", dim, inner, scale=s)
+        tensor(f"{b}ffn_down.weight", dim, hidden, scale=s)
+        sizes = {"q": ("attn_q", inner), "k": ("attn_k", kv_dim), "v": ("attn_v", kv_dim), "o": ("attn_output", dim),
+                 "g": ("ffn_gate", hidden), "u": ("ffn_up", hidden), "d": ("ffn_down", dim)}
+        for letter in m.get("bias", ""):
+            tensor(f"{b}{sizes[letter][0]}.bias", sizes[letter][1], scale=0.3)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def main() -> int:
+    vocab, out = GGUFReader(sys.argv[1]), Path(sys.argv[2])
+    out.mkdir(parents=True, exist_ok=True)
+    for name, spec in MODELS.items():
+        write(out / f"{name}.gguf", name, spec, vocab)
+        print(name, (out / f"{name}.gguf").stat().st_size)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

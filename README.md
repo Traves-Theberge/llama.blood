@@ -90,14 +90,15 @@ Its logits are bit for bit the same as llama.cpp's too, but it runs on one threa
 
 ## Supported models
 
-- **Architecture:** `llama`, including grouped-query attention and tied output weights. RoPE scaling is refused, not ignored.
+- **Architectures:** `llama` (Llama 1 to 3.3, Mistral, SmolLM), `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3` and `phi3`. Mixture-of-experts models aren't supported yet.
+- **RoPE scaling:** linear, YaRN, LongRoPE and Llama 3's frequency factors. Other kinds are refused, not ignored.
 - **Tensor types:** `F32`, `F16`, `Q8_0`, `Q5_0`, `Q4_0`, `Q4_K` and `Q6_K`, mixed freely within a file.
 - **Tokenizer:** SentencePiece, and byte-level BPE with the GPT-2, SmolLM, Llama 3 or Qwen2 pre-tokenizer. Others are refused.
 - **Chat templates:** the 55 formats llama.cpp has built in. There is no Jinja interpreter, so a customized template gets the plain version of its format, as with llama.cpp's `--no-jinja`. SmolLM2 and Qwen2 templates match their Jinja exactly.
 
 ## Parity with llama.cpp
 
-Each model gets 8 prompts (7 for SmolLM2, which can't take an empty one) and 48 greedy steps per prompt. Both engines are fed the same tokens, and every logit is compared at every step.
+Each model gets 8 prompts (7 for SmolLM2 and Qwen, which can't take an empty one) and 48 greedy steps per prompt. Both engines are fed the same tokens, and every logit is compared at every step.
 
 | Model | Type | Largest difference | Identical logits |
 | :--- | :--- | ---: | ---: |
@@ -110,10 +111,16 @@ Each model gets 8 prompts (7 for SmolLM2, which can't take an empty one) and 48 
 | stories110M | F16 | 0.0 | 100% |
 | SmolLM2-135M-Instruct | F16 | 0.0 | 100% |
 | SmolLM2-135M-Instruct | Q4_K_M | 0.0 | 100% |
+| Llama-3.2-1B-Instruct | Q4_K_M | 0.0 | 100% |
+| Qwen2.5-0.5B-Instruct | Q4_K_M | 0.0 | 100% |
+| Qwen3-0.6B | Q8_0 | 0.0 | 100% |
+| Gemma-3-270m-it | Q8_0 | 0.0 | 100% |
+| 15 tiny random models, covering all seven architectures and every RoPE scaling | F32 | 0.0 | 100% |
 
 What "the same as llama.cpp" means here:
 
 - The reference is llama.cpp's CPU backend on x86-64 with AVX2, as built by `llama-cpp-python` 0.3.38, with an `F32` KV cache.
+- Layers with a sliding window (Gemma 2 and 3) follow llama.cpp's full-size cache (`--swa-full`).
 - The reference evaluates one token at a time. `bllama` gives the same bits however it splits a prompt, but llama.cpp uses different kernels for batches, so its own results change with batching: by up to 0.49 for one `Q4_K_M` logit.
 
 - Seeded sampling picks the same tokens too, with two exceptions: llama.cpp leaves the order of exactly equal logits to the C++ library, and its typical sampler produces NaN scores when top-n-sigma has masked tokens.
@@ -160,8 +167,8 @@ It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in
 | Part | State |
 | :--- | :--- |
 | GGUF v3 loader | Done |
-| Tokenizers | Done; five vocabularies match llama.cpp on 356 texts each |
-| Llama transformer, KV cache, multithreaded CPU backend | Done |
+| Tokenizers | Done; six vocabularies match llama.cpp on 356 texts each |
+| Transformer for seven architectures, KV cache, multithreaded CPU backend | Done |
 | Streaming CLI | Done |
 | Quantized models (`Q8_0`, `Q5_0`, `Q4_0`, `Q4_K`, `Q6_K`) | Done |
 | Chat templates | Done; all 55 of llama.cpp's built-in formats |
@@ -185,6 +192,7 @@ The tests read these files from `models/`:
 
 - `stories15M.gguf`, from the quick start
 - `SmolLM2-135M-Instruct-Q4_K_M.gguf`, from [unsloth/SmolLM2-135M-Instruct-GGUF](https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF)
+- `arch/*.gguf`, tiny random models for every architecture: `python3 parity/make_models.py models/stories15M.gguf models/arch`, with llama.cpp's `gguf-py` on `PYTHONPATH`
 - `vocab/gpt-2.gguf`, `vocab/llama-bpe.gguf` and `vocab/qwen2.gguf`: llama.cpp's [`models/ggml-vocab-*.gguf`](https://github.com/ggml-org/llama.cpp/tree/master/models) without the `ggml-vocab-` prefix
 
 | Path | Contents |

@@ -234,8 +234,10 @@ fn Draft.weights(mut d: Draft, mut t: std.Tape, name: str, cols: u64, rows: u64,
     d.tensor(mut t, name, cols, rows, kind)
 }
 
-/// Adds the settings and weights of a tiny Llama model.
-fn Draft.model(mut d: Draft, mut t: std.Tape, vocab: u64) {
+const ARCHITECTURES: [str; 7] = ["llama", "qwen2", "qwen3", "gemma", "gemma2", "gemma3", "phi3"]
+
+/// Adds the settings and weights of a tiny model.
+fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
     // Quantized rows come in blocks of 32 or 256, so those formats need wider models.
     let size = t.pick(48)
     let kinds: Vec<u32> = [bllama.quant.F32, bllama.quant.F16]
@@ -255,39 +257,90 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, vocab: u64) {
         kinds = [bllama.quant.Q4_K, bllama.quant.Q6_K, bllama.quant.Q8_0, bllama.quant.Q4_0]
     }
     let head_dim = dim / heads
+    if t.pick(4) == 3 {
+        head_dim *= 2
+        d.set_word(mut t, "$arch.attention.key_length", head_dim.to_u32())
+        d.set_word(mut t, "$arch.attention.value_length", head_dim.to_u32())
+    }
     let kv_heads = heads >> t.pick(3)
     if kv_heads == 0 { kv_heads = 1 }
     let layers = 1 + t.pick(3)
     if size == 47 { layers = 1 }
 
-    d.set_word(mut t, "llama.embedding_length", dim.to_u32())
-    d.set_word(mut t, "llama.attention.head_count", heads.to_u32())
-    if kv_heads != heads || t.bool() { d.set_word(mut t, "llama.attention.head_count_kv", kv_heads.to_u32()) }
-    d.set_word(mut t, "llama.feed_forward_length", hidden.to_u32())
-    d.set_word(mut t, "llama.block_count", layers.to_u32())
+    d.set_word(mut t, "$arch.embedding_length", dim.to_u32())
+    d.set_word(mut t, "$arch.attention.head_count", heads.to_u32())
+    if kv_heads != heads || t.bool() { d.set_word(mut t, "$arch.attention.head_count_kv", kv_heads.to_u32()) }
+    d.set_word(mut t, "$arch.feed_forward_length", hidden.to_u32())
+    d.set_word(mut t, "$arch.block_count", layers.to_u32())
     let ctx = [8u32, 1u32, 2048u32, 1048576u32][t.pick(4)]
-    d.set_word(mut t, "llama.context_length", ctx)
-    d.set_float(mut t, "llama.attention.layer_norm_rms_epsilon", 0.00001)
-    if t.bool() { d.set_word(mut t, "llama.rope.dimension_count", head_dim.to_u32()) }
-    if t.bool() { d.set_float(mut t, "llama.rope.freq_base", 500000.0) }
+    d.set_word(mut t, "$arch.context_length", ctx)
+    d.set_float(mut t, "$arch.attention.layer_norm_rms_epsilon", 0.00001)
+    if t.bool() { d.set_word(mut t, "$arch.rope.dimension_count", head_dim.to_u32()) }
+    if t.bool() { d.set_float(mut t, "$arch.rope.freq_base", 500000.0) }
     let scaling = t.pick(16)
-    if scaling >= 14 { d.set_str(mut t, "llama.rope.scaling.type", if scaling == 15 { "linear" } else { "none" }) }
+    if scaling >= 11 {
+        d.set_str(mut t, "$arch.rope.scaling.type", ["none", "linear", "yarn", "longrope", "other"][scaling - 11])
+        let factor = [4.0f32, 1.0f32, 0.0f32, 0.5f32][t.pick(4)]
+        if t.bool() { d.set_float(mut t, "$arch.rope.scaling.factor", factor) }
+        let trained = [4u32, 2048u32, 0u32][t.pick(3)]
+        if t.bool() { d.set_word(mut t, "$arch.rope.scaling.original_context_length", trained) }
+        if t.bool() { d.set_float(mut t, "$arch.rope.scaling.attn_factor", 1.25) }
+    }
+    let window = 1 + t.pick(4).to_u32()
+    if t.pick(3) == 2 { d.set_word(mut t, "$arch.attention.sliding_window", window) }
+    if t.pick(4) == 3 {
+        d.set_float(mut t, "$arch.attn_logit_softcapping", 50.0)
+        d.set_float(mut t, "$arch.final_logit_softcapping", 30.0)
+    }
 
+    let inner = heads * head_dim
     let kv_dim = kv_heads * head_dim
+    let biases = t.pick(4) == 3
+    let norms_queries = arch == "qwen3" || arch == "gemma3"
+    let norms_results = arch == "gemma2" || arch == "gemma3"
     d.weights(mut t, "token_embd.weight", dim, vocab, kinds)
+    if t.pick(8) == 7 {
+        for name in ["rope_freqs", "rope_factors_long", "rope_factors_short"] {
+            if t.bool() { d.tensor(mut t, "$name.weight", head_dim / 2, 1, bllama.quant.F32) }
+        }
+    }
     for l in 0..layers {
         d.tensor(mut t, "blk.$l.attn_norm.weight", dim, 1, bllama.quant.F32)
-        d.weights(mut t, "blk.$l.attn_q.weight", dim, dim, kinds)
-        d.weights(mut t, "blk.$l.attn_k.weight", dim, kv_dim, kinds)
-        d.weights(mut t, "blk.$l.attn_v.weight", dim, kv_dim, kinds)
-        d.weights(mut t, "blk.$l.attn_output.weight", dim, dim, kinds)
+        if arch == "phi3" && t.pick(8) != 7 {
+            d.weights(mut t, "blk.$l.attn_qkv.weight", dim, inner + 2 * kv_dim, kinds)
+        } else {
+            d.weights(mut t, "blk.$l.attn_q.weight", dim, inner, kinds)
+            d.weights(mut t, "blk.$l.attn_k.weight", dim, kv_dim, kinds)
+            d.weights(mut t, "blk.$l.attn_v.weight", dim, kv_dim, kinds)
+        }
+        d.weights(mut t, "blk.$l.attn_output.weight", inner, dim, kinds)
         d.tensor(mut t, "blk.$l.ffn_norm.weight", dim, 1, bllama.quant.F32)
-        d.weights(mut t, "blk.$l.ffn_gate.weight", dim, hidden, kinds)
-        d.weights(mut t, "blk.$l.ffn_up.weight", dim, hidden, kinds)
+        if arch == "phi3" {
+            d.weights(mut t, "blk.$l.ffn_up.weight", dim, hidden * 2, kinds)
+        } else {
+            d.weights(mut t, "blk.$l.ffn_gate.weight", dim, hidden, kinds)
+            d.weights(mut t, "blk.$l.ffn_up.weight", dim, hidden, kinds)
+        }
         d.weights(mut t, "blk.$l.ffn_down.weight", hidden, dim, kinds)
+        if norms_queries {
+            d.tensor(mut t, "blk.$l.attn_q_norm.weight", head_dim, 1, bllama.quant.F32)
+            d.tensor(mut t, "blk.$l.attn_k_norm.weight", head_dim, 1, bllama.quant.F32)
+        }
+        if norms_results {
+            d.tensor(mut t, "blk.$l.post_attention_norm.weight", dim, 1, bllama.quant.F32)
+            d.tensor(mut t, "blk.$l.post_ffw_norm.weight", dim, 1, bllama.quant.F32)
+        }
+        if biases {
+            d.tensor(mut t, "blk.$l.attn_q.bias", inner, 1, bllama.quant.F32)
+            d.tensor(mut t, "blk.$l.attn_k.bias", kv_dim, 1, bllama.quant.F32)
+            d.tensor(mut t, "blk.$l.attn_v.bias", kv_dim, 1, bllama.quant.F32)
+            d.tensor(mut t, "blk.$l.attn_output.bias", dim, 1, bllama.quant.F32)
+            d.tensor(mut t, "blk.$l.ffn_down.bias", dim, 1, bllama.quant.F32)
+        }
     }
     d.tensor(mut t, "output_norm.weight", dim, 1, bllama.quant.F32)
     if t.bool() { d.weights(mut t, "output.weight", dim, vocab, kinds) }
+    if t.pick(8) == 7 { d.tensor(mut t, "output.bias", vocab, 1, bllama.quant.F32) }
 }
 
 /// Fragments that make up random vocabularies and texts, so that texts contain known pieces.
@@ -399,7 +452,8 @@ fn Draft.vocabulary(mut d: Draft, mut t: std.Tape, vocab: Vocab) -> u64 {
 /// Writes a whole model file.
 pub fn build(mut t: std.Tape, mistakes: Mistakes, vocab: Vocab, with_model: bool) -> Vec<u8> {
     let d = Draft.new(mistakes)
-    d.set_str(mut t, "general.architecture", "llama")
+    let arch = ARCHITECTURES[t.pick(7)]
+    d.set_str(mut t, "general.architecture", arch)
     if t.pick(4) == 3 {
         d.align = 8 << t.pick(4)
         d.set_word(mut t, "general.alignment", d.align.to_u32())
@@ -412,7 +466,7 @@ pub fn build(mut t: std.Tape, mistakes: Mistakes, vocab: Vocab, with_model: bool
     }
     if with_model {
         let rows = if tokens != 0 && !d.odd(mut t) { tokens } else { 1 + t.pick(20) }
-        d.model(mut t, rows)
+        d.model(mut t, arch, rows)
     }
     d.finish(mut t)
 }
@@ -475,7 +529,7 @@ pub fn crowded_file(extra: u64) -> Vec<u8> {
     let t = std.tape.zeros()
     let d = Draft.new(Mistakes { format: 0, meaning: 0 })
     d.set_str(mut t, "general.architecture", "llama")
-    d.model(mut t, 1)
+    d.model(mut t, "llama", 1)
     for i in 0..extra { d.tensor(mut t, "extra.$i", 1, 1, bllama.quant.F32) }
     d.finish(mut t)
 }
@@ -512,7 +566,7 @@ pub fn mismatched_file(rows: u64) -> Vec<u8> {
     let d = Draft.new(Mistakes { format: 0, meaning: 0 })
     d.set_str(mut t, "general.architecture", "llama")
     d.set_strs(mut t, "tokenizer.ggml.tokens", ["a", "b", "c"])
-    d.model(mut t, rows)
+    d.model(mut t, "llama", rows)
     d.finish(mut t)
 }
 

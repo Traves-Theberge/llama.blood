@@ -20,7 +20,7 @@ test "matvec covers whole blocks and the tail" {
             for r in 0..3u64 { for c in 0..cols { w.push(((r + 1) * c).to_f32()) } }
             let out: [f32; 3] = [9.0, 9.0, 9.0]
             let file = le(w)
-            let m = bllama.weights.Matrix { span: gguf.Span { offset: 0, len: file.len() }, kind: bllama.quant.F32 }
+            let m = bllama.weights.Matrix { span: gguf.Span { offset: 0, len: file.len() }, kind: bllama.quant.F32, interleaved: false, stride: cols * 4 }
             bllama.backend.ComputeBackend.matmul(mut out, mut [], file, m, x, 1)
             for r in 0..3u64 { assert out[r] == ((r + 1) * sum).to_f32() }
         }
@@ -39,9 +39,10 @@ test "rmsnorm" {
 test "rope rotates adjacent pairs in every head" {
     provide { bllama.backend.SingleThread } {
         let x: [f32; 8] = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0]
-        bllama.backend.ComputeBackend.rope(mut x, 0, 4, 10000.0)
+        let rope = bllama.backend.Rope { base: 10000.0, scale: 1.0, magnitude: 1.0, split: false, factors: [], yarn: .None }
+        bllama.backend.ComputeBackend.rope(mut x, 0, 4, rope)
         assert x[0] == 1.0 && x[1] == 0.0 && x[2] == 0.0 && x[3] == 1.0
-        bllama.backend.ComputeBackend.rope(mut x, 3, 4, 10000.0)
+        bllama.backend.ComputeBackend.rope(mut x, 3, 4, rope)
         for head in [0u64, 4] {
             assert near(x[head], std.f64.cos(3.0))
             assert near(x[head + 1], std.f64.sin(3.0))
@@ -77,7 +78,7 @@ test "attend mixes values by key similarity" {
         // The third cell is a hole and the fourth is not in reach.
         let keys: Vec<f32> = [1.0, 0.0, 0.0, 1.0, 99.0, 99.0, 99.0, 99.0]
         let values: Vec<f32> = [10.0, 0.0, 0.0, 10.0, 99.0, 99.0, 99.0, 99.0]
-        let heads = bllama.backend.Heads { count: 1, kv_count: 1, dim: 2 }
+        let heads = bllama.backend.Heads { count: 1, kv_count: 1, dim: 2, scale: 1.0f32 / std.f32.sqrt(2.0), cap: 0.0 }
         bllama.backend.attend(mut out, [1.0f32, 0.0], [bllama.backend.HeadCache { keys, values }], heads, [bllama.backend.Reach { cells: 3, holes: [2] }])
         let a = std.f64.exp(1.0 / std.f64.sqrt(2.0))
         assert near(out[0], 10.0 * a / (a + 1.0))

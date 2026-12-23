@@ -27,6 +27,11 @@ test "Qwen2 BPE matches llama.cpp" {
     provide { std.sys.Host } { check_model("vocab/qwen2.gguf", "ref_tokenizer_qwen2.json")? }
 }
 
+// Phi-3 drops white space after its special tokens. This is a tiny model from `parity/make_models.py`.
+test "Phi-3 SentencePiece matches llama.cpp" {
+    provide { std.sys.Host } { check_model("arch/phi3.gguf", "ref_tokenizer_phi3.json")? }
+}
+
 fn check_model(model: str, reference: str) -> ()
 needs { std.sys.Env, std.sys.Fs, std.test.Asserts }
 fails { std.sys.IoError, std.json.Bad, std.Malformed, bllama.tokenizer.TokenizerError } {

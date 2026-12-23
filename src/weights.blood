@@ -10,7 +10,20 @@ pub fn slice(file: [u8], offset: u64, len: u64) -> [u8] fails { bllama.loader.Lo
 
 /// A checked matrix: where its rows are and how they are stored.
 @derive(Copy)
-pub struct Matrix { pub span: gguf.Span, pub kind: u32 }
+pub struct Matrix {
+    pub span: gguf.Span,
+    pub kind: u32,
+    /// See `bllama.quant.is_interleaved`.
+    pub interleaved: bool,
+    /// Bytes per row.
+    pub stride: u64,
+}
+
+/// `count` rows from `first` on, as a matrix that rounds sums like the whole one.
+pub fn Matrix.rows(m: Matrix, first: u64, count: u64) -> Matrix {
+    let span = gguf.Span { offset: m.span.offset + first * m.stride, len: count * m.stride }
+    Matrix { span, kind: m.kind, interleaved: m.interleaved, stride: m.stride }
+}
 
 /// Finds a tensor and checks it has exactly `cols` by `rows` elements in a format we can read.
 pub fn matrix(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Matrix fails { bllama.model.ModelError } {
@@ -18,7 +31,8 @@ pub fn matrix(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> M
     if !bllama.quant.is_supported(t.elem_type) { fail .Unsupported }
     if t.dims[0] != cols || t.dims[1] != rows || t.dims[2] != 1 || t.dims[3] != 1 { fail .BadShape }
     let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
-    Matrix { span, kind: t.elem_type }
+    if rows == 0 { fail .BadShape }
+    Matrix { span, kind: t.elem_type, interleaved: bllama.quant.is_interleaved(t.elem_type, rows), stride: span.len / rows }
 }
 
 /// Finds a normalization vector, which ggml always stores as F32.
@@ -26,6 +40,12 @@ pub fn norm(file: [u8], info: gguf.Info, name: str, len: u64) -> gguf.Span fails
     let m = matrix(file, info, name, len, 1)?
     if m.kind != bllama.quant.F32 { fail .Unsupported }
     m.span
+}
+
+/// `norm` for a vector that the file may leave out.
+pub fn optional(file: [u8], info: gguf.Info, name: str, len: u64) -> Option<gguf.Span> fails { bllama.model.ModelError } {
+    if gguf.find_tensor(file, info, name).is_none() { return .None }
+    .Some(norm(file, info, name, len)?)
 }
 
 /// Borrows the bytes of a span found by `matrix` or `norm`.

@@ -68,7 +68,9 @@ fails {
         if tokenizer.encode(job.prompt, false) != job.prompt_tokens {
             fail Mismatch { prompt: job.prompt.clone() }
         }
-        let s = bllama.model.Session.new(model.config, job.prompt_tokens.len() + job.generated_tokens.len())
+        // As large as the harness makes llama.cpp's, since some models scale rotations by the context's size.
+        let ctx = std.num.max(job.prompt_tokens.len() + job.generated_tokens.len(), 256)
+        let s = bllama.model.Session.new(model.config, ctx)
         let n = job.prompt_tokens.len()
         model.feed(file, mut s, job.prompt_tokens[0..n - 1])?
         model.forward(file, mut s, job.prompt_tokens[n - 1])?

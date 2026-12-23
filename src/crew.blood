@@ -40,7 +40,7 @@ struct Part {
     q: Vec<f32>,
     out: Vec<f32>,
     scores: Vec<f32>,
-    dim: u64,
+    heads: bllama.backend.Heads,
     cells: u64,
     holes: Vec<u64>,
 }
@@ -86,7 +86,8 @@ pub fn Crew.new(size: u64) -> Crew {
     let parts: Vec<std.sync.Mutex<Part>> = Vec.new_linear()
     for _i in 0..MAX_PARTS {
         parts.push_linear(std.sync.Mutex.new(Part {
-            cache: bllama.backend.HeadCache { keys: [], values: [] }, q: [], out: [], scores: [], dim: 0, cells: 0, holes: [],
+            cache: bllama.backend.HeadCache { keys: [], values: [] }, q: [], out: [], scores: [],
+            heads: bllama.backend.Heads { count: 0, kv_count: 0, dim: 0, scale: 1.0, cap: 0.0 }, cells: 0, holes: [],
         }))
     }
     Crew {
@@ -176,7 +177,7 @@ fn Crew.do_chunks(c: Crew, file: [u8], mut scratch: bllama.quant.Activations, la
         let kind = c.kind.load(.Relaxed)
         if kind == ATTENTION {
             c.parts[left - 1].with { mut p =>
-                bllama.backend.attend_shared(mut p.out, mut p.scores, p.q, p.cache, p.dim, p.cells, p.holes)
+                bllama.backend.attend_shared(mut p.out, mut p.scores, p.q, p.cache, p.heads, p.cells, p.holes)
             }
             let _ = c.finished.value.fetch_add(1, .Release)
             continue
@@ -223,7 +224,7 @@ pub fn Crew.multiply(
     for i in 0..x.len() { c.x[i].set(x[i]) }
     c.x_len.store(x.len(), .Relaxed)
     c.kind.store(m.kind, .Relaxed)
-    c.interleaved.store(bllama.quant.is_interleaved(m.kind, out.len()), .Relaxed)
+    c.interleaved.store(m.interleaved, .Relaxed)
     let row_bytes = m.span.len / out.len()
     c.row_bytes.store(row_bytes, .Relaxed)
     let start: u64 = 0
@@ -242,10 +243,10 @@ fn Crew.attend(
     r: bllama.backend.Reach,
 ) -> bool {
     let count = cache.len()
-    if c.size == 1 || count == 1 || count > MAX_PARTS || r.cells * m.dim < MIN_ATTENTION { return false }
+    if c.size == 1 || count == 1 || count > MAX_PARTS || r.cells * m.inner() < MIN_ATTENTION { return false }
     if c.taken.swap(true, .Acquire) { return false }
     defer c.taken.store(false, .Release)
-    let width = m.dim / count
+    let width = m.inner() / count
     for h in 0..count {
         c.parts[h].with { mut p =>
             std.mem.swap(mut p.cache, mut cache[h])
@@ -254,7 +255,7 @@ fn Crew.attend(
             p.out.truncate(width)
             p.out.reserve(width - p.out.len())
             while p.out.len() < width { p.out.push(0.0) }
-            p.dim = m.head_dim
+            p.heads = m.shape()
             p.cells = r.cells
             p.holes.clear()
             for t in r.holes { p.holes.push(t) }
@@ -305,19 +306,20 @@ pub layer Shared(crew: Crew): bllama.backend.ComputeBackend needs { std.tasks.Ta
             bllama.backend.multiply(mut out, mut scratch, file, m, x, count)
         }
     }
-    fn rope(mut x: [f32], pos: i64, head_dim: u64, theta: f32) -> () { bllama.backend.rotate(mut x, pos, head_dim, theta) }
+    fn rope(mut x: [f32], pos: i64, head_dim: u64, rope: bllama.backend.Rope) -> () { bllama.backend.rotate(mut x, pos, head_dim, rope) }
     fn project(
-        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config, start: u64,
+        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
+        rope: bllama.backend.Rope, start: u64,
     ) -> () {
         if groups.len() == 1 && groups[0].count == 1 {
-            groups[0].project(file, w, c, start) { mut out, mut scratch, m, x, _ => crew.multiply(mut out, mut scratch, file, m, x) }
+            groups[0].project(file, w, c, rope, start) { mut out, mut scratch, m, x, _ => crew.multiply(mut out, mut scratch, file, m, x) }
             return
         }
         // Each thread takes the next group when it is done with one, but only `size` work at a time.
         let turns = std.sync.Semaphore.new(crew.size)
         std.tasks.par_for_chunks_mut(mut groups, 1) { _, mut one =>
             turns.acquire(1)
-            one[0].project(file, w, c, start) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+            one[0].project(file, w, c, rope, start) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
             turns.release(1)
         }
     }

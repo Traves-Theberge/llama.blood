@@ -53,7 +53,10 @@ fn run_matrix(mut b: std.perf.Bencher, kind: u32, row_bytes: u64) -> u64 {
     for i in 0..24576u64 { x.push((i * 13 % 101).to_f32() / 50.0 - 1.0) }
     let out: Vec<f32> = x.clone()
     let scratch: Vec<bllama.quant.Activations> = []
-    let m = bllama.weights.Matrix { kind: kind.black_box(), span: gguf.Span { offset: 0, len: file.len() } }
+    let m = bllama.weights.Matrix {
+        kind: kind.black_box(), span: gguf.Span { offset: 0, len: file.len() },
+        interleaved: bllama.quant.is_interleaved(kind, 768), stride: row_bytes,
+    }
     while b.step() { bllama.backend.multiply(mut out, mut scratch, file, m, x, 32) }
     out[0].to_bits().to_u64()
 }
@@ -72,8 +75,9 @@ pub fn bench_attention(mut b: std.perf.Bencher) -> u64 {
     let values = keys.clone()
     let cache = bllama.backend.HeadCache { keys, values }
     let out: Vec<f32> = q.clone()
+    let heads = bllama.backend.Heads { count: 1, kv_count: 1, dim: 64, scale: 0.125, cap: 0.0 }
     let scores: Vec<f32> = []
-    while b.step() { bllama.backend.attend_shared(mut out, mut scores, q, cache, 64, 256, []) }
+    while b.step() { bllama.backend.attend_shared(mut out, mut scores, q, cache, heads, 256, []) }
     out[0].to_bits().to_u64()
 }
 

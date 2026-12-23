@@ -27,7 +27,8 @@ fn compare(crew: bllama.crew.Crew, file: [u8], rounds: u64) needs { std.tasks.Ta
                 for (blocks, rows) in [(1u64, 1u64), (1, 300), (2, 129), (3, 1000), (8, 67)] {
                     let x: Vec<f32> = []
                     for i in 0..blocks * 256 { x.push(((i * 7 + round * 13) % 97).to_f32() / 48.0 - 1.0) }
-                    let m = bllama.weights.Matrix { span: gguf.Span { offset: round % 5 * 32, len: blocks * block * rows }, kind }
+                    let m = bllama.weights.Matrix { span: gguf.Span { offset: round % 5 * 32, len: blocks * block * rows }, kind,
+                        interleaved: bllama.quant.is_interleaved(kind, rows), stride: blocks * block }
                     let alone: Vec<f32> = []
                     let shared: Vec<f32> = []
                     for _r in 0..rows {

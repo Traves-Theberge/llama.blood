@@ -1,0 +1,215 @@
+/// What a model file says about its architecture, and how each supported family differs from Llama.
+namespace bllama.model
+
+/// Largest accepted value for any size in the metadata.
+const MAX_SIZE: u64 = 1048576
+
+/// Most tensors a file may have: llama.cpp allows 512 layers, and Llama layers have 9 tensors.
+/// Finding a tensor scans the whole list, so without a limit loading could take hours.
+const MAX_TENSORS: u64 = 8192
+
+/// Architectures besides `llama`. Unlike it, all of them rotate each value together with the one half a
+/// head further on.
+const SPLIT: [str; 6] = ["qwen2", "qwen3", "gemma", "gemma2", "gemma3", "phi3"]
+
+fn is_split(arch: str) -> bool {
+    for name in SPLIT { if name == arch { return true } }
+    false
+}
+
+/// Whether `Model.load` knows the architecture.
+pub fn is_known(arch: str) -> bool { arch == "llama" || is_split(arch) }
+
+pub struct Config {
+    pub dim: u64,
+    pub hidden: u64,
+    pub layers: u64,
+    pub heads: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+    pub vocab: u64,
+    pub train_ctx: u64,
+    pub eps: f32,
+    /// What embeddings are multiplied by, unless 1.
+    pub embedding_scale: f32,
+    /// What queries are multiplied by before attention, unless 1.
+    pub query_scale: f32,
+    /// What attention scores are multiplied by.
+    pub score_scale: f32,
+    /// Limits for attention scores and logits, which `tanh` approaches smoothly, or 0 for none.
+    pub score_cap: f32,
+    pub logit_cap: f32,
+    /// Whether a layer's queries and keys, or its two results, are normalized as well.
+    pub norms_queries: bool,
+    pub norms_results: bool,
+    /// `bllama.backend.gelu_table` for models that use it, otherwise empty, which means SiLU.
+    pub gelu: Vec<u16>,
+    /// Layers for which `windowed` is true only see this many positions, counting the token itself.
+    pub window: u64,
+    pub windowed: Vec<bool>,
+    /// The rotation of ordinary layers and of windowed ones.
+    pub rope: bllama.backend.Rope,
+    pub window_rope: bllama.backend.Rope,
+    /// Phi-3 and some Llama models divide the angles by one list for contexts of up to `long_after`
+    /// tokens and by another beyond.
+    pub long_factors: Vec<f32>,
+    pub long_after: u64,
+}
+
+/// Values in all of a token's queries.
+pub fn Config.inner(c: Config) -> u64 { c.heads * c.head_dim }
+
+pub fn Config.shape(c: Config) -> bllama.backend.Heads {
+    bllama.backend.Heads { count: c.heads, kv_count: c.kv_heads, dim: c.head_dim, scale: c.score_scale, cap: c.score_cap }
+}
+
+/// Bytes a KV cache of `ctx` tokens takes. Every size is at most 2^20 and `read_config` limits their
+/// product, so this cannot overflow for contexts of up to 2^20 tokens.
+pub fn Config.cache_bytes(c: Config, ctx: u64) -> u64 { c.layers * ctx * (c.kv_heads * c.head_dim) * 8 }
+
+/// Reads one architecture's keys, which all start with its name.
+struct Keys { arch: str }
+
+fn Keys.name(k: Keys, key: str) -> str { "${k.arch}.$key" }
+
+fn Keys.size(k: Keys, file: [u8], key: str) -> u64 fails { ModelError } {
+    let .Some(n) = gguf.get_u32(file, k.name(key)) else { fail .MissingKey }
+    let n = n.to_u64()
+    if n == 0 || n > MAX_SIZE { fail .Unsupported }
+    n
+}
+
+fn Keys.size_or(k: Keys, file: [u8], key: str, default: u64) -> u64 fails { ModelError } {
+    if !k.has(file, key) { return default }
+    k.size(file, key)?
+}
+
+fn Keys.has(k: Keys, file: [u8], key: str) -> bool { gguf.find_kv(file, k.name(key)).is_some() }
+
+fn Keys.float(k: Keys, file: [u8], key: str, default: f32) -> f32 { gguf.get_f32(file, k.name(key)) ?? default }
+
+fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
+    if info.tensor_count > MAX_TENSORS { fail .Unsupported }
+    let arch = (gguf.get_str(file, "general.architecture") ?? "")
+    if !is_known(arch) { fail .Unsupported }
+    let gemma = arch.starts_with("gemma")
+    let k = Keys { arch: arch.clone() }
+    // Mixtures of experts need other tensors.
+    if (gguf.get_u32(file, k.name("expert_count")) ?? 0) != 0 { fail .Unsupported }
+
+    let dim = k.size(file, "embedding_length")?
+    let heads = k.size(file, "attention.head_count")?
+    let kv_heads = k.size_or(file, "attention.head_count_kv", heads)?
+    if heads % kv_heads != 0 { fail .Unsupported }
+    let layers = k.size(file, "block_count")?
+    // Every layer has tensors of its own, so this bounds what is allocated for each layer.
+    if layers > info.tensor_count { fail .MissingTensor }
+    let head_dim = if k.has(file, "attention.key_length") { k.size(file, "attention.key_length")? } else { dim / heads }
+    // Otherwise every head would be cut short.
+    if head_dim == 0 || (!k.has(file, "attention.key_length") && dim % heads != 0) { fail .Unsupported }
+    if head_dim % 2 != 0 || head_dim * heads > MAX_SIZE
+        || k.size_or(file, "attention.value_length", head_dim)? != head_dim
+        || k.size_or(file, "rope.dimension_count", head_dim)? != head_dim { fail .Unsupported }
+
+    let .Some(eps) = gguf.get_f32(file, k.name("attention.layer_norm_rms_epsilon")) else { fail .MissingKey }
+    let .Some(embedding) = gguf.find_tensor(file, info, "token_embd.weight") else { fail .MissingTensor }
+    let vocab = embedding.dims[1]
+    if vocab > MAX_SIZE { fail .Unsupported }
+    // Otherwise the model could choose tokens that the tokenizer doesn't have.
+    if gguf.get_array_info(file, "tokenizer.ggml.tokens") is .Some(tokens) && tokens.count != vocab { fail .BadShape }
+
+    // llama.cpp recognizes the largest Gemmas, which scale queries differently, by their layers.
+    let largest = (arch == "gemma2" && layers == 46) || (arch == "gemma3" && layers == 62)
+    let root = 1.0f32 / std.f32.sqrt((if largest { dim / heads } else { head_dim }).to_f32())
+    let scales_queries = gemma || arch == "phi3"
+
+    let window = if arch == "gemma2" { k.size_or(file, "attention.sliding_window", 4096)? }
+        else if arch == "gemma3" { (gguf.get_u32(file, k.name("attention.sliding_window")) ?? 0).to_u64() }
+        else { 0 }
+    let windowed: Vec<bool> = []
+    let every: u64 = if arch == "gemma2" { 2 } else { 6 }
+    let pattern = k.name("attention.sliding_window_pattern")
+    if window != 0 && gguf.get_array_info(file, pattern).is_some() { fail .Unsupported }
+    let every = (gguf.get_u32(file, pattern) ?? every.to_u32()).to_u64()
+    for l in 0..layers { windowed.push(window != 0 && (every == 0 || l % every < every - 1)) }
+
+    let train_ctx = k.size(file, "context_length")?
+    let rope = read_rope(file, info, k, head_dim, train_ctx)?
+    let window_rope = rope.clone()
+    window_rope.base = k.float(file, "rope.freq_base_swa", if arch == "gemma3" { 10000.0 } else { rope.base })
+    if arch == "gemma3" { window_rope.scale = 1.0 }
+    if !(window_rope.base > 0.0) { fail .Unsupported }
+
+    let long_factors = factors(file, info, "rope_factors_long.weight", head_dim)?
+    Config {
+        dim,
+        hidden: k.size(file, "feed_forward_length")?,
+        layers,
+        heads,
+        kv_heads,
+        head_dim,
+        vocab,
+        train_ctx,
+        eps,
+        embedding_scale: if gemma { std.f32.sqrt(dim.to_f32()) } else { 1.0 },
+        query_scale: if scales_queries { root } else { 1.0 },
+        score_scale: if scales_queries { 1.0 } else { root },
+        score_cap: if arch == "gemma2" { k.float(file, "attn_logit_softcapping", 50.0) } else { 0.0 },
+        logit_cap: if arch == "gemma2" { k.float(file, "final_logit_softcapping", 30.0) }
+            else if arch == "gemma3" { k.float(file, "final_logit_softcapping", 0.0) }
+            else { 0.0 },
+        norms_queries: arch == "qwen3" || arch == "gemma3",
+        norms_results: arch == "gemma2" || arch == "gemma3",
+        gelu: if gemma { bllama.backend.gelu_table() } else { [] },
+        window,
+        windowed,
+        rope,
+        window_rope,
+        long_factors,
+        long_after: k.size_or(file, "rope.scaling.original_context_length", train_ctx)?,
+    }
+}
+
+fn read_rope(file: [u8], info: gguf.Info, k: Keys, head_dim: u64, train_ctx: u64) -> bllama.backend.Rope fails { ModelError } {
+    let base = k.float(file, "rope.freq_base", 10000.0)
+    if !(base > 0.0) { fail .Unsupported }
+    let kind = (gguf.get_str(file, k.name("rope.scaling.type")) ?? "linear")
+    let factor = k.float(file, "rope.scaling.factor", k.float(file, "rope.scale_linear", 0.0))
+    if !(factor >= 0.0) { fail .Unsupported }
+    let scale = if kind == "none" || factor == 0.0 { 1.0f32 } else { 1.0f32 / factor }
+    let magnitude = k.float(file, "rope.scaling.attn_factor", 1.0)
+    let rope = bllama.backend.Rope {
+        base, scale, magnitude, split: is_split(k.arch), yarn: .None,
+        factors: factors(file, info, "rope_freqs.weight", head_dim)?,
+    }
+    if rope.factors.is_empty() { rope.factors = factors(file, info, "rope_factors_short.weight", head_dim)? }
+    if kind == "yarn" {
+        // Rarer settings that change every rotation.
+        if k.has(file, "rope.scaling.yarn_log_multiplier") || k.has(file, "rope.scaling.yarn_ext_factor")
+            || k.has(file, "rope.scaling.yarn_attn_factor") { fail .Unsupported }
+        let original = k.size_or(file, "rope.scaling.original_context_length", train_ctx)?
+        let fast = k.float(file, "rope.scaling.yarn_beta_fast", 32.0)
+        let slow = k.float(file, "rope.scaling.yarn_beta_slow", 1.0)
+        if !(fast > 0.0) || !(slow > 0.0) || base == 1.0 { fail .Unsupported }
+        rope.set_yarn(head_dim, original, fast, slow)
+    } else if kind != "none" && kind != "linear" && kind != "longrope" {
+        fail .Unsupported
+    }
+    rope
+}
+
+/// The rotation of ordinary layers for a context of `ctx` tokens.
+fn Config.rope_for(c: Config, ctx: u64) -> bllama.backend.Rope {
+    let rope = c.rope.clone()
+    if ctx > c.long_after && !c.long_factors.is_empty() { rope.factors = c.long_factors.clone() }
+    rope
+}
+
+/// Reads a tensor of angle divisors, which is empty if the file doesn't have it.
+fn factors(file: [u8], info: gguf.Info, name: str, head_dim: u64) -> Vec<f32> fails { ModelError } {
+    let list: Vec<f32> = []
+    if gguf.find_tensor(file, info, name).is_none() { return list }
+    let bytes = bllama.weights.bytes(file, bllama.weights.norm(file, info, name, head_dim / 2)?)
+    for i in 0..head_dim / 2 { list.push(bllama.quant.f32_le(bytes, i * 4)) }
+    list
+}

@@ -1837,7 +1837,7 @@ def cmd_dump_cache(args: argparse.Namespace) -> int:
                 llama_cpp.llama_memory_clear(memory, True)
                 llm.n_tokens = 0
             steps.append(step)
-        runs.append({"model": Path(model).name, "ctx": llm.n_ctx(), "steps": steps})
+        runs.append({"model": Path(model).as_posix().split("models/")[-1], "ctx": llm.n_ctx(), "steps": steps})
         print(f"{Path(model).name}: {sum(len(s['tokens']) for s in steps)} tokens, {len(steps)} steps")
         del memory
         llm.close()

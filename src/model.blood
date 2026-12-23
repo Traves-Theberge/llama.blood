@@ -4,33 +4,13 @@ namespace bllama.model
 @derive(Copy, Eq, Show)
 pub enum ModelError { MissingKey, Unsupported, BadShape, MissingTensor, ContextFull, UnknownToken }
 
-/// Largest accepted value for any size in the metadata.
-const MAX_SIZE: u64 = 1048576
-
-/// Most tensors a file may have: llama.cpp allows 512 layers, and Llama layers have 9 tensors.
-/// Finding a tensor scans the whole list, so without a limit loading could take hours.
-const MAX_TENSORS: u64 = 8192
-
 /// Most tokens that `Model.feed` runs through a layer before the next layer.
 pub const BATCH: u64 = 512
 /// Most tokens in a group. Each group reads every matrix once, so larger ones read less memory, but
 /// their vectors must stay in the CPU's cache.
 const GROUP: u64 = 32
 
-pub struct Config {
-    pub dim: u64,
-    pub hidden: u64,
-    pub layers: u64,
-    pub heads: u64,
-    pub kv_heads: u64,
-    pub head_dim: u64,
-    pub vocab: u64,
-    pub train_ctx: u64,
-    pub eps: f32,
-    pub theta: f32,
-}
-
-struct Layer {
+pub struct Layer {
     attn_norm: gguf.Span,
     q: bllama.weights.Matrix,
     k: bllama.weights.Matrix,
@@ -40,6 +20,20 @@ struct Layer {
     gate: bllama.weights.Matrix,
     up: bllama.weights.Matrix,
     down: bllama.weights.Matrix,
+    /// Vectors that only some models have: norms for each head's queries and keys and for the results
+    /// of attention and the feed-forward network, then what is added after each matrix.
+    q_norm: Option<gguf.Span>,
+    k_norm: Option<gguf.Span>,
+    attn_post_norm: Option<gguf.Span>,
+    ffn_post_norm: Option<gguf.Span>,
+    q_bias: Option<gguf.Span>,
+    k_bias: Option<gguf.Span>,
+    v_bias: Option<gguf.Span>,
+    attn_out_bias: Option<gguf.Span>,
+    gate_bias: Option<gguf.Span>,
+    up_bias: Option<gguf.Span>,
+    down_bias: Option<gguf.Span>,
+    windowed: bool,
 }
 
 /// Where each weight lives in the model file. The file itself is passed to `forward`.
@@ -49,27 +43,15 @@ pub struct Model {
     priv embedding: bllama.weights.Matrix,
     priv output_norm: gguf.Span,
     priv output: bllama.weights.Matrix,
+    priv output_bias: Option<gguf.Span>,
 }
 
 /// Reads the shape of a file already accepted by `bllama.loader.open`.
 pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
     let config = read_config(file, info)?
     let dim = config.dim
-    let kv_dim = config.kv_heads * config.head_dim
     let layers: Vec<Layer> = []
-    for l in 0..config.layers {
-        layers.push(Layer {
-            attn_norm: bllama.weights.norm(file, info, "blk.$l.attn_norm.weight", dim)?,
-            q: bllama.weights.matrix(file, info, "blk.$l.attn_q.weight", dim, dim)?,
-            k: bllama.weights.matrix(file, info, "blk.$l.attn_k.weight", dim, kv_dim)?,
-            v: bllama.weights.matrix(file, info, "blk.$l.attn_v.weight", dim, kv_dim)?,
-            attn_out: bllama.weights.matrix(file, info, "blk.$l.attn_output.weight", dim, dim)?,
-            ffn_norm: bllama.weights.norm(file, info, "blk.$l.ffn_norm.weight", dim)?,
-            gate: bllama.weights.matrix(file, info, "blk.$l.ffn_gate.weight", dim, config.hidden)?,
-            up: bllama.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, config.hidden)?,
-            down: bllama.weights.matrix(file, info, "blk.$l.ffn_down.weight", config.hidden, dim)?,
-        })
-    }
+    for l in 0..config.layers { layers.push(read_layer(file, info, config, l)?) }
     let embedding = bllama.weights.matrix(file, info, "token_embd.weight", dim, config.vocab)?
     let tied = gguf.find_tensor(file, info, "output.weight").is_none()
     Model {
@@ -78,55 +60,61 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
         embedding,
         output_norm: bllama.weights.norm(file, info, "output_norm.weight", dim)?,
         output: if tied { embedding } else { bllama.weights.matrix(file, info, "output.weight", dim, config.vocab)? },
+        output_bias: bllama.weights.optional(file, info, "output.bias", config.vocab)?,
     }
 }
 
-fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
-    if info.tensor_count > MAX_TENSORS { fail .Unsupported }
-    let dim = size(file, "llama.embedding_length")?
-    let heads = size(file, "llama.attention.head_count")?
-    let kv_heads = size_or(file, "llama.attention.head_count_kv", heads)?
-    if dim % heads != 0 || heads % kv_heads != 0 { fail .Unsupported }
-    let head_dim = dim / heads
-    if head_dim % 2 != 0
-        || size_or(file, "llama.rope.dimension_count", head_dim)? != head_dim
-        || size_or(file, "llama.attention.key_length", head_dim)? != head_dim
-        || size_or(file, "llama.attention.value_length", head_dim)? != head_dim { fail .Unsupported }
-    // Frequency scaling changes every rotation, so refuse it rather than produce wrong text.
-    if (gguf.get_str(file, "llama.rope.scaling.type") ?? "none") != "none"
-        || gguf.find_kv(file, "llama.rope.scale_linear").is_some()
-        || gguf.find_tensor(file, info, "rope_freqs.weight").is_some() { fail .Unsupported }
-
-    let .Some(eps) = gguf.get_f32(file, "llama.attention.layer_norm_rms_epsilon") else { fail .MissingKey }
-    let .Some(embedding) = gguf.find_tensor(file, info, "token_embd.weight") else { fail .MissingTensor }
-    let vocab = embedding.dims[1]
-    if vocab > MAX_SIZE { fail .Unsupported }
-    // Otherwise the model could choose tokens that the tokenizer doesn't have.
-    if gguf.get_array_info(file, "tokenizer.ggml.tokens") is .Some(tokens) && tokens.count != vocab { fail .BadShape }
-    Config {
-        dim,
-        hidden: size(file, "llama.feed_forward_length")?,
-        layers: size(file, "llama.block_count")?,
-        heads,
-        kv_heads,
-        head_dim,
-        vocab,
-        train_ctx: size(file, "llama.context_length")?,
-        eps,
-        theta: gguf.get_f32(file, "llama.rope.freq_base") ?? 10000.0,
+fn read_layer(file: [u8], info: gguf.Info, c: Config, l: u64) -> Layer fails { ModelError } {
+    let dim = c.dim
+    let kv_dim = c.kv_heads * c.head_dim
+    // Phi-3 stores the three projections as the rows of one matrix, and the gate and up matrices too.
+    let fused = gguf.find_tensor(file, info, "blk.$l.attn_qkv.weight").is_some()
+    let (q, k, v) = if fused {
+        let all = bllama.weights.matrix(file, info, "blk.$l.attn_qkv.weight", dim, c.inner() + kv_dim * 2)?
+        (all.rows(0, c.inner()), all.rows(c.inner(), kv_dim), all.rows(c.inner() + kv_dim, kv_dim))
+    } else {
+        (
+            bllama.weights.matrix(file, info, "blk.$l.attn_q.weight", dim, c.inner())?,
+            bllama.weights.matrix(file, info, "blk.$l.attn_k.weight", dim, kv_dim)?,
+            bllama.weights.matrix(file, info, "blk.$l.attn_v.weight", dim, kv_dim)?,
+        )
     }
-}
-
-fn size(file: [u8], key: str) -> u64 fails { ModelError } {
-    let .Some(n) = gguf.get_u32(file, key) else { fail .MissingKey }
-    let n = n.to_u64()
-    if n == 0 || n > MAX_SIZE { fail .Unsupported }
-    n
-}
-
-fn size_or(file: [u8], key: str, default: u64) -> u64 fails { ModelError } {
-    if gguf.find_kv(file, key).is_none() { return default }
-    size(file, key)?
+    if gguf.find_tensor(file, info, "blk.$l.attn_qkv.bias").is_some() { fail .Unsupported }
+    let (gate, up) = if gguf.find_tensor(file, info, "blk.$l.ffn_gate.weight").is_none() {
+        let both = bllama.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, c.hidden * 2)?
+        (both.rows(0, c.hidden), both.rows(c.hidden, c.hidden))
+    } else {
+        (
+            bllama.weights.matrix(file, info, "blk.$l.ffn_gate.weight", dim, c.hidden)?,
+            bllama.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, c.hidden)?,
+        )
+    }
+    let layer = Layer {
+        attn_norm: bllama.weights.norm(file, info, "blk.$l.attn_norm.weight", dim)?,
+        q, k, v,
+        attn_out: bllama.weights.matrix(file, info, "blk.$l.attn_output.weight", c.inner(), dim)?,
+        ffn_norm: bllama.weights.norm(file, info, "blk.$l.ffn_norm.weight", dim)?,
+        gate, up,
+        down: bllama.weights.matrix(file, info, "blk.$l.ffn_down.weight", c.hidden, dim)?,
+        q_norm: .None, k_norm: .None, attn_post_norm: .None, ffn_post_norm: .None,
+        q_bias: bllama.weights.optional(file, info, "blk.$l.attn_q.bias", c.inner())?,
+        k_bias: bllama.weights.optional(file, info, "blk.$l.attn_k.bias", kv_dim)?,
+        v_bias: bllama.weights.optional(file, info, "blk.$l.attn_v.bias", kv_dim)?,
+        attn_out_bias: bllama.weights.optional(file, info, "blk.$l.attn_output.bias", dim)?,
+        gate_bias: bllama.weights.optional(file, info, "blk.$l.ffn_gate.bias", c.hidden)?,
+        up_bias: bllama.weights.optional(file, info, "blk.$l.ffn_up.bias", c.hidden)?,
+        down_bias: bllama.weights.optional(file, info, "blk.$l.ffn_down.bias", dim)?,
+        windowed: c.windowed[l],
+    }
+    if c.norms_queries {
+        layer.q_norm = .Some(bllama.weights.norm(file, info, "blk.$l.attn_q_norm.weight", c.head_dim)?)
+        layer.k_norm = .Some(bllama.weights.norm(file, info, "blk.$l.attn_k_norm.weight", c.head_dim)?)
+    }
+    if c.norms_results {
+        layer.attn_post_norm = .Some(bllama.weights.norm(file, info, "blk.$l.post_attention_norm.weight", dim)?)
+        layer.ffn_post_norm = .Some(bllama.weights.norm(file, info, "blk.$l.post_ffw_norm.weight", dim)?)
+    }
+    layer
 }
 
 /// One sequence's KV cache and scratch space, allocated once.
@@ -138,9 +126,13 @@ pub struct Session {
     /// Scores for the next token, valid after `forward`.
     pub logits: Vec<f32>,
     priv cells: bllama.kv.Cells,
+    /// For layers with a sliding window, if there are any.
+    priv window_cells: bllama.window.Cells,
     /// By layer, then head.
     priv cache: Vec<bllama.backend.HeadCache>,
     priv groups: Vec<Group>,
+    /// The rotation of ordinary layers, which can depend on `ctx`.
+    priv rope: bllama.backend.Rope,
 }
 
 /// Tokens of a batch that go through a layer together. Each field holds one vector per token.
@@ -160,10 +152,6 @@ pub struct Group {
     scratch: Vec<bllama.quant.Activations>,
 }
 
-/// Bytes a KV cache of `ctx` tokens takes. Every size is at most 2^20 and each head adds to `dim`, so
-/// this cannot overflow for contexts of up to 2^20 tokens.
-pub fn Config.cache_bytes(c: Config, ctx: u64) -> u64 { c.layers * ctx * (c.kv_heads * c.head_dim) * 8 }
-
 pub fn Session.new(c: Config, ctx: u64) -> Session {
     let cache: Vec<bllama.backend.HeadCache> = []
     for _h in 0..c.layers * c.kv_heads {
@@ -174,20 +162,24 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
         ctx,
         logits: zeros(c.vocab),
         cells: bllama.kv.Cells.new(ctx),
+        window_cells: bllama.window.Cells.new(if c.window == 0 { 0 } else { ctx }, c.window),
         cache,
         groups: [],
+        rope: c.rope_for(ctx),
     }
 }
 
 /// Forgets every token.
 pub fn Session.clear(mut s: Session) {
     s.cells.clear()
+    s.window_cells.clear()
     s.pos = 0
 }
 
 /// Keeps only the first `len` tokens, to continue from a shared prefix. `logits` keeps its old
 /// values until the next `forward`, so to get them back, keep one token less and run it again.
 pub fn Session.truncate(mut s: Session, len: u64) {
+    s.window_cells.remove(len, s.cells.len())
     s.cells.truncate(len)
     s.pos = s.cells.len()
 }
@@ -195,8 +187,15 @@ pub fn Session.truncate(mut s: Session, len: u64) {
 /// Drops the `discard` tokens after the first `keep` and moves the rest down, making room without
 /// running them again. `bllama.kv` has llama.cpp's rules for choosing both numbers.
 pub fn Session.shift(mut s: Session, keep: u64, discard: u64) {
+    s.window_cells.shift(s.cells.len(), keep, discard)
     s.cells.shift(keep, discard)
     s.pos = s.cells.len()
+}
+
+/// Whether the first `len` tokens can be continued after `truncate`. With a sliding window, tokens
+/// that had left the window may be gone.
+pub fn Session.can_continue(s: Session, len: u64) -> bool {
+    s.window_cells.is_unused() || s.window_cells.can_continue(len)
 }
 
 fn zeros(n: u64) -> Vec<f32> {
@@ -230,10 +229,10 @@ fn Session.divide(mut s: Session, c: Config, n: u64) {
         s.groups[i].count = count
         resize(mut s.groups[i].x, count * c.dim)
         resize(mut s.groups[i].normed, count * c.dim)
-        resize(mut s.groups[i].q, count * c.dim)
+        resize(mut s.groups[i].q, count * c.inner())
         resize(mut s.groups[i].k, count * kv_dim)
         resize(mut s.groups[i].v, count * kv_dim)
-        resize(mut s.groups[i].attn, count * c.dim)
+        resize(mut s.groups[i].attn, count * c.inner())
         resize(mut s.groups[i].projected, count * c.dim)
         resize(mut s.groups[i].gate, count * c.hidden)
         resize(mut s.groups[i].up, count * c.hidden)
@@ -246,6 +245,8 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     m.run(file, mut s, [token])?
     s.groups[0].norm(bllama.weights.bytes(file, m.output_norm), m.config)
     bllama.backend.ComputeBackend.matmul(mut s.logits, mut s.groups[0].scratch, file, m.output, s.groups[0].normed, 1)
+    add_bias(mut s.logits, file, m.output_bias)
+    if m.config.logit_cap != 0.0 { bllama.backend.soften(mut s.logits, m.config.logit_cap) }
 }
 
 /// Like `forward` for each token in turn, but faster and without logits, which only the last token of
@@ -256,7 +257,8 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     m.check(s, tokens)?
     let start: u64 = 0
     while start < tokens.len() {
-        let end = std.num.min(start + BATCH, tokens.len())
+        let most = std.num.min(BATCH, tokens.len() - start)
+        let end = start + (if m.config.window == 0 { most } else { s.window_cells.free_run(most) })
         m.run(file, mut s, tokens[start..end])?
         start = end
     }
@@ -274,21 +276,32 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     m.check(s, tokens)?
     let c: view Config = m.config
     let kv_dim = c.kv_heads * c.head_dim
-    for turn in s.cells.settle() {
-        for head in mut s.cache {
+    let turns = s.cells.settle(s.rope.stretches())
+    let window_turns = s.window_cells.settle(c.window_rope.stretches())
+    for h in 0..s.cache.len() {
+        let windowed = c.windowed[h / c.kv_heads]
+        let rope: view bllama.backend.Rope = if windowed { c.window_rope } else { s.rope }
+        for turn in if windowed { window_turns } else { turns } {
             bllama.backend.ComputeBackend.rope(
-                mut head.keys.slice_mut(turn.from * c.head_dim, turn.to * c.head_dim), -turn.by.to_i64(),
-                c.head_dim, c.theta)
+                mut s.cache[h].keys.slice_mut(turn.from * c.head_dim, turn.to * c.head_dim), -turn.by.to_i64(), c.head_dim, rope)
         }
     }
     let start = s.cells.len()
     let places: Vec<u64> = []
     // What each token sees is noted before the next one takes its cell.
     let reach: Vec<bllama.backend.Reach> = []
+    let window_places: Vec<u64> = []
+    let window_reach: Vec<bllama.backend.Reach> = []
     for _id in tokens {
         let .Some(cell) = s.cells.place() else { fail .ContextFull }
         places.push(cell)
         reach.push(bllama.backend.Reach { cells: s.cells.end(), holes: s.cells.holes() })
+        if c.window != 0 {
+            let pos = s.cells.len() - 1
+            let .Some(cell) = s.window_cells.place(pos) else { fail .ContextFull }
+            window_places.push(cell)
+            window_reach.push(bllama.backend.Reach { cells: s.window_cells.end(), holes: s.window_cells.hidden(pos) })
+        }
     }
     s.divide(c, tokens.len())
 
@@ -298,17 +311,18 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
             let row = m.embedding.span.offset + tokens[g.first + i].to_u64() * row_bytes
             bllama.quant.decode_row(m.embedding.kind, file[row..row + row_bytes], mut g.x.slice_mut(i * c.dim, (i + 1) * c.dim))
         }
+        if c.embedding_scale != 1.0 { for v in mut g.x { v *= c.embedding_scale } }
     }
 
     for l in 0..c.layers {
         let w: view Layer = m.layers[l]
-        bllama.backend.ComputeBackend.project(mut s.groups, file, w, c, start)
+        bllama.backend.ComputeBackend.project(mut s.groups, file, w, c, if w.windowed { c.window_rope } else { s.rope }, start)
         let base = l * c.kv_heads
         for g in s.groups {
             for i in 0..g.count {
                 for h in 0..c.kv_heads {
                     let from = i * kv_dim + h * c.head_dim
-                    let slot = places[g.first + i] * c.head_dim
+                    let slot = (if w.windowed { window_places[g.first + i] } else { places[g.first + i] }) * c.head_dim
                     for d in 0..c.head_dim {
                         s.cache[base + h].keys[slot + d] = g.k[from + d]
                         s.cache[base + h].values[slot + d] = g.v[from + d]
@@ -316,7 +330,7 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
                 }
             }
         }
-        bllama.backend.ComputeBackend.finish(mut s.groups, file, w, c, mut s.cache.slice_mut(base, base + c.kv_heads), reach)
+        bllama.backend.ComputeBackend.finish(mut s.groups, file, w, c, mut s.cache.slice_mut(base, base + c.kv_heads), if w.windowed { window_reach } else { reach })
     }
     s.pos = s.cells.len()
 }
@@ -331,7 +345,7 @@ fn Group.norm(mut g: Group, weights: [u8], c: Config) {
 
 /// The first part of a layer: queries, keys and values. `start` is the position of the batch.
 pub fn Group.project(
-    mut g: Group, file: [u8], w: Layer, c: Config, start: u64,
+    mut g: Group, file: [u8], w: Layer, c: Config, rope: bllama.backend.Rope, start: u64,
     multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
 ) {
     let n = g.count
@@ -341,19 +355,37 @@ pub fn Group.project(
     multiply(mut g.k, mut g.scratch, w.k, g.normed, n)
     multiply(mut g.v, mut g.scratch, w.v, g.normed, n)
     for i in 0..n {
-        let pos = (start + g.first + i).to_i64()
-        bllama.backend.rotate(mut g.q.slice_mut(i * c.dim, (i + 1) * c.dim), pos, c.head_dim, c.theta)
-        bllama.backend.rotate(mut g.k.slice_mut(i * kv_dim, (i + 1) * kv_dim), pos, c.head_dim, c.theta)
+        add_bias(mut g.q.slice_mut(i * c.inner(), (i + 1) * c.inner()), file, w.q_bias)
+        add_bias(mut g.k.slice_mut(i * kv_dim, (i + 1) * kv_dim), file, w.k_bias)
+        add_bias(mut g.v.slice_mut(i * kv_dim, (i + 1) * kv_dim), file, w.v_bias)
     }
+    normalize_all(mut g.q, file, w.q_norm, c.eps, c.head_dim)
+    normalize_all(mut g.k, file, w.k_norm, c.eps, c.head_dim)
+    for i in 0..n {
+        let pos = (start + g.first + i).to_i64()
+        bllama.backend.rotate(mut g.q.slice_mut(i * c.inner(), (i + 1) * c.inner()), pos, c.head_dim, rope)
+        bllama.backend.rotate(mut g.k.slice_mut(i * kv_dim, (i + 1) * kv_dim), pos, c.head_dim, rope)
+    }
+    if c.query_scale != 1.0 { for v in mut g.q { v *= c.query_scale } }
+}
+
+/// Adds a vector from the file, if the model has it.
+fn add_bias(mut x: [f32], file: [u8], bias: Option<gguf.Span>) {
+    let .Some(span) = bias else { return }
+    let w = bllama.weights.bytes(file, span)
+    for i in 0..x.len() { x[i] += bllama.quant.f32_le(w, i * 4) }
+}
+
+/// Normalizes every `len` values of `x` in place, if the model does.
+fn normalize_all(mut x: [f32], file: [u8], weights: Option<gguf.Span>, eps: f32, len: u64) {
+    let .Some(span) = weights else { return }
+    let w = bllama.weights.bytes(file, span)
+    for i in 0..x.len() / len { bllama.backend.normalize_in_place(mut x[i * len..(i + 1) * len], w, eps) }
 }
 
 /// Attention, once the cache holds the whole batch.
 pub fn Group.attend(mut g: Group, c: Config, cache: [bllama.backend.HeadCache], reach: [bllama.backend.Reach]) {
     bllama.backend.attend(mut g.attn, g.q, cache, c.shape(), reach[g.first..g.first + g.count])
-}
-
-pub fn Config.shape(c: Config) -> bllama.backend.Heads {
-    bllama.backend.Heads { count: c.heads, kv_count: c.kv_heads, dim: c.head_dim }
 }
 
 /// The rest of a layer after `attend`: its last matrix and the feed-forward network.
@@ -363,12 +395,20 @@ pub fn Group.finish(
 ) {
     let n = g.count
     multiply(mut g.projected, mut g.scratch, w.attn_out, g.attn, n)
+    for i in 0..n { add_bias(mut g.projected.slice_mut(i * c.dim, (i + 1) * c.dim), file, w.attn_out_bias) }
+    normalize_all(mut g.projected, file, w.attn_post_norm, c.eps, c.dim)
     for i in 0..n * c.dim { g.x[i] += g.projected[i] }
 
     g.norm(bllama.weights.bytes(file, w.ffn_norm), c)
     multiply(mut g.gate, mut g.scratch, w.gate, g.normed, n)
     multiply(mut g.up, mut g.scratch, w.up, g.normed, n)
-    bllama.backend.gate_silu(mut g.gate, g.up)
+    for i in 0..n {
+        add_bias(mut g.gate.slice_mut(i * c.hidden, (i + 1) * c.hidden), file, w.gate_bias)
+        add_bias(mut g.up.slice_mut(i * c.hidden, (i + 1) * c.hidden), file, w.up_bias)
+    }
+    if c.gelu.is_empty() { bllama.backend.gate_silu(mut g.gate, g.up) } else { bllama.backend.gate_gelu(mut g.gate, g.up, c.gelu) }
     multiply(mut g.projected, mut g.scratch, w.down, g.gate, n)
+    for i in 0..n { add_bias(mut g.projected.slice_mut(i * c.dim, (i + 1) * c.dim), file, w.down_bias) }
+    normalize_all(mut g.projected, file, w.ffn_post_norm, c.eps, c.dim)
     for i in 0..n * c.dim { g.x[i] += g.projected[i] }
 }

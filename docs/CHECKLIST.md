@@ -75,3 +75,13 @@ Check off items only after passing their corresponding parity gate in `docs/HAND
 - [x] **#17 — Compile to WebAssembly or attach GPU FFI**
   - Provide a Wasm build for in-browser small models, or bind Metal/CUDA/Vulkan kernels behind your ComputeBackend effect
   - Passed 2026-12-23 (WebAssembly; no GPU backend): `node tools/web/check.mjs` finds every logit bit-identical to llama.cpp over 32 greedy tokens for stories15M F32 (1,024,000 logits), stories15M Q4_0 (1,024,000) and SmolLM2 Q4_K_M (1,572,864). SmolLM2 also answered a chat message in Chrome
+
+## 7. Wider Coverage
+
+Work after the 18 planned items, towards everything llama.cpp's CPU backend and server can do.
+
+- [x] **More architectures:** `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3` and `phi3`, with linear, YaRN, LongRoPE and Llama 3 RoPE scaling
+  - Passed 2026-12-23: `parity-suite --tier exact` reports `max_abs_diff 0.0` for Llama-3.2-1B Q4_K_M, Qwen2.5-0.5B Q4_K_M, Qwen3-0.6B Q8_0, Gemma-3-270m Q8_0 and the 15 tiny models from `parity/make_models.py`. Context shifts on those 15 match too, and 160,000 generated files loaded or were refused without a crash
+- [ ] **Mixture-of-experts models**
+- [ ] **More tensor types:** `Q5_K`, `Q3_K`, `Q2_K` and the IQ types
+- [ ] **Server:** log probabilities, grammars, JSON schemas, Jinja templates and tool calls

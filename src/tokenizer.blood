@@ -56,6 +56,8 @@ pub struct Tokenizer {
     priv bpe: std.Option<Bpe>,
     /// Control, unknown and user-defined tokens, longest first.
     priv special: Vec<u32>,
+    /// Special tokens that swallow the white space after them.
+    priv strips: Vec<u32>,
     pub bos: u32,
     pub eos: u32,
     priv ends: Vec<u32>,
@@ -141,10 +143,20 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
     }
     special.sort_by({ a, b => pieces[b.to_u64()].len().cmp(pieces[a.to_u64()].len()) })
 
+    // llama.cpp also goes by the name, as files don't say this.
+    let strips: Vec<u32> = []
+    let name = std.text.ascii_lower_str(gguf.get_str(file, "general.name") ?? "")
+    if name.contains("phi-3") || name.contains("phi3") {
+        for id in special {
+            let piece: view str = pieces[id.to_u64()]
+            if piece != "<unk>" && piece != "<s>" && piece != "<|endoftext|>" { strips.push(id) }
+        }
+    }
+
     let bpe: std.Option<Bpe> = if is_bpe { .Some(load_bpe(file)?) } else { .None }
     let bos_by_default = if bpe is .Some(b) { b.splitter == .Llama3 } else { true }
     Tokenizer {
-        pieces, scores, kinds, ids, byte_ids, bpe, special, bos, eos, ends,
+        pieces, scores, kinds, ids, byte_ids, bpe, special, strips, bos, eos, ends,
         add_bos: gguf.get_bool(file, "tokenizer.ggml.add_bos_token") ?? bos_by_default,
         add_eos: gguf.get_bool(file, "tokenizer.ggml.add_eos_token") ?? false,
         add_space_prefix: gguf.get_bool(file, "tokenizer.ggml.add_space_prefix") ?? !is_bpe,
@@ -292,6 +304,7 @@ fn Tokenizer.fragments(t: Tokenizer, text: str, special: bool) -> Vec<Fragment> 
         if !special && t.kinds[id.to_u64()] != KIND_USER { continue }
         let piece: view str = t.pieces[id.to_u64()]
         if text.find_sub_in(0, text.len(), piece).is_none() { continue }
+        let strips = t.strips.contains(id)
         let next: Vec<Fragment> = []
         for f in parts {
             if f.token.is_some() {
@@ -304,6 +317,7 @@ fn Tokenizer.fragments(t: Tokenizer, text: str, special: bool) -> Vec<Fragment> 
                 if found > at { next.push(Fragment { start: at, len: found - at, token: .None }) }
                 next.push(Fragment { start: found, len: piece.len(), token: .Some(id) })
                 at = found + piece.len()
+                while strips && at < end && is_space(text.byte(at)) { at += 1 }
             }
             if at < end { next.push(Fragment { start: at, len: end - at, token: .None }) }
         }
@@ -311,6 +325,9 @@ fn Tokenizer.fragments(t: Tokenizer, text: str, special: bool) -> Vec<Fragment> 
     }
     parts
 }
+
+/// Whether C's `isspace` accepts `b`.
+fn is_space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
 
 /// Splits `escaped` into characters, joins pairs until none can be joined, and appends the tokens.
 fn Tokenizer.join(t: Tokenizer, escaped: str, mut out: Vec<u32>) {

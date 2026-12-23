@@ -463,6 +463,7 @@ fn Slot.rewind(mut s: Slot, prompt: [u32], reuse: bool) -> u64 {
         let most = std.num.min(s.tokens.len(), prompt.len() - 1)
         while n < most && s.tokens[n] == prompt[n] { n += 1 }
     }
+    if !s.session.can_continue(n) { n = 0 }
     s.tokens.truncate(n)
     s.session.truncate(n)
     n

@@ -7,12 +7,13 @@ pub layer SingleThread: ComputeBackend {
     ) -> () {
         multiply(mut out, mut scratch, file, m, x, count)
     }
-    fn rope(mut x: [f32], pos: i64, head_dim: u64, theta: f32) -> () { rotate(mut x, pos, head_dim, theta) }
+    fn rope(mut x: [f32], pos: i64, head_dim: u64, rope: bllama.backend.Rope) -> () { rotate(mut x, pos, head_dim, rope) }
     fn project(
-        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config, start: u64,
+        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
+        rope: bllama.backend.Rope, start: u64,
     ) -> () {
         for g in mut groups {
-            g.project(file, w, c, start) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+            g.project(file, w, c, rope, start) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
         }
     }
     fn finish(
