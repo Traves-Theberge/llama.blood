@@ -33,3 +33,26 @@ test "exp over its whole range" {
     // Results below the normal range lose precision gradually instead of dropping to zero.
     assert std.f64.abs(bllama.mathf.exp(-95.0).to_f64() - std.f64.exp(-95.0)) <= 1.5e-45
 }
+
+@derive(std.Json)
+struct Libm { expf: Vec<Vec<u32>>, logf: Vec<Vec<u32>>, log2f: Vec<Vec<u32>>, powf: Vec<Vec<u32>> }
+
+test "libm functions match glibc" {
+    provide { std.sys.Host } {
+        let golden = std.json.decode<Libm>(std.sys.Fs.read_text("parity/fixtures/golden/ref_libm.json")?)?
+        assert golden.expf.len() == 400 && golden.logf.len() == 400 && golden.log2f.len() == 400 && golden.powf.len() == 400
+        for c in golden.expf {
+            std.test.assert_eq("expf of bits ${c[0]}", bllama.mathf.libm_exp(std.f32.from_bits(c[0])).to_bits(), c[1])
+        }
+        for c in golden.logf {
+            std.test.assert_eq("logf of bits ${c[0]}", bllama.mathf.log(std.f32.from_bits(c[0])).to_bits(), c[1])
+        }
+        for c in golden.log2f {
+            std.test.assert_eq("log2f of bits ${c[0]}", bllama.mathf.log2(std.f32.from_bits(c[0])).to_bits(), c[1])
+        }
+        for c in golden.powf {
+            let got = bllama.mathf.pow(std.f32.from_bits(c[0]), std.f32.from_bits(c[1]))
+            std.test.assert_eq("powf of bits ${c[0]}, ${c[1]}", got.to_bits(), c[2])
+        }
+    }
+}

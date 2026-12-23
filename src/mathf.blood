@@ -83,3 +83,113 @@ pub fn exp(x: f32) -> f32 {
 
 /// Sums 8 lanes in the order of ggml's `hsum_float_8`.
 pub fn sum8(v: [f32; 8]) -> f32 { ((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7])) }
+
+// The rest of this file follows Arm's Optimized Routines, which glibc uses for these functions.
+
+/// 2^(i/32) as bits, with i << 47 taken off so that a whole exponent can be added.
+const EXP_TABLE: [u64; 32] = [
+    0x3ff0000000000000, 0x3fefd9b0d3158574, 0x3fefb5586cf9890f, 0x3fef9301d0125b51,
+    0x3fef72b83c7d517b, 0x3fef54873168b9aa, 0x3fef387a6e756238, 0x3fef1e9df51fdee1,
+    0x3fef06fe0a31b715, 0x3feef1a7373aa9cb, 0x3feedea64c123422, 0x3feece086061892d,
+    0x3feebfdad5362a27, 0x3feeb42b569d4f82, 0x3feeab07dd485429, 0x3feea47eb03a5585,
+    0x3feea09e667f3bcd, 0x3fee9f75e8ec5f74, 0x3feea11473eb0187, 0x3feea589994cce13,
+    0x3feeace5422aa0db, 0x3feeb737b0cdc5e5, 0x3feec49182a3f090, 0x3feed503b23e255d,
+    0x3feee89f995ad3ad, 0x3feeff76f2fb5e47, 0x3fef199bdd85529c, 0x3fef3720dcef9069,
+    0x3fef5818dcfba487, 0x3fef7c97337b9b5f, 0x3fefa4afa2a490da, 0x3fefd0765b6e4540,
+]
+
+/// For 16 slices of [0.7, 1.4): 1/c, ln(c) and log2(c) for a point c near the middle of the slice.
+const LOG_INVERSE: [f64; 16] = [
+    1.398907162146528, 1.3403141896637998, 1.286432210124115, 1.2367150214269895,
+    1.1906977166711752, 1.1479821020556429, 1.1082251448272158, 1.0711297413057381,
+    1.036437278977283, 1.0, 0.9492859795739057, 0.8951049428609004,
+    0.8476821620351103, 0.8050314851692001, 0.7664671008843108, 0.731428603316328,
+]
+const LOG_E: [f64; 16] = [
+    -0.33569133332882284, -0.2929040563774074, -0.2518726580937369, -0.21245868807117255,
+    -0.17453945183745634, -0.1380057072319758, -0.10275976698545139, -0.06871392447020525,
+    -0.0357891387398228, 0.0, 0.05204517742929496, 0.11081431298787942,
+    0.1652495223695143, 0.21687389031699977, 0.2659635028121397, 0.3127556664073557,
+]
+const LOG_2: [f64; 16] = [
+    -0.48430022186289673, -0.42257122959194704, -0.3633754347673556, -0.30651309567405577,
+    -0.25180720160537634, -0.19910014943794563, -0.14825100623281615, -0.09913323807318392,
+    -0.051632812977629436, 0.0, 0.07508531937943004, 0.15987125980713107,
+    0.2384046664317681, 0.31288288605863257, 0.38370422656453185, 0.451211048935815,
+]
+
+/// Bit for bit what glibc's `expf` returns, unlike `exp` above. The samplers use this one.
+pub fn libm_exp(x: f32) -> f32 {
+    if x.is_nan() { return x }
+    if x > 88.72283 { return std.f32.INFINITY }
+    if x < -103.972076 { return 0.0 }
+    let scale = 46.16624130844683
+    let shifted = scale * x.to_f64() + 6755399441055744.0
+    let r = std.f64.fma(scale, x.to_f64(), -(shifted - 6755399441055744.0))
+    let r2 = r * r
+    let high = std.f64.fma(0.05550361559341535 / 32768.0, r, 0.2402284522445722 / 1024.0)
+    let low = std.f64.fma(0.6931471806916203 / 32.0, r, 1.0)
+    (std.f64.fma(high, r2, low) * power_of_two(shifted.to_bits())).to_f32()
+}
+
+/// 2^(k/32), where `k` is read from the low bits of a shifted double.
+fn power_of_two(k: u64) -> f64 {
+    std.f64.from_bits(std.u64.wrapping_add(EXP_TABLE[k & 31], k << 47))
+}
+
+/// Splits positive finite `x` into slice number, distance from the slice's point, and exponent.
+fn log_parts(x: f32) -> (u64, f64, f64) {
+    let bits = x.to_bits()
+    if bits < 0x00800000 { bits = std.u32.wrapping_sub((x * 8388608.0).to_bits(), 0x0b800000) }
+    let offset = std.u32.wrapping_sub(bits, 0x3f330000)
+    let slice = (offset >> 19 & 15).to_u64()
+    let z = std.f32.from_bits(std.u32.wrapping_sub(bits, offset & 0xff800000)).to_f64()
+    let exponent = std.u32.cast_signed(offset & 0xff800000).to_f64() / 8388608.0
+    (slice, std.f64.fma(z, LOG_INVERSE[slice], -1.0), exponent)
+}
+
+/// Bit for bit what glibc's `logf` returns.
+pub fn log(x: f32) -> f32 {
+    if x == 0.0 { return std.f32.NEG_INFINITY }
+    if !(x > 0.0) { return std.f32.NAN }
+    if x == std.f32.INFINITY || x == 1.0 { return if x == 1.0 { 0.0 } else { x } }
+    let (slice, r, exponent) = log_parts(x)
+    let base = std.f64.fma(exponent, 0.6931471805599453, LOG_E[slice])
+    let r2 = r * r
+    let y = std.f64.fma(-0.25089342214237154, r2, std.f64.fma(0.333456765744066, r, -0.4999997485802103))
+    std.f64.fma(y, r2, base + r).to_f32()
+}
+
+/// Bit for bit what glibc's `log2f` returns.
+pub fn log2(x: f32) -> f32 {
+    if x == 0.0 { return std.f32.NEG_INFINITY }
+    if !(x > 0.0) { return std.f32.NAN }
+    if x == std.f32.INFINITY || x == 1.0 { return if x == 1.0 { 0.0 } else { x } }
+    let (slice, r, exponent) = log_parts(x)
+    let r2 = r * r
+    let y = std.f64.fma(-0.36051725506874704, r2, std.f64.fma(0.4811247078767291, r, -0.7213476299867769))
+    std.f64.fma(y, r2, std.f64.fma(1.4426950186867042, r, LOG_2[slice] + exponent)).to_f32()
+}
+
+/// Bit for bit what glibc's `powf` returns, for `x >= 0`.
+pub fn pow(x: f32, y: f32) -> f32 {
+    if y == 0.0 || x == 1.0 { return 1.0 }
+    if x.is_nan() || y.is_nan() || x < 0.0 { return std.f32.NAN }
+    if x == 0.0 || x == std.f32.INFINITY || !y.is_finite() {
+        let grows = (x > 1.0) == (y > 0.0)
+        return if grows { std.f32.INFINITY } else { 0.0 }
+    }
+    let (slice, r, exponent) = log_parts(x)
+    let r2 = r * r
+    let a = std.f64.fma(0.288457581109214, r, -0.36092606229713164)
+    let b = std.f64.fma(0.480898481472577, r, -0.7213474675006291)
+    let c = std.f64.fma(1.4426950408774342, r, LOG_2[slice] + exponent)
+    let power = y.to_f64() * std.f64.fma(a, r2 * r2, std.f64.fma(b, r2, c))
+    if power > 127.99999995700433 { return std.f32.INFINITY }
+    if power <= -150.0 { return 0.0 }
+    let shifted = power + 211106232532992.0
+    let rest = power - (shifted - 211106232532992.0)
+    let high = std.f64.fma(0.05550361559341535, rest, 0.2402284522445722)
+    let low = std.f64.fma(0.6931471806916203, rest, 1.0)
+    (std.f64.fma(high, rest * rest, low) * power_of_two(shifted.to_bits())).to_f32()
+}
