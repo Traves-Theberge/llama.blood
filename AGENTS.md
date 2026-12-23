@@ -1,15 +1,15 @@
 # AGENTS.md — Coding Agent Instructions for `bllama`
 
 ## 1. Mission & Scope
-Build **`bllama`**, a memory-safe `llama.cpp`-compatible LLM inference engine written in **Blood** (`anomalyco/blood`), starting strictly with:
+Build **`bllama`**, a memory-safe `llama.cpp`-compatible LLM inference engine written in **Blood** (`anomalyco/blood`). The first milestone was:
 1. A bounds-checked GGUF v3 loader (`src/gguf.blood`, built on Blood's first-party `gguf` package in strict mode) + borrowed weight slices (`src/weights.blood`).
 2. A single tiny unquantized `F32` Llama-architecture model (e.g., `stories15M-f32.gguf` or `SmolLM-135M-F32.gguf`).
 3. CPU-only execution and greedy decoding (`temp = 0.0`) matching `llama.cpp` **token-for-token** and logits within `1e-4`.
 
-Do **NOT** implement quantization (`Q8_0`/`Q4_K`/`Q6_K`), multithreading, HTTP/SSE server, Wasm, or GPU FFI until **Item #10 (Golden F32 Parity Test)** passes.
+That passed on 2026-12-23, and the later gates build on it. Every change must keep the logits **bit-identical** to `llama.cpp`: run `./blood.sh test`, and `parity-suite --tier exact` after touching `src/backend.blood`, `src/quant.blood`, `src/mathf.blood`, `src/kv.blood` or `src/model.blood`.
 
 ## 2. Mandatory Preflight (Run Before Writing Any `.blood` Code)
-Because Blood is early pre-alpha, most `src/*.blood` and `tests/*.blood` files in this bundle are **architectural stubs** (`src/gguf.blood`, `src/weights.blood`, `src/tokenizer.blood` and `tests/*_tests.blood` are real code), not guaranteed-compiling code. Always verify real syntax and stdlib signatures against the installed `blood` binary first:
+Blood is early pre-alpha and changes often. Verify syntax and stdlib signatures against the installed `blood` binary first:
 
 ```sh
 blood --version

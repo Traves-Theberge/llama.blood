@@ -24,7 +24,7 @@
 **Optional FFI Boundary (Phase 6 only):**
 - GPU kernels (CUDA, Metal, ROCm, Vulkan, or WGSL) behind a single `layer GpuBackend: ComputeBackend` adapter.
 
-**First Milestone Principle:** Do **not** touch quantization, threads, HTTP, Wasm, or GPU code until a single unquantized `F32` Llama-architecture model (e.g., `stories15M-f32.gguf` or `SmolLM-135M-F32.gguf`) runs on CPU with `temp = 0` and passes exact token-for-token and logit parity against `llama.cpp`.
+**First Milestone Principle** (met on December 23, 2026): Do **not** touch quantization, threads, HTTP, Wasm, or GPU code until a single unquantized `F32` Llama-architecture model (e.g., `stories15M-f32.gguf` or `SmolLM-135M-F32.gguf`) runs on CPU with `temp = 0` and passes exact token-for-token and logit parity against `llama.cpp`.
 
 ---
 
@@ -32,34 +32,30 @@
 
 ```text
 bllama/
-├── README.md
-├── AGENTS.md
-├── CLAUDE.md
-├── docs/
-│   ├── HANDOFF_AND_PARITY.md
-│   ├── UPSTREAM_REFERENCES.md
-│   └── CHECKLIST.md
-├── parity/
-│   ├── checklist.json
-│   ├── bllama_parity.py
-│   ├── run_parity.sh
-│   └── fixtures/
-│       ├── malformed/          # GGUF files the parser must reject
-│       ├── quant_vectors.json
-│       └── synthetic_valid.gguf
+├── README.md, AGENTS.md, CLAUDE.md, THIRD_PARTY_NOTICES.md
+├── blood.sh                # Runs `blood` on a mirror of the project (needed under WSL)
+├── docs/                   # This document, the checklist and upstream references
+├── parity/                 # bllama_parity.py, run_parity.sh, checklist.json and reference fixtures
 ├── src/
-│   ├── main.blood          # CLI entrypoint (bllama-cli) + `provide` wiring
-│   ├── server.blood        # OpenAI-compatible HTTP/SSE server (bllama-server)
-│   ├── gguf.blood          # Phase 1: strict GGUF v3 loading via the `gguf` package
-│   ├── weights.blood       # Phase 1: borrowed tensor slices from the model file
-│   ├── tokenizer.blood     # Phase 2: vocab + BPE / SentencePiece codec
-│   ├── backend.blood       # Phase 2 & 4: ComputeBackend service + F32/quant layers
-│   ├── model.blood         # Phase 3: Transformer block, RoPE, GQA, SwiGLU, KV cache
-│   └── sampler.blood       # Phase 5: greedy, temp, top-k, top-p, min-p, rep penalty
-└── tests/
-    ├── golden_parity.blood # Phase 3: exact logit & token match vs. llama.cpp
-    ├── fuzz_gguf.blood     # Phase 6: std.Tape property tests against parser
-    └── verify_kv.blood     # Phase 6: verify.spec finite-state model check for KV cache
+│   ├── main.blood          # bllama-cli: flags, streaming output, `provide` wiring
+│   ├── server.blood        # Chat requests, generation and JSON shapes of bllama-server
+│   ├── gguf.blood          # Strict GGUF v3 loading via the `gguf` package
+│   ├── weights.blood       # Borrowed tensor slices from the model file
+│   ├── tokenizer.blood     # SentencePiece and BPE; bpe.blood and unicode.blood split text
+│   ├── chat.blood          # llama.cpp's 55 built-in chat formats
+│   ├── backend.blood       # ComputeBackend service and the multithreaded CPU layer
+│   ├── backend_single.blood # The same kernels without threads, for WebAssembly
+│   ├── quant.blood         # Kernels for F32, F16, Q8_0, Q5_0, Q4_0, Q4_K and Q6_K
+│   ├── fma.blood, mathf.blood # Exact fused multiply-add, exp, log, pow, sin and cos
+│   ├── kv.blood            # Which token each KV cache cell holds; shift, truncate, clear
+│   ├── model.blood         # Llama transformer, one token at a time
+│   ├── sampler.blood       # llama.cpp's sampler chain and Mirostat
+│   └── mt19937.blood       # `std::mt19937`, so that seeds give the same tokens
+├── tests/                  # Unit, golden, fuzz and proof tests
+└── tools/
+    ├── parity/             # Runs saved token sequences for the harness
+    ├── server/             # bllama-server's HTTP routes, queue and `main`
+    └── web/                # WebAssembly build, page and its checks
 ```
 
 ---
@@ -169,15 +165,10 @@ Canonical block definitions live in `ggml-org/ggml/include/ggml.h`, `src/ggml-co
 
 ### Phase 5 — Sampling, Streaming CLI & HTTP/SSE Server (Items 13–15, 18)
 
-1. **Sampler Chain (`src/sampler.blood`):** Deterministic order against logit slice, injecting PRNG as a `needs` service (or `std.Tape` in tests):
-   1. Repetition penalty (positive logits `/= penalty`, negative logits `*= penalty`)
-   2. Temperature (`<= 0.0` -> immediate `argmax`; else `/= temp`)
-   3. Top-K truncation
-   4. Softmax -> Min-P filter (`p < min_p * max_p`) -> Top-P nucleus sort/truncate -> renormalize -> uniform sample `u in [0, 1)`
-   - Match `llama.cpp` `src/llama-sampler.cpp` if adding DRY, XTC, grammar/GBNF, or adaptive sampling.
+1. **Sampler Chain (`src/sampler.blood`):** `llama.cpp`'s default order, ported from `src/llama-sampler.cpp`: penalties, DRY, top-n-sigma, top-k, typical, top-p, min-p, XTC, dynamic temperature, then a draw with `std::mt19937`. Mirostat 1 and 2 replace everything but the temperature. Grammars are not implemented.
 2. **CLI (`src/main.blood` — `bllama-cli`):** `@derive` CLI flag parsing (`-m/--model`, `-p/--prompt`, `-n/--max-tokens`, `-t/--temp`) + streaming UTF-8 piece output to stdout.
 3. **HTTP/SSE Server (`src/server.blood` — `bllama-server`):**
-   - `@derive(http.Api)` exposing `POST /v1/chat/completions` with OpenAI-compatible `chat.completion.chunk` SSE frames (`id`, `object`, `created`, `model`, `choices[0].delta`), terminating with `data: [DONE]\n\n`.
+   - Expose `POST /v1/chat/completions` with OpenAI-compatible `chat.completion.chunk` SSE frames (`id`, `object`, `created`, `model`, `choices[0].delta`), terminating with `data: [DONE]\n\n`.
    - Wrap each request in a structured concurrency timeout/cancellation scope so client disconnects stop token generation immediately.
    - Test routing and JSON serialization using Blood's loopback HTTP test pattern (`http.Call.Loopback`), and verify live SSE framing with `python3 parity/bllama_parity.py verify-sse`.
    - **Deployment rule:** Do not expose Blood's unaudited TLS directly to the public internet; terminate TLS behind Caddy or nginx.
@@ -218,21 +209,9 @@ Canonical block definitions live in `ggml-org/ggml/include/ggml.h`, `src/ggml-co
 
 | Risk | Impact | Mitigation |
 | :--- | :--- | :--- |
-| Blood pre-alpha compiler/stdlib churn (e.g., workspace `caps` mismatch in issue #952) | Stubs won't compile verbatim | Always run `blood guide <topic>` and check `examples.blood` on the installed binary before editing |
+| Blood pre-alpha compiler/stdlib churn (e.g., workspace `caps` mismatch in issue #952) | Working code can stop compiling | Always run `blood guide <topic>` and check `examples.blood` on the installed binary before editing |
 | Ownership checker gaps in pre-alpha Blood | Potential soundness edge cases until 1.0 | Keep data structures flat/indexed, avoid tricky aliasing, fuzz parser aggressively with `std.Tape` |
 | Unaudited Blood crypto / TLS | Security exposure if internet-facing | Bind `bllama-server` to localhost; terminate TLS behind Caddy or nginx |
 | `ggml-common.h` C23 `static_assert` warnings on clang 22+ (`ggml` #1662) | Build noise if compiling C reference headers for FFI | Pin standard flag or track upstream `ggml` fix |
 | `llama-perplexity` `.kld` dump size | 11 GiB (Llama 2) / 37 GiB (Llama 3) on full Wikitext-2 | Use `dump-ref` for single-prompt fixtures first; run `--kl-divergence` on a small text slice |
 | OpenAI Chat Completions marked legacy in favor of Responses | Upstream API doc drift | Keep Chat Completions SSE as the drop-in baseline matching `llama-server` |
-
----
-
-## 6. Copy-Paste First Agent Prompt
-
-```text
-Read AGENTS.md, docs/HANDOFF_AND_PARITY.md, and parity/checklist.json.
-1. Run `bash parity/run_parity.sh` to verify the parity baseline passes (6/6 suites).
-2. Inspect the installed Blood toolchain with `blood --version`, `blood guide`, `blood guide std`, `blood guide ownership`, `blood guide bytes`, `blood guide effects`, and `blood guide testing`.
-3. Replace the Phase 1 architectural stubs in `src/gguf.blood` and `src/weights.blood` with compiling Blood code matching the installed compiler version and all CVE-2024-25664..25668 guards.
-4. Prove Gate G1 against `parity/fixtures/synthetic_valid.gguf` and malformed byte cases before proceeding to Phase 2.
-```
