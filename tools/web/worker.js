@@ -28,10 +28,10 @@ async function load({ file, ctx }) {
   postMessage({ type: 'loaded', memory: engine.memoryBytes })
 }
 
-async function generate({ prompt, maxTokens }) {
+async function generate({ prompt, maxTokens, chat, temp }) {
   stopping = false
   try {
-    engine.start(prompt, maxTokens)
+    engine.start(prompt, maxTokens, { chat, temp, seed: crypto.getRandomValues(new Uint32Array(1))[0] })
   } catch (error) {
     if (error.cause) throw error
     return postMessage({ type: 'refused', message: error.message })

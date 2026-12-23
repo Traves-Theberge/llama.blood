@@ -1,5 +1,5 @@
 const $ = id => document.getElementById(id)
-const form = $('form'), file = $('file'), prompt = $('prompt'), max = $('max')
+const form = $('form'), file = $('file'), prompt = $('prompt'), max = $('max'), chat = $('chat'), temp = $('temp')
 const status = $('status'), bar = $('bar'), output = $('output'), go = $('go'), stop = $('stop')
 
 const CONTEXT = 1024
@@ -80,10 +80,10 @@ form.addEventListener('submit', event => {
   event.preventDefault()
   if (!ready || running) return
   running = true
-  output.textContent = prompt.value
+  output.textContent = chat.checked ? '' : prompt.value
   show('Reading the prompt…')
   refresh()
-  worker.postMessage({ type: 'generate', prompt: prompt.value, maxTokens: max.valueAsNumber })
+  worker.postMessage({ type: 'generate', prompt: prompt.value, maxTokens: max.valueAsNumber, chat: chat.checked, temp: temp.valueAsNumber })
 })
 
 stop.addEventListener('click', () => worker?.postMessage({ type: 'stop' }))

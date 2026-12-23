@@ -47,12 +47,16 @@ export class Engine {
     if (this.#handle === 0n) throw new EngineError(this.#message(this.#length()))
   }
 
-  /** Starts a new sequence that continues `prompt` by at most `maxTokens` tokens. */
-  start(prompt, maxTokens) {
+  /**
+   * Starts a new sequence of at most `maxTokens` new tokens. With `chat`, `prompt` is sent as a chat
+   * message; otherwise it is continued. A `temp` of 0 always takes the likeliest token.
+   */
+  start(prompt, maxTokens, { chat = false, temp = 0, seed = 0 } = {}) {
     const bytes = new TextEncoder().encode(prompt)
     const at = this.#alloc(Math.max(bytes.length, 1))
     this.#bytes(at, bytes.length).set(bytes)
-    const failed = this.#call('bllama_start', this.#handle, at, bytes.length, maxTokens, this.#text, TEXT_BYTES)
+    const failed = this.#call('bllama_start', this.#handle, at, bytes.length, maxTokens,
+      chat ? 1 : 0, temp, seed, this.#text, TEXT_BYTES)
     this.#wasm.blood_free(at, Math.max(bytes.length, 1))
     if (failed) throw new EngineError(this.#message(failed))
   }
