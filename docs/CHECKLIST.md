@@ -51,8 +51,9 @@ Check off items only after passing their corresponding parity gate in `docs/HAND
 
 ## 5. Sampling, CLI & Server
 
-- [ ] **#13 — Implement token samplers**
+- [x] **#13 — Implement token samplers**
   - Temperature, Top-K, Top-P (nucleus), Min-P, and repetition penalty
+  - Passed 2026-12-23: `./blood.sh test` compares 38 settings x 32 steps with llama.cpp's own sampler chain (candidates, logit bits and picks), and `sampler-suite` reports `identical: true` for all 4 seeded runs of up to 200 tokens on both stories15M Q4_0 and SmolLM2 Q4_K_M
 - [ ] **#18 — Implement chat templates**
   - Format messages exactly as llama.cpp does for the template named in the model's metadata; refuse templates that aren't recognized
 - [ ] **#14 — Build the streaming CLI (bllama-cli)**

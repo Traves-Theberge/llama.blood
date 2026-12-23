@@ -36,7 +36,7 @@ curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15
 
 # Build and run
 ./blood.sh build bllama.main -o "$HOME/bllama-cli"
-~/bllama-cli -m models/stories15M.gguf -p "Once upon a time" -n 40
+~/bllama-cli -m models/stories15M.gguf -p "Once upon a time" -n 40 --temp 0
 ```
 
 ```text
@@ -51,8 +51,13 @@ curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15
 | `-p, --prompt` | Text to continue |
 | `-n, --max-tokens` | Most tokens to generate (default 32) |
 | `-c, --ctx` | Context size in tokens (default: the model's own) |
+| `-s, --seed` | Random seed (default: a new one each time) |
+| `--temp`, `--top-k`, `--top-p`, `--min-p` | Sampling, with llama.cpp's defaults: 0.8, 40, 0.95 and 0.05 |
+| `--repeat-penalty`, `--frequency-penalty`, `--presence-penalty` | Repetition penalties (default: off) |
 | `--logits-out` | Write every step's logits as little-endian F32 |
 | `--tokens-out` | Write prompt and generated token IDs as JSON |
+
+`--help` also lists typical, top-n-sigma, XTC, DRY, dynamic temperature and Mirostat sampling. The same seed picks the same tokens as llama.cpp.
 
 ## Supported models
 
@@ -81,11 +86,16 @@ What "the same as llama.cpp" means here:
 - The reference is llama.cpp's CPU backend on x86-64 with AVX2, as built by `llama-cpp-python` 0.3.38, with an `F32` KV cache.
 - The reference evaluates one token at a time, as `bllama` does. llama.cpp uses different kernels for batched prompts, so its own results change with batching: by up to 0.49 for one `Q4_K_M` logit.
 
+- Seeded sampling picks the same tokens too, with two exceptions: llama.cpp leaves the order of exactly equal logits to the C++ library, and its typical sampler produces NaN scores when top-n-sigma has masked tokens.
+
 To run the comparison yourself, in a Python environment with `llama-cpp-python` and `numpy`:
 
 ```sh
 ./blood.sh build parity_tool.main -o "$HOME/bllama-parity"
 python3 parity/bllama_parity.py parity-suite -m models/stories15M.gguf --tool "$HOME/bllama-parity" --tier exact
+
+./blood.sh build bllama.main -o "$HOME/bllama-cli"
+python3 parity/bllama_parity.py sampler-suite -m models/stories15M.gguf --cli "$HOME/bllama-cli"
 ```
 
 ## Performance
@@ -108,13 +118,13 @@ These are rough: `bllama` was timed as a whole program with startup subtracted, 
 | GGUF v3 loader | Done |
 | Tokenizers | Done; five vocabularies match llama.cpp on 356 texts each |
 | Llama transformer, KV cache, multithreaded CPU backend | Done |
-| Greedy streaming CLI | Done |
+| Streaming CLI | Done |
 | Quantized models (`Q8_0`, `Q5_0`, `Q4_0`, `Q4_K`, `Q6_K`) | Done |
-| Chat templates | Not started |
-| Sampling (temperature, top-k, top-p, min-p, repetition penalty) | Not started |
-| OpenAI-compatible HTTP server | Not started |
-| Parser fuzzing, KV cache proofs | Not started |
-| WebAssembly build | Not started |
+| Chat templates | In progress |
+| Sampling | Done; llama.cpp's whole default chain, and Mirostat |
+| OpenAI-compatible HTTP server | In progress |
+| Parser fuzzing, KV cache proofs | In progress |
+| WebAssembly build | In progress |
 
 ## Development
 
