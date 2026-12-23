@@ -1,5 +1,7 @@
 # bllama
 
+![bllama.blood: a drop of blood beside the name in dripping red letters](docs/images/banner.png)
+
 <div align="center">
 
 **LLM inference in [Blood](https://github.com/anomalyco/blood)**
