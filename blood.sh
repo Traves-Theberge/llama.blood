@@ -12,6 +12,8 @@ rsync -a --delete --exclude /.blood --exclude /.git --exclude /models --exclude 
 # Models are large and Blood refuses symlinks, so tests read them from the original folder.
 export BLLAMA_MODELS="${BLLAMA_MODELS:-$project/models}"
 cd "$mirror"
+# Unless told what to lint, skip the sources of the packages we depend on.
+if [ "$*" = lint ]; then set -- lint src/*.blood tests/*.blood tools/*/*.blood; fi
 status=0
 blood "$@" || status=$?
 # Keep the project's dependency files current after `blood pkg` commands.

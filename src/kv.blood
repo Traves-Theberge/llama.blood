@@ -1,0 +1,153 @@
+/// Which KV cache cell holds which position of the sequence: Checklist Item #16.
+///
+/// Follows llama.cpp's cell bookkeeping for one sequence fed one token at a time. Tokens never change
+/// cell: dropping a block renumbers the positions after it and frees its cells for reuse. Attention
+/// sums in cell order, so identical logits need an identical layout.
+namespace bllama.kv
+
+@derive(Copy, Eq, Hash)
+pub struct Cell {
+    /// Position of the token held here, if any.
+    pub pos: Option<u64>,
+    /// How many positions the token moved down since its key was last rotated.
+    pub owed: u64,
+}
+
+const EMPTY: Cell = Cell { pos: .None, owed: 0 }
+
+@derive(Eq, Hash)
+pub struct Cells {
+    priv cells: Vec<Cell>,
+    /// Cells in use, which hold positions `0..used`.
+    priv used: u64,
+    /// One past the last cell in use.
+    priv end: u64,
+    /// Whether any key may owe a rotation.
+    priv moved: bool,
+}
+
+/// Keys in cells `from..to` must be rotated back by `by` positions.
+@derive(Copy, Eq, Show)
+pub struct Turn { pub from: u64, pub to: u64, pub by: u64 }
+
+pub fn Cells.new(size: u64) -> Cells {
+    let cells: Vec<Cell> = Vec.with_capacity(size)
+    for _i in 0..size { cells.push(EMPTY) }
+    Cells { cells, used: 0, end: 0, moved: false }
+}
+
+/// Tokens held, which is also the next token's position.
+pub fn Cells.len(c: Cells) -> u64 { c.used }
+
+fn Cells.get(c: Cells, i: u64) -> Cell { c.cells[i] }
+
+pub fn Cells.clear(mut c: Cells) {
+    for cell in mut c.cells { cell = EMPTY }
+    c.used = 0
+    c.end = 0
+    c.moved = false
+}
+
+/// Gives the next position the first free cell and returns that cell, or nothing when all are in use.
+///
+/// llama.cpp searches from a moving start, but with one sequence no cell before it is ever free.
+pub fn Cells.place(mut c: Cells) -> Option<u64> {
+    if c.used == c.cells.len() { return .None }
+    let i: u64 = if c.used == c.end { c.end } else { 0 }
+    while c.cells[i].pos.is_some() { i += 1 }
+    c.cells[i] = Cell { pos: .Some(c.used), owed: 0 }
+    c.used += 1
+    c.end = std.num.max(c.end, i + 1)
+    .Some(i)
+}
+
+/// Keeps only the first `len` tokens.
+pub fn Cells.truncate(mut c: Cells, len: u64) { c.remove(len, c.used) }
+
+/// Drops the `discard` tokens after the first `keep` and moves the rest down to close the gap.
+pub fn Cells.shift(mut c: Cells, keep: u64, discard: u64) {
+    if keep >= c.used { return }
+    let dropped = std.num.min(discard, c.used - keep)
+    c.remove(keep, keep + dropped)
+    c.close_gap(keep + dropped, dropped)
+}
+
+/// Frees the cells of positions `from..to`: `llama_memory_seq_rm`.
+fn Cells.remove(mut c: Cells, from: u64, to: u64) {
+    for i in 0..c.end {
+        let .Some(pos) = c.cells[i].pos else { continue }
+        if pos < from || pos >= to { continue }
+        c.cells[i] = EMPTY
+        c.used -= 1
+    }
+    while c.end > 0 && c.cells[c.end - 1].pos.is_none() { c.end -= 1 }
+}
+
+/// Moves positions `from` and up down by `by`: `llama_memory_seq_add`.
+fn Cells.close_gap(mut c: Cells, from: u64, by: u64) {
+    if by == 0 { return }
+    for cell in mut c.cells {
+        let .Some(pos) = cell.pos else { continue }
+        if pos < from { continue }
+        cell = Cell { pos: .Some(pos - by), owed: cell.owed + by }
+        c.moved = true
+    }
+}
+
+/// Runs of cells whose keys owe a rotation, which the caller must now apply.
+pub fn Cells.settle(mut c: Cells) -> Vec<Turn> {
+    let turns: Vec<Turn> = []
+    if !c.moved { return turns }
+    c.moved = false
+    let i: u64 = 0
+    while i < c.end {
+        let from = i
+        let by = c.cells[i].owed
+        while i < c.end && c.cells[i].owed == by {
+            c.cells[i].owed = 0
+            i += 1
+        }
+        if by != 0 { turns.push(Turn { from, to: i, by }) }
+    }
+    turns
+}
+
+/// One past the last cell in use.
+pub fn Cells.end(c: Cells) -> u64 { c.end }
+
+/// Free cells before `end`, which attention must ignore.
+pub fn Cells.holes(c: Cells) -> Vec<u64> {
+    let holes: Vec<u64> = []
+    if c.end == c.used { return holes }
+    for i in 0..c.end { if c.get(i).pos.is_none() { holes.push(i) } }
+    holes
+}
+
+/// Arguments for `Session.shift`.
+@derive(Copy, Eq, Show)
+pub struct Shift { pub keep: u64, pub discard: u64 }
+
+/// The shift `llama-server --context-shift` makes before generating another token with `len` of
+/// `ctx` positions in use. Without that option, which is off by default, it stops there instead.
+/// A negative `n_keep` keeps the whole prompt; an `n_discard` of 0 drops half of what is not kept.
+pub fn server_shift(len: u64, ctx: u64, prompt_len: u64, n_keep: i64, n_discard: i64, add_bos: bool) -> Option<Shift>
+requires ctx >= 4 {
+    if len + 1 < ctx { return .None }
+    let wanted = (if n_keep < 0 { prompt_len } else { n_keep.to_u64() }) + (if add_bos { 1 } else { 0 })
+    let keep = std.num.min(ctx - 4, wanted)
+    let left = len - keep
+    let discard = if n_discard == 0 { left / 2 } else if n_discard < 0 { 0 } else { n_discard.to_u64() }
+    .Some(Shift { keep, discard: std.num.min(discard, left - 1) })
+}
+
+/// The shift `llama-completion --context-shift` makes before evaluating `incoming` more tokens.
+/// Without that option, which is off by default, it stops there instead. An `n_keep` that is
+/// negative or longer than the prompt keeps the whole prompt, which must be at most `ctx - 4` long.
+pub fn completion_shift(len: u64, ctx: u64, incoming: u64, prompt_len: u64, n_keep: i64, add_bos: bool) -> Option<Shift>
+requires ctx >= 4 && prompt_len <= ctx - 4 {
+    if len + incoming < ctx { return .None }
+    let whole = n_keep < 0 || n_keep.to_u64() > prompt_len
+    let keep = if whole { prompt_len } else { n_keep.to_u64() + (if add_bos { 1 } else { 0 }) }
+    if keep >= len { return .None }
+    .Some(Shift { keep, discard: (len - keep) / 2 })
+}

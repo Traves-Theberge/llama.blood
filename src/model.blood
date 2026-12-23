@@ -118,10 +118,13 @@ fn size_or(file: [u8], key: str, default: u64) -> u64 fails { ModelError } {
 
 /// One sequence's KV cache and scratch space, allocated once.
 pub struct Session {
+    /// Tokens in the cache, which is also the next token's position. Read only.
     pub pos: u64,
+    /// Most tokens the cache can hold. llama.cpp rounds this up to a multiple of 256.
     pub ctx: u64,
     /// Scores for the next token, valid after `forward`.
     pub logits: Vec<f32>,
+    priv cells: bllama.kv.Cells,
     priv keys: Vec<f32>,
     priv values: Vec<f32>,
     priv x: Vec<f32>,
@@ -141,6 +144,7 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
         pos: 0,
         ctx,
         logits: zeros(c.vocab),
+        cells: bllama.kv.Cells.new(ctx),
         keys: zeros(cache),
         values: zeros(cache),
         x: zeros(c.dim),
@@ -155,6 +159,26 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
     }
 }
 
+/// Forgets every token.
+pub fn Session.clear(mut s: Session) {
+    s.cells.clear()
+    s.pos = 0
+}
+
+/// Keeps only the first `len` tokens, to continue from a shared prefix. `logits` keeps its old
+/// values until the next `forward`, so to get them back, keep one token less and run it again.
+pub fn Session.truncate(mut s: Session, len: u64) {
+    s.cells.truncate(len)
+    s.pos = s.cells.len()
+}
+
+/// Drops the `discard` tokens after the first `keep` and moves the rest down, making room without
+/// running them again. `bllama.kv` has llama.cpp's rules for choosing both numbers.
+pub fn Session.shift(mut s: Session, keep: u64, discard: u64) {
+    s.cells.shift(keep, discard)
+    s.pos = s.cells.len()
+}
+
 fn zeros(n: u64) -> Vec<f32> {
     let v: Vec<f32> = Vec.with_capacity(n)
     for _i in 0..n { v.push(0.0) }
@@ -167,8 +191,19 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     let c: view Config = m.config
     let id = token.to_u64()
     if id >= c.vocab { fail .UnknownToken }
-    if s.pos >= s.ctx { fail .ContextFull }
+    if s.cells.len() >= s.ctx { fail .ContextFull }
     let kv_dim = c.kv_heads * c.head_dim
+    for turn in s.cells.settle() {
+        for l in 0..c.layers {
+            let base = l * s.ctx * kv_dim
+            bllama.backend.ComputeBackend.rope(
+                mut s.keys.slice_mut(base + turn.from * kv_dim, base + turn.to * kv_dim), -turn.by.to_i64(), c.head_dim, c.theta)
+        }
+    }
+    let pos = s.cells.len().to_i64()
+    let .Some(cell) = s.cells.place() else { fail .ContextFull }
+    let cells = s.cells.end()
+    let holes = s.cells.holes()
 
     let row_bytes = m.embedding.span.len / c.vocab
     let row = m.embedding.span.offset + id * row_bytes
@@ -179,24 +214,25 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         bllama.backend.ComputeBackend.rmsnorm(mut s.normed, s.x, bllama.weights.bytes(file, w.attn_norm), c.eps)
 
         let base = l * s.ctx * kv_dim
-        let slot = base + s.pos * kv_dim
+        let slot = base + cell * kv_dim
         bllama.backend.ComputeBackend.matvec(mut s.q, mut s.rounded, w.q.kind, bllama.weights.bytes(file, w.q.span), s.normed)
-        bllama.backend.ComputeBackend.rope(mut s.q, s.pos, c.head_dim, c.theta)
+        bllama.backend.ComputeBackend.rope(mut s.q, pos, c.head_dim, c.theta)
         bllama.backend.ComputeBackend.matvec(mut s.keys.slice_mut(slot, slot + kv_dim), mut s.rounded, w.k.kind, bllama.weights.bytes(file, w.k.span), s.normed)
-        bllama.backend.ComputeBackend.rope(mut s.keys.slice_mut(slot, slot + kv_dim), s.pos, c.head_dim, c.theta)
+        bllama.backend.ComputeBackend.rope(mut s.keys.slice_mut(slot, slot + kv_dim), pos, c.head_dim, c.theta)
         bllama.backend.ComputeBackend.matvec(mut s.values.slice_mut(slot, slot + kv_dim), mut s.rounded, w.v.kind, bllama.weights.bytes(file, w.v.span), s.normed)
 
         for h in 0..c.heads {
             let at = h * c.head_dim
             let kv_at = base + h / (c.heads / c.kv_heads) * c.head_dim
-            let end = slot + kv_dim
+            let end = base + cells * kv_dim
             bllama.backend.ComputeBackend.attend(
                 mut s.attn.slice_mut(at, at + c.head_dim),
-                mut s.scores.slice_mut(0, s.pos + 1),
+                mut s.scores.slice_mut(0, cells),
                 s.q[at..at + c.head_dim],
                 s.keys[kv_at..end],
                 s.values[kv_at..end],
                 kv_dim,
+                holes,
             )
         }
         bllama.backend.ComputeBackend.matvec(mut s.projected, mut s.rounded, w.attn_out.kind, bllama.weights.bytes(file, w.attn_out.span), s.attn)
@@ -212,5 +248,5 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
 
     bllama.backend.ComputeBackend.rmsnorm(mut s.normed, s.x, bllama.weights.bytes(file, m.output_norm), c.eps)
     bllama.backend.ComputeBackend.matvec(mut s.logits, mut s.rounded, m.output.kind, bllama.weights.bytes(file, m.output.span), s.normed)
-    s.pos += 1
+    s.pos = s.cells.len()
 }

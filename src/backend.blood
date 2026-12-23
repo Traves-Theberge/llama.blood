@@ -9,14 +9,14 @@ pub service ComputeBackend {
     fn matvec(mut out: [f32], mut scratch: bllama.quant.Activations, kind: u32, w: [u8], x: [f32]) -> ()
     /// `out[i] = w[i] * x[i] / sqrt(mean(x * x) + eps)` for a little-endian F32 vector `w`.
     fn rmsnorm(mut out: [f32], x: [f32], w: [u8], eps: f32) -> ()
-    /// Rotates adjacent pairs in every `head_dim`-long run of `x` for sequence position `pos`.
-    fn rope(mut x: [f32], pos: u64, head_dim: u64, theta: f32) -> ()
+    /// Rotates adjacent pairs in every `head_dim`-long run of `x` by `pos` positions.
+    fn rope(mut x: [f32], pos: i64, head_dim: u64, theta: f32) -> ()
     fn softmax(mut x: [f32]) -> ()
     /// `gate[i] = silu(gate[i]) * up[i]`.
     fn silu_mul(mut gate: [f32], up: [f32]) -> ()
-    /// Scaled dot-product attention for one head over `scores.len()` cached positions, whose keys
-    /// and values start `stride` floats apart.
-    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64) -> ()
+    /// Scaled dot-product attention for one head over `scores.len()` cache cells, whose keys and
+    /// values start `stride` floats apart. The cells listed in `holes` take no part.
+    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64, holes: [u64]) -> ()
 }
 
 /// Handing work to another thread costs about as much as multiplying this many elements, so smaller
@@ -49,17 +49,13 @@ pub layer Cpu: ComputeBackend needs { std.tasks.Tasks } {
     }
 
     fn rmsnorm(mut out: [f32], x: [f32], w: [u8], eps: f32) -> () { normalize(mut out, x, w, eps) }
-    fn rope(mut x: [f32], pos: u64, head_dim: u64, theta: f32) -> () { rotate(mut x, pos, head_dim, theta) }
+    fn rope(mut x: [f32], pos: i64, head_dim: u64, theta: f32) -> () { rotate(mut x, pos, head_dim, theta) }
     fn softmax(mut x: [f32]) -> () { softmax_in_place(mut x) }
 
     fn silu_mul(mut gate: [f32], up: [f32]) -> () { gate_silu(mut gate, up) }
 
-    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64) -> () {
-        let n = q.len()
-        let scale = 1.0f32 / std.f32.sqrt(n.to_f32())
-        for t in 0..scores.len() { scores[t] = dot(q, keys[t * stride..t * stride + n]) * scale }
-        softmax_in_place(mut scores)
-        mix(mut out, scores, values, stride)
+    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64, holes: [u64]) -> () {
+        attend_cells(mut out, mut scores, q, keys, values, stride, holes)
     }
 }
 
@@ -73,7 +69,7 @@ pub fn normalize(mut out: [f32], x: [f32], w: [u8], eps: f32) {
 }
 
 /// `ComputeBackend.rope` for any target.
-pub fn rotate(mut x: [f32], pos: u64, head_dim: u64, theta: f32) {
+pub fn rotate(mut x: [f32], pos: i64, head_dim: u64, theta: f32) {
     let step = std.f64.pow(theta.to_f64(), (-2.0f32 / head_dim.to_f32()).to_f64()).to_f32()
     let angle = pos.to_f32()
     for pair in 0..head_dim / 2 {
@@ -97,9 +93,21 @@ pub fn gate_silu(mut gate: [f32], up: [f32]) {
     }
 }
 
+/// `ComputeBackend.attend` for any target.
+pub fn attend_cells(
+    mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64, holes: [u64],
+) {
+    let n = q.len()
+    let scale = 1.0f32 / std.f32.sqrt(n.to_f32())
+    for t in 0..scores.len() { scores[t] = dot(q, keys[t * stride..t * stride + n]) * scale }
+    for t in holes { scores[t] = std.f32.NEG_INFINITY }
+    softmax_in_place(mut scores)
+    mix(mut out, scores, values, stride)
+}
+
 /// `out[i] = sum over t of scores[t] * values[t * stride + i]`, kept as 32 running totals by `t`
 /// because ggml stores each value dimension as a row and multiplies it like any other.
-pub fn mix(mut out: [f32], scores: [f32], values: [f32], stride: u64) {
+fn mix(mut out: [f32], scores: [f32], values: [f32], stride: u64) {
     let whole = out.len() / 8 * 8
     let i: u64 = 0
     while i < whole {
@@ -154,7 +162,7 @@ pub fn softmax_in_place(mut x: [f32]) {
 }
 
 /// Dot product of two equally long slices.
-pub fn dot(a: [f32], b: [f32]) -> f32 {
+fn dot(a: [f32], b: [f32]) -> f32 {
     let s: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
     let whole = a.len() / 32 * 32
     let i: u64 = 0
