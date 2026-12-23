@@ -121,8 +121,8 @@ fn Crew.watch(c: Crew, file: [u8]) {
 fn Crew.sleep(c: Crew) {
     let _ = c.asleep.fetch_add(1, .SeqCst)
     // `run` publishes its work before it looks for sleepers, so one of the two sees the other.
-    if c.work.value.load(.SeqCst) & CHUNK_MASK == 0 && !c.stopping.load(.SeqCst) {
-        let _ = c.bell.recv_timeout(100000000)
+    while c.work.value.load(.SeqCst) & CHUNK_MASK == 0 && !c.stopping.load(.SeqCst) {
+        if c.bell.recv_timeout(100000000) is .Ok(_ring) { break }
     }
     let _ = c.asleep.fetch_sub(1, .SeqCst)
 }

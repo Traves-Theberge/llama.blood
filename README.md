@@ -53,6 +53,7 @@ curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15
 | `-n, --max-tokens` | Most tokens to generate (default 32) |
 | `--context-shift`, `--keep` | When the context is full, drop older tokens instead of stopping |
 | `-c, --ctx` | Context size in tokens (default: the model's own) |
+| `-t, --threads` | Threads that do the maths (default: half of the CPUs) |
 | `-s, --seed` | Random seed (default: a new one each time) |
 | `--temp`, `--top-k`, `--top-p`, `--min-p` | Sampling, with llama.cpp's defaults: 0.8, 40, 0.95 and 0.05 |
 | `--repeat-penalty`, `--frequency-penalty`, `--presence-penalty` | Repetition penalties (default: off) |
@@ -129,16 +130,16 @@ python3 parity/bllama_parity.py sampler-suite -m models/stories15M.gguf --cli "$
 
 ## Performance
 
-Greedy decoding on a 16-thread x86-64 machine, in tokens per second:
+Greedy decoding on an 8-core laptop CPU (Ryzen AI 7 350, under WSL), in tokens per second. Each number is the median of five runs, alternating between the two programs:
 
-| Model | bllama | llama.cpp, 1 thread | llama.cpp, 8 threads |
-| :--- | ---: | ---: | ---: |
-| stories15M F32 | 662 | 563 | 644 |
-| stories15M Q8_0 | 925 | 1059 | 1940 |
-| stories110M Q8_0 | 100 | 196 | 269 |
-| stories110M Q4_K_M | 103 | 198 | 374 |
+| Model | bllama, 1 thread | llama.cpp, 1 thread | bllama, 8 threads | llama.cpp, 8 threads |
+| :--- | ---: | ---: | ---: | ---: |
+| stories15M F32 | 629 | 624 | 682 | 756 |
+| stories15M Q8_0 | 1300 | 1245 | 1899 | 2377 |
+| stories110M Q8_0 | 236 | 202 | 281 | 302 |
+| stories110M Q4_K_M | 184 | 202 | 325 | 389 |
 
-These are rough: `bllama` was timed as a whole program with startup subtracted, llama.cpp through its Python bindings, which add overhead. `bllama` is 2.7 to 3.6 times slower on the 110M models.
+These are rough: `bllama` was timed as a whole program with startup subtracted, llama.cpp through its Python bindings, which add overhead. Prompts are slower than in llama.cpp, because `bllama` reads them one token at a time instead of in batches.
 
 ## Status
 

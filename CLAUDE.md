@@ -6,7 +6,7 @@ Build **`bllama`**, a memory-safe `llama.cpp`-compatible LLM inference engine wr
 2. A single tiny unquantized `F32` Llama-architecture model (e.g., `stories15M-f32.gguf` or `SmolLM-135M-F32.gguf`).
 3. CPU-only execution and greedy decoding (`temp = 0.0`) matching `llama.cpp` **token-for-token** and logits within `1e-4`.
 
-That passed on 2026-12-23, and the later gates build on it. Every change must keep the logits **bit-identical** to `llama.cpp`: run `./blood.sh test`, and `parity-suite --tier exact` after touching `src/backend.blood`, `src/quant.blood`, `src/mathf.blood`, `src/kv.blood` or `src/model.blood`.
+That passed on 2026-12-23, and the later gates build on it. Every change must keep the logits **bit-identical** to `llama.cpp`: run `./blood.sh test`, and `parity-suite --tier exact` after touching `src/backend.blood`, `src/crew.blood`, `src/quant.blood`, `src/mathf.blood`, `src/kv.blood` or `src/model.blood`.
 
 ## 2. Mandatory Preflight (Run Before Writing Any `.blood` Code)
 Blood is early pre-alpha and changes often. Verify syntax and stdlib signatures against the installed `blood` binary first:

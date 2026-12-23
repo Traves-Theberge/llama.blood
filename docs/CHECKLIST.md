@@ -47,7 +47,7 @@ Check off items only after passing their corresponding parity gate in `docs/HAND
 
 **#11 passed 2026-12-23.** `quant_vectors.json` tests pass, and `parity-suite --tier exact` passes over 384 steps each (`max_abs_diff 0.0`) for stories15M (`F32`, `Q8_0`, `Q4_0`) and stories110M (`F16`, `Q8_0`, `Q6_K`, `Q4_K_M`). Logits are the same with 1, 3 and 16 threads.
 
-**#12 and G4 passed 2026-12-23.** `./blood.sh bench tests/kernel_bench.blood`, median time for one 768-value row: F32 21 ns, F16 22 ns, Q8_0 62 ns, Q4_0 35 ns, Q4_K 46 ns, Q6_K 80 ns. ggml's `vec_dot` over one long row (so partly limited by memory), per 768 values: 60, 42, 26, 30, 63 and 63 ns. Whole-model speeds are in the README.
+**#12 and G4 passed 2026-12-23.** `./blood.sh bench tests/kernel_bench.blood`, median time for one 768-value row: F32 21 ns, F16 22 ns, Q8_0 21 ns, Q4_0 46 ns, Q4_K 24 ns, Q6_K 36 ns. ggml's `vec_dot` over one long row (so partly limited by memory), per 768 values: 60, 42, 26, 30, 63 and 63 ns. Whole-model speeds are in the README.
 
 ## 5. Sampling, CLI & Server
 

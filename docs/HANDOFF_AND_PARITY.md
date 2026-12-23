@@ -43,8 +43,9 @@ bllama/
 │   ├── weights.blood       # Borrowed tensor slices from the model file
 │   ├── tokenizer.blood     # SentencePiece and BPE; bpe.blood and unicode.blood split text
 │   ├── chat.blood          # llama.cpp's 55 built-in chat formats
-│   ├── backend.blood       # ComputeBackend service and the multithreaded CPU layer
-│   ├── backend_single.blood # The same kernels without threads, for WebAssembly
+│   ├── backend.blood       # ComputeBackend service and its F32 kernels
+│   ├── backend_single.blood # The kernels on one thread, for WebAssembly and tests
+│   ├── crew.blood          # The kernels on several threads
 │   ├── quant.blood         # Kernels for F32, F16, Q8_0, Q5_0, Q4_0, Q4_K and Q6_K
 │   ├── fma.blood, mathf.blood # Exact fused multiply-add, exp, log, pow, sin and cos
 │   ├── kv.blood            # Which token each KV cache cell holds; shift, truncate, clear
@@ -158,7 +159,7 @@ Canonical block definitions live in `ggml-org/ggml/include/ggml.h`, `src/ggml-co
 **Critical details:**
 - Real `Q4_K_M` GGUF files commonly mix `Q4_K`, `Q6_K`, `Q8_0`, and `F32`/`F16` tensors — always dispatch per-tensor on `info.ggml_type`.
 - Fuse dequantization + dot product in the inner loop; never materialize full F32 weight matrices in RAM.
-- Row-partition `matvec` across CPU workers (`0..rows` chunks, disjoint writes) using Blood's structured concurrency (`PoolTasks` / scoped parallelism) and benchmark via `blood bench` / `blood profile` and `llama-bench`.
+- Row-partition `matvec` across CPU workers and benchmark via `blood bench` / `blood profile` and `llama-bench`.
 - Next optimization step after parity: quantize activations `x` to `Q8_0` / `Q8_K` once per layer before GEMV.
 
 ---
