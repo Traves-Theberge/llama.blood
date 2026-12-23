@@ -24,6 +24,24 @@ struct Args {
     timeout: u64,
     @cli.Command(help: "Largest request body in bytes", default: "1048576")
     max_body: u64,
+    @cli.Command(help: "Use one of llama.cpp's built-in chat formats instead of running the model's chat template; without tool calls")
+    no_jinja: bool,
+    @cli.Command(help: "Chat template to use instead of the model's", default: "")
+    chat_template: str,
+    @cli.Command(help: "File with a chat template to use instead of the model's", default: "")
+    chat_template_file: str,
+    @cli.Command(help: "JSON object with more variables for the chat template", default: "")
+    chat_template_kwargs: str,
+    @cli.Command(help: "Where thoughts go: deepseek puts them in reasoning_content, none leaves them in the text", default: "deepseek")
+    reasoning_format: str,
+    @cli.Command(help: "Whether the model may think: on, off, or auto to follow the template", default: "auto")
+    reasoning: str,
+    @cli.Command(help: "Most tokens to think for; -1 is no limit", default: "-1")
+    reasoning_budget: i64,
+    @cli.Command(help: "What the model says when it has to stop thinking", default: "")
+    reasoning_budget_message: str,
+    @cli.Command(help: "Always start a new message, also if the last one is the assistant's")
+    no_prefill_assistant: bool,
 }
 
 /// Most memory the KV caches may take when the model file, not the user, chose the context size.
@@ -73,11 +91,40 @@ fn report(message: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-fn load(a: Args) -> bllama.server.Engine needs { std.sys.Fs } fails { std.sys.IoError, Failure } {
+/// How to use the chat template.
+fn chat_options(a: Args) -> bllama.server.ChatOptions needs { std.sys.Fs } fails { Failure } {
+    let o = bllama.server.ChatOptions.standard()
+    o.jinja = !a.no_jinja
+    o.template = if a.chat_template_file.is_empty() { a.chat_template.clone() } else { std.sys.Fs.read_text(a.chat_template_file) catch { _ => fail Failure { message: "cannot read the chat template" } } }
+    o.reasoning = match a.reasoning_format {
+        "none" => false,
+        "auto" | "deepseek" => true,
+        _ => fail Failure { message: "--reasoning-format must be none, auto or deepseek" },
+    }
+    o.thinking = match a.reasoning {
+        "on" => .Some(true),
+        "off" => .Some(false),
+        "auto" => .None,
+        _ => fail Failure { message: "--reasoning must be on, off or auto" },
+    }
+    if a.reasoning_budget < -1 || a.reasoning_budget > 2147483647 { fail Failure { message: "--reasoning-budget must be from -1 to 2147483647" } }
+    o.budget = a.reasoning_budget
+    o.budget_message = a.reasoning_budget_message.clone()
+    o.prefill = !a.no_prefill_assistant
+    if !a.chat_template_kwargs.is_empty() {
+        let given = bllama.json.Json.parse(a.chat_template_kwargs) catch { _ => fail Failure { message: "--chat-template-kwargs is not valid JSON" } }
+        let .Object(fields) = given else { fail Failure { message: "--chat-template-kwargs must be a JSON object" } }
+        for f in fields { o.kwargs.set(f.key, f.value.clone()) }
+    }
+    o
+}
+
+fn load(a: Args) -> bllama.server.Engine needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Failure } {
     if a.parallel == 0 || a.parallel > 64 { fail Failure { message: "--parallel must be from 1 to 64" } }
     let name = if a.alias.is_empty() { file_name(a.model) } else { a.alias.clone() }
     let file = std.sys.Fs.read(a.model)?
-    let engine = bllama.server.Engine.load(move file, name, a.ctx, a.context_shift) catch {
+    let options = chat_options(a)?
+    let engine = bllama.server.Engine.load(move file, name, a.ctx, a.context_shift, move options, bllama.strftime.Moment.now()) catch {
         why => fail Failure { message: "cannot load the model: $why" }
     }
     if a.ctx == 0 && engine.model.config.cache_bytes(engine.ctx) > MAX_CACHE_BYTES / a.parallel {

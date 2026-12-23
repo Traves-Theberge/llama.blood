@@ -66,15 +66,27 @@ fn walk(w: Walk, t: bllama.tokenizer.Tokenizer) -> str fails { bllama.grammar.Gr
     told
 }
 
-test "grammars allow the same tokens as in llama.cpp" {
-    provide { std.sys.Host } {
+/// Follows every third grammar, starting with number `first`.
+fn follow_grammars(first: u64) needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    let same = try {
         let t = bllama.tokenizer.Tokenizer.load(bllama.testing_tests.model("SmolLM2-135M-Instruct-Q4_K_M.gguf")?)?
-        for c in cases()?.grammar {
-            let got = walk(std.json.decode<Walk>(c.input)?, t)?
-            assert "ok $got" == c.output
+        let all = cases()?.grammar
+        let wrong: u64 = 0
+        for i in 0..all.len() {
+            if i % 3 != first { continue }
+            let got = walk(std.json.decode<Walk>(all[i].input)?, t)?
+            if "ok $got" != all[i].output { wrong += 1 }
         }
-    }
+        wrong == 0
+    } catch { _ => false }
+    if !same { std.test.fail_msg("the grammars allow other tokens") }
 }
+
+test "grammars allow the same tokens as in llama.cpp, part 1" { provide { std.sys.Host } { follow_grammars(0) } }
+
+test "grammars allow the same tokens as in llama.cpp, part 2" { provide { std.sys.Host } { follow_grammars(1) } }
+
+test "grammars allow the same tokens as in llama.cpp, part 3" { provide { std.sys.Host } { follow_grammars(2) } }
 
 test "a grammar that can be followed in too many ways is refused" {
     provide { std.sys.Host } {

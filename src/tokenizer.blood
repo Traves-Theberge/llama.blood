@@ -199,6 +199,19 @@ fn is_spelled(kind: u32) -> bool {
 /// How many tokens the vocabulary has.
 pub fn Tokenizer.count(t: Tokenizer) -> u64 { t.pieces.len() }
 
+/// The control tokens and those that users added, by their text.
+pub fn Tokenizer.specials(t: Tokenizer) -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    for id in t.special {
+        let i = id.to_u64()
+        if t.kinds[i] == KIND_UNKNOWN { continue }
+        // Of tokens with the same text, the first one.
+        if out.lookup(t.pieces[i]) is .Some(other) { if other < id { continue } }
+        out.insert(t.pieces[i].clone(), id)
+    }
+    out
+}
+
 /// Whether generation stops at `id`.
 pub fn Tokenizer.is_end(t: Tokenizer, id: u32) -> bool { t.ends.contains(id) }
 

@@ -1,0 +1,129 @@
+/// A limit on how many tokens a model may think.
+///
+/// Follows llama.cpp's `common/reasoning-budget.cpp`: after the start of the reasoning it counts, and when nothing is
+/// left, it forces a message and the end of the reasoning, one token after the other.
+namespace bllama.budget
+
+/// As the number of tokens: no limit.
+pub const MANY: i64 = 2147483647
+
+@derive(Copy, Eq, Show)
+pub enum State { Idle, Counting, Forcing, WaitingForCharacter, Done }
+
+/// Looks for any of some sequences of tokens.
+struct Finder { sequences: Vec<Vec<u32>>, seen: Vec<u32> }
+
+fn Finder.new(sequences: [Vec<u32>]) -> Finder {
+    let own: Vec<Vec<u32>> = []
+    for s in sequences { if !s.is_empty() && !own.contains(s) { own.push(s.clone()) } }
+    Finder { sequences: own, seen: [] }
+}
+
+/// The longest sequence that ends with this token.
+fn Finder.advance(mut f: Finder, id: u32) -> std.Option<u64> {
+    let most: u64 = 0
+    for s in f.sequences { most = std.num.max(most, s.len()) }
+    if f.seen.len() >= most && most > 0 { f.seen = f.seen[f.seen.len() - most + 1..].to_vec() }
+    f.seen.push(id)
+    let best: std.Option<u64> = .None
+    let length: u64 = 0
+    for i in 0..f.sequences.len() {
+        let n = f.sequences[i].len()
+        if n > length && n <= f.seen.len() && f.seen[f.seen.len() - n..] == f.sequences[i][..] {
+            best = .Some(i)
+            length = n
+        }
+    }
+    if best.is_some() { f.seen.clear() }
+    best
+}
+
+pub struct Budget {
+    starts: Finder,
+    ends: Finder,
+    forced: Vec<u32>,
+    tokens: i64,
+    left: i64,
+    pub state: State,
+    /// The next token to force.
+    at: u64,
+    /// The sequence that ended the reasoning.
+    end: std.Option<u64>,
+}
+
+pub fn Budget.new(start: [u32], ends: [Vec<u32>], forced: [u32], tokens: i64) -> Budget {
+    Budget { starts: Finder.new([start.to_vec()]), ends: Finder.new(ends), forced: forced.to_vec(), tokens, left: tokens, state: .Idle, at: 0, end: .None }
+}
+
+fn Budget.start(mut b: Budget) {
+    b.left = b.tokens
+    b.state = .Counting
+    if b.left <= 0 { b.force() }
+}
+
+fn Budget.force(mut b: Budget) {
+    b.state = .Forcing
+    b.at = 0
+}
+
+/// Goes on past a token, whose text is `piece`.
+pub fn Budget.accept(mut b: Budget, id: u32, piece: [u8]) {
+    match b.state {
+        .Idle => { if b.starts.advance(id).is_some() { b.start() } },
+        .Counting | .WaitingForCharacter => {
+            if b.ends.advance(id) is .Some(i) {
+                b.state = .Done
+                b.end = .Some(i)
+                return
+            }
+            let whole = is_whole(piece)
+            if b.state == .Counting {
+                b.left -= 1
+                if b.left > 0 { return }
+                b.ends.seen.clear()
+                if whole { b.force() } else { b.state = .WaitingForCharacter }
+            } else if whole {
+                b.ends.seen.clear()
+                b.force()
+            }
+        },
+        .Forcing => {
+            let found = b.ends.advance(id)
+            b.at += 1
+            if found.is_some() || b.at >= b.forced.len() {
+                b.state = .Done
+                b.end = found
+            }
+        },
+        .Done => {
+            if b.starts.advance(id).is_some() {
+                b.ends.seen.clear()
+                b.end = .None
+                b.start()
+            }
+        },
+    }
+}
+
+/// Whether the text ends with a whole character.
+fn is_whole(piece: [u8]) -> bool {
+    if piece.is_empty() { return true }
+    for i in 1..=std.num.min(4u64, piece.len()) {
+        let b = piece[piece.len() - i]
+        if b & 0xC0 == 0x80 { continue }
+        let need: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+        return i >= need
+    }
+    false
+}
+
+/// The only token that may come next, if there is one.
+pub fn Budget.only(b: Budget) -> std.Option<u32> {
+    if b.state == .Forcing && b.at < b.forced.len() { .Some(b.forced[b.at]) } else { .None }
+}
+
+/// Whether the model isn't thinking.
+pub fn Budget.is_idle(b: Budget) -> bool { b.state == .Idle || b.state == .Done }
+
+/// The tokens that ended the reasoning.
+pub fn Budget.ending(b: Budget) -> Vec<u32> { if b.end is .Some(i) { b.ends.sequences[i].clone() } else { [] } }

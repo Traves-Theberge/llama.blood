@@ -55,7 +55,8 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
 
 /// Formats a conversation with the file's own chat template.
 fn use_chat(mut t: std.Tape, mut seen: Tally, file: Vec<u8>, tokenizer: bllama.tokenizer.Tokenizer) needs { std.test.Asserts } {
-    let .Some(template) = bllama.chat.from_file(file) else {
+    let (usual, tools) = bllama.chat.sources(file) ?? ("", "")
+    let .Some(template) = bllama.chat.from_sources(usual, tools) else {
         seen.add("chat: unknown template")
         return
     }
@@ -64,13 +65,16 @@ fn use_chat(mut t: std.Tape, mut seen: Tally, file: Vec<u8>, tokenizer: bllama.t
         let role = ["user", "assistant", "system", "other"][t.pick(4)].clone()
         messages.push(bllama.chat.Message { role, content: bllama.fuzz_files.text(mut t) })
     }
-    for id in bllama.chat.encode(tokenizer, template, messages, t.bool()) { assert is_token(tokenizer, id) }
+    for id in tokenizer.encode(bllama.chat.build(template, messages, t.bool()), true) { assert is_token(tokenizer, id) }
     seen.add("chat: ok")
 }
 
 /// Loads the file the way `bllama-server` does and describes it.
 fn use_server(mut t: std.Tape, mut seen: Tally, file: Vec<u8>) needs { std.test.Asserts } {
-    let engine = bllama.server.Engine.load(file.clone(), "fuzz", 0, t.bool()) catch {
+    let options = bllama.server.ChatOptions.standard()
+    options.jinja = t.bool()
+    let now = bllama.strftime.Moment.of(std.time.Timestamp { ns: 0 }, 0)
+    let engine = bllama.server.Engine.load(file.clone(), "fuzz", 0, t.bool(), move options, now) catch {
         e => {
             seen.add("server: $e")
             return

@@ -1,0 +1,607 @@
+/// Reading chat requests.
+///
+/// Goes through a request in the order of llama.cpp's server: `oaicompat_chat_params_parse` in `server-common.cpp`
+/// makes a prompt of the messages and collects the parameters, then `server-schema.cpp` reads each of those.
+namespace bllama.server
+
+const MAX_I32: i64 = 2147483647
+
+/// How to use the chat template, unless a request says something else.
+pub struct ChatOptions {
+    /// Whether to run the template. Otherwise one of the formats built into llama.cpp is used.
+    pub jinja: bool,
+    /// Whether the reasoning gets a field of its own.
+    pub reasoning: bool,
+    /// Whether the model may think; `None` leaves it to the template.
+    pub thinking: std.Option<bool>,
+    /// How many tokens the model may think for; -1 is no limit.
+    pub budget: i64,
+    /// What the model says when it has to stop thinking.
+    pub budget_message: str,
+    /// Whether to continue a last message of the assistant.
+    pub prefill: bool,
+    /// Variables for the template.
+    pub kwargs: bllama.json.Json,
+    /// Used instead of the template in the model file, unless it's empty.
+    pub template: str,
+}
+
+pub fn ChatOptions.standard() -> ChatOptions {
+    ChatOptions {
+        jinja: true, reasoning: true, thinking: .None, budget: -1, budget_message: "", prefill: true,
+        kwargs: .Object([bllama.json.Field { key: "preserve_reasoning", value: .Bool(true) }]), template: "",
+    }
+}
+
+/// A request that is ready to run.
+pub struct Request {
+    pub stream: bool,
+    /// Whether a stream ends with a chunk that counts the tokens.
+    pub include_usage: bool,
+    /// Whether every part of a stream tells the speed.
+    pub timings: bool,
+    pub stops: Vec<Vec<u8>>,
+    /// Most tokens to generate; `None` fills the context.
+    pub max_tokens: std.Option<u64>,
+    /// The least indentation of a line; a line with less ends the reply. 0 allows any.
+    pub indent: u64,
+    /// After this many milliseconds, the reply ends with its line. 0 or less is no limit.
+    pub time: i64,
+    /// Whether to continue from what the last prompt shares with this one.
+    pub reuse: bool,
+    /// For context shifts: how many tokens to keep, and to drop. See `bllama.kv.server_shift`.
+    pub keep: i64,
+    pub discard: i64,
+    /// How many likely tokens to report with each one of the reply; 0 reports nothing.
+    pub odds: u64,
+    /// Whether to report the odds in the final draw instead of the model's own.
+    pub odds_after: bool,
+    pub settings: bllama.sampler.Settings,
+    /// Added to the logits of tokens.
+    pub biases: Vec<(u32, f32)>,
+    /// A grammar in GBNF that the reply must follow, or nothing.
+    pub grammar: Vec<u8>,
+}
+
+/// What `read_chat` makes of a request: the parameters that are left, and what to do with the reply.
+struct Chat {
+    values: bllama.json.Json,
+    format: bllama.template.Format,
+    /// Whether the prompt ends with the start of the reply.
+    started: bool,
+}
+
+fn told(e: bllama.template.ChatError) -> ApiError { if e.invalid { invalid(e.why) } else { internal(e.why) } }
+
+/// The JSON of a request's body.
+pub fn read_body(body: [u8]) -> bllama.json.Json fails { ApiError } {
+    let why = bllama.json.why_not_bytes(body)
+    if !why.is_empty() { fail invalid(why) }
+    let text = std.text.from_utf8_slice(body) catch { _ => fail invalid("The body is not valid UTF-8") }
+    bllama.json.Json.parse(text) catch { _ => fail invalid("The body is nested too deeply") }
+}
+
+// Values that may be missing. One that is null or of another type counts as missing.
+
+fn value_of(j: bllama.json.Json, key: str) -> std.Option<bllama.json.Json> {
+    if j.get(key) is .Some(v) { if !v.is_null() { return .Some(v.to_owned()) } }
+    .None
+}
+
+fn object_of(j: bllama.json.Json, key: str) -> bllama.json.Json { value_of(j, key) ?? .Object([]) }
+
+fn text_or(j: bllama.json.Json, key: str, default: str) -> str {
+    if value_of(j, key) is .Some(v) { if v is .Text(s) { return s.clone() } }
+    default.clone()
+}
+
+fn flag_or(j: bllama.json.Json, key: str, default: bool) -> bool {
+    if value_of(j, key) is .Some(v) { if v is .Bool(on) { return on } }
+    default
+}
+
+fn number_or(j: bllama.json.Json, key: str, default: i64) -> i64 {
+    if value_of(j, key) is .Some(v) { if whole_part(v) is .Some(n) { return n } }
+    default
+}
+
+/// The JSON schema that a request asks for. Null if there is none.
+pub fn schema_of(body: bllama.json.Json) -> bllama.json.Json fails { ApiError } {
+    let schema = value_of(body, "json_schema") ?? .Null
+    if !schema.is_null() && !text_or(body, "grammar", "").is_empty() { fail internal("Cannot use both json_schema and grammar") }
+    let format = object_of(body, "response_format")
+    match text_or(format, "type", "") {
+        "json_object" => { if format.has("schema") || schema.is_empty() { schema = object_of(format, "schema") } },
+        "json_schema" => { schema = object_of(if format.has("json_schema") { object_of(format, "json_schema") } else { format }, "schema") },
+        "" | "text" => {},
+        kind => fail invalid("response_format type must be one of \"text\", \"json_object\" or \"json_schema\", but got: $kind"),
+    }
+    any_object(schema)
+}
+
+/// An empty schema means any object.
+fn any_object(schema: bllama.json.Json) -> bllama.json.Json {
+    if schema.is_object() && schema.is_empty() { .Object([bllama.json.Field { key: "type", value: .Text("object") }]) } else { schema.clone() }
+}
+
+/// The messages of a request.
+pub fn messages_of(body: bllama.json.Json) -> Vec<bllama.template.Message> fails { ApiError } {
+    let .Some(messages) = body.get("messages") else { fail invalid("'messages' is required") }
+    let .List(items) = messages else { fail invalid("Expected 'messages' to be an array") }
+    for m in items {
+        let content = m.get("content")
+        if text_or(m, "role", "") != "assistant" {
+            if content.is_none() { fail invalid("All non-assistant messages must contain 'content'") }
+        } else if content.is_none() && !m.has("tool_calls") {
+            fail invalid("Assistant message must contain either 'content' or 'tool_calls'!")
+        }
+        let .Some(content) = content else { continue }
+        match content {
+            .Text(_) | .Null => {},
+            .List(parts) => { for p in parts { check_part(text_or(p, "type", ""))? } },
+            _ => fail invalid("Expected 'content' to be a string or an array"),
+        }
+    }
+    bllama.template.read_messages(messages) catch { e => fail told(e) }
+}
+
+fn check_part(kind: str) fails { ApiError } {
+    let media = match kind {
+        "text" | "tool_reference" => return,
+        "image_url" => "image",
+        "input_audio" => "audio",
+        "input_video" | "video_url" => "video",
+        _ => fail invalid("unsupported content[].type"),
+    }
+    fail internal("$media input is not supported - hint: if this is unexpected, you may need to provide the mmproj")
+}
+
+/// How to go on with the last message, and whether to add what starts a reply.
+fn continuation_of(body: bllama.json.Json, messages: [bllama.template.Message], prefill: bool) -> (bllama.template.Continuation, bool) fails { ApiError } {
+    let add_prompt = flag_or(body, "add_generation_prompt", true)
+    let how: bllama.template.Continuation = .No
+    if body.get("continue_final_message") is .Some(given) { how = bllama.template.read_continuation(given) catch { e => fail told(e) } }
+    let n = messages.len()
+    let open = n > 0 && messages[n - 1].role == "assistant"
+    if how == .No && prefill && open {
+        if n >= 2 && messages[n - 2].role == "assistant" { fail invalid("Cannot have 2 or more assistant messages at the end of the list.") }
+        how = .Auto
+        add_prompt = false
+    }
+    if how != .No && add_prompt { fail invalid("Cannot set both add_generation_prompt and continue_final_message to true.") }
+    if how != .No && open && !messages[n - 1].calls.is_empty() { fail invalid("Cannot continue an assistant message that contains tool calls.") }
+    (how, add_prompt)
+}
+
+/// Sets what the request says about thinking.
+fn set_thinking(mut r: bllama.template.Request, body: bllama.json.Json, caps: bllama.jinja.Caps) fails { ApiError } {
+    if object_of(body, "chat_template_kwargs") is .Object(fields) { for f in fields { r.kwargs.set(f.key, f.value.clone()) } }
+    if r.kwargs.get("enable_thinking") is .Some(given) {
+        match given {
+            .Bool(on) => r.thinking = on,
+            .Text(_) => fail invalid("invalid type for \"enable_thinking\" (expected boolean, got string)"),
+            _ => {},
+        }
+    }
+    if !body.has("reasoning_effort") { return }
+    let effort = text_or(body, "reasoning_effort", "")
+    if effort.is_empty() { return }
+    if effort == "none" {
+        r.thinking = false
+        if !caps.levels.contains("none") {
+            r.kwargs.remove("reasoning_effort")
+            return
+        }
+    } else if caps.rejected.contains(effort) {
+        fail invalid("reasoning_effort \"$effort\" is not supported by the chat template, supported levels: ${std.text.join(caps.levels, ", ")}")
+    }
+    r.kwargs.set("reasoning_effort", .Text(effort))
+}
+
+fn Engine.read_chat(e: Engine, body: bllama.json.Json, now: bllama.strftime.Moment) -> Chat fails { ApiError } {
+    let o: view ChatOptions = e.chat
+    let tools = value_of(body, "tools") ?? .Null
+    let has_tools = tools is .List(_) && !tools.is_empty()
+    let choice = text_or(body, "tool_choice", "auto")
+    if !o.jinja {
+        if has_tools { fail internal("tools param requires --jinja flag") }
+        if choice != "auto" { fail internal("tool_choice param requires --jinja flag") }
+    }
+    let values: bllama.json.Json = .Object([])
+    let stop = value_of(body, "stop") ?? .List([])
+    values.set("stop", if stop is .Text(_) { .List([stop.clone()]) } else { stop.clone() })
+    let schema = schema_of(body)?
+
+    let r = bllama.template.Request.new(messages_of(body)?)
+    r.tools = bllama.template.read_tools(tools) catch { e => fail told(e) }
+    r.choice = bllama.template.read_choice(choice) catch { e => fail told(e) }
+    r.schema = schema
+    r.grammar = text_or(body, "grammar", "")
+    let caps = e.templates.caps()
+    r.parallel = flag_or(body, "parallel_tool_calls", caps.parallel_tool_calls)
+    let (continuation, add_prompt) = continuation_of(body, r.messages, o.prefill)?
+    r.continuation = continuation
+    r.add_prompt = add_prompt
+    r.reasoning = o.reasoning
+    if body.get("reasoning_format") is .Some(given) { r.reasoning = keeps_reasoning(given)? }
+    r.thinking = e.thinks
+    if !r.tools.is_null() && r.choice != .None && body.has("grammar") { fail invalid("Cannot use custom grammar constraints with tools.") }
+    r.kwargs = o.kwargs.clone()
+    set_thinking(mut r, body, caps)?
+    let echo = flag_or(body, "echo", false)
+    let format = if o.jinja { e.templates.apply(r, now) catch { e => fail told(e) } } else { e.plain_format(r)? }
+
+    if !format.think_ends.is_empty() {
+        let budget = number_or(body, "reasoning_budget_tokens", number_or(body, "thinking_budget_tokens", -1))
+        values.set("reasoning_budget_tokens", .Int(if budget == -1 { o.budget } else { budget }))
+        values.set("reasoning_budget_start_tag", as_text(format.think_start))
+        let ends: Vec<bllama.json.Json> = []
+        for end in format.think_ends { ends.push(as_text(end)) }
+        values.set("reasoning_budget_end_tags", .List(ends))
+        values.set("reasoning_budget_message", .Text(text_or(body, "reasoning_budget_message", o.budget_message)))
+        values.set("reasoning_control", .Bool(flag_or(body, "reasoning_control", false)))
+    }
+    if flag_or(body, "logprobs", false) {
+        if has_tools && flag_or(body, "stream", false) { fail invalid("logprobs is not supported with tools + stream") }
+        values.set("n_probs", .Int(number_or(body, "top_logprobs", 20)))
+    } else if value_of(body, "top_logprobs").is_some() {
+        fail invalid("top_logprobs requires logprobs to be set to true")
+    }
+    if body is .Object(fields) { for f in fields { if !values.has(f.key) { values.set(f.key, f.value.clone()) } } }
+    if !format.grammar.is_empty() {
+        values.remove("grammar")
+        values.remove("json_schema")
+    }
+    Chat { values, format, started: continuation != .No && !echo }
+}
+
+fn as_text(bytes: [u8]) -> bllama.json.Json { .Text(std.text.from_utf8_lossy(bytes)) }
+
+/// Whether a value of `reasoning_format` puts the reasoning in a field of its own.
+fn keeps_reasoning(given: bllama.json.Json) -> bool fails { ApiError } {
+    let .Text(name) = given else { fail invalid(mistyped("string", given)) }
+    match name {
+        "none" => false,
+        "auto" | "deepseek" | "deepseek-legacy" => true,
+        _ => fail internal("Unknown reasoning format: $name"),
+    }
+}
+
+/// The prompt in one of llama.cpp's built-in formats.
+fn Engine.plain_format(e: Engine, r: bllama.template.Request) -> bllama.template.Format fails { ApiError } {
+    let .Some(t) = e.built_in else { fail internal("this custom template is not supported, try using --jinja") }
+    let all: Vec<bllama.chat.Message> = []
+    for m in r.messages {
+        let content = m.content.clone()
+        for p in m.pieces {
+            if p.kind != "text" { continue }
+            if !content.is_empty() { content.push("\n") }
+            content.push(p.text)
+        }
+        all.push(bllama.chat.Message { role: m.role.clone(), content })
+    }
+    let grammar = if r.schema.is_null() { std.bytes.of_str(r.grammar) } else { bllama.schema.to_grammar(r.schema) catch { why => fail invalid(why.why) } }
+    bllama.template.Format.plain(bllama.chat.build(t, all, r.add_prompt), grammar)
+}
+
+// The parameters. Null asks for the default.
+
+/// What nlohmann's library says about a value of the wrong type.
+fn mistyped(want: str, v: bllama.json.Json) -> str { "[json.exception.type_error.302] type must be $want, but is ${bllama.template.kind_of(v)}" }
+
+fn bad_field(key: str, why: str) -> ApiError { invalid("Field '$key': $why") }
+
+/// The first of `keys` with a value.
+fn first_of(values: bllama.json.Json, keys: [str]) -> std.Option<(str, bllama.json.Json)> {
+    for key in keys { if value_of(values, key) is .Some(v) { return .Some((key.clone(), v)) } }
+    .None
+}
+
+/// A number without its fraction, like C's conversion. True is 1.
+fn whole_part(v: bllama.json.Json) -> std.Option<i64> {
+    let n = match v {
+        .Int { n } => n,
+        .Big { n } => std.u64.cast_signed(n),
+        .Bool { on } => if on { 1i64 } else { 0i64 },
+        .Float { x } => if x.abs() < 9000000000000000000.0 { x.to_i64() } else { std.i32.MIN.to_i64() },
+        _ => return .None,
+    }
+    let low = n & 0xffffffff
+    .Some(if low > MAX_I32 { low - 4294967296 } else { low })
+}
+
+fn whole(values: bllama.json.Json, keys: [str], low: i64, high: i64, default: i64) -> i64 fails { ApiError } {
+    let .Some((key, v)) = first_of(values, keys) else { return default }
+    let .Some(n) = whole_part(v) else { fail bad_field(key, mistyped("number", v)) }
+    if n < low || n > high { fail bad_field(key, "Value must be between $low <= value <= $high, but got $n") }
+    n
+}
+
+fn number(values: bllama.json.Json, key: str, low: f32, high: f32, default: f32) -> f32 fails { ApiError } {
+    let .Some(v) = value_of(values, key) else { return default }
+    let x: f32 = match v {
+        .Int { n } => n.to_f32(),
+        .Big { n } => n.to_f32(),
+        .Bool { on } => if on { 1.0 } else { 0.0 },
+        .Float { x } => x.to_f32(),
+        _ => fail bad_field(key, mistyped("number", v)),
+    }
+    std.num.clamp(x, low, high)
+}
+
+fn any_number(values: bllama.json.Json, key: str, default: f32) -> f32 fails { ApiError } { number(values, key, std.f32.NEG_INFINITY, std.f32.INFINITY, default)? }
+
+fn fraction(values: bllama.json.Json, key: str, default: f32) -> f32 fails { ApiError } { number(values, key, 0.0, 1.0, default)? }
+
+fn flag(values: bllama.json.Json, key: str, default: bool) -> bool fails { ApiError } {
+    let .Some(v) = value_of(values, key) else { return default }
+    let .Bool(on) = v else { fail bad_field(key, mistyped("boolean", v)) }
+    on
+}
+
+fn string(values: bllama.json.Json, key: str) -> str fails { ApiError } {
+    let .Some(v) = value_of(values, key) else { return "" }
+    let .Text(s) = v else { fail bad_field(key, mistyped("string", v)) }
+    s.clone()
+}
+
+/// Fields that would change the reply in ways that bllama can't, unless they are off.
+const MISSING: [str; 5] = ["verbose", "return_progress", "min_keep", "samplers", "dry_sequence_breakers"]
+
+/// Reads the parameters. `seed` is used unless they have one.
+pub fn Request.read(values: bllama.json.Json, seed: u32) -> Request fails { ApiError } {
+    for key in MISSING { if value_of(values, key) is .Some(v) { if !is_off(v) { fail bad_field(key, "bllama does not support this value") } } }
+    let r = Request {
+        stream: false, include_usage: false, timings: false, stops: [], max_tokens: .None, indent: 0, time: -1, reuse: true, keep: 0, discard: 0,
+        odds: 0, odds_after: false, settings: bllama.sampler.Settings.standard(), biases: [], grammar: [],
+    }
+    r.timings = flag(values, "timings_per_token", false)?
+    r.stream = flag(values, "stream", false)?
+    let more = object_of(values, "stream_options")
+    r.include_usage = flag(more, "include_usage", false)?
+    r.reuse = flag(values, "cache_prompt", true)?
+    let _tokens = flag(values, "return_tokens", false)?
+    let _ping = whole(values, ["sse_ping_interval"], -1, MAX_I32, 30)?
+    let most = whole(values, ["n_predict", "max_completion_tokens", "max_tokens"], -1, MAX_I32, -1)?
+    if most >= 0 { r.max_tokens = .Some(most.to_u64()) }
+    r.indent = whole(values, ["n_indent"], 0, MAX_I32, 0)?.to_u64()
+    r.keep = whole(values, ["n_keep"], -1, MAX_I32, 0)?
+    r.discard = whole(values, ["n_discard"], 0, MAX_I32, 0)?
+    let _count = whole(values, ["n_cmpl", "n"], 1, 1, 1)?
+    let _chunk = whole(values, ["n_cache_reuse"], 0, MAX_I32, 0)?
+    if value_of(values, "t_max_predict_ms") is .Some(v) { r.time = milliseconds(v)? }
+
+    let s = r.settings.clone()
+    s.top_k = whole(values, ["top_k"], -MAX_I32 - 1, MAX_I32, s.top_k)?
+    s.top_k = std.num.max(s.top_k, 0)
+    s.top_p = fraction(values, "top_p", s.top_p)?
+    s.min_p = fraction(values, "min_p", s.min_p)?
+    s.top_n_sigma = any_number(values, "top_n_sigma", s.top_n_sigma)?
+    s.xtc_probability = fraction(values, "xtc_probability", s.xtc_probability)?
+    s.xtc_threshold = fraction(values, "xtc_threshold", s.xtc_threshold)?
+    s.typical_p = any_number(values, "typical_p", s.typical_p)?
+    s.temp = number(values, "temperature", 0.0, std.f32.INFINITY, s.temp)?
+    s.dynatemp_range = any_number(values, "dynatemp_range", s.dynatemp_range)?
+    s.dynatemp_exponent = any_number(values, "dynatemp_exponent", s.dynatemp_exponent)?
+    s.repeat_last_n = whole(values, ["repeat_last_n"], 0, MAX_I32, s.repeat_last_n.to_i64())?.to_u64()
+    s.repeat_penalty = any_number(values, "repeat_penalty", s.repeat_penalty)?
+    s.frequency_penalty = any_number(values, "frequency_penalty", s.frequency_penalty)?
+    s.presence_penalty = any_number(values, "presence_penalty", s.presence_penalty)?
+    s.dry_multiplier = any_number(values, "dry_multiplier", s.dry_multiplier)?
+    let base = any_number(values, "dry_base", s.dry_base)?
+    if base >= 1.0 { s.dry_base = base }
+    s.dry_allowed_length = whole(values, ["dry_allowed_length"], 0, MAX_I32, s.dry_allowed_length.to_i64())?.to_u64()
+    s.dry_last_n = whole(values, ["dry_penalty_last_n"], 0, MAX_I32, s.dry_last_n.to_i64())?.to_u64()
+    let mirostat = whole(values, ["mirostat"], -MAX_I32 - 1, MAX_I32, 0)?
+    s.mirostat = std.num.clamp(mirostat, 0, 2).to_u64()
+    s.mirostat_tau = any_number(values, "mirostat_tau", s.mirostat_tau)?
+    s.mirostat_eta = any_number(values, "mirostat_eta", s.mirostat_eta)?
+    // The largest seed, which -1 becomes too, asks for a random one.
+    let wanted = (whole(values, ["seed"], -MAX_I32 - 1, MAX_I32, -1)? & 0xffffffff).to_u32()
+    s.seed = if wanted == std.u32.MAX { seed } else { wanted }
+    r.settings = s
+    let odds = whole(values, ["n_probs", "logprobs"], -MAX_I32 - 1, MAX_I32, 0)?
+    r.odds = std.num.max(odds, 0).to_u64()
+    let _backend = flag(values, "backend_sampling", false)?
+    r.odds_after = flag(values, "post_sampling_probs", false)?
+    if value_of(values, "lora") is .Some(v) {
+        if !(v is .List(_)) { fail bad_field("lora", "Error: 'lora' must be an array of objects with 'id' and 'scale' fields") }
+        if !v.is_empty() { fail bad_field("lora", "bllama does not support this value") }
+    }
+    r.stops = stops_of(values)?
+    r
+}
+
+fn milliseconds(v: bllama.json.Json) -> i64 fails { ApiError } {
+    let n = match v {
+        .Int { n } => n,
+        .Big { n } => std.u64.cast_signed(n),
+        .Bool { on } => if on { 1i64 } else { 0i64 },
+        .Float { x } => if x.abs() < 9000000000000000000.0 { x.to_i64() } else { std.i64.MIN },
+        _ => fail bad_field("t_max_predict_ms", mistyped("number", v)),
+    }
+    if n < -1 { fail bad_field("t_max_predict_ms", "Value must be between -1 <= value <= ${std.i64.MAX}, but got $n") }
+    n
+}
+
+/// Whether `v` switches a feature off: false, zero or empty.
+fn is_off(v: bllama.json.Json) -> bool {
+    match v {
+        .Bool { on } => !on,
+        .Int { n } => n == 0,
+        .Float { x } => x == 0.0,
+        .Text { s } => s.is_empty(),
+        _ => v.is_empty(),
+    }
+}
+
+fn stops_of(values: bllama.json.Json) -> Vec<Vec<u8>> fails { ApiError } {
+    let out: Vec<Vec<u8>> = []
+    let .Some(v) = value_of(values, "stop") else { return out }
+    let .List(items) = v else { return out }
+    for item in items {
+        match item {
+            .Text(s) => { if !s.is_empty() { out.push(std.bytes.of_str(s)) } },
+            _ => { if !item.is_empty() { fail bad_field("stop", mistyped("string", item)) } },
+        }
+    }
+    out
+}
+
+/// The `logit_bias` of a request, and that of `ignore_eos`.
+fn read_biases(values: bllama.json.Json, t: bllama.tokenizer.Tokenizer) -> Vec<(u32, f32)> fails { ApiError } {
+    let out: Vec<(u32, f32)> = []
+    match value_of(values, "logit_bias") ?? .Null {
+        .List(items) => {
+            for item in items {
+                let .List(pair) = item else { continue }
+                if pair.len() != 2 { continue }
+                let .Some(bias) = bias_of(pair[1]) else { continue }
+                match pair[0] {
+                    .Int { n } => { if n >= 0 && n < t.count().to_i64() { out.push((n.to_u32(), bias)) } },
+                    .Text { s } => { for id in t.encode_part(s, false) { out.push((id, bias)) } },
+                    _ => {},
+                }
+            }
+        },
+        .Object(fields) => {
+            for f in fields {
+                let .Some(bias) = bias_of(f.value) else { continue }
+                if is_whole_number(f.key) {
+                    let n = std.num.parse_i64(f.key) catch { _ => -1 }
+                    if n >= 0 && n < t.count().to_i64() { out.push((n.to_u32(), bias)) }
+                } else {
+                    for id in t.encode_part(f.key, false) { out.push((id, bias)) }
+                }
+            }
+        },
+        _ => {},
+    }
+    if flag(values, "ignore_eos", false)? { for id in t.ends { out.push((id, std.f32.NEG_INFINITY)) } }
+    out
+}
+
+fn is_whole_number(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() { if !(bytes[i] >= '0' && bytes[i] <= '9' || i == 0 && bytes.len() > 1 && (bytes[i] == '-' || bytes[i] == '+')) { return false } }
+    true
+}
+
+fn bias_of(v: bllama.json.Json) -> std.Option<f32> {
+    match v {
+        .Int { n } => .Some(n.to_f32()),
+        .Big { n } => .Some(n.to_f32()),
+        .Float { x } => .Some(x.to_f32()),
+        .Bool { on } => if on { .None } else { .Some(std.f32.NEG_INFINITY) },
+        _ => .None,
+    }
+}
+
+/// A request with everything that the model's vocabulary makes of it.
+pub struct Job {
+    pub request: Request,
+    pub prompt: Vec<u32>,
+    pub turn: bllama.turn.Turn,
+    /// Special tokens to write out instead of leaving them out.
+    pub shown: Vec<u32>,
+    /// Holds the grammar and the limit on thinking.
+    pub sampler: bllama.sampler.Sampler,
+}
+
+/// Reads a request. `seed` is used unless the request has its own, and the IDs of tool calls are made from `key`.
+pub fn Engine.read(e: Engine, body: [u8], seed: u32, key: [u8], now: bllama.strftime.Moment) -> Job fails { ApiError } {
+    let c = e.read_chat(read_body(body)?, now)?
+    let t: view bllama.tokenizer.Tokenizer = e.tokenizer
+
+    let shown: Vec<u32> = []
+    for text in c.format.preserved {
+        let ids = t.encode_part(std.text.from_utf8_lossy(text), true)
+        if ids.len() == 1 { shown.push(ids[0]) }
+    }
+    let starts: Vec<bllama.grammar.Start> = []
+    for trigger in c.format.triggers {
+        starts.push(match trigger {
+            .Word { text } => {
+                let ids = t.encode_part(std.text.from_utf8_lossy(text), true)
+                if ids.len() == 1 && !shown.contains(ids[0]) {
+                    fail internal("Grammar trigger word should be marked as preserved token: ${std.text.from_utf8_lossy(text)}")
+                }
+                if ids.len() == 1 { .Token(ids[0]) } else { .Word(text.clone()) }
+            },
+            .Pattern { text } => .Pattern(bllama.pattern.Pattern.parse(text) catch { _ => fail internal("Bad pattern: $text") }),
+        })
+    }
+    if c.format.lazy && starts.is_empty() { fail internal("Error: no triggers set for lazy grammar!") }
+
+    let written: Vec<u8> = bllama.template.whole(c.format.prompt)
+    let prompt = t.encode(std.text.from_utf8_lossy(written), true)
+    let r = Request.read(c.values, seed)?
+    let (grammar, prefill) = grammar_of(c.values, c.format.grammar)?
+    r.grammar = grammar
+    r.biases = read_biases(c.values, t)?
+    let budget = read_budget(c.values, t, c.format.lazy)?
+    for text in c.format.stops { r.stops.push(text.clone()) }
+
+    let sampler = bllama.sampler.Sampler.new(r.settings, t) catch { why => fail unusable(why) }
+    sampler.biases = r.biases.clone()
+    sampler.weigh = r.odds > 0
+    sampler.lazy = c.format.lazy
+    let opening = bllama.turn.tokens_of(t, c.format.opening)
+    if !r.grammar.is_empty() {
+        for (id, bias) in r.biases { if bias == std.f32.NEG_INFINITY && t.is_end(id) { fail unready("EOG tokens cannot be banned when a grammar is set") } }
+        let g = bllama.grammar.Grammar.parse(r.grammar, t) catch { _ => fail unready("failed to parse grammar") }
+        if c.format.lazy {
+            g.wait_for(starts)
+        } else if prefill {
+            for id in opening { g.accept(t, id) catch { _ => fail unready("std::exception") } }
+        }
+        sampler.grammar = .Some(g)
+    }
+    if budget is .Some(_) {
+        sampler.budget = budget
+        for id in opening { sampler.think(t, id) }
+    }
+    if prompt.is_empty() { fail invalid("The prompt is empty") }
+    if prompt.len() >= e.ctx { fail too_long(prompt.len(), e.ctx) }
+    let turn = bllama.turn.Turn.new(c.format, t, c.started, key) catch { why => fail told(why) }
+    Job { request: r, prompt, turn, shown, sampler }
+}
+
+fn unready(why: str) -> ApiError { invalid("Failed to initialize samplers: $why") }
+
+/// The grammar to follow, and whether it covers what the prompt already has of the reply.
+fn grammar_of(values: bllama.json.Json, from_format: [u8]) -> (Vec<u8>, bool) fails { ApiError } {
+    if !from_format.is_empty() { return (from_format.to_vec(), true) }
+    if value_of(values, "json_schema") is .Some(schema) {
+        if !values.has("grammar") {
+            let grammar = bllama.schema.to_grammar(any_object(schema)) catch { why => fail bad_field("json_schema", "\"json_schema\": ${why.why}") }
+            return (grammar, true)
+        }
+    }
+    (std.bytes.of_str(text_or(values, "grammar", "")), false)
+}
+
+fn read_budget(values: bllama.json.Json, t: bllama.tokenizer.Tokenizer, lazy: bool) -> std.Option<bllama.budget.Budget> fails { ApiError } {
+    let control = flag(values, "reasoning_control", false)?
+    let tokens = whole(values, ["reasoning_budget_tokens"], -1, MAX_I32, -1)?
+    let start = t.encode_part(string(values, "reasoning_budget_start_tag")?, true)
+    let ends: Vec<Vec<u32>> = []
+    if first_of(values, ["reasoning_budget_end_tags", "reasoning_budget_end_tag"]) is .Some((key, given)) {
+        let tags: Vec<bllama.json.Json> = match given {
+            .List(items) => items.clone(),
+            _ => [given.clone()],
+        }
+        for tag in tags {
+            let .Text(s) = tag else { fail bad_field(key, mistyped("string", tag)) }
+            if !s.is_empty() { ends.push(t.encode_part(s, true)) }
+        }
+    }
+    let message = string(values, "reasoning_budget_message")?
+    if start.is_empty() || ends.is_empty() || !(lazy || tokens >= 0 || control) { return .None }
+    let forced: Vec<u32> = []
+    if value_of(values, "reasoning_budget_message").is_some() {
+        forced = t.encode_part(message, true)
+        for id in ends[0] { forced.push(id) }
+    }
+    .Some(bllama.budget.Budget.new(start, ends, forced, if tokens < 0 { bllama.budget.MANY } else { tokens }))
+}

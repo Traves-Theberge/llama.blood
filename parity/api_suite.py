@@ -5,7 +5,10 @@
 
 The reference must run as `llama-server -m models/SmolLM2-135M-Instruct-F16.gguf --no-jinja -c 1024 -np 1 -ctk f32 -ctv f32 -fa off
 -b 64 -ub 1 --cache-ram 0`: with larger batches its logits differ slightly from one token at a time, and its cache of earlier
-conversations changes `cached_tokens`. bllama-server runs with the same model and `-c 1024`.
+conversations changes `cached_tokens`. bllama-server runs with the same model, `--no-jinja` and `-c 1024`.
+
+With `--chat`, other requests are sent: for tools, thoughts and continued replies. Both servers then run without `--no-jinja` and with
+`-c 2048`, and any model with a chat template will do.
 """
 
 from __future__ import annotations
@@ -130,6 +133,124 @@ CASES: list[dict[str, Any]] = [
     ask("JSON please.", response_format={"type": "json_object", "schema": {"type": "boolean"}}, grammar='root ::= "a"'),
 ]
 
+
+
+def tool(name: str, props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    schema = {"type": "object", "properties": props, "required": list(props) if required is None else required}
+    return {"type": "function", "function": {"name": name, "description": f"Use {name}", "parameters": schema}}
+
+
+WEATHER = tool("get_weather", {"city": {"type": "string"}, "unit": {"enum": ["C", "F"]}}, ["city"])
+ADD = tool("add", {"a": {"type": "integer"}, "b": {"type": "integer"}})
+TOOLS = [WEATHER, ADD]
+CALL = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
+
+
+def talk(messages: list[Any], **more: Any) -> dict[str, Any]:
+    return {"messages": messages, "temperature": 0, "max_tokens": 48, **more}
+
+
+def say(text: str, **more: Any) -> dict[str, Any]:
+    return talk([{"role": "user", "content": text}], **more)
+
+
+ASKED = "What is the weather in Paris?"
+CHAT_CASES: list[dict[str, Any]] = [
+    say("Hi"),
+    say("Hi", logprobs=True, top_logprobs=2, max_tokens=8),
+    say("Hi", max_tokens=1),
+    say("Hi", stop=["\n"], max_tokens=30),
+    say("Hi", timings_per_token=True, stream_options={"include_usage": True}, max_tokens=5),
+    # Tools.
+    say(ASKED, tools=TOOLS, max_tokens=200),
+    say(ASKED, tools=TOOLS, tool_choice="required", max_tokens=100),
+    say(ASKED, tools=TOOLS, tool_choice="required", max_tokens=12),
+    say("What is 17 + 25, and the weather in Rome and Oslo?", tools=TOOLS, tool_choice="required", parallel_tool_calls=True, max_tokens=250),
+    say("What is 17 + 25?", tools=TOOLS, tool_choice="required", parallel_tool_calls=False, temperature=1.0, seed=3, max_tokens=100),
+    say(ASKED, tools=TOOLS, tool_choice="none"),
+    say(ASKED, tools=TOOLS, tool_choice="maybe"),
+    say(ASKED, tools=TOOLS, tool_choice={"type": "function", "function": {"name": "add"}}, max_tokens=60),
+    say(ASKED, tools=[]),
+    say(ASKED, tools=[{}]),
+    say(ASKED, tools=[{"type": "x"}]),
+    say(ASKED, tools=[{"type": "function"}]),
+    say(ASKED, tools=5),
+    say(ASKED, tools={"a": 1}),
+    say(ASKED, tools=TOOLS, grammar='root ::= "a"'),
+    say(ASKED, tools=TOOLS, logprobs=True, max_tokens=4),
+    say(ASKED, tools=TOOLS, tool_choice="required", stop=["Paris"], max_tokens=60),
+    talk([{"role": "user", "content": ASKED}, {"role": "assistant", "content": None, "tool_calls": [CALL]},
+          {"role": "tool", "tool_call_id": "call_1", "content": "Sunny, 21 C"}], tools=TOOLS),
+    talk([{"role": "user", "content": ASKED}, {"role": "assistant", "content": "", "tool_calls": [CALL]},
+          {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "Sunny"}, {"type": "text", "text": "21 C"}]}]),
+    talk([{"role": "user", "content": ASKED}, {"role": "assistant", "tool_calls": [{"function": {}}]}]),
+    talk([{"role": "user", "content": ASKED}, {"role": "assistant", "tool_calls": 7}]),
+    # Thoughts.
+    say("What is 2 + 3?", max_tokens=200),
+    say("What is 2 + 3?", reasoning_format="none", max_tokens=60),
+    say("What is 2 + 3?", reasoning_format="auto", max_tokens=60),
+    say("What is 2 + 3?", reasoning_format="odd"),
+    say("What is 2 + 3?", reasoning_format=3),
+    say("What is 2 + 3?", chat_template_kwargs={"enable_thinking": False}, max_tokens=60),
+    say("What is 2 + 3?", chat_template_kwargs={"enable_thinking": "false"}),
+    say("What is 2 + 3?", chat_template_kwargs={"enable_thinking": 1}, max_tokens=20),
+    say("What is 2 + 3?", reasoning_effort="none", max_tokens=30),
+    say("What is 2 + 3?", reasoning_effort="high", max_tokens=30),
+    say("What is 2 + 3?", reasoning_budget_tokens=0, max_tokens=60),
+    say("What is 2 + 3?", reasoning_budget_tokens=10, max_tokens=60),
+    say("What is 2 + 3?", thinking_budget_tokens=10, reasoning_budget_message=" Enough.", max_tokens=60),
+    say("What is 2 + 3?", reasoning_budget_tokens=-2),
+    say("What is 2 + 3?", reasoning_budget_tokens=8, response_format={"type": "json_object"}, max_tokens=60),
+    say(ASKED, tools=TOOLS, reasoning_budget_tokens=5, max_tokens=80),
+    talk([{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello", "reasoning_content": "A greeting."}, {"role": "user", "content": "Bye"}]),
+    # Continued replies.
+    talk([{"role": "user", "content": "Count to ten."}, {"role": "assistant", "content": "One, two,"}]),
+    talk([{"role": "user", "content": "Count to ten."}, {"role": "assistant", "content": "One, two,"}], echo=True),
+    talk([{"role": "user", "content": "Count to ten."}, {"role": "assistant", "content": "One, two,"}], add_generation_prompt=False),
+    talk([{"role": "user", "content": "Count to ten."}, {"role": "assistant", "content": "One,"}], continue_final_message=True),
+    talk([{"role": "user", "content": "Count to ten."}, {"role": "assistant", "content": "One,"}], continue_final_message=True, add_generation_prompt=False),
+    talk([{"role": "user", "content": "Count to ten."}, {"role": "assistant", "content": "", "reasoning_content": "They want"}],
+         continue_final_message="reasoning_content", add_generation_prompt=False),
+    talk([{"role": "user", "content": "Count."}, {"role": "assistant", "content": "One,"}], continue_final_message="what", add_generation_prompt=False),
+    talk([{"role": "user", "content": "Count."}, {"role": "assistant", "content": "One"}, {"role": "assistant", "content": "Two"}]),
+    talk([{"role": "user", "content": "Count."}, {"role": "assistant", "content": "One", "tool_calls": [CALL]}]),
+    # Formats, limits and odd values.
+    say("A person as JSON.", json_schema=PERSON, max_tokens=60),
+    say("A person as JSON.", response_format={"type": "json_object"}, max_tokens=60),
+    say("A person as JSON.", json_schema=PERSON, tools=TOOLS, max_tokens=60),
+    say("A person as JSON.", json_schema={"type": "what"}),
+    say("Yes or no?", grammar='root ::= "yes" | "no"'),
+    say("Yes or no?", grammar="root ::= "),
+    say("Write a Python function.", n_indent=4, max_tokens=60),
+    say("Hi", logit_bias=[[5, 100]], max_tokens=4),
+    say("Hi", logit_bias=[["Hello", False], ["!", -5]], max_tokens=8),
+    say("Hi", logit_bias={"5": 100}, max_tokens=4),
+    say("Hi", ignore_eos=True, max_tokens=30),
+    say("Hi", ignore_eos=True, grammar='root ::= "a"', max_tokens=5),
+    say("Hi", repeat_penalty=0),
+    say("Hi", repeat_last_n=-1),
+    say("Hi", dry_penalty_last_n=-1),
+    say("Hi", n=0),
+    say("Hi", stop=[1]),
+    say("Hi", stop="", max_tokens=3),
+    say("Hi", never_heard_of=1, max_tokens=3),
+    say("word " * 3000),
+    talk([]),
+    talk(5),
+    talk(["x"]),
+    talk([{"content": "x"}]),
+    talk([{"role": "user"}]),
+    talk([{"role": "assistant"}]),
+    talk([{"role": "user", "content": 3}]),
+    talk([{"role": "user", "content": [{}]}]),
+    talk([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]),
+    talk([{"role": "user", "content": [{"type": "text", "text": "Hi"}, {"type": "text", "text": "there"}]}], max_tokens=8),
+    talk([{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"}], max_tokens=8),
+    talk([{"role": "developer", "content": "Be brief."}, {"role": "user", "content": "Hi"}], max_tokens=8),
+    talk([{"role": "assistant", "content": "Hi"}, {"role": "user", "content": "Hi"}], max_tokens=8),
+    {"max_tokens": 3},
+]
+
 # These differ from run to run or name the program.
 VOLATILE = ("id", "created", "model", "system_fingerprint")
 
@@ -141,6 +262,11 @@ def clean(reply: Any) -> Any:
                 reply[key] = type(reply[key]).__name__
         if "timings" in reply:
             reply["timings"] = list(reply["timings"])
+        # IDs of tool calls are random, unless the model gives one.
+        for choice in reply.get("choices", []):
+            for call in (choice.get("message") or choice.get("delta") or {}).get("tool_calls", []):
+                if len(call.get("id", "")) == 32:
+                    call["id"] = "random"
     return reply
 
 
@@ -162,10 +288,11 @@ def main() -> int:
     p.add_argument("--url", required=True)
     p.add_argument("--dump", help="Write the replies here as the reference")
     p.add_argument("--ref", help="Compare the replies with these")
+    p.add_argument("--chat", action="store_true", help="Send the requests for tools, thoughts and continued replies")
     p.add_argument("--timeout", type=float, default=120)
     args = p.parse_args()
     replies = []
-    for body in CASES:
+    for body in CHAT_CASES if args.chat else CASES:
         for stream in (False, True):
             request = {**body, "stream": True} if stream else body
             # Numbers keep their digits as text, so that they are compared exactly.

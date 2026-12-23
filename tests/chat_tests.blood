@@ -49,7 +49,7 @@ test "every template formats like llama.cpp" {
             }
             assert want.prompts.len() == golden.conversations.len() * 2
             for i in 0..want.prompts.len() {
-                let got = bllama.chat.build(t, messages(golden.conversations[i / 2]), i % 2 == 1).text
+                let got = bllama.chat.build(t, messages(golden.conversations[i / 2]), i % 2 == 1)
                 std.test.assert_eq("${want.source} $i", got, want.prompts[i])
             }
         }
@@ -66,7 +66,7 @@ test "templates are recognized like llama.cpp" {
             std.test.assert_eq(want.source, got.is_some(), want.probe.is_some())
             if got is .Some(t) {
                 if want.probe is .Some(i) {
-                    std.test.assert_eq(want.source, bllama.chat.build(t, probe, true).text, golden.probes[i])
+                    std.test.assert_eq(want.source, bllama.chat.build(t, probe, true), golden.probes[i])
                 }
             }
         }
@@ -90,36 +90,31 @@ test "prompts for real vocabularies tokenize like llama.cpp" {
                 file[entry.value_offset] = 1
             }
             let tokenizer = bllama.tokenizer.Tokenizer.load(file)?
-            let found = if want.format is .Some(name) { bllama.chat.detect(name) } else { bllama.chat.from_file(file) }
-            let .Some(t) = found else {
-                std.test.fail_msg(want.model)
-                continue
-            }
+            let now = bllama.strftime.Moment.of(std.time.Timestamp { ns: 0 }, 0)
+            let (usual, tools) = bllama.chat.sources(file) ?? ("", "")
+            let templates = bllama.template.Templates.read(usual, tools, tokenizer, now)?
             assert want.cases.len() == golden.conversations.len() * 2
             for i in 0..want.cases.len() {
                 let case = want.cases[i].clone()
                 let chat = messages(golden.conversations[i / 2])
-                let label = "${want.model} $t $i"
-                std.test.assert_eq(label, bllama.chat.build(t, chat, i % 2 == 1).text, case.prompt)
+                let label = "${want.model} $i"
                 std.test.assert_eq(label, tokenizer.encode(case.prompt, true), case.tokens)
-                std.test.assert_eq(label, bllama.chat.encode(tokenizer, t, chat, i % 2 == 1), case.sent_tokens)
+                if want.format is .Some(name) {
+                    let .Some(t) = bllama.chat.detect(name) else {
+                        std.test.fail_msg(name)
+                        continue
+                    }
+                    std.test.assert_eq(label, bllama.chat.build(t, chat, i % 2 == 1), case.prompt)
+                } else {
+                    let list: Vec<bllama.template.Message> = []
+                    for m in chat { list.push(bllama.template.Message.new(m.role, m.content)) }
+                    let r = bllama.template.Request.new(list)
+                    r.add_prompt = i % 2 == 1
+                    let text = std.text.from_utf8_lossy(bllama.template.whole(templates.apply(r, now)?.prompt))
+                    std.test.assert_eq(label, tokenizer.encode(text, true), case.sent_tokens)
+                }
             }
         }
-    }
-}
-
-test "only an exact match follows Jinja's default system prompt" {
-    provide { std.sys.Host } {
-        let .Some(source) = gguf.get_str(bllama.testing_tests.model("SmolLM2-135M-Instruct-Q4_K_M.gguf")?, "tokenizer.chat_template") else {
-            std.test.fail_msg("no template")
-            return
-        }
-        let system = "You are a helpful AI assistant named SmolLM, trained by Hugging Face"
-        assert bllama.chat.from_source(source) == .Some(.ChatmlSystem { system: system.clone() })
-        assert bllama.chat.detect(source) == .Some(.Chatml)
-        assert bllama.chat.from_source(source.replace(system, "It's")) == .Some(.Chatml)
-        assert bllama.chat.from_source("$source ") == .Some(.Chatml)
-        assert bllama.chat.from_source("{{ messages }}") == .None
     }
 }
 
@@ -138,7 +133,8 @@ fn choose(values: [[str; 2]], blocks: u32) -> std.Option<bllama.chat.Template> {
     push_text(mut b, "llama.block_count")
     b.push_u32_le(4)
     b.push_u32_le(blocks)
-    bllama.chat.from_file(b)
+    let (usual, tools) = bllama.chat.sources(b) ?? ("", "")
+    bllama.chat.from_sources(usual, tools)
 }
 
 fn push_text(mut b: std.bytes.Bytes, s: str) {

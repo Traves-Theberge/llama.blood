@@ -92,4 +92,6 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - `llama-server` also keeps earlier conversations in memory (`--cache-ram`) and `bllama-server` does not. That changes speed and `cached_tokens`, not replies
 - [x] **Jinja templates:** the engine, and finding out what a template supports
   - Passed 2026-12-23: `text-suite` finds 216,893 of 216,900 renders identical to llama.cpp's, errors included: random templates and the ones in its `models/templates/`. llama.cpp didn't finish the other 7 (endless or out of memory), which bllama stops with an error. All 6,082 capability checks are the same
-- [ ] **Server and CLI:** use the Jinja templates; tool calls
+- [x] **Server and CLI:** use the Jinja templates; tool calls and reasoning
+  - Passed 2026-12-23: `parity/api_suite.py --chat` finds all 172 replies of `bllama-server` identical to those of `llama-server` for SmolLM2-135M F16, Qwen2.5-0.5B Q4_K_M, Llama-3.2-1B Q4_K_M and Qwen3-0.6B Q8_0, streamed and not: tool calls, thoughts and their limits, continued replies, and errors. For Gemma-3-270m Q8_0, 123 are identical and the other 49 differ only in `cached_tokens`, because bllama can reuse up to 12 tokens more of an earlier prompt
+  - Passed 2026-12-23: with `--no-jinja`, all 180 replies of `parity/api_suite.py` are still identical

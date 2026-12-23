@@ -1,0 +1,74 @@
+/// Tests of tool calls and thoughts without a model's weights. `parity/api_suite.py --chat` compares whole replies.
+namespace bllama.turn_tests
+
+fn found(pattern: str, text: str) -> i64 fails { bllama.pattern.BadPattern } {
+    if bllama.pattern.Pattern.parse(pattern)?.find(std.bytes.of_str(text)) is .Some(at) { at.to_i64() } else { -1 }
+}
+
+test "patterns find where a tool call starts" {
+    assert found("<tool_call>", "a <tool_call>")? == 2
+    assert found("^\\s*(\\{)", "  {")? == 2
+    assert found("[^ab]+?(?:x|y)(z)", "ab12yz")? == 5
+    assert found("a(?!b)", "abac")? == 2
+    assert found("a", "bcd")? == -1
+    // What it doesn't know is an error rather than something else.
+    for pattern in ["a?", "[^a-z]", "[ab]", "a.", "\\d", "(a"] { assert (try found(pattern, "a")).is_err() }
+}
+
+test "a budget makes the model stop thinking" {
+    // 1 starts a thought, 2 ends it, and 9 is said first when the budget of two tokens is used up.
+    let b = bllama.budget.Budget.new([1], [[2]], [9, 2], 2)
+    let piece = std.bytes.of_str("x")
+    b.accept(7, piece)
+    assert b.is_idle() && b.only().is_none()
+    b.accept(1, piece)
+    b.accept(7, piece)
+    assert !b.is_idle() && b.only().is_none()
+    b.accept(7, piece)
+    assert b.only() == .Some(9)
+    b.accept(9, piece)
+    assert b.only() == .Some(2)
+    b.accept(2, piece)
+    assert b.is_idle() && b.only().is_none()
+}
+
+test "a request with tools gives tool calls, streamed or whole" {
+    provide { std.sys.Host } {
+        let name = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
+        let now = bllama.strftime.Moment.of(std.time.Timestamp { ns: 0 }, 0)
+        let e = bllama.server.Engine.load(bllama.testing_tests.model(name)?, name, 1024, false, bllama.server.ChatOptions.standard(), now)?
+        let body = r#"{"messages":[{"role":"user","content":"Add 1 and 2"}],"tool_choice":"required","tools":[{"type":"function","function":
+            {"name":"add","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}}]}"#
+        let job = e.read(std.bytes.of_str(body), 7, std.bytes.of_str("key"), now)?
+        let text = "<tool_call>\n{\"name\": \"add\", \"arguments\": {\"a\": 12}}\n</tool_call>"
+
+        // The grammar allows that, but not to end without a call.
+        let .Some(g) = job.sampler.grammar.clone() else {
+            std.test.fail_msg("no grammar")
+            return
+        }
+        for id in e.tokenizer.encode_part(text, true) { g.accept(e.tokenizer, id)? }
+        let .Some(other) = job.sampler.grammar.clone() else { return }
+        assert (try other.accept(e.tokenizer, e.tokenizer.eos)).is_err()
+
+        let turn = job.turn.clone()
+        let args = ""
+        let named: u64 = 0
+        for id in e.tokenizer.encode_part(text, true) {
+            let piece = bllama.turn.Written.new()
+            let bytes = std.bytes.Bytes.new()
+            e.tokenizer.push_named_piece(id, mut bytes)
+            piece.push(bytes, id)
+            for c in turn.add(piece, false)? {
+                if c is .Call { name: called, args: more, .. } {
+                    if !called.is_empty() { named += 1 }
+                    args.push(std.text.from_utf8_lossy(more))
+                }
+            }
+        }
+        let _ = turn.add(bllama.turn.Written.new(), true)?
+        assert named == 1 && args == "{\"a\": 12}"
+        let message = turn.message([])
+        assert message.contains(r#""tool_calls":[{"type":"function","function":{"name":"add","arguments":"{\"a\": 12}"},"id":""#)
+    }
+}

@@ -28,6 +28,8 @@ pub enum GrammarError {
     TooComplex,
     /// The grammar allows no token at all, not even `id`, whose text is `piece`.
     Mismatch { piece: str, id: u32 },
+    /// The text of the token `id` doesn't finish the character that an earlier one started.
+    BadCharacter { piece: str, id: u32 },
 }
 
 fn syntax(why: str) -> GrammarError { .Syntax { why: why.clone() } }
@@ -48,7 +50,17 @@ pub struct Grammar {
     priv partial: Partial,
     /// Ranges of tokens named by the grammar, which never match as text.
     priv named: Vec<(u32, u32)>,
+    /// Set for a grammar that allows everything until something starts it.
+    priv wait: std.Option<Wait>,
 }
+
+/// What starts a lazy grammar.
+@derive(Eq)
+pub enum Start { Token { id: u32 }, Word { text: Vec<u8> }, Pattern { pattern: bllama.pattern.Pattern } }
+
+/// `places` has the end of each token in `seen`.
+@derive(Eq)
+struct Wait { starts: Vec<Start>, seen: Vec<u8>, places: Vec<(u32, u64)> }
 
 struct Parser {
     source: Vec<u8>,
@@ -77,7 +89,7 @@ pub fn Grammar.parse(source: [u8], tokenizer: bllama.tokenizer.Tokenizer) -> Gra
     share_starts(mut rules)?
     refuse_left_recursion(rules)?
 
-    let g = Grammar { elements: [], starts: [], stacks: [], partial: Partial { value: 0, missing: 0 }, named: [] }
+    let g = Grammar { elements: [], starts: [], stacks: [], partial: Partial { value: 0, missing: 0 }, named: [], wait: .None }
     for rule in rules {
         g.starts.push(g.elements.len())
         for e in rule { g.elements.push(e) }
@@ -701,8 +713,18 @@ struct Candidate { id: u32, from: u64, to: u64, partial: Partial, named: bool }
 /// One character further into the candidates: which are left, and the ways they could go on.
 struct Level { stacks: Vec<Vec<u64>>, next: u64, left: Vec<u64>, rejects: Vec<u64> }
 
+/// Makes the grammar allow everything until one of `starts` comes, with which its text then begins.
+pub fn Grammar.wait_for(mut g: Grammar, move starts: Vec<Start>) { g.wait = .Some(Wait { starts, seen: [], places: [] }) }
+
+pub fn Grammar.is_waiting(g: Grammar) -> bool { g.wait.is_some() }
+
 /// Which of `ids` may come next, in the same order.
 pub fn Grammar.allowed(g: Grammar, t: bllama.tokenizer.Tokenizer, ids: [u32]) -> Vec<bool> fails { GrammarError } {
+    if g.is_waiting() {
+        let all: Vec<bool> = Vec.with_capacity(ids.len())
+        for _id in ids { all.push(true) }
+        return all
+    }
     let may_end = false
     for s in g.stacks { may_end = may_end || s.is_empty() }
     let out: Vec<bool> = Vec.with_capacity(ids.len())
@@ -793,15 +815,50 @@ fn Grammar.rejects(g: Grammar, all: [Candidate], codes: [u32], move left: Vec<u6
 
 /// Moves on past a token.
 pub fn Grammar.accept(mut g: Grammar, t: bllama.tokenizer.Tokenizer, id: u32) fails { GrammarError } {
-    if t.is_end(id) {
-        for s in g.stacks { if s.is_empty() { return } }
-        fail mismatch(t, id)
-    }
     let piece = std.bytes.Bytes.new()
     t.push_named_piece(id, mut piece)
+    if g.is_waiting() { return g.watch(id, piece)? }
+    if t.is_end(id) {
+        for s in g.stacks { if s.is_empty() { return } }
+        fail mismatch(piece, id)
+    }
+    g.accept_text(id, piece)?
+}
+
+/// Looks for the start of the grammar.
+fn Grammar.watch(mut g: Grammar, id: u32, piece: [u8]) fails { GrammarError } {
+    let .Some(w) = std.mem.replace(mut g.wait, .None) else { return }
+    for s in w.starts { if s is .Token { id: wanted } { if wanted == id { return g.accept_text(id, piece)? } } }
+    w.seen.push_bytes(piece)
+    w.places.push((id, w.seen.len()))
+    let found: std.Option<u64> = .None
+    for s in w.starts {
+        found = match s {
+            .Token { .. } => .None,
+            .Word { text } => {
+                let at = std.bytes.find(w.seen, 0, w.seen.len(), text)
+                if at < w.seen.len() { .Some(at) } else { .None }
+            },
+            .Pattern { pattern } => pattern.find(w.seen),
+        }
+        if found.is_some() { break }
+    }
+    let .Some(start) = found else {
+        g.wait = .Some(w)
+        return
+    }
+    // The grammar gets every token from there on, and the first one only in part.
+    let from: u64 = 0
+    for (id, to) in w.places {
+        if to > start { g.accept_text(id, w.seen[std.num.max(from, start)..to])? }
+        from = to
+    }
+}
+
+fn Grammar.accept_text(mut g: Grammar, id: u32, piece: [u8]) fails { GrammarError } {
     let codes: Vec<u32> = []
     let partial = decode(piece, g.partial, mut codes)
-    if partial.missing < 0 { fail mismatch(t, id) }
+    if partial.missing < 0 { fail .BadCharacter { piece: std.text.from_utf8_lossy(piece), id } }
     let named = g.names(id)
     let left = MAX_WORK
     let out: Vec<Vec<u64>> = []
@@ -829,13 +886,9 @@ pub fn Grammar.accept(mut g: Grammar, t: bllama.tokenizer.Tokenizer, id: u32) fa
         spend(mut left, current.len() * out.len())?
         for s in current { add_new(mut out, s.clone()) }
     }
-    if out.is_empty() { fail mismatch(t, id) }
+    if out.is_empty() { fail mismatch(piece, id) }
     g.stacks = out
     g.partial = partial
 }
 
-fn mismatch(t: bllama.tokenizer.Tokenizer, id: u32) -> GrammarError {
-    let piece = std.bytes.Bytes.new()
-    t.push_named_piece(id, mut piece)
-    .Mismatch { piece: std.text.from_utf8_lossy(piece), id }
-}
+fn mismatch(piece: [u8], id: u32) -> GrammarError { .Mismatch { piece: std.text.from_utf8_lossy(piece), id } }

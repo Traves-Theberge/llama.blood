@@ -242,7 +242,7 @@ pub fn Message.to_json(m: Message) -> bllama.json.Json fails { bllama.peg.PegErr
 
 // Reading requests, with the errors of nlohmann's JSON library.
 
-fn kind_of(j: bllama.json.Json) -> str {
+pub fn kind_of(j: bllama.json.Json) -> str {
     match j {
         .Null => "null",
         .Bool(_) => "boolean",
@@ -626,6 +626,27 @@ pub fn Format.of(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
     }
 }
 
+/// A format whose replies are all content.
+pub fn Format.plain(prompt: str, grammar: [u8]) -> Format {
+    let p = bllama.peg.Parser.new(Map.new())
+    p.root = p.seq([p.content(p.rest()), p.end()])
+    Format {
+        style: .Native,
+        prompt: [bllama.jinja.Part { input: false, text: std.bytes.of_str(prompt) }],
+        grammar: grammar.to_vec(),
+        lazy: false,
+        triggers: [],
+        opening: [],
+        thinks: false,
+        think_start: [],
+        think_ends: [],
+        preserved: [],
+        stops: [],
+        parser: p,
+        marks: [],
+    }
+}
+
 /// Adds the template's own text to the prompt.
 pub fn Format.append(mut f: Format, text: [u8]) {
     if text.is_empty() { return }
@@ -710,6 +731,27 @@ pub fn Templates.new(source: str, tool_source: str, bos: str, eos: str, now: bll
     Templates { usual, with_tools, add_bos: false, add_eos: false, specials: Map.new() }
 }
 
+/// Reads the templates for the vocabulary `t`.
+pub fn Templates.read(source: str, tool_source: str, t: bllama.tokenizer.Tokenizer, now: bllama.strftime.Moment) -> Templates fails { bllama.jinja.TemplateError } {
+    let ts = Templates.new(source, tool_source, special_text(t, t.bos), special_text(t, t.eos), now)?
+    ts.add_bos = t.add_bos
+    ts.add_eos = t.add_eos
+    ts.specials = t.specials()
+    ts
+}
+
+fn special_text(t: bllama.tokenizer.Tokenizer, id: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    t.push_named_piece(id, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// The tokens of a prompt that a user message starts or ends, without any options.
+pub fn Templates.prompt(ts: Templates, t: bllama.tokenizer.Tokenizer, move messages: Vec<Message>, now: bllama.strftime.Moment) -> Vec<u32> fails { ChatError } {
+    let format = ts.apply(Request.new(messages), now)?
+    t.encode(std.text.from_utf8_lossy(whole(format.prompt)), true)
+}
+
 const NO_PARSER: str = "Unable to generate parser for this template. Automatic parser generation failed: "
 
 pub fn Templates.apply(ts: Templates, r: Request, now: bllama.strftime.Moment) -> Format fails { ChatError } {
@@ -781,6 +823,16 @@ fn Templates.job(ts: Templates, t: Template, r: Request, now: bllama.strftime.Mo
     j.context = .Object([field("datetime", .Text(now.format("%b %d %Y"))), field("date_string", .Text(now.format("%d %b %Y")))])
     if r.kwargs is .Object(fields) { for f in fields { j.context.set(f.key, f.value.clone()) } }
     j
+}
+
+/// The template that says what the model can do.
+pub fn Templates.caps(ts: Templates) -> bllama.jinja.Caps { if ts.with_tools is .Some(t) { t.caps.clone() } else { ts.usual.caps.clone() } }
+
+/// Whether the model can think before it answers.
+pub fn Templates.can_think(ts: Templates, now: bllama.strftime.Moment) -> bool fails { ChatError } {
+    let r = Request.new([Message.new("user", "test")])
+    r.reasoning = true
+    ts.apply(r, now)?.thinks
 }
 
 // Reading replies.

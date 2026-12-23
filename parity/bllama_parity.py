@@ -1750,7 +1750,11 @@ def cmd_server_suite(args: argparse.Namespace) -> int:
                 finish, usage = reply["choices"][0]["finish_reason"], reply["usage"]
             got = {"content": content, "finish_reason": finish,
                    "prompt_tokens": usage["prompt_tokens"], "completion_tokens": usage["completion_tokens"]}
-            same = got == {k: case[k] for k in got}
+            want = {k: case[k] for k in got}
+            last = body["messages"][-1]
+            if not stream and last["role"] == "assistant":  # A whole reply repeats what the request had of it.
+                want["content"] = last["content"] + want["content"]
+            same = got == want
             failed += not same
             print(json.dumps({"case": i, "stream": stream, "identical": same, **({} if same else {"got": got})}))
     return 1 if failed else 0

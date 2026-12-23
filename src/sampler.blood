@@ -87,6 +87,12 @@ pub struct Sampler {
     priv sorted: bool,
     /// What the tokens picked by `pick_allowed` must follow.
     pub grammar: std.Option<bllama.grammar.Grammar>,
+    /// How long the model may think. While it thinks, a grammar that waits for its start is not looked at.
+    pub budget: std.Option<bllama.budget.Budget>,
+    /// Whether `grammar` is one that waits, or waited, for its start.
+    pub lazy: bool,
+    /// Added to the logits of tokens before anything else.
+    pub biases: Vec<(u32, f32)>,
     /// Whether to work out every probability, for `odds`, even when none is needed to pick a token.
     pub weigh: bool,
 }
@@ -97,7 +103,7 @@ pub fn Sampler.new(s: Settings, t: bllama.tokenizer.Tokenizer) -> Sampler fails 
     Sampler {
         settings: s.clone(), history: [], breaks,
         xtc_random: bllama.mt19937.Random.new(s.seed), random: bllama.mt19937.Random.new(s.seed),
-        mu: 2.0 * s.mirostat_tau, candidates: [], sorted: false, grammar: .None, weigh: false,
+        mu: 2.0 * s.mirostat_tau, candidates: [], sorted: false, grammar: .None, budget: .None, lazy: false, biases: [], weigh: false,
     }
 }
 
@@ -112,26 +118,54 @@ pub fn Sampler.pick(mut s: Sampler, logits: [f32]) -> u32 {
     id
 }
 
-/// `pick`, but only among the tokens that `grammar` allows. Like llama.cpp, this first tries a token
-/// without looking at the grammar, and picks again if it does not fit.
+/// `pick`, but only among the tokens that `grammar` and `budget` allow. Like llama.cpp, this first tries a
+/// token without looking at the grammar, and picks again if it does not fit.
 pub fn Sampler.pick_allowed(mut s: Sampler, t: bllama.tokenizer.Tokenizer, logits: [f32]) -> u32
 fails { bllama.grammar.GrammarError } {
-    let grammar = std.mem.replace(mut s.grammar, .None)
-    let .Some(g) = move grammar else { return s.pick(logits) }
-    s.load(logits)
+    s.load_allowed(logits)
     let id = s.choose()
-    if !g.allowed(t, [id])?[0] {
-        s.load(logits)
-        let ids: Vec<u32> = Vec.with_capacity(logits.len())
-        for i in 0..logits.len() { ids.push(i.to_u32()) }
-        let may = g.allowed(t, ids)?
-        for i in 0..logits.len() { if !may[i] { s.candidates[i].logit = std.f32.NEG_INFINITY } }
-        id = s.choose()
+    let strict = s.budget.is_none() || s.budget is .Some(b) && b.is_idle()
+    if std.mem.replace(mut s.grammar, .None) is .Some(g) {
+        // Once started, a lazy grammar goes on being ignored while the model thinks.
+        let applies = strict || !s.lazy
+        if applies && !g.allowed(t, [id])?[0] {
+            s.load_allowed(logits)
+            let ids: Vec<u32> = Vec.with_capacity(logits.len())
+            for i in 0..logits.len() { ids.push(i.to_u32()) }
+            let may = g.allowed(t, ids)?
+            for i in 0..logits.len() { if !may[i] { s.candidates[i].logit = std.f32.NEG_INFINITY } }
+            id = s.choose()
+        }
+        s.think(t, id)
+        if applies {
+            g.accept(t, id)?
+        } else if s.budget is .Some(b) {
+            // What ended the reasoning may also start the grammar.
+            if b.state == .Done { for end in b.ending() { g.accept(t, end)? } }
+        }
+        s.grammar = .Some(g)
+    } else {
+        s.think(t, id)
     }
-    g.accept(t, id)?
     s.history.push(id)
-    s.grammar = .Some(move g)
     id
+}
+
+/// Tells the budget about a token.
+pub fn Sampler.think(mut s: Sampler, t: bllama.tokenizer.Tokenizer, id: u32) {
+    if std.mem.replace(mut s.budget, .None) is .Some(b) {
+        let piece = std.bytes.Bytes.new()
+        let _ = try { t.push_piece(id, mut piece)? }
+        b.accept(id, piece)
+        s.budget = .Some(b)
+    }
+}
+
+fn Sampler.load_allowed(mut s: Sampler, logits: [f32]) {
+    s.load(logits)
+    if s.budget is .Some(b) {
+        if b.only() is .Some(id) { for c in mut s.candidates { if c.id != id { c.logit = std.f32.NEG_INFINITY } } }
+    }
 }
 
 fn Sampler.load(mut s: Sampler, logits: [f32]) {
@@ -159,6 +193,7 @@ fn Sampler.choose(mut s: Sampler) -> u32 {
 
 /// Everything before the final draw. Afterwards `candidates` holds the tokens left and their logits.
 fn Sampler.filter(mut s: Sampler) {
+    for (id, bias) in s.biases { s.candidates[id.to_u64()].logit += bias }
     if s.settings.mirostat == 0 {
         s.penalize()
         s.penalize_sequences()

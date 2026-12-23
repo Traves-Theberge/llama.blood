@@ -24,7 +24,7 @@ test "two runs through the exported functions match the golden run" {
         assert engine != 0
         defer bllama_web.free(engine)
         for _run in 0..2u64 {
-            assert bllama_web.start(engine, golden.prompt, 32, 0, 0.0, 0, mut out) == 0
+            assert bllama_web.start(engine, golden.prompt, 32, 0, 0.0, 0, 0.0, 0, mut out) == 0
             let text = ""
             let r = std.bytes.Reader.new(expected)
             while bllama_web.step(engine, file, mut out, mut len) == 0 {
@@ -59,12 +59,12 @@ test "problems are reported as text" {
         assert message(out, len)?.contains("context size")
         let engine = bllama_web.load(file, 4, mut out, mut len)
         defer bllama_web.free(engine)
-        let failed = bllama_web.start(engine, "Once upon a time", 8, 0, 0.0, 0, mut out)
+        let failed = bllama_web.start(engine, "Once upon a time", 8, 0, 0.0, 0, 0.0, 0, mut out)
         assert message(out, failed)? == "The prompt has 5 tokens, but there is only room for 4"
         let not_text: [u8; 1] = [0xff]
-        assert bllama_web.start(engine, not_text, 8, 0, 0.0, 0, mut out) > 0
+        assert bllama_web.start(engine, not_text, 8, 0, 0.0, 0, 0.0, 0, mut out) > 0
         // The engine still works, and stops when its context is full.
-        assert bllama_web.start(engine, "Once", 8, 0, 0.0, 0, mut out) == 0
+        assert bllama_web.start(engine, "Once", 8, 0, 0.0, 0, 0.0, 0, mut out) == 0
         let steps: u64 = 0
         while bllama_web.step(engine, file, mut out, mut len) == 0 { steps += 1 }
         assert steps == 4

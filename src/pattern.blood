@@ -1,0 +1,195 @@
+/// The few regular expressions that say where a tool call starts in a reply.
+///
+/// They come from `formats*.blood` and `analysis.blood`, never from a request. Works like `std::regex`: byte by byte,
+/// and of all ways to match, the first one that backtracking finds.
+namespace bllama.pattern
+
+@derive(Eq, Show)
+pub struct BadPattern { pub at: u64 }
+
+/// Jumps are relative to the step they are in.
+@derive(Eq)
+enum Step {
+    Byte { b: u8 },
+    Space,
+    NotIn { bytes: Vec<u8> },
+    Start,
+    End,
+    /// Goes to the next step, and if that leads nowhere, skips `skip`. With `lazy`, the other way round.
+    Try { skip: i64, lazy: bool },
+    Jump { by: i64 },
+    Save { slot: u64 },
+    /// Goes on after `len` steps, unless they match.
+    Unless { len: u64 },
+    Done,
+}
+
+@derive(Eq)
+pub struct Pattern { steps: Vec<Step>, groups: u64, anchored: bool }
+
+struct Reader { text: Vec<u8>, at: u64, groups: u64 }
+
+pub fn Pattern.parse(text: str) -> Pattern fails { BadPattern } {
+    let r = Reader { text: std.bytes.of_str(text), at: 0, groups: 0 }
+    let steps = r.choice()?
+    if r.at < r.text.len() { fail BadPattern { at: r.at } }
+    steps.push(.Done)
+    Pattern { steps, groups: r.groups, anchored: text.starts_with("^") }
+}
+
+fn Reader.is_next(r: Reader, b: u8) -> bool { r.at < r.text.len() && r.text[r.at] == b }
+
+fn Reader.take(mut r: Reader, b: u8) -> bool {
+    if !r.is_next(b) { return false }
+    r.at += 1
+    true
+}
+
+fn Reader.choice(mut r: Reader) -> Vec<Step> fails { BadPattern } {
+    let first = r.sequence()?
+    if !r.take('|') { return first }
+    let rest = r.choice()?
+    let out: Vec<Step> = [.Try { skip: first.len().to_i64() + 2, lazy: false }]
+    for s in move first { out.push(s) }
+    out.push(.Jump(rest.len().to_i64() + 1))
+    for s in move rest { out.push(s) }
+    out
+}
+
+fn Reader.sequence(mut r: Reader) -> Vec<Step> fails { BadPattern } {
+    let out: Vec<Step> = []
+    while r.at < r.text.len() && !r.is_next('|') && !r.is_next(')') {
+        let item = r.item()?
+        let n = item.len().to_i64()
+        if r.take('*') {
+            out.push(.Try { skip: n + 2, lazy: r.take('?') })
+            for s in move item { out.push(s) }
+            out.push(.Jump(-n - 1))
+        } else if r.take('+') {
+            let again = item.clone()
+            for s in move item { out.push(s) }
+            out.push(.Try { skip: n + 2, lazy: r.take('?') })
+            for s in move again { out.push(s) }
+            out.push(.Jump(-n - 1))
+        } else {
+            for s in move item { out.push(s) }
+        }
+    }
+    out
+}
+
+fn Reader.item(mut r: Reader) -> Vec<Step> fails { BadPattern } {
+    let b = r.text[r.at]
+    r.at += 1
+    match b {
+        '^' => [.Start],
+        '$' => [.End],
+        '\\' => {
+            if r.at == r.text.len() { fail BadPattern { at: r.at } }
+            let b = r.text[r.at]
+            r.at += 1
+            if b == 's' { return [.Space] }
+            if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' { fail BadPattern { at: r.at } }
+            [.Byte(b)]
+        },
+        '[' => {
+            if !r.take('^') { fail BadPattern { at: r.at } }
+            let bytes: Vec<u8> = []
+            while r.at < r.text.len() && !r.is_next(']') {
+                if r.is_next('-') { fail BadPattern { at: r.at } }
+                bytes.push(r.text[r.at])
+                r.at += 1
+            }
+            if !r.take(']') { fail BadPattern { at: r.at } }
+            [.NotIn(bytes)]
+        },
+        '(' => {
+            let out: Vec<Step> = []
+            if r.take('?') {
+                let not = r.take('!')
+                if !not && !r.take(':') { fail BadPattern { at: r.at } }
+                let inner = r.choice()?
+                if not { out.push(.Unless(inner.len() + 1)) }
+                for s in move inner { out.push(s) }
+                if not { out.push(.Done) }
+            } else {
+                let group = r.groups
+                r.groups += 1
+                out.push(.Save(2 * group))
+                for s in r.choice()? { out.push(s.clone()) }
+                out.push(.Save(2 * group + 1))
+            }
+            if !r.take(')') { fail BadPattern { at: r.at } }
+            out
+        },
+        '.' | '*' | '+' | '?' | '{' | '}' | ']' => fail BadPattern { at: r.at },
+        _ => [.Byte(b)],
+    }
+}
+
+/// A place to go back to.
+struct Fork { step: u64, at: u64, saved: Vec<u64> }
+
+fn is_space(b: u8) -> bool { b == 32 || b >= 9 && b <= 13 }
+
+/// Tries to match at `at`. `saved` gets where each group starts and ends.
+fn Pattern.matches(p: Pattern, text: [u8], from: u64, start: u64, mut saved: Vec<u64>) -> bool {
+    let forks: Vec<Fork> = []
+    let (step, at) = (from, start)
+    loop {
+        let fits = match p.steps[step] {
+            .Done => return true,
+            .Byte { b } => at < text.len() && text[at] == b,
+            .Space => at < text.len() && is_space(text[at]),
+            .NotIn { bytes } => at < text.len() && !bytes.contains(text[at]),
+            .Start => at == 0,
+            .End => at == text.len(),
+            .Try { skip, lazy } => {
+                let other = (step.to_i64() + skip).to_u64()
+                forks.push(Fork { step: if lazy { step + 1 } else { other }, at, saved: saved.clone() })
+                step = if lazy { other } else { step + 1 }
+                continue
+            },
+            .Jump { by } => {
+                step = (step.to_i64() + by).to_u64()
+                continue
+            },
+            .Save { slot } => {
+                saved[slot] = at
+                step += 1
+                continue
+            },
+            .Unless { len } => {
+                let inner = saved.clone()
+                let found = p.matches(text, step + 1, at, mut inner)
+                if !found {
+                    step += 1 + len
+                    continue
+                }
+                false
+            },
+        }
+        if fits {
+            if !(p.steps[step] is .Start || p.steps[step] is .End) { at += 1 }
+            step += 1
+            continue
+        }
+        let back = forks.pop() catch { _ => return false }
+        step = back.step
+        at = back.at
+        saved = back.saved.clone()
+    }
+}
+
+/// Where the first match starts, or if it has groups, the first of them that isn't empty.
+pub fn Pattern.find(p: Pattern, text: [u8]) -> std.Option<u64> {
+    let last = if p.anchored { 0 } else { text.len() }
+    for start in 0..=last {
+        let saved: Vec<u64> = []
+        for _g in 0..2 * p.groups { saved.push(0) }
+        if !p.matches(text, 0, start, mut saved) { continue }
+        for g in 0..p.groups { if saved[2 * g + 1] > saved[2 * g] { return .Some(saved[2 * g]) } }
+        return .Some(start)
+    }
+    .None
+}

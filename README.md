@@ -50,6 +50,8 @@ curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15
 | `-m, --model` | Path to a GGUF model |
 | `-p, --prompt` | Text to continue |
 | `--chat`, `--system` | Send the prompt as a chat message, optionally with a system message |
+| `--no-jinja`, `--chat-template-file` | Use a built-in chat format, or another chat template |
+| `--grammar`, `--grammar-file`, `--json-schema` | Only write text that follows a grammar or a JSON schema |
 | `-n, --max-tokens` | Most tokens to generate (default 32) |
 | `--context-shift`, `--keep` | When the context is full, drop older tokens instead of stopping |
 | `-c, --ctx` | Context size in tokens (default: the model's own) |
@@ -77,7 +79,9 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 - **Local only:** it listens on 127.0.0.1 without encryption or keys. To share it, put a proxy such as Caddy or nginx in front.
 - **Structured replies:** `grammar` takes a [GBNF grammar](https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md), and `response_format` a JSON schema.
 - **Log probabilities:** `logprobs` with `top_logprobs`.
-- **Not supported:** tools. Requests that need them get an error.
+- **Tool calls:** `tools`, `tool_choice` and `parallel_tool_calls`, in the format that the model was trained on.
+- **Reasoning:** thoughts arrive in `reasoning_content`. `reasoning_budget_tokens` limits them, and `chat_template_kwargs` can turn them off.
+- **Not supported:** images, audio, several replies at once (`n`), and changing the order of samplers. Requests that need them get an error.
 
 ### In the browser
 
@@ -96,7 +100,7 @@ Its logits are bit for bit the same as llama.cpp's too, but it runs on one threa
 - **RoPE scaling:** linear, YaRN, LongRoPE and Llama 3's frequency factors. Other kinds are refused, not ignored.
 - **Tensor types:** `F32`, `F16`, `BF16`, `Q8_0`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `Q2_K` to `Q6_K`, every IQ type from `IQ1_S` to `IQ4_XS`, `TQ1_0`, `TQ2_0` and `MXFP4`, mixed freely within a file.
 - **Tokenizer:** SentencePiece, and byte-level BPE with the GPT-2, SmolLM, Llama 3 or Qwen2 pre-tokenizer. Others are refused.
-- **Chat templates:** the 55 formats llama.cpp has built in. There is no Jinja interpreter, so a customized template gets the plain version of its format, as with llama.cpp's `--no-jinja`. SmolLM2 and Qwen2 templates match their Jinja exactly.
+- **Chat templates:** the Jinja template in the model file runs as in llama.cpp. With `--no-jinja`, one of the 55 formats that llama.cpp has built in is used instead.
 
 ## Parity with llama.cpp
 
@@ -175,9 +179,9 @@ It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in
 | Transformer for nine architectures, KV cache, multithreaded CPU backend | Done |
 | Streaming CLI | Done |
 | Quantized models | Done; 22 formats |
-| Chat templates | Done; all 55 of llama.cpp's built-in formats |
+| Chat templates | Done; Jinja, and all 55 of llama.cpp's built-in formats |
 | Sampling | Done; llama.cpp's whole default chain, and Mirostat |
-| OpenAI-compatible HTTP server | Done; chat completions with grammars, JSON schemas and log probabilities, without tools |
+| OpenAI-compatible HTTP server | Done; chat completions with grammars, JSON schemas and log probabilities, tool calls and reasoning |
 | KV cache shift, truncate and clear | Done; bookkeeping proved correct for caches of up to 6 tokens |
 | Parser fuzzing | Done; 20 million generated files, no crashes |
 | WebAssembly build | Done; the optional GPU backend is not |

@@ -12,6 +12,16 @@ struct Args {
     chat: bool,
     @cli.Command(help: "System message to start the chat with", default: "")
     system: str,
+    @cli.Command(help: "Use one of llama.cpp's built-in chat formats instead of running the model's chat template")
+    no_jinja: bool,
+    @cli.Command(help: "File with a chat template to use instead of the model's", default: "")
+    chat_template_file: str,
+    @cli.Command(help: "Grammar in GBNF that the text must follow", default: "")
+    grammar: str,
+    @cli.Command(help: "File with such a grammar", default: "")
+    grammar_file: str,
+    @cli.Command(help: "JSON schema that the text must follow", default: "")
+    json_schema: str,
     @cli.Command(short: "n", help: "Most tokens to generate", default: "32")
     max_tokens: u64,
     @cli.Command(short: "c", help: "Context size in tokens, rounded up to a multiple of 256; 0 uses the model's own", default: "0")
@@ -82,16 +92,42 @@ const MAX_CTX: u64 = 1048576
 struct Failure { message: str }
 
 /// The tokens to start from: the prompt itself, or a chat that ends with it.
-fn prompt_tokens(a: Args, file: [u8], t: bllama.tokenizer.Tokenizer) -> Vec<u32> fails { Failure } {
+fn prompt_tokens(a: Args, file: [u8], t: bllama.tokenizer.Tokenizer) -> Vec<u32> needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
     if !a.chat {
         if !a.system.is_empty() { fail Failure { message: "--system only works with --chat" } }
         return t.encode(a.prompt, false)
     }
-    let .Some(template) = bllama.chat.from_file(file) else { fail Failure { message: "unknown chat template" } }
-    let messages: Vec<bllama.chat.Message> = []
-    if !a.system.is_empty() { messages.push(bllama.chat.Message { role: "system", content: a.system.clone() }) }
-    messages.push(bllama.chat.Message { role: "user", content: a.prompt.clone() })
-    bllama.chat.encode(t, template, messages, true)
+    let sources: std.Option<(str, str)> = if a.chat_template_file.is_empty() { bllama.chat.sources(file) } else { .Some((read_text(a.chat_template_file)?, "")) }
+    let .Some((usual, tools)) = sources else { fail Failure { message: "the chat template is not valid UTF-8" } }
+    if a.no_jinja {
+        let .Some(format) = bllama.chat.from_sources(usual, tools) else { fail Failure { message: "unknown chat template" } }
+        let messages: Vec<bllama.chat.Message> = []
+        if !a.system.is_empty() { messages.push(bllama.chat.Message { role: "system", content: a.system.clone() }) }
+        messages.push(bllama.chat.Message { role: "user", content: a.prompt.clone() })
+        return t.encode(bllama.chat.build(format, messages, true), true)
+    }
+    let now = bllama.strftime.Moment.now()
+    let templates = bllama.template.Templates.read(usual, tools, t, now) catch { e => fail Failure { message: "cannot use the chat template: ${e.why}" } }
+    let messages: Vec<bllama.template.Message> = []
+    if !a.system.is_empty() { messages.push(bllama.template.Message.new("system", a.system)) }
+    messages.push(bllama.template.Message.new("user", a.prompt))
+    templates.prompt(t, move messages, now) catch { e => fail Failure { message: "cannot use the chat template: ${e.why}" } }
+}
+
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read_text(path) catch { _ => fail Failure { message: "cannot read $path" } }
+}
+
+/// The grammar that the text must follow, if any.
+fn grammar(a: Args, t: bllama.tokenizer.Tokenizer) -> std.Option<bllama.grammar.Grammar> needs { std.sys.Fs } fails { Failure } {
+    let source: Vec<u8> = std.bytes.of_str(if a.grammar_file.is_empty() { a.grammar.clone() } else { read_text(a.grammar_file)? })
+    if !a.json_schema.is_empty() {
+        if !source.is_empty() { fail Failure { message: "use either a grammar or --json-schema" } }
+        let schema = bllama.json.Json.parse(a.json_schema) catch { _ => fail Failure { message: "--json-schema is not valid JSON" } }
+        source = bllama.schema.to_grammar(schema) catch { e => fail Failure { message: e.why } }
+    }
+    if source.is_empty() { return .None }
+    .Some(bllama.grammar.Grammar.parse(source, t) catch { e => fail Failure { message: "cannot use the grammar: $e" } })
 }
 
 /// A window of recent tokens; a negative one covers the whole context.
@@ -120,7 +156,7 @@ fn settings(a: Args, ctx: u64) -> bllama.sampler.Settings needs { std.sys.Random
 }
 
 fn run(a: Args, file: [u8]) -> ()
-needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, bllama.backend.ComputeBackend }
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, bllama.backend.ComputeBackend }
 fails { std.sys.IoError, Failure } {
     let info = bllama.loader.open(file) catch { e => fail Failure { message: "cannot load the model: $e" } }
     let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch { e => fail Failure { message: "cannot use the vocabulary: $e" } }
@@ -134,6 +170,7 @@ fails { std.sys.IoError, Failure } {
     let sampler = bllama.sampler.Sampler.new(choices, tokenizer) catch {
         e => fail Failure { message: "cannot use these sampling settings: $e" }
     }
+    sampler.grammar = grammar(a, tokenizer)?
 
     let dump = TokenDump { prompt_tokens: prompt_tokens(a, file, tokenizer)?, generated_tokens: [] }
     let prompt_len = dump.prompt_tokens.len()
@@ -156,7 +193,7 @@ fails { std.sys.IoError, Failure } {
         if !a.logits_out.is_empty() {
             for v in session.logits { logits.push_u32_le(v.to_bits()) }
         }
-        let id = sampler.pick(session.logits)
+        let id = sampler.pick_allowed(tokenizer, session.logits) catch { e => fail Failure { message: "cannot follow the grammar: $e" } }
         dump.generated_tokens.push(id)
         if tokenizer.is_end(id) { break }
         std.sys.Stdio.write_out(text.push(tokenizer, id) catch { e => fail Failure { message: "cannot decode token $id: $e" } })?
@@ -204,7 +241,7 @@ pub fn main() -> u8 {
 
 /// `run` with the crew's helpers working beside it.
 fn run_with(crew: bllama.crew.Crew, a: Args, file: [u8]) -> ()
-needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
     scope {
         let helpers = fork { crew.help(file) }
         defer {

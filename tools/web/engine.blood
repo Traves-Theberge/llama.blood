@@ -28,8 +28,8 @@ struct Engine {
     limit: u64,
     decoder: bllama.tokenizer.StreamDecoder,
     sampler: bllama.sampler.Sampler,
-    /// How to format chats, if the file's template is known.
-    template: std.Option<bllama.chat.Template>,
+    /// The file's chat template, and the one for tools.
+    template: (str, str),
 }
 
 /// How to continue a prompt.
@@ -40,6 +40,8 @@ struct Request {
     chat: bool,
     temp: f32,
     seed: u32,
+    /// For chat templates that tell the date.
+    now: bllama.strftime.Moment,
 }
 
 fn sampler(t: bllama.tokenizer.Tokenizer, temp: f32, seed: u32) -> bllama.sampler.Sampler fails { Failure } {
@@ -61,9 +63,10 @@ fn Engine.load(file: [u8], ctx: u64) -> Engine fails { Failure } {
     }
     let session = bllama.model.Session.new(model.config, room)
     let first = sampler(tokenizer, 0.0, 0)?
+    let .Some(template) = bllama.chat.sources(file) else { fail Failure { message: "The chat template is not valid UTF-8" } }
     Engine {
         tokenizer, model, session, tokens: [], limit: 0, decoder: bllama.tokenizer.StreamDecoder.new(),
-        sampler: first, template: bllama.chat.from_file(file),
+        sampler: first, template,
     }
 }
 
@@ -71,8 +74,9 @@ fn Engine.load(file: [u8], ctx: u64) -> Engine fails { Failure } {
 fn Engine.start(mut e: Engine, prompt: [u8], r: Request) -> () fails { Failure } {
     let text = std.text.from_utf8_slice(prompt) catch { _ => fail Failure { message: "The prompt is not valid UTF-8" } }
     let tokens = if r.chat {
-        let .Some(t) = e.template else { fail Failure { message: "This model's chat format is not supported" } }
-        bllama.chat.encode(e.tokenizer, t, [bllama.chat.Message { role: "user", content: text }], true)
+        let (usual, tools) = e.template
+        let ts = bllama.template.Templates.read(usual, tools, e.tokenizer, r.now) catch { x => fail Failure { message: "Cannot use the chat template: ${x.why}" } }
+        ts.prompt(e.tokenizer, [bllama.template.Message.new("user", text)], r.now) catch { x => fail Failure { message: "Cannot use the chat template: ${x.why}" } }
     } else {
         e.tokenizer.encode(text, false)
     }
@@ -132,10 +136,13 @@ pub fn load(file: [u8], ctx: u32, mut message: [u8], mut message_len: u32) -> u6
 @export("bllama_free")
 pub fn free(engine: u64) -> () { let _ = std.hot.try_box_drop<Engine>(engine) }
 
-/// Starts a new sequence. Returns the length of an error written to `message`, or 0.
+/// Starts a new sequence. `now` is in seconds since 1970, and `offset` is what local time adds to that. Returns the
+/// length of an error written to `message`, or 0.
 @export("bllama_start")
-pub fn start(engine: u64, prompt: [u8], max_tokens: u32, chat: u32, temp: f32, seed: u32, mut message: [u8]) -> u32 {
-    let r = Request { max_tokens: max_tokens.to_u64(), chat: chat != 0, temp, seed }
+pub fn start(engine: u64, prompt: [u8], max_tokens: u32, chat: u32, temp: f32, seed: u32, now: f64, offset: i32, mut message: [u8]) -> u32 {
+    let seconds = if now.abs() < 9000000000.0 { now.to_i64() } else { 0 }
+    let moment = bllama.strftime.Moment.of(std.time.Timestamp { ns: seconds * 1000000000 }, offset.to_i64())
+    let r = Request { max_tokens: max_tokens.to_u64(), chat: chat != 0, temp, seed, now: moment }
     let e = std.hot.box_take<Engine>(engine)
     let len = try { e.start(prompt, r)?; 0u32 } catch { Failure { message: m } => put(m, mut message) }
     std.hot.box_put<Engine>(engine, move e)

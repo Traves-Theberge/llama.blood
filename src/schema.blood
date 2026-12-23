@@ -23,7 +23,7 @@ fn refuse(why: str) -> SchemaError { SchemaError { why: why.clone() } }
 
 fn failed(why: str) -> SchemaError { refuse("JSON schema conversion failed:\n$why") }
 
-fn wrong(path: str, why: str) -> SchemaError { failed("JSON schema error at $path: $why") }
+fn wrong(path: str, why: str) -> SchemaError { refuse("JSON schema error at $path: $why") }
 
 @derive(Copy, Eq)
 enum Format { Plain, Date, Time, DateTime, Uuid }
@@ -71,7 +71,7 @@ struct Reader {
 
 /// The grammar for a schema.
 pub fn to_grammar(schema: bllama.json.Json) -> Vec<u8> fails { SchemaError } {
-    let doc = Document.read(schema)?
+    let doc = Document.read(schema) catch { e => fail if e.why.starts_with("JSON schema error at ") { failed(e.why) } else { e } }
     let root = doc.root
     let w = Writer.new([doc])
     w.visit(root, "")?

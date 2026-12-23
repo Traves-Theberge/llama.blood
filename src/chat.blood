@@ -1,15 +1,8 @@
-/// Chat templates: Checklist Item #18.
+/// Chat formats without a template engine: Checklist Item #18.
 ///
-/// GGUF files store their chat template as Jinja source. llama.cpp can handle it in two ways:
-/// - `llama_chat_apply_template` (`--no-jinja`) recognizes well-known templates by the markers in
-///   their source, and formats messages with built-in code. `detect` and `build` match it exactly.
-/// - llama-server runs the Jinja by default. The output can differ in spacing, in where the system
-///   message goes, and in default system prompts.
-///
-/// bllama has no Jinja interpreter. `from_source` and `from_file` follow Jinja for one family: ChatML
-/// with a default system prompt, which SmolLM2 and Qwen2 use. The whole source must match, so the
-/// output is exact. Every other template gets llama.cpp's built-in formatting, and sources that
-/// neither way recognizes are refused.
+/// GGUF files store their chat template as Jinja source, which `bllama.template` runs. This is llama.cpp's
+/// older way (`--no-jinja`): it recognizes well-known templates by the markers in their source, and formats
+/// messages with built-in code. Sources that it doesn't recognize are refused.
 namespace bllama.chat
 
 pub struct Message { pub role: str, pub content: str }
@@ -17,8 +10,6 @@ pub struct Message { pub role: str, pub content: str }
 @derive(Eq, Show)
 pub enum Template {
     Chatml,
-    /// ChatML that starts with this system message if the conversation has none.
-    ChatmlSystem { system: str },
     Llama2, Llama2Sys, Llama2SysBos, Llama2SysStrip,
     MistralV1, MistralV3, MistralV3Tekken, MistralV7, MistralV7Tekken,
     Phi3, Phi4, Falcon3, Zephyr, Monarch, Gemma, Orion, Openchat, Vicuna, VicunaOrca,
@@ -28,24 +19,28 @@ pub enum Template {
     Smolvlm, Dots1, HunyuanMoe, HunyuanDense, HunyuanVl, GptOss, KimiK2, SeedOss, Grok2, Pangu, SolarOpen,
 }
 
-/// Chooses the template for a file already accepted by `bllama.loader.open`, like llama.cpp's
-/// `common_chat_templates_init`. A file without a template gets ChatML.
-pub fn from_file(file: [u8]) -> std.Option<Template> {
-    let source = ""
+/// The template of a file already accepted by `bllama.loader.open`, and its template for tools. Either can be
+/// empty. Returns nothing if they aren't valid text.
+pub fn sources(file: [u8]) -> std.Option<(str, str)> {
+    let usual = ""
     if gguf.find_kv(file, "tokenizer.chat_template") is .Some(entry) {
         let .Some(text) = entry.to_str(file) else { return .None }
-        source = text
+        usual = text
     } else if is_mistral_small(file) {
-        source = "mistral-v7-tekken"
+        usual = "mistral-v7-tekken"
     }
-    if source.is_empty() || source == "chatml" {
-        if gguf.find_kv(file, "tokenizer.chat_template.tool_use") is .Some(entry) {
-            let .Some(text) = entry.to_str(file) else { return .None }
-            source = text
-        }
+    let tools = ""
+    if gguf.find_kv(file, "tokenizer.chat_template.tool_use") is .Some(entry) {
+        let .Some(text) = entry.to_str(file) else { return .None }
+        tools = text
     }
-    if source.is_empty() { return .Some(.Chatml) }
-    from_source(source)
+    .Some((usual, tools))
+}
+
+/// Chooses the format like llama.cpp's `common_chat_templates_init`. Without any template it's ChatML.
+pub fn from_sources(usual: str, tools: str) -> std.Option<Template> {
+    let source = if usual.is_empty() || usual == "chatml" { tools } else { usual }
+    if source.is_empty() { .Some(.Chatml) } else { detect(source) }
 }
 
 /// Mistral Small 2503 has no template of its own, so llama.cpp recognizes it by its shape.
@@ -53,20 +48,6 @@ fn is_mistral_small(file: [u8]) -> bool {
     let pre = gguf.get_str(file, "tokenizer.ggml.pre") ?? ""
     let arch = gguf.get_str(file, "general.architecture") ?? ""
     (pre == "tekken" || pre == "pixtral") && (gguf.get_u32(file, "$arch.block_count") ?? 0) == 40
-}
-
-/// Like `detect`, but also keeps the default system prompt of ChatML templates that have one.
-pub fn from_source(source: str) -> std.Option<Template> {
-    let head = "{% for message in messages %}{% if loop.first and messages[0]['role'] != 'system' %}{{ '<|im_start|>system\n"
-    let tail = "<|im_end|>\n' }}{% endif %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
-    if source.starts_with(head) && source.ends_with(tail) && source.len() >= head.len() + tail.len() {
-        let system: view str = source[head.len()..source.len() - tail.len()]
-        // These would end the Jinja string or be rewritten by Jinja.
-        if !system.contains("'") && !system.contains("\\") && !system.contains("\r") {
-            return .Some(.ChatmlSystem { system: system.to_owned() })
-        }
-    }
-    detect(source)
 }
 
 /// Recognizes a template by llama.cpp's short name for it, or by markers in its source.
@@ -209,44 +190,18 @@ fn by_name(name: str) -> std.Option<Template> {
     }
 }
 
-/// The tokens llama-server feeds the model for a conversation. They match `encode(build(..).text, true)`,
-/// except that a BOS or EOS written by the template is dropped if the tokenizer adds one itself.
-pub fn encode(
-    tokenizer: bllama.tokenizer.Tokenizer, t: Template, messages: [Message], add_assistant: bool,
-) -> Vec<u32> {
-    let p = build(t, messages, add_assistant)
-    let start: u64 = 0
-    let end = p.text.len()
-    let bos: view str = tokenizer.pieces[tokenizer.bos.to_u64()]
-    let eos: view str = tokenizer.pieces[tokenizer.eos.to_u64()]
-    if tokenizer.add_bos && !p.starts_with_input && p.text.starts_with(bos) { start = bos.len() }
-    if tokenizer.add_eos && !p.ends_with_input && p.text[start..end].ends_with(eos) { end -= eos.len() }
-    tokenizer.encode(p.text[start..end], true)
-}
+/// A formatted conversation.
+struct Prompt { text: str }
 
-/// A formatted conversation. It remembers whether its ends came from a message or from the template.
-pub struct Prompt { pub text: str, starts_with_input: bool, ends_with_input: bool }
-
-fn Prompt.put(mut p: Prompt, literal: str) {
-    if literal.is_empty() { return }
-    p.text.push(literal)
-    p.ends_with_input = false
-}
-
-fn Prompt.input(mut p: Prompt, text: str) {
-    if text.is_empty() { return }
-    if p.text.is_empty() { p.starts_with_input = true }
-    p.text.push(text)
-    p.ends_with_input = true
-}
+fn Prompt.put(mut p: Prompt, text: str) { p.text.push(text) }
 
 /// Writes every message as `open role middle content close`.
 fn Prompt.tagged(mut p: Prompt, messages: [Message], open: str, middle: str, close: str) {
     for m in messages {
         p.put(open)
-        p.input(m.role)
+        p.put(m.role)
         p.put(middle)
-        p.input(m.content)
+        p.put(m.content)
         p.put(close)
     }
 }
@@ -262,7 +217,7 @@ fn Prompt.by_role(mut p: Prompt, messages: [Message], trimmed: bool, styles: [Ar
         for s in styles {
             if s.role != ANY && s.role != m.role { continue }
             p.put(s.before)
-            p.input(trim_if(m.content, trimmed))
+            p.put(trim_if(m.content, trimmed))
             p.put(s.after)
             break
         }
@@ -275,19 +230,11 @@ fn around(role: str, before: str, after: str) -> Around {
 
 /// Formats a conversation. `add_assistant` also opens the reply the model should write, in the
 /// templates that mark its start.
-pub fn build(t: Template, messages: [Message], add_assistant: bool) -> Prompt {
-    let p = Prompt { text: "", starts_with_input: false, ends_with_input: false }
+pub fn build(t: Template, messages: [Message], add_assistant: bool) -> str {
+    let p = Prompt { text: "" }
     let has_system = messages.len() > 0 && messages[0].role == "system"
     match t {
         .Chatml => p.tagged(messages, "<|im_start|>", "\n", "<|im_end|>\n"),
-        .ChatmlSystem { system } => {
-            if messages.len() > 0 && !has_system {
-                p.put("<|im_start|>system\n")
-                p.put(system)
-                p.put("<|im_end|>\n")
-            }
-            p.tagged(messages, "<|im_start|>", "\n", "<|im_end|>\n")
-        }
         .Llama2 | .Llama2Sys | .Llama2SysBos | .Llama2SysStrip => llama2(mut p, t, messages),
         .MistralV1 | .MistralV3 | .MistralV3Tekken => mistral(mut p, t, messages),
         .MistralV7 => p.by_role(messages, false, [
@@ -309,10 +256,10 @@ pub fn build(t: Template, messages: [Message], add_assistant: bool) -> Prompt {
             for m in messages {
                 if m.role != "system" {
                     p.put("GPT4 Correct ")
-                    p.input(upper(m.role, 1))
+                    p.put(upper(m.role, 1))
                     p.put(": ")
                 }
-                p.input(m.content)
+                p.put(m.content)
                 p.put("<|end_of_turn|>")
             }
         }
@@ -368,7 +315,7 @@ pub fn build(t: Template, messages: [Message], add_assistant: bool) -> Prompt {
         .Gigachat => {
             p.put("<s>")
             if has_system {
-                p.input(messages[0].content)
+                p.put(messages[0].content)
                 p.put("<|message_sep|>")
             }
             p.by_role(messages[(if has_system { 1u64 } else { 0u64 })..messages.len()], false, [
@@ -402,7 +349,7 @@ pub fn build(t: Template, messages: [Message], add_assistant: bool) -> Prompt {
         ]),
         .HunyuanDense => {
             if has_system {
-                p.input(messages[0].content)
+                p.put(messages[0].content)
                 p.put("<｜hy_place▁holder▁no▁3｜>")
             }
             p.by_role(messages, false, [
@@ -413,7 +360,7 @@ pub fn build(t: Template, messages: [Message], add_assistant: bool) -> Prompt {
         .HunyuanVl => {
             p.put("<｜hy_begin▁of▁sentence｜>")
             if has_system {
-                p.input(messages[0].content)
+                p.put(messages[0].content)
                 p.put("<｜hy_place▁holder▁no▁3｜>")
             }
             p.by_role(messages, false, [around("user", "", "<｜hy_User｜>"), around("assistant", "", "<｜hy_Assistant｜>")])
@@ -421,9 +368,9 @@ pub fn build(t: Template, messages: [Message], add_assistant: bool) -> Prompt {
         .GptOss => {
             for m in messages {
                 p.put("<|start|>")
-                p.input(m.role)
+                p.put(m.role)
                 p.put("<|message|>")
-                p.input(m.content)
+                p.put(m.content)
                 p.put(if m.role == "assistant" { "<|return|>" } else { "<|end|>" })
             }
         }
@@ -435,9 +382,9 @@ pub fn build(t: Template, messages: [Message], add_assistant: bool) -> Prompt {
         .SeedOss => {
             for m in messages {
                 p.put("<seed:bos>")
-                p.input(m.role)
+                p.put(m.role)
                 p.put("\n")
-                p.input(trim_if(m.content, m.role == "assistant"))
+                p.put(trim_if(m.content, m.role == "assistant"))
                 p.put("<seed:eos>")
             }
         }
@@ -462,13 +409,13 @@ pub fn build(t: Template, messages: [Message], add_assistant: bool) -> Prompt {
     // RWKV opens a reply to a final user message, even if not asked to.
     let opens = if t is .RwkvWorld { messages.len() > 0 && messages[messages.len() - 1].role == "user" } else { add_assistant }
     if opens { p.put(reply_start(t)) }
-    p
+    p.text
 }
 
 /// What opens the assistant's reply.
 fn reply_start(t: Template) -> str {
     match t {
-        .Chatml | .ChatmlSystem { .. } => "<|im_start|>assistant\n",
+        .Chatml => "<|im_start|>assistant\n",
         .Phi3 | .Falcon3 | .Zephyr | .Chatglm4 | .ExaoneMoe => "<|assistant|>\n",
         .Phi4 => "<|im_start|>assistant<|im_sep|>",
         .Monarch => "<s>assistant\n",
@@ -509,7 +456,7 @@ fn llama2(mut p: Prompt, t: Template, messages: [Message]) {
         in_turn = m.role == "system" || m.role == "user"
         let tagged = m.role == "system" && !(t is .Llama2)
         if tagged { p.put("<<SYS>>\n") }
-        p.input(content)
+        p.put(content)
         p.put(if tagged { "\n<</SYS>>\n\n" } else if m.role == "system" { "\n" } else if m.role == "user" { " [/INST]" } else { "</s>" })
     }
 }
@@ -526,12 +473,12 @@ fn mistral(mut p: Prompt, t: Template, messages: [Message]) {
         }
         in_turn = m.role == "system" || m.role == "user"
         if in_turn {
-            p.input(m.content)
+            p.put(m.content)
             p.put(if m.role == "system" { "\n\n" } else { leading })
             if m.role == "user" { p.put("[/INST]") }
         } else {
             p.put(trailing)
-            p.input(trim_if(m.content, t is .MistralV3))
+            p.put(trim_if(m.content, t is .MistralV3))
             p.put("</s>")
         }
     }
@@ -547,14 +494,14 @@ fn gemma(mut p: Prompt, messages: [Message]) {
         }
         let is_model = m.role == "assistant" || m.role == "model"
         p.put("<start_of_turn>")
-        p.input(if is_model { "model" } else { m.role.clone() })
+        p.put(if is_model { "model" } else { m.role.clone() })
         p.put("\n")
         if !system.is_empty() && !is_model {
-            p.input(system)
+            p.put(system)
             p.put("\n\n")
             system = ""
         }
-        p.input(trim(m.content))
+        p.put(trim(m.content))
         p.put("<end_of_turn>\n")
     }
 }
@@ -570,14 +517,14 @@ fn orion(mut p: Prompt, messages: [Message]) {
         if m.role == "user" {
             p.put("Human: ")
             if !system.is_empty() {
-                p.input(system)
+                p.put(system)
                 p.put("\n\n")
                 system = ""
             }
-            p.input(m.content)
+            p.put(m.content)
             p.put("\n\nAssistant: </s>")
         } else {
-            p.input(m.content)
+            p.put(m.content)
             p.put("</s>")
         }
     }
@@ -587,10 +534,10 @@ fn granite(mut p: Prompt, t: Template, messages: [Message]) {
     for m in messages {
         let is_call = m.role == "assistant_tool_call"
         p.put("<|start_of_role|>")
-        p.input(if is_call && !(t is .Granite3) { "assistant" } else { m.role.clone() })
+        p.put(if is_call && !(t is .Granite3) { "assistant" } else { m.role.clone() })
         p.put("<|end_of_role|>")
         if is_call { p.put("<|tool_call|>") }
-        p.input(m.content)
+        p.put(m.content)
         p.put("<|end_of_text|>\n")
     }
 }
@@ -598,9 +545,9 @@ fn granite(mut p: Prompt, t: Template, messages: [Message]) {
 fn bailing(mut p: Prompt, messages: [Message], close: str) {
     for m in messages {
         p.put("<role>")
-        p.input(if m.role == "user" { "HUMAN" } else { upper(m.role, m.role.len()) })
+        p.put(if m.role == "user" { "HUMAN" } else { upper(m.role, m.role.len()) })
         p.put("</role>")
-        p.input(m.content)
+        p.put(m.content)
         p.put(close)
     }
 }

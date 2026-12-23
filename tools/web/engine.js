@@ -53,10 +53,11 @@ export class Engine {
    */
   start(prompt, maxTokens, { chat = false, temp = 0, seed = 0 } = {}) {
     const bytes = new TextEncoder().encode(prompt)
+    const now = new Date()
     const at = this.#alloc(Math.max(bytes.length, 1))
     this.#bytes(at, bytes.length).set(bytes)
     const failed = this.#call('bllama_start', this.#handle, at, bytes.length, maxTokens,
-      chat ? 1 : 0, temp, seed, this.#text, TEXT_BYTES)
+      chat ? 1 : 0, temp, seed, now / 1000, now.getTimezoneOffset() * -60, this.#text, TEXT_BYTES)
     this.#wasm.blood_free(at, Math.max(bytes.length, 1))
     if (failed) throw new EngineError(this.#message(failed))
   }
