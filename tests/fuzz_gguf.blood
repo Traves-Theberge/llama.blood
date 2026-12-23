@@ -1,4 +1,328 @@
-// ARCHITECTURAL SCAFFOLD — Checklist Item #16 (Gate G1/G6)
-// Use Blood shrinking property tests `(seed: u64, mut random: std.Tape)` (`blood guide testing`).
-// Feed arbitrary bytes & mutated valid headers (huge counts, nested arrays, bad alignment, EOF).
-// Invariant: parse_gguf returns Ok or Err; NEVER panics, overflows, or reads out of bounds.
+/// Checklist Item #16: an untrusted model file either loads or fails with a typed error. It must
+/// never trap, hang, or use memory out of proportion to its size.
+///
+/// The same cases run on two engines. The `shrink` tests run a few in Blood's VM, which reduces a
+/// failing case to a small one. The `fuzz` tests run many as native code and also measure memory.
+///
+///     BLLAMA_FUZZ_CASES=1000000 BLLAMA_FUZZ_SEED=0 ./blood.sh test -k "fuzz:" --release --timeout 3600 --show-output
+///
+/// prints how often each layer was reached. If it traps, the last `seeds` line printed says where:
+/// repeat from that seed with BLLAMA_FUZZ_TRACE=1 to print every seed, then reduce the one that
+/// failed with `./blood.sh test -k "shrink: <same name>" --seed SEED`.
+namespace bllama.fuzz_gguf
+
+/// Bytes allocated so far, or always 0 where that cannot be measured.
+service Meter { fn allocated() -> u64 }
+
+layer HeapMeter: Meter { fn allocated() -> u64 { std.perf.heap_bytes() } }
+
+layer NoMeter: Meter { fn allocated() -> u64 { 0 } }
+
+/// Counts what happened, by name.
+struct Tally { counts: Map<str, u64> }
+
+fn Tally.add(mut t: Tally, name: str) { t.counts.insert(name.clone(), (t.counts.lookup_str(name) ?? 0) + 1) }
+
+/// Fails if more than `limit` bytes were allocated since `before`.
+fn within(before: u64, limit: u64, what: str) needs { Meter, std.test.Asserts } {
+    let used = Meter.allocated() - before
+    if used > limit { std.test.fail_msg("$what allocated $used bytes; the limit is $limit") }
+}
+
+/// Reads `file` the way `bllama-cli` does, as far as it goes, then uses whatever loaded.
+fn use_file(mut t: std.Tape, mut seen: Tally, file: Vec<u8>)
+needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
+    // Vectors double as they grow and a vocabulary is kept as strings, so allow a small multiple.
+    let limit = 65536 + file.len() * 64
+    let start = Meter.allocated()
+    let info = bllama.loader.open(file) catch {
+        bllama.loader.LoadError.Invalid { status } => {
+            seen.add("open: $status")
+            within(start, limit, "open")
+            return
+        },
+        e => {
+            seen.add("open: $e")
+            return
+        },
+    }
+    seen.add("open: ok")
+    use_tokenizer(mut t, mut seen, file, limit)
+    use_model(mut t, mut seen, file, info, limit)
+}
+
+fn use_tokenizer(mut t: std.Tape, mut seen: Tally, file: Vec<u8>, limit: u64) needs { Meter, std.test.Asserts } {
+    let start = Meter.allocated()
+    let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch {
+        e => {
+            seen.add("tokenizer: $e")
+            within(start, limit, "Tokenizer.load")
+            return
+        },
+    }
+    within(start, limit, "Tokenizer.load")
+    seen.add("tokenizer: ${gguf.get_str(file, "tokenizer.ggml.model") ?? ""}")
+
+    let text = bllama.fuzz_files.text(mut t)
+    let ids = tokenizer.encode(text, t.bool())
+    for id in ids { assert is_token(tokenizer, id) }
+    let _end = tokenizer.is_end(t.draw<u32>())
+    seen.add("encode: ${if ids.is_empty() { "empty" } else { "tokens" }}")
+
+    // Encoded text and arbitrary IDs decode the same way streamed as all at once.
+    for _i in 0..t.pick(8) { ids.push(t.pick(400).to_u32()) }
+    if t.pick(8) == 7 { ids.push(t.draw<u32>()) }
+    let before = Meter.allocated()
+    let stream = bllama.tokenizer.StreamDecoder.new()
+    let whole = std.bytes.Bytes.new()
+    let streamed = ""
+    for id in ids {
+        let part = stream.push(tokenizer, id) catch {
+            _e => {
+                seen.add("decode: unknown token")
+                continue
+            },
+        }
+        streamed.push(part)
+        assert try { tokenizer.push_piece(id, mut whole)?; true } catch { _e => false }
+        seen.add("decode: ok")
+    }
+    streamed.push(stream.finish())
+    assert streamed == std.text.from_utf8_lossy(whole)
+    // A token decodes to at most a few copies of its piece, plus a bounded amount for odd pieces.
+    within(before, (262144 + file.len() * 8) * (ids.len() + 1), "decoding")
+}
+
+/// Whether the tokenizer can decode `id`.
+fn is_token(t: bllama.tokenizer.Tokenizer, id: u32) -> bool {
+    let out = std.bytes.Bytes.new()
+    try { t.push_piece(id, mut out)?; true } catch { _e => false }
+}
+
+fn use_model(mut t: std.Tape, mut seen: Tally, file: Vec<u8>, info: gguf.Info, limit: u64)
+needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
+    let start = Meter.allocated()
+    let model = bllama.model.Model.load(file, info) catch {
+        e => {
+            seen.add("model: $e")
+            within(start, limit, "Model.load")
+            return
+        },
+    }
+    seen.add("model: ok")
+    let ctx = std.num.min(model.config.train_ctx, 1 + t.pick(3))
+    let session = bllama.model.Session.new(model.config, ctx)
+    within(start, limit * 4, "Model.load and Session.new")
+    for _i in 0..1 + t.pick(4) {
+        let id = if t.pick(8) == 7 { t.draw<u32>() } else { t.pick(model.config.vocab).to_u32() }
+        let result = try { model.forward(file, mut session, id)?; "ok" } catch { e => "$e" }
+        seen.add("forward: $result")
+        if result == "ok" { assert bllama.sampler.argmax(session.logits).to_u64() < model.config.vocab }
+    }
+    assert session.pos <= ctx
+}
+
+/// The kinds of cases.
+@derive(Copy, Eq, Show)
+enum Source { Noise, Damaged, Mistakes, Valid }
+
+/// Runs one case.
+fn run_case(mut t: std.Tape, mut seen: Tally, source: Source)
+needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
+    if source == .Noise {
+        let file = if t.pick(4) == 3 { t.bytes(256) } else { bllama.fuzz_files.word_salad(mut t) }
+        use_file(mut t, mut seen, file)
+        return
+    }
+    let vocab = [bllama.fuzz_files.Vocab.None, bllama.fuzz_files.Vocab.Bpe, bllama.fuzz_files.Vocab.SentencePiece][t.pick(3)]
+    let with_model = vocab == .None || t.pick(3) == 0
+    let mistakes = bllama.fuzz_files.Mistakes { format: 0, meaning: 0 }
+    if source == .Mistakes {
+        // Mostly files that open, so that the layers above the parser see the mistakes.
+        let how = t.pick(4)
+        if how != 3 { mistakes.meaning = [100u64, 30u64, 10u64][t.pick(3)] }
+        if how >= 2 { mistakes.format = [400u64, 100u64, 25u64][t.pick(3)] }
+    }
+    let file = bllama.fuzz_files.build(mut t, mistakes, vocab, with_model)
+    if source == .Damaged { bllama.fuzz_files.damage(mut t, mut file) }
+    use_file(mut t, mut seen, file)
+}
+
+fn setting(name: str, default: u64) -> u64 needs { std.sys.Env } fails { std.Malformed, std.Overflow } {
+    match std.sys.Env.var(name) {
+        .Some(v) => std.num.parse_u64(v)?,
+        .None => default,
+    }
+}
+
+/// Runs many cases natively. Each has its own seed, which the matching `shrink` test accepts too.
+fn fuzz(source: Source, default_cases: u64) -> Tally
+needs { Meter, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.test.Asserts, bllama.backend.ComputeBackend }
+fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let cases = setting("BLLAMA_FUZZ_CASES", default_cases)?
+    let first = setting("BLLAMA_FUZZ_SEED", 0)?
+    let trace = setting("BLLAMA_FUZZ_TRACE", 0)? != 0
+    let seen = Tally { counts: Map.new() }
+    let slowest: u64 = 0
+    let slowest_seed: u64 = 0
+    let block = std.num.max(cases / 32, 1u64)
+    for i in 0..cases {
+        let seed = first + i
+        if trace || i % block == 0 { std.sys.Stdio.eprintln("$source seeds from $seed") }
+        let started = std.perf.now_ns()
+        let t = std.tape.fresh(seed)
+        run_case(mut t, mut seen, source)
+        let took = std.perf.now_ns() - started
+        if took > slowest {
+            slowest = took
+            slowest_seed = seed
+        }
+    }
+    std.sys.Stdio.eprintln("$source: $cases cases from seed $first; slowest ${slowest / 1000} us at seed $slowest_seed")
+    let names = seen.counts.keys()
+    names.sort_by({ a, b => a.cmp(b) })
+    for name in names { std.sys.Stdio.eprintln("  $name ${seen.counts.lookup_str(name) ?? 0}") }
+    seen
+}
+
+/// Fails unless each named outcome happened, so a broken generator cannot pass quietly.
+fn reached(seen: Tally, names: [str]) needs { std.test.Asserts } {
+    for name in names { std.test.assert_eq(name, seen.counts.contains_str(name), true) }
+}
+
+test "fuzz: noise" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, HeapMeter } {
+        let seen = fuzz(.Noise, 4000)?
+        reached(seen, ["open: Status.BadMagic", "open: Status.LimitExceeded", "open: Status.NeedMoreBytes"])
+    }
+}
+
+test "fuzz: damaged" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, HeapMeter } {
+        let seen = fuzz(.Damaged, 4000)?
+        reached(seen, ["open: ok", "open: Status.BadTensor", "open: Status.BadType", "tokenizer: llama", "tokenizer: gpt2", "forward: ok"])
+    }
+}
+
+test "fuzz: mistakes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, HeapMeter } {
+        let seen = fuzz(.Mistakes, 4000)?
+        reached(seen, [
+            "open: ok", "open: Status.BadAlignment", "open: Status.BadTensor", "open: Status.BadType", "open: Status.LimitExceeded",
+            "open: Status.TruncatedFile", "tokenizer: TokenizerError.BadVocab", "model: ModelError.BadShape", "model: ModelError.MissingKey",
+            "model: ModelError.MissingTensor", "model: ModelError.Unsupported", "forward: ok",
+        ])
+    }
+}
+
+test "fuzz: valid" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, HeapMeter } {
+        let seen = fuzz(.Valid, 4000)?
+        reached(seen, ["tokenizer: llama", "tokenizer: gpt2", "forward: ok", "forward: ModelError.ContextFull", "forward: ModelError.UnknownToken"])
+        for name in seen.counts.keys() {
+            assert !name.starts_with("open: ") || name == "open: ok"
+        }
+    }
+}
+
+test "damaged fixtures" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, HeapMeter } {
+        let files: Vec<Vec<u8>> = [std.sys.Fs.read("parity/fixtures/synthetic_valid.gguf")?]
+        let dir = "parity/fixtures/malformed"
+        for entry in std.sys.Fs.list(dir)? { files.push(std.sys.Fs.read("$dir/${entry.name}")?) }
+        let seen = Tally { counts: Map.new() }
+        let first = setting("BLLAMA_FUZZ_SEED", 0)?
+        for i in 0..setting("BLLAMA_FUZZ_CASES", 4000)? {
+            let t = std.tape.fresh(first + i)
+            let file = files[if t.bool() { t.pick(files.len()) } else { 0 }].clone()
+            bllama.fuzz_files.damage(mut t, mut file)
+            use_file(mut t, mut seen, file)
+        }
+        reached(seen, ["open: ok", "open: Status.BadTensor", "open: Status.NeedMoreBytes", "tokenizer: TokenizerError.Unsupported", "model: ModelError.MissingKey"])
+    }
+}
+
+test "a long piece of unspellable characters is rejected" {
+    let piece = ""
+    for _i in 0..200 { piece.push("\u{2581}") }
+    let rejected = try { let _t = bllama.tokenizer.Tokenizer.load(bllama.fuzz_files.bpe_file(["a", piece.clone()]))?; false } catch {
+        bllama.tokenizer.TokenizerError.BadVocab => true,
+        _ => ?,
+    }
+    assert rejected
+    // Long runs of ordinary characters are common.
+    let spaces = ""
+    for _i in 0..200 { spaces.push("\u{120}") }
+    let t = bllama.tokenizer.Tokenizer.load(bllama.fuzz_files.bpe_file(["a", spaces.clone(), "\u{2581}"]))?
+    let out = std.bytes.Bytes.new()
+    t.push_piece(1, mut out)?
+    assert out.len() == 200
+}
+
+test "a model with far too many tensors is rejected" {
+    let file = bllama.fuzz_files.crowded_file(20)
+    let _model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
+    let crowded = bllama.fuzz_files.crowded_file(9000)
+    let info = bllama.loader.open(crowded)?
+    let rejected = try { let _m = bllama.model.Model.load(crowded, info)?; false } catch {
+        bllama.model.ModelError.Unsupported => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "the context is no larger than a run needs" {
+    assert bllama.context_size(1048576, 5, 32) == 37
+    assert bllama.context_size(128, 5, 32) == 37
+    assert bllama.context_size(128, 100, 32) == 128
+    assert bllama.context_size(128, 200, 32) == 128
+    assert bllama.context_size(128, 5, std.u64.MAX) == 128
+}
+
+test "every shorter copy of a file is rejected" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, HeapMeter } {
+        let files: Vec<Vec<u8>> = [std.sys.Fs.read("parity/fixtures/synthetic_valid.gguf")?]
+        for vocab in [bllama.fuzz_files.Vocab.Bpe, bllama.fuzz_files.Vocab.SentencePiece] {
+            let t = std.tape.fresh(1)
+            files.push(bllama.fuzz_files.build(mut t, bllama.fuzz_files.Mistakes { format: 0, meaning: 0 }, vocab, vocab == .Bpe))
+        }
+        for file in files {
+            let _whole = bllama.loader.open(file)?
+            for len in 0..file.len() {
+                let rejected = try { let _info = bllama.loader.open(file[0..len])?; false } catch {
+                    bllama.loader.LoadError.Invalid { .. } => true,
+                    _ => false,
+                }
+                std.test.assert_eq("$len bytes", rejected, true)
+            }
+        }
+    }
+}
+
+test "shrink: noise" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, bllama.backend.Cpu, NoMeter } {
+        let seen = Tally { counts: Map.new() }
+        run_case(mut t, mut seen, .Noise)
+    }
+}
+
+test "shrink: damaged" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, bllama.backend.Cpu, NoMeter } {
+        let seen = Tally { counts: Map.new() }
+        run_case(mut t, mut seen, .Damaged)
+    }
+}
+
+test "shrink: mistakes" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, bllama.backend.Cpu, NoMeter } {
+        let seen = Tally { counts: Map.new() }
+        run_case(mut t, mut seen, .Mistakes)
+    }
+}
+
+test "shrink: valid" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, bllama.backend.Cpu, NoMeter } {
+        let seen = Tally { counts: Map.new() }
+        run_case(mut t, mut seen, .Valid)
+    }
+}

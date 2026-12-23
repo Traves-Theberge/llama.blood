@@ -1,0 +1,516 @@
+/// Builds small GGUF model files from random choices, with a controlled number of mistakes.
+///
+/// Every choice is made so that its smallest value is the ordinary one, so shrinking a failing
+/// case removes the mistakes that don't matter.
+namespace bllama.fuzz_files
+
+/// Sizes and IDs near the limits where C parsers have wrapped around or read too far.
+const EXTREMES: [u64; 28] = [
+    0, 1, 2, 3, 7, 31, 33, 63, 255, 256, 257, 4096, 65535, 65536, 262144, 262145, 1048576, 1048577,
+    16777216, 16777217, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x100000000,
+    0x2000000000000000, 0x7FFFFFFFFFFFFFFF, 0x8000000000000000, 0xFFFFFFFFFFFFFFFF,
+]
+
+const UINT8: u32 = 0
+const UINT32: u32 = 4
+const INT32: u32 = 5
+const FLOAT32: u32 = 6
+const BOOL: u32 = 7
+const STRING: u32 = 8
+const ARRAY: u32 = 9
+const UINT64: u32 = 10
+
+/// How often a file is wrong: one in so many fields, or never if 0.
+@derive(Copy)
+pub struct Mistakes {
+    /// Fields that break the format, such as lengths, counts and offsets.
+    pub format: u64,
+    /// Entries missing, of the wrong type or with a wrong value, in a file that is still well formed.
+    pub meaning: u64,
+}
+
+/// A file being written.
+pub struct Draft {
+    mistakes: Mistakes,
+    align: u64,
+    kv: std.bytes.Bytes,
+    kv_count: u64,
+    infos: std.bytes.Bytes,
+    tensor_count: u64,
+    data: std.bytes.Bytes,
+}
+
+/// What a generated file contains.
+@derive(Copy, Eq, Show)
+pub enum Vocab { None, SentencePiece, Bpe }
+
+fn chance(mut t: std.Tape, rate: u64) -> bool { rate != 0 && t.pick(rate) == rate - 1 }
+
+/// Whether to break the format here.
+fn Draft.wrong(d: Draft, mut t: std.Tape) -> bool { chance(mut t, d.mistakes.format) }
+
+/// Whether to write something well formed but wrong here.
+fn Draft.odd(d: Draft, mut t: std.Tape) -> bool { chance(mut t, d.mistakes.meaning) }
+
+fn odd(mut t: std.Tape) -> u64 {
+    if t.pick(4) == 3 { t.draw<u64>() } else { EXTREMES[t.pick(28)] }
+}
+
+fn Draft.long(d: Draft, mut t: std.Tape, right: u64) -> u64 { if d.wrong(mut t) { odd(mut t) } else { right } }
+
+fn Draft.word(d: Draft, mut t: std.Tape, right: u32) -> u32 {
+    if d.wrong(mut t) { (odd(mut t) & 0xFFFFFFFF).to_u32() } else { right }
+}
+
+/// A value that can be anything without breaking the format.
+fn Draft.value(d: Draft, mut t: std.Tape, right: u32) -> u32 {
+    if d.odd(mut t) { (odd(mut t) & 0xFFFFFFFF).to_u32() } else { right }
+}
+
+fn Draft.kv_str(mut d: Draft, mut t: std.Tape, text: str) {
+    let len = d.long(mut t, text.len())
+    d.kv.push_u64_le(len)
+    d.kv.push_str(text)
+}
+
+/// Starts a metadata entry whose value the caller writes next. Returns false if the caller should
+/// write nothing, because the entry is left out or already has a well-formed value of another type.
+fn Draft.key(mut d: Draft, mut t: std.Tape, name: str, kind: u32) -> bool {
+    if !d.odd(mut t) {
+        d.kv_count += 1
+        d.kv_str(mut t, name)
+        d.kv.push_u32_le(d.word(mut t, kind))
+        return true
+    }
+    let how = t.pick(9)
+    if how == 0 { return false }
+    d.kv_count += 1
+    d.kv_str(mut t, name)
+    if how == 1 {
+        d.kv.push_u32_le(UINT8)
+        d.kv.push_byte(t.draw<u8>())
+    } else if how == 2 {
+        d.kv.push_u32_le(INT32)
+        d.kv.push_u32_le((odd(mut t) & 0xFFFFFFFF).to_u32())
+    } else if how == 3 {
+        d.kv.push_u32_le(UINT64)
+        d.kv.push_u64_le(odd(mut t))
+    } else if how == 4 {
+        d.kv.push_u32_le(FLOAT32)
+        d.kv.push_u32_le(t.draw<u32>())
+    } else if how == 5 {
+        d.kv.push_u32_le(STRING)
+        let text = t.utf8(8)
+        d.kv_str(mut t, text)
+    } else if how == 6 {
+        // An array of one array, which the format forbids.
+        d.kv.push_u32_le(ARRAY)
+        d.kv.push_u32_le(ARRAY)
+        d.kv.push_u64_le(1)
+        d.kv.push_u32_le(UINT32)
+        d.kv.push_u64_le(0)
+    } else if how == 7 {
+        d.kv.push_u32_le(ARRAY)
+        d.kv.push_u32_le(t.pick(13).to_u32())
+        d.kv.push_u64_le(0)
+    } else {
+        // The entry appears twice.
+        d.kv.push_u32_le(BOOL)
+        d.kv.push_byte(1)
+        d.kv_count += 1
+        d.kv_str(mut t, name)
+        d.kv.push_u32_le(kind)
+        return true
+    }
+    false
+}
+
+fn Draft.set_word(mut d: Draft, mut t: std.Tape, name: str, value: u32) {
+    if d.key(mut t, name, UINT32) { d.kv.push_u32_le(d.value(mut t, value)) }
+}
+
+fn Draft.set_float(mut d: Draft, mut t: std.Tape, name: str, value: f32) {
+    if d.key(mut t, name, FLOAT32) { d.kv.push_u32_le(d.value(mut t, value.to_bits())) }
+}
+
+fn Draft.set_bool(mut d: Draft, mut t: std.Tape, name: str, value: bool) {
+    if d.key(mut t, name, BOOL) {
+        let byte: u8 = if value { 1 } else { 0 }
+        d.kv.push_byte(if d.wrong(mut t) { t.draw<u8>() } else { byte })
+    }
+}
+
+fn Draft.set_str(mut d: Draft, mut t: std.Tape, name: str, value: str) {
+    if d.key(mut t, name, STRING) { d.kv_str(mut t, value) }
+}
+
+fn Draft.set_strs(mut d: Draft, mut t: std.Tape, name: str, items: Vec<str>) {
+    if !d.key(mut t, name, ARRAY) { return }
+    d.kv.push_u32_le(d.word(mut t, STRING))
+    d.kv.push_u64_le(d.long(mut t, items.len()))
+    // One chance per array rather than per item, so big vocabularies are not always broken.
+    let bad = if d.odd(mut t) { t.pick(items.len() + 1) } else { std.u64.MAX }
+    for i in 0..items.len() {
+        if i != bad {
+            d.kv.push_u64_le(items[i].len())
+            d.kv.push_str(items[i])
+        } else if d.wrong(mut t) {
+            d.kv.push_u64_le(odd(mut t))
+            d.kv.push_str(items[i])
+        } else {
+            // Not UTF-8.
+            d.kv.push_u64_le(2)
+            d.kv.push_byte(0xC3)
+            d.kv.push_byte(t.draw<u8>())
+        }
+    }
+}
+
+fn Draft.set_words(mut d: Draft, mut t: std.Tape, name: str, kind: u32, items: Vec<u32>) {
+    if !d.key(mut t, name, ARRAY) { return }
+    d.kv.push_u32_le(d.word(mut t, kind))
+    d.kv.push_u64_le(d.long(mut t, items.len()))
+    for item in items { d.kv.push_u32_le(item) }
+}
+
+/// Elements and bytes in one block of a tensor type that bllama reads.
+fn block(kind: u32) -> (u64, u64) {
+    if kind == bllama.quant.F32 || kind == 26 { return (1, 4) }
+    if kind == bllama.quant.F16 { return (1, 2) }
+    if kind == bllama.quant.Q4_0 { return (32, 18) }
+    if kind == bllama.quant.Q5_0 { return (32, 22) }
+    if kind == bllama.quant.Q8_0 { return (32, 34) }
+    if kind == bllama.quant.Q4_K { return (256, 144) }
+    (256, 210)
+}
+
+/// Adds a tensor filled with zeros, small F32 numbers or random bytes.
+fn Draft.tensor(mut d: Draft, mut t: std.Tape, name: str, want_cols: u64, want_rows: u64, want_kind: u32) {
+    let cols = want_cols
+    let rows = want_rows
+    let kind = want_kind
+    if d.odd(mut t) {
+        let how = t.pick(4)
+        if how == 0 { return }
+        if how == 1 { rows = 1 + t.pick(40) }
+        if how == 2 { cols = (1 + t.pick(8)) * 32 }
+        // 32-bit integers, which no weight uses, are the same size as F32.
+        if how == 3 && kind == bllama.quant.F32 { kind = 26 }
+    }
+    let copies: u64 = if d.wrong(mut t) && t.pick(4) == 0 { 2 } else { 1 }
+    for _c in 0..copies {
+        d.tensor_count += 1
+        d.infos.push_u64_le(d.long(mut t, name.len()))
+        d.infos.push_str(name)
+        let dims: u32 = if rows == 1 { 1 } else { 2 }
+        d.infos.push_u32_le(d.word(mut t, dims))
+        d.infos.push_u64_le(d.long(mut t, cols))
+        if rows != 1 { d.infos.push_u64_le(d.long(mut t, rows)) }
+        d.infos.push_u32_le(d.word(mut t, kind))
+        d.infos.push_u64_le(d.long(mut t, d.data.len()))
+
+        let (elements, bytes) = block(kind)
+        let len = cols * rows / elements * bytes
+        let fill = t.pick(3)
+        if fill == 0 {
+            d.data.resize(d.data.len() + len, 0)
+        } else {
+            let r = std.rand.seeded(t.draw<u64>())
+            for _i in 0..(len + 3) / 4 {
+                let bits = (r.next() >> 32).to_u32()
+                // Clearing the top exponent bit and setting the others keeps F32 numbers near 1.
+                d.data.push_u32_le(if fill == 1 { bits & 0xBFFFFFFF | 0x3E000000 } else { bits })
+            }
+            d.data.resize(d.data.len() - (len + 3) / 4 * 4 + len, 0)
+        }
+        while d.data.len() % d.align != 0 { d.data.push_byte(0) }
+    }
+}
+
+/// Adds a matrix stored as any one of `kinds`.
+fn Draft.weights(mut d: Draft, mut t: std.Tape, name: str, cols: u64, rows: u64, kinds: [u32]) {
+    let kind = kinds[t.pick(kinds.len())]
+    d.tensor(mut t, name, cols, rows, kind)
+}
+
+/// Adds the settings and weights of a tiny Llama model.
+fn Draft.model(mut d: Draft, mut t: std.Tape, vocab: u64) {
+    // Quantized rows come in blocks of 32 or 256, so those formats need wider models.
+    let size = t.pick(48)
+    let kinds: Vec<u32> = [bllama.quant.F32, bllama.quant.F16]
+    let dim: u64 = 0
+    let hidden: u64 = 0
+    let heads: u64 = 1 << t.pick(3)
+    if size < 36 {
+        dim = heads * [2u64, 4u64, 6u64, 8u64][t.pick(4)]
+        hidden = 1 + t.pick(12)
+    } else if size < 47 {
+        dim = 32 + 32 * t.pick(2)
+        hidden = 32 + 32 * t.pick(2)
+        kinds = [bllama.quant.F32, bllama.quant.F16, bllama.quant.Q8_0, bllama.quant.Q4_0, bllama.quant.Q5_0]
+    } else {
+        dim = 256
+        hidden = 256
+        kinds = [bllama.quant.Q4_K, bllama.quant.Q6_K, bllama.quant.Q8_0, bllama.quant.Q4_0]
+    }
+    let head_dim = dim / heads
+    let kv_heads = heads >> t.pick(3)
+    if kv_heads == 0 { kv_heads = 1 }
+    let layers = 1 + t.pick(3)
+    if size == 47 { layers = 1 }
+
+    d.set_word(mut t, "llama.embedding_length", dim.to_u32())
+    d.set_word(mut t, "llama.attention.head_count", heads.to_u32())
+    if kv_heads != heads || t.bool() { d.set_word(mut t, "llama.attention.head_count_kv", kv_heads.to_u32()) }
+    d.set_word(mut t, "llama.feed_forward_length", hidden.to_u32())
+    d.set_word(mut t, "llama.block_count", layers.to_u32())
+    let ctx = [8u32, 1u32, 2048u32, 1048576u32][t.pick(4)]
+    d.set_word(mut t, "llama.context_length", ctx)
+    d.set_float(mut t, "llama.attention.layer_norm_rms_epsilon", 0.00001)
+    if t.bool() { d.set_word(mut t, "llama.rope.dimension_count", head_dim.to_u32()) }
+    if t.bool() { d.set_float(mut t, "llama.rope.freq_base", 500000.0) }
+    let scaling = t.pick(16)
+    if scaling >= 14 { d.set_str(mut t, "llama.rope.scaling.type", if scaling == 15 { "linear" } else { "none" }) }
+
+    let kv_dim = kv_heads * head_dim
+    d.weights(mut t, "token_embd.weight", dim, vocab, kinds)
+    for l in 0..layers {
+        d.tensor(mut t, "blk.$l.attn_norm.weight", dim, 1, bllama.quant.F32)
+        d.weights(mut t, "blk.$l.attn_q.weight", dim, dim, kinds)
+        d.weights(mut t, "blk.$l.attn_k.weight", dim, kv_dim, kinds)
+        d.weights(mut t, "blk.$l.attn_v.weight", dim, kv_dim, kinds)
+        d.weights(mut t, "blk.$l.attn_output.weight", dim, dim, kinds)
+        d.tensor(mut t, "blk.$l.ffn_norm.weight", dim, 1, bllama.quant.F32)
+        d.weights(mut t, "blk.$l.ffn_gate.weight", dim, hidden, kinds)
+        d.weights(mut t, "blk.$l.ffn_up.weight", dim, hidden, kinds)
+        d.weights(mut t, "blk.$l.ffn_down.weight", hidden, dim, kinds)
+    }
+    d.tensor(mut t, "output_norm.weight", dim, 1, bllama.quant.F32)
+    if t.bool() { d.weights(mut t, "output.weight", dim, vocab, kinds) }
+}
+
+/// Fragments that make up random vocabularies and texts, so that texts contain known pieces.
+const SPM_PARTS: [str; 14] = ["a", "b", "\u{2581}", "\u{E9}", "\u{1F600}", " ", "ab", "0", "'s", "\n", "<0x", "<s>", "<|im_end|>", "\u{0}"]
+const BPE_PARTS: [str; 14] = ["a", "b", "\u{120}", "\u{C3}", "\u{A9}", "\u{10A}", "ab", "0", "'", "s", "\u{2581}", "\u{1F600}", "<|im_end|>", "\u{1}"]
+const TEXT_PARTS: [str; 20] = [
+    "a", "b", " ", "\u{E9}", "\u{1F600}", "ab", "0", "12345", "'s", "'LL", "\n", "\r\n", "\t", "  ", "\u{2581}",
+    "<s>", "<|im_end|>", "<0x41>", "!?", "\u{3000}",
+]
+
+/// Joins up to `max` random parts.
+fn joined(mut t: std.Tape, parts: [str], max: u64) -> str {
+    let s = ""
+    for _i in 0..t.pick(max + 1) { s.push(parts[t.pick(parts.len())]) }
+    s
+}
+
+/// Text to tokenize: mostly parts found in the vocabularies above, sometimes any characters.
+pub fn text(mut t: std.Tape) -> str { if t.pick(4) == 3 { t.utf8(24) } else { joined(mut t, TEXT_PARTS, 16) } }
+
+/// Sets a token ID that is usually in the vocabulary.
+fn Draft.set_id(mut d: Draft, mut t: std.Tape, name: str, count: u64) {
+    let id = t.pick(count).to_u32()
+    d.set_word(mut t, name, id)
+}
+
+/// Adds a random piece and its type.
+fn push_random_piece(mut t: std.Tape, parts: [str], mut pieces: Vec<str>, mut kinds: Vec<u32>) {
+    let piece = joined(mut t, parts, 4)
+    if t.pick(64) == 63 {
+        let unit = piece.clone()
+        for _i in 0..t.pick(800) { piece.push(unit) }
+    }
+    pieces.push(piece)
+    let normal = t.pick(4) != 3
+    kinds.push(if normal { 1 } else { t.pick(8).to_u32() })
+}
+
+/// Adds a small vocabulary and returns how many tokens it has.
+fn Draft.vocabulary(mut d: Draft, mut t: std.Tape, vocab: Vocab) -> u64 {
+    let pieces: Vec<str> = []
+    let kinds: Vec<u32> = []
+    if vocab == .SentencePiece {
+        for piece in ["<unk>", "<s>", "</s>"] {
+            pieces.push(piece.clone())
+            kinds.push(if pieces.len() == 1 { 2 } else { 3 })
+        }
+        let missing = if d.odd(mut t) { t.pick(256) } else { 256 }
+        for b in 0..256u64 {
+            if b == missing { continue }
+            let name = "<0x"
+            name.push(std.enc.hex_str_in([b.to_u8()], .Upper))
+            name.push(">")
+            pieces.push(name)
+            kinds.push(6)
+        }
+        for _i in 0..t.pick(24) { push_random_piece(mut t, SPM_PARTS, mut pieces, mut kinds) }
+        let scores: Vec<u32> = []
+        for i in 0..pieces.len() { scores.push((-(i % 7).to_f32()).to_bits()) }
+        if d.odd(mut t) { scores[t.pick(scores.len())] = [0x7FC00000u32, 0x7F800000u32, 0xFF800000u32][t.pick(3)] }
+        d.set_str(mut t, "tokenizer.ggml.model", "llama")
+        d.set_words(mut t, "tokenizer.ggml.scores", FLOAT32, scores)
+    } else {
+        for part in BPE_PARTS {
+            pieces.push(part.clone())
+            kinds.push(1)
+        }
+        for _i in 0..t.pick(12) { push_random_piece(mut t, BPE_PARTS, mut pieces, mut kinds) }
+        let merges: Vec<str> = []
+        for _i in 0..t.pick(24) {
+            let left = pieces[t.pick(pieces.len())].clone()
+            let right = pieces[t.pick(pieces.len())].clone()
+            merges.push("$left $right")
+            if t.pick(4) != 3 && left.len() + right.len() < 256 {
+                left.push(right)
+                pieces.push(left)
+                kinds.push(1)
+            }
+        }
+        if d.odd(mut t) { merges.push(t.utf8(6)) }
+        d.set_str(mut t, "tokenizer.ggml.model", "gpt2")
+        let splitter = ["gpt-2", "smollm", "llama-bpe", "qwen2"][t.pick(4)]
+        d.set_str(mut t, "tokenizer.ggml.pre", splitter)
+        d.set_strs(mut t, "tokenizer.ggml.merges", merges)
+    }
+    let count = pieces.len()
+    if d.odd(mut t) { kinds[t.pick(count)] = t.draw<u32>() }
+    d.set_strs(mut t, "tokenizer.ggml.tokens", pieces)
+    d.set_words(mut t, "tokenizer.ggml.token_type", INT32, kinds)
+    d.set_id(mut t, "tokenizer.ggml.bos_token_id", count)
+    d.set_id(mut t, "tokenizer.ggml.eos_token_id", count)
+    for name in ["eot", "eom", "fim_pad", "fim_rep", "fim_sep", "fim_pre", "fim_suf", "fim_mid"] {
+        if t.pick(8) == 7 { d.set_id(mut t, "tokenizer.ggml.${name}_token_id", count) }
+    }
+    for name in ["add_bos_token", "add_eos_token", "add_space_prefix"] {
+        let choice = t.pick(8)
+        if choice >= 6 { d.set_bool(mut t, "tokenizer.ggml.$name", choice == 7) }
+    }
+    count
+}
+
+/// Writes a whole model file.
+pub fn build(mut t: std.Tape, mistakes: Mistakes, vocab: Vocab, with_model: bool) -> Vec<u8> {
+    let d = Draft.new(mistakes)
+    d.set_str(mut t, "general.architecture", "llama")
+    if t.pick(4) == 3 {
+        d.align = 8 << t.pick(4)
+        d.set_word(mut t, "general.alignment", d.align.to_u32())
+    }
+    let tokens = if vocab == .None { 0 } else { d.vocabulary(mut t, vocab) }
+    if with_model {
+        let rows = if tokens != 0 && t.bool() { tokens } else { 1 + t.pick(20) }
+        d.model(mut t, rows)
+    }
+    d.finish(mut t)
+}
+
+/// A real header followed by the format's building blocks in random order.
+pub fn word_salad(mut t: std.Tape) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x46554747)
+    out.push_u32_le(3)
+    out.push_u64_le(t.pick(4))
+    out.push_u64_le(t.pick(4))
+    if t.bool() {
+        out.set(16, out.view_of()[16] + 1)
+        for text in ["general.architecture", "llama"] {
+            out.push_u64_le(text.len())
+            out.push_str(text)
+            if text != "llama" { out.push_u32_le(STRING) }
+        }
+    }
+    for _i in 0..t.pick(24) {
+        let what = t.pick(16)
+        if what < 5 {
+            out.push_u32_le(t.pick(14).to_u32())
+        } else if what < 9 {
+            out.push_u64_le(t.pick(5))
+        } else if what < 13 {
+            let text = if t.bool() { t.ascii(6) } else { "llama.block_count" }
+            out.push_u64_le(text.len())
+            out.push_str(text)
+        } else if what == 13 {
+            out.push_u64_le(odd(mut t))
+        } else if what == 14 {
+            out.push_byte(t.draw<u8>())
+        } else {
+            out.resize(out.len() + t.pick(64), 0)
+        }
+    }
+    out.into_vec()
+}
+
+/// A valid file with a BPE vocabulary of `pieces` and nothing else.
+pub fn bpe_file(pieces: Vec<str>) -> Vec<u8> {
+    let t = std.tape.zeros()
+    let d = Draft.new(Mistakes { format: 0, meaning: 0 })
+    let kinds: Vec<u32> = []
+    for _p in pieces { kinds.push(1) }
+    d.set_str(mut t, "general.architecture", "llama")
+    d.set_str(mut t, "tokenizer.ggml.model", "gpt2")
+    d.set_str(mut t, "tokenizer.ggml.pre", "gpt-2")
+    d.set_strs(mut t, "tokenizer.ggml.merges", [])
+    d.set_strs(mut t, "tokenizer.ggml.tokens", pieces)
+    d.set_words(mut t, "tokenizer.ggml.token_type", INT32, kinds)
+    d.set_word(mut t, "tokenizer.ggml.bos_token_id", 0)
+    d.set_word(mut t, "tokenizer.ggml.eos_token_id", 0)
+    d.finish(mut t)
+}
+
+/// A valid model with `extra` more tensors than it needs.
+pub fn crowded_file(extra: u64) -> Vec<u8> {
+    let t = std.tape.zeros()
+    let d = Draft.new(Mistakes { format: 0, meaning: 0 })
+    d.set_str(mut t, "general.architecture", "llama")
+    d.model(mut t, 1)
+    for i in 0..extra { d.tensor(mut t, "extra.$i", 1, 1, bllama.quant.F32) }
+    d.finish(mut t)
+}
+
+fn Draft.new(mistakes: Mistakes) -> Draft {
+    Draft {
+        mistakes,
+        align: 32,
+        kv: std.bytes.Bytes.new(),
+        kv_count: 0,
+        infos: std.bytes.Bytes.new(),
+        tensor_count: 0,
+        data: std.bytes.Bytes.new(),
+    }
+}
+
+/// Puts the parts together.
+fn Draft.finish(d: Draft, mut t: std.Tape) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(d.word(mut t, 0x46554747))
+    out.push_u32_le(d.word(mut t, 3))
+    out.push_u64_le(d.long(mut t, d.tensor_count))
+    out.push_u64_le(d.long(mut t, d.kv_count))
+    out.push_bytes(d.kv.view_of())
+    out.push_bytes(d.infos.view_of())
+    while out.len() % d.align != 0 { out.push_byte(0) }
+    out.push_bytes(d.data.view_of())
+    out.into_vec()
+}
+
+/// Damages a finished file in place: flipped bytes, extreme numbers, or a missing end.
+pub fn damage(mut t: std.Tape, mut file: Vec<u8>) {
+    if file.is_empty() { return }
+    let how = t.pick(4)
+    if how == 3 {
+        file.truncate(t.pick(file.len()))
+        return
+    }
+    // Most of a file is weights, so usually aim at the part that is parsed.
+    let reach = if t.pick(4) == 3 { file.len() } else { std.num.min(file.len(), 1024u64) }
+    for _i in 0..1 + t.pick(4) {
+        let at = t.pick(reach)
+        if how == 0 {
+            file[at] = t.draw<u8>()
+        } else {
+            let value = odd(mut t)
+            let width: u64 = if how == 1 { 8 } else { 4 }
+            for k in 0..std.num.min(width, file.len() - at) { file[at + k] = (value >> (k * 8) & 255).to_u8() }
+        }
+    }
+}
