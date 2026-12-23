@@ -49,6 +49,7 @@ curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15
 | :--- | :--- |
 | `-m, --model` | Path to a GGUF model |
 | `-p, --prompt` | Text to continue |
+| `--chat`, `--system` | Send the prompt as a chat message, optionally with a system message |
 | `-n, --max-tokens` | Most tokens to generate (default 32) |
 | `-c, --ctx` | Context size in tokens (default: the model's own) |
 | `-s, --seed` | Random seed (default: a new one each time) |
@@ -64,6 +65,7 @@ curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15
 - **Architecture:** `llama`, including grouped-query attention and tied output weights. RoPE scaling is refused, not ignored.
 - **Tensor types:** `F32`, `F16`, `Q8_0`, `Q5_0`, `Q4_0`, `Q4_K` and `Q6_K`, mixed freely within a file.
 - **Tokenizer:** SentencePiece, and byte-level BPE with the GPT-2, SmolLM, Llama 3 or Qwen2 pre-tokenizer. Others are refused.
+- **Chat templates:** the 55 formats llama.cpp has built in. There is no Jinja interpreter, so a customized template gets the plain version of its format, as with llama.cpp's `--no-jinja`. SmolLM2 and Qwen2 templates match their Jinja exactly.
 
 ## Parity with llama.cpp
 
@@ -120,7 +122,7 @@ These are rough: `bllama` was timed as a whole program with startup subtracted, 
 | Llama transformer, KV cache, multithreaded CPU backend | Done |
 | Streaming CLI | Done |
 | Quantized models (`Q8_0`, `Q5_0`, `Q4_0`, `Q4_K`, `Q6_K`) | Done |
-| Chat templates | In progress |
+| Chat templates | Done; all 55 of llama.cpp's built-in formats |
 | Sampling | Done; llama.cpp's whole default chain, and Mirostat |
 | OpenAI-compatible HTTP server | In progress |
 | Parser fuzzing, KV cache proofs | In progress |

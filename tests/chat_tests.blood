@@ -49,7 +49,7 @@ test "every template formats like llama.cpp" {
             }
             assert want.prompts.len() == golden.conversations.len() * 2
             for i in 0..want.prompts.len() {
-                let got = bllama.chat.render(t, messages(golden.conversations[i / 2]), i % 2 == 1)
+                let got = bllama.chat.build(t, messages(golden.conversations[i / 2]), i % 2 == 1).text
                 std.test.assert_eq("${want.source} $i", got, want.prompts[i])
             }
         }
@@ -66,7 +66,7 @@ test "templates are recognized like llama.cpp" {
             std.test.assert_eq(want.source, got.is_some(), want.probe.is_some())
             if got is .Some(t) {
                 if want.probe is .Some(i) {
-                    std.test.assert_eq(want.source, bllama.chat.render(t, probe, true), golden.probes[i])
+                    std.test.assert_eq(want.source, bllama.chat.build(t, probe, true).text, golden.probes[i])
                 }
             }
         }
@@ -100,7 +100,7 @@ test "prompts for real vocabularies tokenize like llama.cpp" {
                 let case = want.cases[i].clone()
                 let chat = messages(golden.conversations[i / 2])
                 let label = "${want.model} $t $i"
-                std.test.assert_eq(label, bllama.chat.render(t, chat, i % 2 == 1), case.prompt)
+                std.test.assert_eq(label, bllama.chat.build(t, chat, i % 2 == 1).text, case.prompt)
                 std.test.assert_eq(label, tokenizer.encode(case.prompt, true), case.tokens)
                 std.test.assert_eq(label, bllama.chat.encode(tokenizer, t, chat, i % 2 == 1), case.sent_tokens)
             }

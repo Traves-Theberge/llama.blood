@@ -1,6 +1,6 @@
 # Third-party notices
 
-`src/backend.blood`, `src/quant.blood`, `src/mathf.blood` and `src/sampler.blood` port algorithms from ggml / llama.cpp:
+`src/backend.blood`, `src/quant.blood`, `src/mathf.blood`, `src/sampler.blood` and `src/chat.blood` port algorithms from ggml / llama.cpp:
 
 ```text
 MIT License

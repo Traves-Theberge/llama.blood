@@ -8,6 +8,10 @@ struct Args {
     model: str,
     @cli.Command(short: "p", help: "Text to continue")
     prompt: str,
+    @cli.Command(help: "Send the prompt as a chat message, in the model's own chat format")
+    chat: bool,
+    @cli.Command(help: "System message to start the chat with", default: "")
+    system: str,
     @cli.Command(short: "n", help: "Most tokens to generate", default: "32")
     max_tokens: u64,
     @cli.Command(short: "c", help: "Context size in tokens; 0 uses the model's own", default: "0")
@@ -68,6 +72,19 @@ struct TokenDump { prompt_tokens: Vec<u32>, generated_tokens: Vec<u32> }
 /// A failure to show the user.
 struct Failure { message: str }
 
+/// The tokens to start from: the prompt itself, or a chat that ends with it.
+fn prompt_tokens(a: Args, file: [u8], t: bllama.tokenizer.Tokenizer) -> Vec<u32> fails { Failure } {
+    if !a.chat {
+        if !a.system.is_empty() { fail Failure { message: "--system only works with --chat" } }
+        return t.encode(a.prompt, false)
+    }
+    let .Some(template) = bllama.chat.from_file(file) else { fail Failure { message: "unknown chat template" } }
+    let messages: Vec<bllama.chat.Message> = []
+    if !a.system.is_empty() { messages.push(bllama.chat.Message { role: "system", content: a.system.clone() }) }
+    messages.push(bllama.chat.Message { role: "user", content: a.prompt.clone() })
+    bllama.chat.encode(t, template, messages, true)
+}
+
 /// A window of recent tokens; a negative one covers the whole context.
 fn window(n: i64, ctx: u64) -> u64 { if n < 0 { ctx } else { n.to_u64() } }
 
@@ -107,7 +124,7 @@ fails { std.sys.IoError, Failure } {
         e => fail Failure { message: "cannot use these sampling settings: $e" }
     }
 
-    let dump = TokenDump { prompt_tokens: tokenizer.encode(a.prompt, false), generated_tokens: [] }
+    let dump = TokenDump { prompt_tokens: prompt_tokens(a, file, tokenizer)?, generated_tokens: [] }
     let logits = std.bytes.Bytes.new()
     for id in dump.prompt_tokens {
         step(model, file, mut session, id)?

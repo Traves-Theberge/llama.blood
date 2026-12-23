@@ -2,7 +2,7 @@
 ///
 /// GGUF files store their chat template as Jinja source. llama.cpp can handle it in two ways:
 /// - `llama_chat_apply_template` (`--no-jinja`) recognizes well-known templates by the markers in
-///   their source, and formats messages with built-in code. `detect` and `render` match it exactly.
+///   their source, and formats messages with built-in code. `detect` and `build` match it exactly.
 /// - llama-server runs the Jinja by default. The output can differ in spacing, in where the system
 ///   message goes, and in default system prompts.
 ///
@@ -209,13 +209,7 @@ fn by_name(name: str) -> std.Option<Template> {
     }
 }
 
-/// Formats a conversation. `add_assistant` also opens the reply the model should write, in the
-/// templates that mark its start.
-pub fn render(t: Template, messages: [Message], add_assistant: bool) -> str {
-    build(t, messages, add_assistant).text
-}
-
-/// The tokens llama-server feeds the model for a conversation. They match `encode(render(..), true)`,
+/// The tokens llama-server feeds the model for a conversation. They match `encode(build(..).text, true)`,
 /// except that a BOS or EOS written by the template is dropped if the tokenizer adds one itself.
 pub fn encode(
     tokenizer: bllama.tokenizer.Tokenizer, t: Template, messages: [Message], add_assistant: bool,
@@ -230,8 +224,8 @@ pub fn encode(
     tokenizer.encode(p.text[start..end], true)
 }
 
-/// A prompt being written. It remembers whether its ends came from a message or from the template.
-struct Prompt { text: str, starts_with_input: bool, ends_with_input: bool }
+/// A formatted conversation. It remembers whether its ends came from a message or from the template.
+pub struct Prompt { pub text: str, starts_with_input: bool, ends_with_input: bool }
 
 fn Prompt.put(mut p: Prompt, literal: str) {
     if literal.is_empty() { return }
@@ -279,7 +273,9 @@ fn around(role: str, before: str, after: str) -> Around {
     Around { role: role.clone(), before: before.clone(), after: after.clone() }
 }
 
-fn build(t: Template, messages: [Message], add_assistant: bool) -> Prompt {
+/// Formats a conversation. `add_assistant` also opens the reply the model should write, in the
+/// templates that mark its start.
+pub fn build(t: Template, messages: [Message], add_assistant: bool) -> Prompt {
     let p = Prompt { text: "", starts_with_input: false, ends_with_input: false }
     let has_system = messages.len() > 0 && messages[0].role == "system"
     match t {
