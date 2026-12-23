@@ -36,9 +36,9 @@ enum Node {
     Ref { name: str },
     AnyOf { children: Vec<u64> },
     AllOf { children: Vec<u64> },
-    /// The value as a grammar's literal.
-    Const { literal: str },
-    Enum { literals: Vec<str> },
+    /// The value as a grammar's literal, and its type.
+    Const { literal: str, kind: u32 },
+    Enum { literals: Vec<str>, kinds: u32 },
     Integer { low: i64, high: i64 },
     Text { pattern: str, format: Format, least: i64, most: i64 },
     List { item: u64, least: i64, most: i64 },
@@ -46,8 +46,21 @@ enum Node {
     Object { properties: Vec<Property>, extra: std.Option<u64> },
 }
 
+/// Types of values, to be combined.
+pub const NULL: u32 = 1
+pub const BOOLEAN: u32 = 2
+pub const NUMBER: u32 = 4
+pub const INTEGER: u32 = 8
+pub const TEXT: u32 = 16
+pub const LIST: u32 = 32
+pub const OBJECT: u32 = 64
+const EVERY: u32 = 127
+
 /// A schema that has been read and checked.
-struct Document { nodes: Vec<Node>, targets: Map<str, u64> }
+pub struct Document { nodes: Vec<Node>, targets: Map<str, u64>, pub root: u64 }
+
+/// One of the properties of an object.
+pub struct Parameter { pub name: str, pub node: u64, pub required: bool }
 
 struct Reader {
     nodes: Vec<Node>,
@@ -58,25 +71,139 @@ struct Reader {
 
 /// The grammar for a schema.
 pub fn to_grammar(schema: bllama.json.Json) -> Vec<u8> fails { SchemaError } {
+    let doc = Document.read(schema)?
+    let root = doc.root
+    let w = Writer.new([doc])
+    w.visit(root, "")?
+    w.finish()?
+}
+
+pub fn Document.read(schema: bllama.json.Json) -> Document fails { SchemaError } {
     let r = Reader { nodes: [], targets: Map.new(), depth: 0 }
     let root = r.node(schema, schema, .None, "#")?
-    let doc = Document { nodes: std.mem.take(mut r.nodes), targets: Map.new() }
+    let doc = Document { nodes: std.mem.take(mut r.nodes), targets: Map.new(), root }
     for (name, target) in r.targets.entries() { if target is .Some(t) { doc.targets.insert(name.clone(), t) } }
-    let w = Writer { doc, rules: Map.new(), added: [], resolving: Set.new(), errors: [], depth: 0, visits: 0, bytes: 0 }
-    w.put("space", "| \" \" | \"\\n\"{1,2} [ \\t]{0,20}")
-    w.visit(root, "")?
-    if !w.errors.is_empty() { fail failed(std.text.join(w.errors, "\n")) }
+    doc
+}
 
-    let names = w.rules.keys()
-    names.sort()
-    let out: Vec<u8> = []
-    for name in names {
-        out.push_str(name)
-        out.push_str(" ::= ")
-        if w.rules.get_view(name) is .Some(rule) { out.push_bytes(rule.view_of()) }
-        out.push(10)
+/// The properties of the schema itself, if it is an object's.
+pub fn Document.parameters(d: Document) -> Vec<Parameter> { d.properties(d.root) }
+
+pub fn Document.properties(d: Document, node: u64) -> Vec<Parameter> {
+    let out: Vec<Parameter> = []
+    if d.nodes[node] is .Object { properties, .. } {
+        for p in properties { out.push(Parameter { name: p.name.clone(), node: p.node, required: p.required }) }
     }
     out
+}
+
+/// What a node is made of, for formats that write values in a way of their own.
+pub enum Shape {
+    Ref { target: std.Option<u64> },
+    AnyOf { children: Vec<u64> },
+    AllOf { children: Vec<u64> },
+    List { item: u64 },
+    Tuple { items: Vec<u64> },
+    /// `open` if it can have other properties too.
+    Object { open: bool },
+    Other,
+}
+
+pub fn Document.shape(d: Document, node: u64) -> Shape {
+    match d.nodes[node] {
+        .Ref(name) => .Ref(d.targets.lookup(name)),
+        .AnyOf(children) => .AnyOf(children.clone()),
+        .AllOf(children) => .AllOf(children.clone()),
+        .List { item, .. } => .List(item),
+        .Tuple(items) => .Tuple(items.clone()),
+        .Object { extra, .. } => .Object(extra.is_some()),
+        _ => .Other,
+    }
+}
+
+/// Whether a value that fits the node may be a text.
+pub fn Document.may_be_text(d: Document, node: u64) -> bool {
+    let seen: Set<u64> = Set.new()
+    d.text_fits(node, mut seen)
+}
+
+fn Document.text_fits(d: Document, node: u64, mut seen: Set<u64>) -> bool {
+    match d.nodes[node] {
+        .Text { .. } => true,
+        .Const { kind, .. } => kind & TEXT != 0,
+        .Enum { kinds, .. } => kinds & TEXT != 0,
+        .Ref(name) => {
+            let .Some(target) = d.targets.lookup(name) else { return false }
+            if !seen.insert(target) { return false }
+            let fits = d.text_fits(target, mut seen)
+            seen.remove(target)
+            fits
+        },
+        .AnyOf(children) => {
+            for c in children { if d.text_fits(c, mut seen) { return true } }
+            false
+        },
+        .AllOf(children) => {
+            let fits = false
+            for c in children {
+                if d.nodes[c] is .Any { continue }
+                if !d.text_fits(c, mut seen) { return false }
+                fits = true
+            }
+            fits
+        },
+        _ => false,
+    }
+}
+
+/// The types of the values that fit the node.
+pub fn Document.types(d: Document, node: u64) -> u32 {
+    let seen: Set<u64> = Set.new()
+    d.types_in(node, mut seen)
+}
+
+fn Document.types_in(d: Document, node: u64, mut seen: Set<u64>) -> u32 {
+    match d.nodes[node] {
+        .Any => EVERY,
+        .Null => NULL,
+        .Boolean => BOOLEAN,
+        .Number => NUMBER | INTEGER,
+        .Integer { .. } => INTEGER,
+        .Text { .. } => TEXT,
+        .List { .. } | .Tuple(_) => LIST,
+        .Object { .. } => OBJECT,
+        .Const { kind, .. } => kind,
+        .Enum { kinds, .. } => kinds,
+        .Ref(name) => {
+            let .Some(target) = d.targets.lookup(name) else { return 0 }
+            if !seen.insert(target) { return 0 }
+            let types = d.types_in(target, mut seen)
+            seen.remove(target)
+            types
+        },
+        .AnyOf(children) => {
+            let types: u32 = 0
+            for c in children { types = types | d.types_in(c, mut seen) }
+            types
+        },
+        .AllOf(children) => {
+            let types = EVERY
+            for c in children { types = types & d.types_in(c, mut seen) }
+            types
+        },
+    }
+}
+
+fn type_of(value: bllama.json.Json) -> u32 {
+    match value {
+        .Null => NULL,
+        .Bool(_) => BOOLEAN,
+        .Int(_) | .Big(_) => INTEGER,
+        .Float(_) => NUMBER,
+        .Text(_) => TEXT,
+        .List(_) => LIST,
+        .Object(_) => OBJECT,
+    }
 }
 
 fn is_text(j: std.Option<view bllama.json.Json>) -> std.Option<str> {
@@ -114,12 +241,18 @@ fn Reader.read(mut r: Reader, root: bllama.json.Json, schema: bllama.json.Json, 
             return r.push(.AnyOf(children))?
         }
     }
-    if schema.get("const") is .Some(value) { return r.push(.Const(literal(value.dump())))? }
+    if schema.get("const") is .Some(value) { return r.push(.Const { literal: literal(value.dump()), kind: type_of(value) })? }
     if schema.get("enum") is .Some(values) {
         let literals: Vec<str> = []
-        if values is .List(values) { for v in values { literals.push(literal(v.dump())) } }
+        let kinds: u32 = 0
+        if values is .List(values) {
+            for v in values {
+                literals.push(literal(v.dump()))
+                kinds = kinds | type_of(v)
+            }
+        }
         if literals.is_empty() { fail wrong(path, "enum must be a non-empty array") }
-        return r.push(.Enum(literals))?
+        return r.push(.Enum { literals, kinds })?
     }
     let name = is_text(kind)
     if name.is_none() && kind is .Some(k) && !k.is_null() { fail wrong(path, "type must be a string or an array of strings") }
@@ -349,7 +482,8 @@ fn is_reserved(name: str) -> bool {
 }
 
 /// Text as a literal of a grammar.
-fn literal(s: str) -> str {
+/// A text as a grammar's literal.
+pub fn literal(s: str) -> str {
     let out = "\""
     let from: u64 = 0
     let bytes = std.bytes.of_str(s)
@@ -371,7 +505,7 @@ fn literal(s: str) -> str {
 }
 
 /// A name with everything but letters, digits and dashes made a dash.
-fn rule_name(name: str) -> str {
+pub fn rule_name(name: str) -> str {
     let out: Vec<u8> = []
     let gap = false
     for b in std.bytes.of_str(name) {
@@ -414,8 +548,11 @@ fn listed(item: str, least: i64, most: i64) -> str {
     if least == 0 { "($out)?" } else { out }
 }
 
-struct Writer {
-    doc: Document,
+/// Collects the rules of a grammar.
+pub struct Writer {
+    pub docs: Vec<Document>,
+    /// Which of them is being written.
+    doc: u64,
     /// A pattern can split a character in two, so rules are bytes.
     rules: Map<str, Vec<u8>>,
     /// The names of the rules in the order they came.
@@ -427,12 +564,39 @@ struct Writer {
     bytes: u64,
 }
 
+pub fn Writer.new(move docs: Vec<Document>) -> Writer {
+    let w = Writer { docs, doc: 0, rules: Map.new(), added: [], resolving: Set.new(), errors: [], depth: 0, visits: 0, bytes: 0 }
+    w.put("space", "| \" \" | \"\\n\"{1,2} [ \\t]{0,20}")
+    w
+}
+
+/// Adds the rules for a node of a document, under `name`, and gives the name of the one that matches it.
+pub fn Writer.schema(mut w: Writer, doc: u64, node: u64, name: str) -> str fails { SchemaError } {
+    w.doc = doc
+    w.visit(node, if name == "root" { "" } else { name })?
+}
+
+/// The grammar with all rules, sorted by name.
+pub fn Writer.finish(w: Writer) -> Vec<u8> fails { SchemaError } {
+    if !w.errors.is_empty() { fail failed(std.text.join(w.errors, "\n")) }
+    let names = w.rules.keys()
+    names.sort()
+    let out: Vec<u8> = []
+    for name in names {
+        out.push_str(name)
+        out.push_str(" ::= ")
+        if w.rules.get_view(name) is .Some(rule) { out.push_bytes(rule.view_of()) }
+        out.push(10)
+    }
+    out
+}
+
 fn Writer.put(mut w: Writer, name: str, rule: str) { w.rules.insert(name.clone(), std.bytes.of_str(rule)) }
 
 /// Adds a rule and gives its name, which gets a number if another rule has it.
 fn Writer.add(mut w: Writer, name: str, rule: str) -> str fails { SchemaError } { w.add_bytes(name, std.bytes.of_str(rule))? }
 
-fn Writer.add_bytes(mut w: Writer, name: str, rule: [u8]) -> str fails { SchemaError } {
+pub fn Writer.add_bytes(mut w: Writer, name: str, rule: [u8]) -> str fails { SchemaError } {
     let base = rule_name(name)
     let key = base.clone()
     let i: u64 = 0
@@ -476,7 +640,7 @@ fn Writer.write(mut w: Writer, node: u64, name: str) -> str fails { SchemaError 
     let rule = if is_reserved(name) { "$name-" } else if name.is_empty() { "root" } else { name.clone() }
     // Taken out so that it can be read while rules are added; a node is never visited inside itself, as the
     // only way back up is through a `$$ref`, and that holds nothing but a name.
-    match w.doc.nodes[node].clone() {
+    match w.docs[w.doc].nodes[node].clone() {
         .Any => w.add(rule, w.builtin("value", "value")?)?,
         .Null => w.primitive(rule, "null")?,
         .Boolean => w.primitive(rule, "boolean")?,
@@ -488,8 +652,8 @@ fn Writer.write(mut w: Writer, node: u64, name: str) -> str fails { SchemaError 
             w.add(rule, std.text.join(names, " | "))?
         },
         .AllOf(children) => w.all_of(children, name, rule)?,
-        .Const(value) => w.add(rule, value)?,
-        .Enum(values) => w.add(rule, "(${std.text.join(values, " | ")})")?,
+        .Const { literal: value, .. } => w.add(rule, value)?,
+        .Enum { literals: values, .. } => w.add(rule, "(${std.text.join(values, " | ")})")?,
         .Integer { low, high } => w.integer(low, high, rule)?,
         .Text { pattern, format, least, most } => {
             if !pattern.is_empty() { return w.pattern(pattern, rule)? }
@@ -507,7 +671,7 @@ fn Writer.write(mut w: Writer, node: u64, name: str) -> str fails { SchemaError 
             w.add(rule, "\"\\\"\" ${std.text.from_utf8_lossy(chars)} \"\\\"\"")?
         },
         .List { item, least, most } => {
-            if least == 0 && most < 0 && w.doc.nodes[item] is .Any { return w.primitive(rule, "array")? }
+            if least == 0 && most < 0 && w.docs[w.doc].nodes[item] is .Any { return w.primitive(rule, "array")? }
             let item = w.visit(item, joined(name, "item"))?
             w.add(rule, "\"[\" space ${listed(item, least, if most < 0 { UNLIMITED } else { most })} space \"]\"")?
         },
@@ -521,7 +685,7 @@ fn Writer.write(mut w: Writer, node: u64, name: str) -> str fails { SchemaError 
             w.add(rule, out)?
         },
         .Object { properties, extra } => {
-            if properties.is_empty() && extra is .Some(e) && w.doc.nodes[e] is .Any {
+            if properties.is_empty() && extra is .Some(e) && w.docs[w.doc].nodes[e] is .Any {
                 return w.add(rule, w.builtin("object", "object")?)?
             }
             let required: Set<str> = Set.new()
@@ -534,7 +698,7 @@ fn Writer.write(mut w: Writer, node: u64, name: str) -> str fails { SchemaError 
 fn Writer.resolve(mut w: Writer, ref: str) -> str fails { SchemaError } {
     let name = "ref${rule_name(ref[1..])}"
     if w.rules.contains(name) || w.resolving.contains(ref) { return name }
-    let target = w.doc.targets.lookup(ref) ?? 0
+    let target = w.docs[w.doc].targets.lookup(ref) ?? 0
     w.resolving.insert(ref.clone())
     let key = w.visit(target, name)?
     w.resolving.remove(ref)
@@ -562,7 +726,7 @@ fn Writer.object(mut w: Writer, properties: [Property], required: Set<str>, name
     }
     if extra is .Some(extra) {
         let sub = joined(name, "additional")
-        let value = if w.doc.nodes[extra] is .Any { w.builtin("value", "value")? } else { w.visit(extra, "$sub-value")? }
+        let value = if w.docs[w.doc].nodes[extra] is .Any { w.builtin("value", "value")? } else { w.visit(extra, "$sub-value")? }
         let key = if properties.is_empty() { w.builtin("string", "string")? } else { w.add("$sub-k", w.other_names(properties)?)? }
         pairs.insert("*", w.add("$sub-kv", "$key \":\" space $value")?)
         optional.push("*")
@@ -659,15 +823,15 @@ struct Merged { properties: Vec<Property>, required: Set<str>, values: Map<str, 
 
 fn Writer.merge(w: Writer, mut m: Merged, node: u64, required: bool, depth: u64) fails { SchemaError } {
     if depth >= MAX_DEPTH { fail refuse(TOO_DEEP) }
-    match w.doc.nodes[node] {
-        .Ref(name) => w.merge(mut m, w.doc.targets.lookup(name) ?? 0, required, depth + 1)?,
+    match w.docs[w.doc].nodes[node] {
+        .Ref(name) => w.merge(mut m, w.docs[w.doc].targets.lookup(name) ?? 0, required, depth + 1)?,
         .Object { properties, .. } => {
             for p in properties {
                 m.properties.push(p.clone())
                 if required { m.required.insert(p.name.clone()) }
             }
         },
-        .Enum(values) => { for v in values { m.values.insert(v.clone(), (m.values.lookup(v) ?? 0) + 1) } },
+        .Enum { literals: values, .. } => { for v in values { m.values.insert(v.clone(), (m.values.lookup(v) ?? 0) + 1) } },
         .Any => (),
         _ => { if required { m.leaves.push(node) } },
     }
@@ -676,7 +840,7 @@ fn Writer.merge(w: Writer, mut m: Merged, node: u64, required: bool, depth: u64)
 fn Writer.all_of(mut w: Writer, children: [u64], name: str, rule: str) -> str fails { SchemaError } {
     let m = Merged { properties: [], required: Set.new(), values: Map.new(), leaves: [] }
     for child in children {
-        if w.doc.nodes[child] is .AnyOf(alternatives) {
+        if w.docs[w.doc].nodes[child] is .AnyOf(alternatives) {
             for a in alternatives { w.merge(mut m, a, false, 0)? }
         } else {
             w.merge(mut m, child, true, 0)?
@@ -693,7 +857,7 @@ fn Writer.all_of(mut w: Writer, children: [u64], name: str, rule: str) -> str fa
         let (low, high) = (std.i64.MIN, std.i64.MAX)
         let (numeric, integer) = (true, false)
         for leaf in m.leaves {
-            match w.doc.nodes[leaf] {
+            match w.docs[w.doc].nodes[leaf] {
                 .Integer { low: l, high: h } => {
                     integer = true
                     low = std.num.max(low, l)

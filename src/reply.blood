@@ -1,0 +1,391 @@
+/// What a chat model said, taken from what it wrote: its reasoning, its content and its tool calls.
+///
+/// Follows llama.cpp's mappers in `common/chat-peg-parser.cpp`, also for replies that aren't finished.
+namespace bllama.reply
+
+@derive(Eq)
+pub struct Call { pub name: Vec<u8>, pub args: Vec<u8>, pub id: Vec<u8> }
+
+@derive(Eq)
+pub struct Reply { pub content: Vec<u8>, pub reasoning: Vec<u8>, pub calls: Vec<Call> }
+
+pub fn Reply.new() -> Reply { Reply { content: [], reasoning: [], calls: [] } }
+
+pub fn Reply.is_empty(r: Reply) -> bool { r.content.is_empty() && r.reasoning.is_empty() && r.calls.is_empty() }
+
+/// How the arguments of the tool calls are written.
+@derive(Copy, Eq)
+pub enum Style { Native, Gemma4, MinimaxM3 }
+
+/// llama.cpp's name for the style.
+pub fn Style.name(s: Style) -> str {
+    match s {
+        .Native => "peg-native",
+        .Gemma4 => "peg-gemma4",
+        .MinimaxM3 => "peg-minimax-m3",
+    }
+}
+
+/// Makes a reply of what a parser found.
+pub fn Reply.of(p: bllama.peg.Parser, c: bllama.peg.Input, nodes: [u32], style: Style) -> Reply {
+    if style == .Native {
+        let m = Mapper { out: Reply.new(), state: .Closed, args: 0, quote: false, buffer: [], id: [] }
+        for n in nodes { m.visit(p, c, n) }
+        // Nothing but space is no reasoning.
+        let blank = true
+        for b in m.out.reasoning { if b != ' ' && b != '\n' && b != '\r' && b != '\t' { blank = false } }
+        if blank { m.out.reasoning = [] }
+        let out = m.out.clone()
+        return out
+    }
+    let out = Reply.new()
+    for n in nodes { visit(p, c, mut out, n, style) }
+    out
+}
+
+@derive(Copy, Eq)
+enum Open {
+    Closed,
+    /// A call has started, but has no name yet.
+    Unnamed,
+    /// The last call of the reply is being read.
+    Named,
+}
+
+struct Mapper {
+    out: Reply,
+    state: Open,
+    /// How many arguments the call has so far.
+    args: u64,
+    /// Whether a text still has to be closed.
+    quote: bool,
+    /// Arguments that came before the name.
+    buffer: Vec<u8>,
+    /// An ID that came before the name.
+    id: Vec<u8>,
+}
+
+fn is_space(b: u8) -> bool { b == 32 || b >= 9 && b <= 13 }
+
+fn without_space_after(text: [u8]) -> [u8] {
+    let to = text.len()
+    while to > 0 && is_space(text[to - 1]) { to -= 1 }
+    text[..to]
+}
+
+/// What is inside the quotes of a JSON text.
+fn escaped(text: [u8]) -> Vec<u8> {
+    let quoted = std.bytes.of_str(bllama.json.quoted(std.text.from_utf8_lossy(text)))
+    quoted[1..quoted.len() - 1].to_vec()
+}
+
+fn Mapper.visit(mut m: Mapper, p: bllama.peg.Parser, c: bllama.peg.Input, id: u32) {
+    let node = c.nodes[id.to_u64()]
+    m.map(p.tag_of(node), c, node)
+    for child in node.children { m.visit(p, c, child) }
+}
+
+/// Adds to the arguments, or to those to keep until the name is known.
+fn Mapper.add(mut m: Mapper, text: [u8]) {
+    if m.state == .Named {
+        let last = m.out.calls.len() - 1
+        if !m.out.calls[last].name.is_empty() {
+            m.out.calls[last].args.push_bytes(text)
+            return
+        }
+    }
+    m.buffer.push_bytes(text)
+}
+
+fn Mapper.has_args(m: Mapper) -> bool {
+    if m.state == .Named {
+        let last = m.out.calls.len() - 1
+        if !m.out.calls[last].name.is_empty() { return !m.out.calls[last].args.is_empty() }
+    }
+    !m.buffer.is_empty()
+}
+
+fn Mapper.map(mut m: Mapper, tag: str, c: bllama.peg.Input, node: bllama.peg.Node) {
+    match tag {
+        "" => return,
+        "reasoning" => m.out.reasoning.push_bytes(c.clean_text(node)),
+        "content" => m.out.content.push_bytes(c.clean_text(node)),
+        "tool-open" => {
+            m.state = .Unnamed
+            m.args = 0
+            m.quote = false
+            m.buffer = []
+            m.id = []
+        },
+        "tool-arg-open" => m.quote = false,
+        _ => { if m.state != .Closed { m.map_call(tag, c, node) } },
+    }
+}
+
+fn Mapper.map_call(mut m: Mapper, tag: str, c: bllama.peg.Input, node: bllama.peg.Node) {
+    match tag {
+        "tool-id" => {
+            let clean = c.clean_text(node)
+            let text = without_space_after(clean)
+            if text.len() >= 2 && text[0] == '"' && text[text.len() - 1] == '"' { text = text[1..text.len() - 1] }
+            if m.state == .Named { m.out.calls[m.out.calls.len() - 1].id = text.to_vec() } else { m.id = text.to_vec() }
+        },
+        "tool-name" => {
+            let name = without_space_after(c.text_of(node)).to_vec()
+            if m.state == .Unnamed {
+                m.out.calls.push(Call { name: [], args: [], id: std.mem.take(mut m.id) })
+                m.state = .Named
+            }
+            let last = m.out.calls.len() - 1
+            m.out.calls[last].name = name
+            if !m.buffer.is_empty() {
+                m.out.calls[last].args = std.mem.take(mut m.buffer)
+            } else if m.out.calls[last].args.is_empty() {
+                m.out.calls[last].args = ['{']
+            }
+        },
+        "tool-args" => {
+            // JSON comes as a whole. Otherwise, the arguments are put together from their parts.
+            let text = without_space_after(c.text_of(node))
+            if !text.is_empty() && text[0] == '{' {
+                if m.state == .Named && !m.out.calls[m.out.calls.len() - 1].name.is_empty() {
+                    m.out.calls[m.out.calls.len() - 1].args = text.to_vec()
+                } else {
+                    m.buffer = text.to_vec()
+                }
+            }
+        },
+        "tool-arg-name" => {
+            let text = c.text_of(node)
+            if !text.is_empty() && is_space(text[0]) { text = text[1..] }
+            text = without_space_after(text)
+            if !m.has_args() { m.add(['{']) }
+            if m.args > 0 { m.add([',']) }
+            m.args += 1
+            m.add(['"'])
+            m.add(escaped(text))
+            m.add(['"', ':'])
+        },
+        "tool-arg-value" => m.add(as_json(c.clean_text(node))),
+        "tool-arg-string-value" => {
+            let text = c.clean_text(node)
+            if text.is_empty() || !m.quote {
+                m.add(['"'])
+                m.quote = true
+            }
+            m.add(escaped(text))
+        },
+        "tool-arg-close" => m.close_text(),
+        "tool-close" => {
+            if m.state == .Unnamed {
+                m.state = .Closed
+                m.quote = false
+                m.buffer = []
+                return
+            }
+            let last = m.out.calls.len() - 1
+            if m.out.calls[last].name.is_empty() && !m.buffer.is_empty() { m.out.calls[last].args = std.mem.take(mut m.buffer) }
+            if m.quote {
+                m.out.calls[last].args.push('"')
+                m.quote = false
+            }
+            for _brace in 0..open_braces(m.out.calls[last].args) { m.out.calls[last].args.push('}') }
+        },
+        _ => {},
+    }
+}
+
+fn Mapper.close_text(mut m: Mapper) {
+    if m.quote { m.add(['"']) }
+    m.quote = false
+}
+
+/// How many `{` have no `}`, apart from those in texts.
+fn open_braces(json: [u8]) -> u64 {
+    let depth: i64 = 0
+    let (in_text, skip) = (false, false)
+    for b in json {
+        if skip {
+            skip = false
+        } else if b == '\\' && in_text {
+            skip = true
+        } else if b == '"' {
+            in_text = !in_text
+        } else if !in_text && b == '{' {
+            depth += 1
+        } else if !in_text && b == '}' {
+            depth -= 1
+        }
+    }
+    if depth > 0 { depth.to_u64() } else { 0 }
+}
+
+fn is_word(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' }
+
+/// A Python value as JSON: texts in double quotes, and JSON's words for `True`, `False` and `None`.
+fn as_json(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // The quote of the text we are in.
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text[i]
+        i += 1
+        if b == '\\' && i < text.len() {
+            if quote == 0 {
+                out.push(b)
+                continue
+            }
+            if !(quote == '\'' && text[i] == '\'') { out.push(b) }
+            out.push(text[i])
+            i += 1
+        } else if quote != 0 && b < 32 {
+            out.push_bytes(escaped([b]))
+        } else if b == '"' {
+            if quote == '\'' { out.push('\\') } else { quote = if quote == 0 { '"' } else { 0 } }
+            out.push('"')
+        } else if b == '\'' && quote != '"' {
+            quote = if quote == 0 { '\'' } else { 0 }
+            out.push('"')
+        } else if quote == 0 && (b == 'T' || b == 'F' || b == 'N') && (i == 1 || !is_word(text[i - 2])) {
+            let from = i - 1
+            let to = i
+            while to < text.len() && is_word(text[to]) { to += 1 }
+            let word = text[from..to]
+            let (python, json): (str, str) = match b {
+                'T' => ("True", "true"),
+                'F' => ("False", "false"),
+                _ => ("None", "null"),
+            }
+            // The start of a word becomes the start of the other, so that what was sent stays right.
+            if std.bytes.starts_with(std.bytes.of_str(python), word) {
+                out.push_bytes(std.bytes.of_str(json)[..word.len()])
+                i = to
+            } else {
+                out.push(b)
+            }
+        } else {
+            out.push(b)
+        }
+    }
+    out
+}
+
+// Gemma 4 and MiniMax M3, whose arguments are trees.
+
+fn visit(p: bllama.peg.Parser, c: bllama.peg.Input, mut out: Reply, id: u32, style: Style) {
+    let node = c.nodes[id.to_u64()]
+    match p.tag_of(node) {
+        "reasoning" => out.reasoning.push_bytes(c.clean_text(node)),
+        "content" => out.content.push_bytes(c.clean_text(node)),
+        "tool" => {
+            let name = p.find_tag(c, id, "tool-name")
+            if name == bllama.peg.NONE { return }
+            if style == .MinimaxM3 {
+                out.calls.push(Call { name: c.text_of(c.nodes[name.to_u64()]).to_vec(), args: members(p, c, node, true, !node.partial), id: [] })
+                return
+            }
+            let args = p.find_tag(c, id, "tool-args")
+            if args == bllama.peg.NONE || c.nodes[name.to_u64()].partial { return }
+            let call = Call { name: c.text_of(c.nodes[name.to_u64()]).to_vec(), args: [], id: [] }
+            let children = c.nodes[args.to_u64()].children
+            if !children.is_empty() { call.args = gemma(p, c, children[0]) }
+            out.calls.push(call)
+        },
+        _ => { for child in node.children { visit(p, c, mut out, child, style) } },
+    }
+}
+
+/// The nearest nodes below that have the tag.
+fn collect(p: bllama.peg.Parser, c: bllama.peg.Input, node: bllama.peg.Node, tag: str, mut out: Vec<u32>) {
+    for child in node.children {
+        let below = c.nodes[child.to_u64()]
+        if p.is_tag(below, tag) { out.push(child) } else { collect(p, c, below, tag, mut out) }
+    }
+}
+
+/// A value in Gemma 4's own notation as JSON.
+fn gemma(p: bllama.peg.Parser, c: bllama.peg.Input, id: u32) -> Vec<u8> {
+    let node = c.nodes[id.to_u64()]
+    let out: Vec<u8> = []
+    if node.start == node.end { return out }
+    match p.tag_of(node) {
+        "gemma4-number" | "gemma4-bool" | "gemma4-null" => out.push_bytes(c.text_of(node)),
+        "gemma4-string-content" => out = escaped(c.clean_text(node)),
+        "gemma4-string" => {
+            out.push('"')
+            for child in node.children { out.push_bytes(gemma(p, c, child)) }
+            if !node.partial { out.push('"') }
+        },
+        "gemma4-array" => {
+            out.push('[')
+            for i in 0..node.children.len() {
+                if i > 0 { out.push(',') }
+                out.push_bytes(gemma(p, c, node.children[i]))
+            }
+            if !node.partial { out.push(']') }
+        },
+        "gemma4-dict-key" => {
+            out.push('"')
+            let name = p.find_tag(c, id, "gemma4-dict-key-name")
+            if name != bllama.peg.NONE { out.push_bytes(escaped(c.text_of(c.nodes[name.to_u64()]))) }
+            if !node.partial { out.push_str("\":") }
+        },
+        "gemma4-dict" => {
+            let pairs: Vec<u32> = []
+            collect(p, c, node, "gemma4-dict-kv", mut pairs)
+            out.push('{')
+            for i in 0..pairs.len() {
+                if i > 0 { out.push(',') }
+                out.push_bytes(gemma(p, c, pairs[i]))
+            }
+            if !node.partial { out.push('}') }
+        },
+        _ => { for child in node.children { out.push_bytes(gemma(p, c, child)) } },
+    }
+    out
+}
+
+/// An object or a list of MiniMax M3 as JSON.
+fn members(p: bllama.peg.Parser, c: bllama.peg.Input, node: bllama.peg.Node, object: bool, closed: bool) -> Vec<u8> {
+    let entries: Vec<u32> = []
+    collect(p, c, node, if object { "tool-arg" } else { "tool-arg-item" }, mut entries)
+    let out: Vec<u8> = [if object { '{' } else { '[' }]
+    for id in entries {
+        let entry = c.nodes[id.to_u64()]
+        let text: Vec<u8> = []
+        if object {
+            let name = p.find_tag(c, id, "tool-arg-name")
+            if name == bllama.peg.NONE { continue }
+            text.push('"')
+            text.push_bytes(escaped(c.text_of(c.nodes[name.to_u64()])))
+            text.push_str("\":")
+        }
+        text.push_bytes(value(p, c, entry))
+        if text.is_empty() { continue }
+        if out.len() > 1 { out.push(',') }
+        out.push_bytes(text)
+    }
+    if closed { out.push(if object { '}' } else { ']' }) }
+    out
+}
+
+/// The value in an entry of an object or a list of MiniMax M3.
+fn value(p: bllama.peg.Parser, c: bllama.peg.Input, entry: bllama.peg.Node) -> Vec<u8> {
+    for id in entry.children {
+        let node = c.nodes[id.to_u64()]
+        match p.tag_of(node) {
+            "tool-arg-value" => return c.text_of(node).to_vec(),
+            "tool-arg-object" => return members(p, c, node, true, !entry.partial),
+            "tool-arg-array" => return members(p, c, node, false, !entry.partial),
+            "tool-arg-string-value" => {
+                let out: Vec<u8> = ['"']
+                out.push_bytes(escaped(c.clean_text(node)))
+                if !entry.partial { out.push('"') }
+                return out
+            },
+            _ => {},
+        }
+    }
+    []
+}

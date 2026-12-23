@@ -99,6 +99,58 @@ pub fn Json.is_empty(j: Json) -> bool {
 
 pub fn Json.is_null(j: Json) -> bool { j is .Null }
 
+/// Gives an object's field a value. Null becomes an object.
+pub fn Json.set(mut j: Json, key: str, move value: Json) {
+    if !(j is .Null || j is .Object(_)) { return }
+    let fields: Vec<Field> = match std.mem.replace(mut j, .Null) { .Object(f) => f, _ => [] }
+    let at = fields.len()
+    for i in 0..fields.len() { if fields[i].key == key { at = i } }
+    if at < fields.len() { fields[at].value = value } else { fields.push(Field { key: key.clone(), value }) }
+    j = .Object(fields)
+}
+
+pub fn Json.remove(mut j: Json, key: str) {
+    if !(j is .Object(_)) { return }
+    let kept: Vec<Field> = []
+    if std.mem.replace(mut j, .Null) is .Object(fields) {
+        for f in move fields { if f.key != key { kept.push(f) } }
+    }
+    j = .Object(kept)
+}
+
+/// The value as text on several lines, with two spaces more at each level.
+pub fn Json.pretty(j: Json) -> str {
+    let out = ""
+    j.write_lines(mut out, "\n")
+    out
+}
+
+fn Json.write_lines(j: Json, mut out: str, line: str) {
+    if j.is_empty() { return j.write(mut out) }
+    let inner = "$line  "
+    match j {
+        .List(items) => {
+            for i in 0..items.len() {
+                out.push(if i == 0 { "[" } else { "," })
+                out.push(inner)
+                items[i].write_lines(mut out, inner)
+            }
+            out.push("$line]")
+        },
+        .Object(fields) => {
+            for i in 0..fields.len() {
+                out.push(if i == 0 { "{" } else { "," })
+                out.push(inner)
+                write_text(mut out, fields[i].key)
+                out.push(": ")
+                fields[i].value.write_lines(mut out, inner)
+            }
+            out.push("$line}")
+        },
+        _ => j.write(mut out),
+    }
+}
+
 /// The value as text, without spaces.
 pub fn Json.dump(j: Json) -> str {
     let out = ""

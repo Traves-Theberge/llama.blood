@@ -1,0 +1,937 @@
+/// Parsing expression grammars that take apart what a model writes, also when it has not finished writing.
+///
+/// Works step by step as llama.cpp's `common/peg-parser.cpp`, so that a reply is split at the same places at every
+/// token. A parser is a graph of small parts, which are known by their number.
+namespace bllama.peg
+
+/// No part, no token.
+pub const NONE: u32 = 4294967295
+
+/// As a number of repetitions: no limit.
+pub const MANY: i64 = -1
+
+/// How often a rule can be inside itself.
+const MAX_NESTING: u32 = 64
+
+@derive(Eq, Show)
+pub struct PegError { pub why: str }
+
+/// A text to stop at, and what has to follow it.
+@derive(Copy)
+pub struct Branch { pub delimiter: u32, pub rest: u32 }
+
+pub enum Part {
+    Empty, Start, End,
+    /// One character.
+    Any,
+    /// White space, if there is any.
+    Space,
+    Literal { text: Vec<u8> },
+    Token { id: u32 },
+    /// One token that is none of these.
+    OtherToken { ids: Vec<u32> },
+    Sequence { children: Vec<u32> },
+    Choice { children: Vec<u32> },
+    Repeat { child: u32, least: i64, most: i64 },
+    /// Matches if the child does or doesn't, without going on.
+    Ahead { child: u32 },
+    NotAhead { child: u32 },
+    Chars { pattern: str, ranges: Vec<(u64, u64)>, negated: bool, least: i64, most: i64 },
+    /// What is between two quotes.
+    Quoted { quote: u8 },
+    /// Everything before the first of the delimiters.
+    Until { branches: Vec<Branch>, matcher: bllama.trie.Trie },
+    /// `content`, then the first delimiter and what follows it.
+    Through { content: u32, branches: Vec<Branch>, optional: bool, matcher: bllama.trie.Trie },
+    /// The child, with the grammar of a JSON schema. `raw` is for texts without quotes.
+    Schema { child: u32, name: str, doc: u64, node: u64, raw: bool },
+    Rule { name: str, child: u32, trigger: bool, start: u32, rest: u32 },
+    Ref { name: str },
+    /// Leaves no nodes when it isn't finished.
+    Atomic { child: u32 },
+    Tag { child: u32, tag: str },
+    /// The child, with a grammar of its own.
+    Gbnf { child: u32, grammar: str },
+}
+
+pub struct Parser {
+    pub parts: Vec<Part>,
+    pub rules: Map<str, u32>,
+    pub root: u32,
+    /// The special tokens of the vocabulary.
+    pub specials: Map<str, u32>,
+    pub docs: Vec<bllama.schema.Document>,
+    /// The first thing that went wrong while building.
+    problem: std.Option<str>,
+}
+
+pub fn Parser.new(specials: Map<str, u32>) -> Parser {
+    Parser { parts: [], rules: Map.new(), root: NONE, specials: specials.clone(), docs: [], problem: .None }
+}
+
+/// Makes `root` the whole parser.
+pub fn Parser.finish(mut p: Parser, root: u32) fails { PegError } {
+    p.root = root
+    if p.problem is .Some(why) { fail PegError { why: why.clone() } }
+    for i in 0..p.parts.len() {
+        let solved = p.solved(p.parts[i])?
+        if solved is .Some(part) { p.parts[i] = part }
+    }
+    p.root = p.target(root)?
+}
+
+/// What a reference stands for.
+fn Parser.target(p: Parser, id: u32) -> u32 fails { PegError } {
+    if id == NONE { return id }
+    if p.parts[id.to_u64()] is .Ref(name) {
+        let .Some(rule) = p.rules.lookup(name) else { fail PegError { why: "Rule not found: $name" } }
+        return rule
+    }
+    id
+}
+
+fn Parser.targets(p: Parser, ids: [u32]) -> Vec<u32> fails { PegError } {
+    let out: Vec<u32> = []
+    for id in ids { out.push(p.target(id)?) }
+    out
+}
+
+fn Parser.solved(p: Parser, part: Part) -> std.Option<Part> fails { PegError } {
+    match part {
+        .Sequence(children) => .Some(.Sequence(p.targets(children)?)),
+        .Choice(children) => .Some(.Choice(p.targets(children)?)),
+        .Repeat { child, least, most } => .Some(.Repeat { child: p.target(child)?, least, most }),
+        .Ahead(child) => .Some(.Ahead(p.target(child)?)),
+        .NotAhead(child) => .Some(.NotAhead(p.target(child)?)),
+        .Through { content, branches, optional, matcher } => {
+            let solved: Vec<Branch> = []
+            for b in branches { solved.push(Branch { delimiter: p.target(b.delimiter)?, rest: p.target(b.rest)? }) }
+            .Some(.Through { content: p.target(content)?, branches: solved, optional, matcher: matcher.clone() })
+        },
+        .Schema { child, name, doc, node, raw } => .Some(.Schema { child: p.target(child)?, name: name.clone(), doc, node, raw }),
+        .Rule { name, child, trigger, start, rest } => {
+            .Some(.Rule { name: name.clone(), child: p.target(child)?, trigger, start: p.target(start)?, rest: p.target(rest)? })
+        },
+        .Atomic(child) => .Some(.Atomic(p.target(child)?)),
+        .Tag { child, tag } => .Some(.Tag { child: p.target(child)?, tag: tag.clone() }),
+        .Gbnf { child, grammar } => .Some(.Gbnf { child: p.target(child)?, grammar: grammar.clone() }),
+        _ => .None,
+    }
+}
+
+// Building.
+
+fn Parser.add(mut p: Parser, move part: Part) -> u32 {
+    p.parts.push(part)
+    p.parts.len().to_u32() - 1
+}
+
+fn Parser.wrong(mut p: Parser, why: str) { if p.problem.is_none() { p.problem = .Some(why.clone()) } }
+
+/// Matches nothing.
+pub fn Parser.eps(mut p: Parser) -> u32 { p.add(.Empty) }
+
+pub fn Parser.start(mut p: Parser) -> u32 { p.add(.Start) }
+
+pub fn Parser.end(mut p: Parser) -> u32 { p.add(.End) }
+
+pub fn Parser.any(mut p: Parser) -> u32 { p.add(.Any) }
+
+pub fn Parser.space(mut p: Parser) -> u32 { p.add(.Space) }
+
+pub fn Parser.bytes(mut p: Parser, text: [u8]) -> u32 { p.add(.Literal(text.to_vec())) }
+
+pub fn Parser.lit(mut p: Parser, text: str) -> u32 { p.bytes(std.bytes.of_str(text)) }
+
+/// The special token with this text, or just the text if there is none.
+pub fn Parser.token(mut p: Parser, text: str) -> u32 {
+    if p.specials.lookup(text) is .Some(id) { p.add(.Token(id)) } else { p.lit(text) }
+}
+
+pub fn Parser.one_token(mut p: Parser, texts: [str]) -> u32 {
+    let ids: Vec<u32> = []
+    for t in texts { ids.push(p.token(t)) }
+    p.choice(ids)
+}
+
+pub fn Parser.other_token(mut p: Parser, texts: [str]) -> u32 {
+    let ids: Vec<u32> = []
+    for t in texts {
+        if p.specials.lookup(t) is .Some(id) { ids.push(id) } else { p.wrong("token is not registered with the builder: $t") }
+    }
+    p.add(.OtherToken(ids))
+}
+
+/// One part after the other. Takes the place of sequences in it.
+pub fn Parser.seq(mut p: Parser, ids: [u32]) -> u32 {
+    let children: Vec<u32> = []
+    for id in ids { if p.parts[id.to_u64()] is .Sequence { children: inner } { for i in inner { children.push(i) } } else { children.push(id) } }
+    p.add(.Sequence(children))
+}
+
+/// The first part that matches.
+pub fn Parser.choice(mut p: Parser, ids: [u32]) -> u32 {
+    let children: Vec<u32> = []
+    for id in ids { if p.parts[id.to_u64()] is .Choice { children: inner } { for i in inner { children.push(i) } } else { children.push(id) } }
+    p.add(.Choice(children))
+}
+
+/// `most` can be `MANY`.
+pub fn Parser.repeat(mut p: Parser, child: u32, least: i64, most: i64) -> u32 { p.add(.Repeat { child, least, most }) }
+
+pub fn Parser.many(mut p: Parser, child: u32) -> u32 { p.repeat(child, 0, MANY) }
+
+pub fn Parser.some(mut p: Parser, child: u32) -> u32 { p.repeat(child, 1, MANY) }
+
+pub fn Parser.maybe(mut p: Parser, child: u32) -> u32 { p.repeat(child, 0, 1) }
+
+pub fn Parser.peek(mut p: Parser, child: u32) -> u32 { p.add(.Ahead(child)) }
+
+pub fn Parser.not(mut p: Parser, child: u32) -> u32 { p.add(.NotAhead(child)) }
+
+pub fn Parser.atomic(mut p: Parser, child: u32) -> u32 { p.add(.Atomic(child)) }
+
+pub fn Parser.tag(mut p: Parser, tag: str, child: u32) -> u32 { p.add(.Tag { child, tag: tag.clone() }) }
+
+pub fn Parser.gbnf(mut p: Parser, child: u32, grammar: str) -> u32 { p.add(.Gbnf { child, grammar: grammar.clone() }) }
+
+/// What is between two quotes, with JSON's escapes.
+pub fn Parser.quoted(mut p: Parser, quote: u8) -> u32 { p.add(.Quoted(quote)) }
+
+/// Characters of a class such as `[a-z]`.
+pub fn Parser.chars(mut p: Parser, class: str, least: i64, most: i64) -> u32 {
+    let text = std.bytes.of_str(class)
+    let (from, to): (u64, u64) = (0, text.len())
+    if text[0] == '[' { from = 1 }
+    if to > from && text[to - 1] == ']' { to -= 1 }
+    let negated = from < to && text[from] == '^'
+    if negated { from += 1 }
+    let ranges: Vec<(u64, u64)> = []
+    let at = from
+    while at < to {
+        let (first, len) = class_char(text[..to], at)
+        at += len
+        if at + 1 < to && text[at] == '-' {
+            let (last, len) = class_char(text[..to], at + 1)
+            ranges.push((first, last))
+            at += 1 + len
+        } else {
+            ranges.push((first, first))
+        }
+    }
+    p.add(.Chars { pattern: class.clone(), ranges, negated, least, most })
+}
+
+fn class_char(text: [u8], at: u64) -> (u64, u64) {
+    if text[at] != '\\' || at + 1 >= text.len() { return (text[at].to_u64(), 1) }
+    let c = text[at + 1]
+    let digits: u64 = match c {
+        'x' => 2,
+        'u' => 4,
+        'U' => 8,
+        _ => 0,
+    }
+    if digits > 0 && at + 2 + digits <= text.len() {
+        let value: u64 = 0
+        let good = true
+        for b in text[at + 2..at + 2 + digits] {
+            let .Some(d) = hex(b) else {
+                good = false
+                break
+            }
+            value = value << 4 | d
+        }
+        if good { return (value, 2 + digits) }
+    }
+    let value: u8 = match c {
+        'n' => 10,
+        't' => 9,
+        'r' => 13,
+        _ => c,
+    }
+    (value.to_u64(), 2)
+}
+
+fn hex(b: u8) -> std.Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    let low = b | 32
+    if low >= 'a' && low <= 'f' { return .Some((low - 'a').to_u64() + 10) }
+    .None
+}
+
+/// Everything before `delimiter`, which must be made of literals, tokens, sequences and choices.
+pub fn Parser.until_part(mut p: Parser, delimiter: u32) -> u32 {
+    let branches: Vec<Branch> = [Branch { delimiter, rest: NONE }]
+    let matcher = p.matcher(branches, false)
+    p.add(.Until { branches, matcher })
+}
+
+pub fn Parser.until(mut p: Parser, text: [u8]) -> u32 { p.until_any([text.to_vec()]) }
+
+pub fn Parser.until_str(mut p: Parser, text: str) -> u32 { p.until(std.bytes.of_str(text)) }
+
+/// Everything before the first of the texts, or everything if there are none.
+pub fn Parser.until_any(mut p: Parser, texts: [Vec<u8>]) -> u32 {
+    let branches: Vec<Branch> = []
+    for t in texts { branches.push(Branch { delimiter: p.bytes(t), rest: NONE }) }
+    let matcher = p.matcher(branches, false)
+    p.add(.Until { branches, matcher })
+}
+
+pub fn Parser.rest(mut p: Parser) -> u32 { p.until_any([]) }
+
+/// `content`, then the first delimiter and the rest of its branch. If `optional`, the text can also end after `content`.
+pub fn Parser.through_any(mut p: Parser, content: u32, branches: [Branch], optional: bool) -> u32 {
+    if branches.is_empty() { p.wrong("through requires at least one branch") }
+    let matcher = p.matcher(branches, true)
+    p.add(.Through { content, branches: branches.to_vec(), optional, matcher })
+}
+
+pub fn Parser.through(mut p: Parser, content: u32, delimiter: u32) -> u32 { p.through_any(content, [Branch { delimiter, rest: NONE }], false) }
+
+fn Parser.matcher(mut p: Parser, branches: [Branch], through: bool) -> bllama.trie.Trie {
+    let t = bllama.trie.Trie.new()
+    for i in 0..branches.len() {
+        for end in p.insert_delimiter(mut t, branches[i].delimiter, [0]) {
+            if end == 0 {
+                p.wrong("delimiter must not match the empty string")
+                continue
+            }
+            let owner = t.mark(end, i.to_u32())
+            if owner != i.to_u32() && through { p.wrong("until branches $owner and $i must not share a delimiter") }
+        }
+    }
+    t
+}
+
+/// Adds everything that a delimiter matches, after each of the nodes `from`, and gives the nodes at the ends.
+pub fn Parser.insert_delimiter(mut p: Parser, mut t: bllama.trie.Trie, id: u32, from: [u32]) -> Vec<u32> {
+    match p.parts[id.to_u64()].clone() {
+        .Tag { child, .. } => p.insert_delimiter(mut t, child, from),
+        .Atomic(child) => p.insert_delimiter(mut t, child, from),
+        .Literal(text) => {
+            let ends: Vec<u32> = []
+            for start in from {
+                let node = start
+                let at: u64 = 0
+                while at < text.len() {
+                    let step = bllama.trie.read(text, at)
+                    if step.state != .Good { break }
+                    node = t.extend(node, step.symbol)
+                    at += step.len
+                }
+                ends.push(node)
+            }
+            distinct(ends)
+        },
+        .Token(token) => {
+            let ends: Vec<u32> = []
+            for start in from { ends.push(t.extend(start, bllama.trie.TOKEN + token.to_u64())) }
+            distinct(ends)
+        },
+        .Choice(children) => {
+            let ends: Vec<u32> = []
+            for child in children { for end in p.insert_delimiter(mut t, child, from) { ends.push(end) } }
+            distinct(ends)
+        },
+        .Sequence(children) => {
+            let ends = from.to_vec()
+            for child in children { ends = p.insert_delimiter(mut t, child, ends) }
+            ends
+        },
+        _ => {
+            p.wrong("a delimiter may only be a sequence of literals, tokens, and choices of them, possibly wrapped in tags and atomics")
+            []
+        },
+    }
+}
+
+fn distinct(move ids: Vec<u32>) -> Vec<u32> {
+    ids.sort()
+    ids.dedup()
+    ids
+}
+
+// Rules.
+
+pub fn Parser.ref(mut p: Parser, name: str) -> u32 { p.add(.Ref(name.clone())) }
+
+/// Names a part. A later rule takes the place of an earlier one with the same name.
+pub fn Parser.rule(mut p: Parser, name: str, child: u32) -> u32 { p.named(name, child, false, NONE, NONE) }
+
+/// A rule that starts a tool call.
+pub fn Parser.trigger_rule(mut p: Parser, name: str, child: u32) -> u32 { p.named(name, child, true, NONE, NONE) }
+
+/// A trigger rule for `start` and then `rest`. A lazy grammar looks for `start` itself.
+pub fn Parser.trigger_start(mut p: Parser, name: str, start: u32, rest: u32) -> u32 {
+    let scratch = bllama.trie.Trie.new()
+    if p.insert_delimiter(mut scratch, start, [0]).contains(0) { p.wrong("trigger start must not match the empty string") }
+    let whole = p.seq([start, rest])
+    p.named(name, whole, true, start, rest)
+}
+
+fn Parser.named(mut p: Parser, name: str, child: u32, trigger: bool, start: u32, rest: u32) -> u32 {
+    let clean = bllama.schema.rule_name(name)
+    let id = p.add(.Rule { name: clean.clone(), child, trigger, start, rest })
+    p.rules.insert(clean.clone(), id)
+    p.ref(clean)
+}
+
+/// For rules that contain themselves: gives the rule if it is known. If not, reserves its name, and the caller then
+/// makes it with `rule`.
+pub fn Parser.known(mut p: Parser, name: str) -> std.Option<u32> {
+    let clean = bllama.schema.rule_name(name)
+    if p.rules.contains(clean) { return .Some(p.ref(clean)) }
+    let holder = p.any()
+    let id = p.add(.Rule { name: clean.clone(), child: holder, trigger: false, start: NONE, rest: NONE })
+    p.rules.insert(clean, id)
+    .None
+}
+
+/// `child`, whose grammar is that of a JSON schema.
+pub fn Parser.schema(mut p: Parser, child: u32, name: str, schema: bllama.json.Json) -> u32 fails { bllama.schema.SchemaError } {
+    let doc = p.document(bllama.schema.Document.read(schema)?)
+    p.schema_part(child, name, doc, p.docs[doc].root, false)
+}
+
+pub fn Parser.document(mut p: Parser, move doc: bllama.schema.Document) -> u64 {
+    p.docs.push(doc)
+    p.docs.len() - 1
+}
+
+/// `child`, whose grammar is that of a part of a schema. If `raw`, it can also be a text without quotes.
+pub fn Parser.schema_part(mut p: Parser, child: u32, name: str, doc: u64, node: u64, raw: bool) -> u32 {
+    p.add(.Schema { child, name: name.clone(), doc, node, raw })
+}
+
+// Values of JSON and Python.
+
+fn Parser.between(mut p: Parser, quote: u8) -> u32 {
+    let (open, inside, close) = (p.bytes([quote]), p.quoted(quote), p.bytes([quote]))
+    p.seq([open, inside, close])
+}
+
+pub fn Parser.double_quoted(mut p: Parser) -> u32 {
+    if p.known("double-quoted-string") is .Some(r) { return r }
+    let body = p.between('"')
+    p.rule("double-quoted-string", body)
+}
+
+pub fn Parser.single_quoted(mut p: Parser) -> u32 {
+    if p.known("single-quoted-string") is .Some(r) { return r }
+    let body = p.between('\'')
+    p.rule("single-quoted-string", body)
+}
+
+pub fn Parser.json_number(mut p: Parser) -> u32 {
+    if p.known("json-number") is .Some(r) { return r }
+    let minus = p.lit("-")
+    let sign = p.maybe(minus)
+    let zero = p.lit("0")
+    let (first, more) = (p.chars("[1-9]", 1, 1), p.chars("[0-9]", 0, MANY))
+    let long = p.seq([first, more])
+    let whole = p.choice([zero, long])
+    let digits = p.chars("[0-9]", 1, MANY)
+    let dot = p.lit(".")
+    let fraction = p.seq([dot, digits])
+    let (small, big) = (p.lit("e"), p.lit("E"))
+    let e = p.choice([small, big])
+    let plus = p.chars("[+-]", 1, 1)
+    let plus = p.maybe(plus)
+    let power = p.seq([e, plus, digits])
+    // At the end of what there is so far, more of the number may come.
+    let next = p.chars("[0-9.eE+-]", 1, 1)
+    let ended = p.not(next)
+    let (fraction, power) = (p.maybe(fraction), p.maybe(power))
+    let body = p.seq([sign, whole, fraction, power, ended])
+    p.rule("json-number", body)
+}
+
+pub fn Parser.json_string(mut p: Parser) -> u32 {
+    if p.known("json-string") is .Some(r) { return r }
+    let body = p.between('"')
+    p.rule("json-string", body)
+}
+
+pub fn Parser.one_of(mut p: Parser, texts: [str]) -> u32 {
+    let ids: Vec<u32> = []
+    for t in texts { ids.push(p.lit(t)) }
+    p.choice(ids)
+}
+
+pub fn Parser.json_bool(mut p: Parser) -> u32 {
+    if p.known("json-bool") is .Some(r) { return r }
+    let body = p.one_of(["true", "false"])
+    p.rule("json-bool", body)
+}
+
+pub fn Parser.json_null(mut p: Parser) -> u32 {
+    if p.known("json-null") is .Some(r) { return r }
+    let body = p.lit("null")
+    p.rule("json-null", body)
+}
+
+/// `open`, then values with commas between, then `close`. JSON has space before the commas.
+pub fn Parser.listed(mut p: Parser, open: str, item: u32, close: str, loose: bool) -> u32 {
+    let ws = p.space()
+    let comma = p.lit(",")
+    let next = if loose { p.seq([ws, comma, ws, item]) } else { p.seq([comma, ws, item]) }
+    let more = p.many(next)
+    let (first, last, none) = (p.lit(open), p.lit(close), p.lit(close))
+    let some = p.seq([item, more, ws, last])
+    let inner = p.choice([none, some])
+    p.seq([first, ws, inner])
+}
+
+/// A key, a colon and a value.
+pub fn Parser.member(mut p: Parser, key: u32, value: u32) -> u32 {
+    let ws = p.space()
+    let colon = p.lit(":")
+    p.seq([key, ws, colon, ws, value])
+}
+
+pub fn Parser.json_object(mut p: Parser) -> u32 {
+    if p.known("json-object") is .Some(r) { return r }
+    let (key, value) = (p.json_string(), p.json())
+    let member = p.member(key, value)
+    let body = p.listed("{", member, "}", true)
+    p.rule("json-object", body)
+}
+
+pub fn Parser.json_array(mut p: Parser) -> u32 {
+    if p.known("json-array") is .Some(r) { return r }
+    let value = p.json()
+    let body = p.listed("[", value, "]", true)
+    p.rule("json-array", body)
+}
+
+pub fn Parser.json(mut p: Parser) -> u32 {
+    if p.known("json-value") is .Some(r) { return r }
+    let kinds: Vec<u32> = [p.json_object(), p.json_array(), p.json_string(), p.json_number(), p.json_bool(), p.json_null()]
+    let body = p.choice(kinds)
+    p.rule("json-value", body)
+}
+
+/// A field of an object with a given key.
+pub fn Parser.json_member(mut p: Parser, key: str, value: u32) -> u32 {
+    let name = p.lit("\"$key\"")
+    p.member(name, value)
+}
+
+pub fn Parser.python_string(mut p: Parser) -> u32 {
+    if p.known("python-string") is .Some(r) { return r }
+    let (double, single) = (p.double_quoted(), p.single_quoted())
+    let body = p.choice([double, single])
+    p.rule("python-string", body)
+}
+
+pub fn Parser.python_bool(mut p: Parser) -> u32 {
+    if p.known("python-bool") is .Some(r) { return r }
+    let body = p.one_of(["True", "False"])
+    p.rule("python-bool", body)
+}
+
+pub fn Parser.python_null(mut p: Parser) -> u32 {
+    if p.known("python-none") is .Some(r) { return r }
+    let body = p.lit("None")
+    p.rule("python-none", body)
+}
+
+pub fn Parser.python_dict(mut p: Parser) -> u32 {
+    if p.known("python-dict") is .Some(r) { return r }
+    let (key, value) = (p.python_string(), p.python_value())
+    let body = p.python_object(key, value)
+    p.rule("python-dict", body)
+}
+
+fn Parser.python_object(mut p: Parser, key: u32, value: u32) -> u32 {
+    let member = p.member(key, value)
+    let (object, ws) = (p.listed("{", member, "}", true), p.space())
+    p.seq([object, ws])
+}
+
+fn Parser.python_list(mut p: Parser, value: u32) -> u32 {
+    let (list, ws) = (p.listed("[", value, "]", false), p.space())
+    p.seq([list, ws])
+}
+
+pub fn Parser.python_array(mut p: Parser) -> u32 {
+    if p.known("python-array") is .Some(r) { return r }
+    let value = p.python_value()
+    let body = p.python_list(value)
+    p.rule("python-array", body)
+}
+
+pub fn Parser.python_value(mut p: Parser) -> u32 {
+    if p.known("python-value") is .Some(r) { return r }
+    let kinds: Vec<u32> = [p.python_dict(), p.python_array(), p.python_string(), p.json_number(), p.python_bool(), p.python_null()]
+    let body = p.choice(kinds)
+    p.rule("python-value", body)
+}
+
+/// Like `python_value`, but with JSON's words for true, false and null too.
+pub fn Parser.mixed_value(mut p: Parser) -> u32 {
+    if p.known("python-or-json-value") is .Some(r) { return r }
+    let value = p.mixed_value()
+    let key = p.python_string()
+    let dict = p.python_object(key, value)
+    let array = p.python_list(value)
+    let kinds: Vec<u32> = [
+        p.rule("python-or-json-dict", dict), p.rule("python-or-json-array", array), p.python_string(), p.json_number(), p.python_bool(),
+        p.python_null(), p.json_bool(), p.json_null(),
+    ]
+    let body = p.choice(kinds)
+    p.rule("python-or-json-value", body)
+}
+
+/// Something in angle or square brackets.
+pub fn Parser.marker(mut p: Parser) -> u32 {
+    let sharp: Vec<u32> = [p.lit("<"), p.until_str(">"), p.lit(">")]
+    let square: Vec<u32> = [p.lit("["), p.until_str("]"), p.lit("]")]
+    let (sharp, square) = (p.seq(sharp), p.seq(square))
+    p.choice([sharp, square])
+}
+
+// Parsing.
+
+@derive(Copy, Eq)
+pub enum State {
+    Failed,
+    Done,
+    /// It fits so far.
+    More,
+}
+
+/// Bytes that are no character.
+@derive(Copy)
+pub struct Broken { pub at: u64, pub len: u64 }
+
+/// A rule or a tag that matched.
+pub struct Node {
+    /// The rule or the tag.
+    pub by: u32,
+    pub start: u64,
+    pub end: u64,
+    pub children: Vec<u32>,
+    pub partial: bool,
+    pub broken: Vec<Broken>,
+}
+
+pub struct Match {
+    pub state: State,
+    pub start: u64,
+    pub end: u64,
+    pub nodes: Vec<u32>,
+    broken: Vec<Broken>,
+}
+
+pub struct Input {
+    pub text: Vec<u8>,
+    /// The token that starts at each byte, or `NONE`. Can be empty.
+    pub tokens: Vec<u32>,
+    /// Whether more may come.
+    pub lenient: bool,
+    /// Whether nothing more comes, even if `lenient`.
+    pub complete: bool,
+    pub nodes: Vec<Node>,
+    /// How many times each part is being parsed as a rule.
+    depths: Vec<u32>,
+}
+
+pub fn Input.new(move text: Vec<u8>, move tokens: Vec<u32>, lenient: bool, complete: bool) -> Input {
+    Input { text, tokens, lenient, complete, nodes: [], depths: [] }
+}
+
+/// A node's text.
+pub fn Input.text_of(c: Input, node: Node) -> [u8] { c.text[node.start..node.end] }
+
+/// A node's text, with a � for bytes that are no character.
+pub fn Input.clean_text(c: Input, node: Node) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let from = node.start
+    for b in node.broken {
+        out.push_bytes(c.text[from..b.at])
+        out.push_str("�")
+        from = b.at + b.len
+    }
+    out.push_bytes(c.text[from..node.end])
+    out
+}
+
+/// Whether the node came from a tag of this name.
+pub fn Parser.is_tag(p: Parser, node: Node, tag: str) -> bool {
+    if p.parts[node.by.to_u64()] is .Tag { tag: t, .. } { t == tag } else { false }
+}
+
+pub fn Parser.tag_of(p: Parser, node: Node) -> str { if p.parts[node.by.to_u64()] is .Tag { tag, .. } { tag.clone() } else { "" } }
+
+/// The first node with this tag up to three levels below `parent`, or `NONE`.
+pub fn Parser.find_tag(p: Parser, c: Input, parent: u32, tag: str) -> u32 { p.find_below(c, parent, tag, 3) }
+
+fn Parser.find_below(p: Parser, c: Input, parent: u32, tag: str, levels: u64) -> u32 {
+    for child in c.nodes[parent.to_u64()].children {
+        if p.is_tag(c.nodes[child.to_u64()], tag) { return child }
+        if levels > 1 {
+            let found = p.find_below(c, child, tag, levels - 1)
+            if found != NONE { return found }
+        }
+    }
+    NONE
+}
+
+fn found(state: State, start: u64, end: u64) -> Match { Match { state, start, end, nodes: [], broken: [] } }
+
+fn failed(start: u64) -> Match { found(.Failed, start, start) }
+
+/// For when the text ends too early.
+fn Input.wanting(c: Input, start: u64, end: u64) -> Match { if c.lenient { found(.More, start, end) } else { failed(start) } }
+
+pub fn Parser.parse(p: Parser, mut c: Input, start: u64) -> Match fails { PegError } {
+    if p.root == NONE { fail PegError { why: "No root parser set" } }
+    c.depths = []
+    for _part in p.parts { c.depths.push(0) }
+    p.run(mut c, p.root, start)?
+}
+
+fn Parser.run(p: Parser, mut c: Input, id: u32, start: u64) -> Match fails { PegError } {
+    match p.parts[id.to_u64()] {
+        .Empty => found(.Done, start, start),
+        .Start => found(if start == 0 { .Done } else { .Failed }, start, start),
+        .End => found(if start >= c.text.len() { .Done } else { .Failed }, start, start),
+        .Any => {
+            let step = bllama.trie.read(c.text, start)
+            match step.state {
+                .Good => found(.Done, start, start + step.len),
+                .Cut => c.wanting(start, start),
+                .Bad => failed(start),
+            }
+        },
+        .Space => {
+            let at = start
+            while at < c.text.len() && is_space(c.text[at]) { at += 1 }
+            found(.Done, start, at)
+        },
+        .Literal(text) => {
+            for i in 0..text.len() {
+                if start + i >= c.text.len() { return c.wanting(start, start + i) }
+                if c.text[start + i] != text[i] { return failed(start) }
+            }
+            found(.Done, start, start + text.len())
+        },
+        .Token(wanted) => match_token(c, start, [wanted], false),
+        .OtherToken(ids) => match_token(c, start, ids, true),
+        .Sequence(children) => p.run_sequence(mut c, children, start)?,
+        .Choice(children) => {
+            for child in children {
+                let m = p.run(mut c, child, start)?
+                if m.state != .Failed { return m }
+            }
+            failed(start)
+        },
+        .Repeat { child, least, most } => p.run_repeat(mut c, child, least, most, start)?,
+        .Ahead(child) => found(p.run(mut c, child, start)?.state, start, start),
+        .NotAhead(child) => {
+            let state: State = match p.run(mut c, child, start)?.state {
+                .Done => .Failed,
+                .More => .More,
+                .Failed => .Done,
+            }
+            found(state, start, start)
+        },
+        .Chars { ranges, negated, least, most, .. } => match_chars(c, ranges, negated, least, most, start),
+        .Quoted(quote) => match_quoted(c, quote, start),
+        .Until { matcher, .. } => match_until(c, matcher, start),
+        .Through { content, branches, optional, .. } => p.run_through(mut c, content, branches, optional, start)?,
+        .Schema { child, .. } => p.run(mut c, child, start)?,
+        .Gbnf { child, .. } => p.run(mut c, child, start)?,
+        .Rule { child, .. } => {
+            if c.depths[child.to_u64()] >= MAX_NESTING { fail PegError { why: "input is nested more than ${MAX_NESTING} levels deep" } }
+            c.depths[child.to_u64()] += 1
+            let m = p.run(mut c, child, start)?
+            c.depths[child.to_u64()] -= 1
+            note(mut c, id, m)
+        },
+        .Tag { child, .. } => note(mut c, id, p.run(mut c, child, start)?),
+        .Ref(name) => {
+            let .Some(rule) = p.rules.lookup(name) else { fail PegError { why: "Rule not found: $name" } }
+            p.run(mut c, rule, start)?
+        },
+        .Atomic(child) => {
+            let m = p.run(mut c, child, start)?
+            if m.state == .More { m.nodes = [] }
+            m
+        },
+    }
+}
+
+/// Makes a node of what a rule or a tag matched.
+@inline(never)
+fn note(mut c: Input, by: u32, move m: Match) -> Match {
+    if m.state == .Failed { return m }
+    c.nodes.push(Node { by, start: m.start, end: m.end, children: std.mem.take(mut m.nodes), partial: m.state == .More, broken: m.broken.clone() })
+    m.nodes.push(c.nodes.len().to_u32() - 1)
+    m
+}
+
+fn Match.join(mut m: Match, next: Match) {
+    for n in next.nodes { m.nodes.push(n) }
+    for b in next.broken { m.broken.push(b) }
+    m.end = next.end
+}
+
+@inline(never)
+fn Parser.run_sequence(p: Parser, mut c: Input, children: [u32], start: u64) -> Match fails { PegError } {
+    let all = found(.Done, start, start)
+    for child in children {
+        let m = p.run(mut c, child, all.end)?
+        if m.state == .Failed { return found(.Failed, start, m.end) }
+        all.join(m)
+        if m.state == .More {
+            all.state = .More
+            return all
+        }
+    }
+    all
+}
+
+@inline(never)
+fn Parser.run_repeat(p: Parser, mut c: Input, child: u32, least: i64, most: i64, start: u64) -> Match fails { PegError } {
+    let all = found(.Done, start, start)
+    let count: i64 = 0
+    while (most == MANY || count < most) && all.end < c.text.len() {
+        let m = p.run(mut c, child, all.end)?
+        if m.state == .Failed || m.state == .Done && m.end == all.end { break }
+        all.join(m)
+        if m.state == .More {
+            all.state = .More
+            return all
+        }
+        count += 1
+    }
+    if least > 0 && count < least {
+        if all.end < c.text.len() || !c.lenient { return found(.Failed, start, all.end) }
+        all.state = .More
+    }
+    all
+}
+
+@inline(never)
+fn Parser.run_through(p: Parser, mut c: Input, content: u32, branches: [Branch], optional: bool, start: u64) -> Match fails { PegError } {
+    let before = p.run(mut c, content, start)?
+    if before.state != .Done { return before }
+    let end = before.end
+    for b in branches {
+        let all = before.clone()
+        let fits = true
+        for id in [b.delimiter, b.rest] {
+            if id == NONE { continue }
+            let m = p.run(mut c, id, all.end)?
+            if m.state == .Failed {
+                fits = false
+                break
+            }
+            all.join(m)
+            all.start = start
+            if m.state == .More {
+                all.state = .More
+                return all
+            }
+        }
+        if fits { return all }
+    }
+    if optional && end == c.text.len() {
+        if c.lenient { before.state = .More }
+        return before
+    }
+    found(.Failed, start, end)
+}
+
+fn is_space(b: u8) -> bool { b == 32 || b >= 9 && b <= 13 }
+
+fn match_token(c: Input, start: u64, ids: [u32], other: bool) -> Match {
+    if start >= c.text.len() { return c.wanting(start, start) }
+    if start >= c.tokens.len() { return failed(start) }
+    let id = c.tokens[start]
+    if id == NONE || contains(ids, id) == other { return failed(start) }
+    let at = start + 1
+    while at < c.text.len() && c.tokens[at] == NONE { at += 1 }
+    found(.Done, start, at)
+}
+
+fn contains(ids: [u32], id: u32) -> bool {
+    for i in ids { if i == id { return true } }
+    false
+}
+
+fn match_chars(c: Input, ranges: [(u64, u64)], negated: bool, least: i64, most: i64, start: u64) -> Match {
+    let at = start
+    let count: i64 = 0
+    while most == MANY || count < most {
+        let step = bllama.trie.read(c.text, at)
+        if step.state != .Good {
+            if count >= least { return found(.Done, start, at) }
+            return if step.state == .Cut { c.wanting(start, at) } else { failed(start) }
+        }
+        let fits = false
+        for (from, to) in ranges { if step.symbol >= from && step.symbol <= to { fits = true } }
+        if fits == negated { break }
+        at += step.len
+        count += 1
+    }
+    if count < least { return if at >= c.text.len() && c.lenient { found(.More, start, at) } else { found(.Failed, start, at) } }
+    found(.Done, start, at)
+}
+
+fn match_quoted(c: Input, quote: u8, start: u64) -> Match {
+    let at = start
+    while at < c.text.len() {
+        let b = c.text[at]
+        if b == quote { return found(.Done, start, at) }
+        if b == '\\' {
+            if at + 1 >= c.text.len() { return c.wanting(start, at) }
+            let e = c.text[at + 1]
+            if e == 'u' {
+                for i in at + 2..at + 6 {
+                    if i >= c.text.len() { return c.wanting(start, at) }
+                    if hex(c.text[i]).is_none() { return failed(start) }
+                }
+                at += 6
+            } else if e == quote || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' {
+                at += 2
+            } else {
+                return failed(start)
+            }
+            continue
+        }
+        let step = bllama.trie.read(c.text, at)
+        match step.state {
+            .Good => at += step.len,
+            .Cut => return c.wanting(start, at),
+            .Bad => return failed(start),
+        }
+    }
+    found(if c.lenient { .More } else { .Failed }, start, at)
+}
+
+fn match_until(c: Input, matcher: bllama.trie.Trie, start: u64) -> Match {
+    let at = start
+    let broken: Vec<Broken> = []
+    let state: State = .Done
+    while at < c.text.len() {
+        let step = matcher.next(c.text, c.tokens, at)
+        if step.state == .Cut && c.lenient {
+            state = .More
+            break
+        }
+        if step.state != .Good {
+            broken.push(Broken { at, len: step.len })
+            at += step.len
+            continue
+        }
+        let here = matcher.check(c.text, c.tokens, at)
+        if here == .Whole || here == .Partly && !c.complete { return Match { state: .Done, start, end: at, nodes: [], broken } }
+        at += step.len
+    }
+    if at == c.text.len() && c.lenient { state = .More }
+    Match { state, start, end: at, nodes: [], broken }
+}

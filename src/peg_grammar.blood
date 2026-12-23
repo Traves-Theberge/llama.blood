@@ -1,0 +1,379 @@
+/// The grammars that keep a model to what a parser can read, the same as llama.cpp's.
+namespace bllama.peg
+
+const DEEP: u64 = 512
+
+/// The rules and tokens that a grammar needs.
+struct Needed { rules: Set<str>, tokens: Vec<u32> }
+
+struct Maker { w: bllama.schema.Writer, needed: Needed, depth: u64 }
+
+fn joined(parts: [Vec<u8>], between: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..parts.len() {
+        if i > 0 { out.push_str(between) }
+        out.push_bytes(parts[i])
+    }
+    out
+}
+
+/// The grammar of the whole parser. If `lazy`, that of its tool calls, for a grammar that starts at the first of them.
+pub fn Parser.grammar(mut p: Parser, lazy: bool) -> Vec<u8> fails { PegError, bllama.schema.SchemaError } {
+    let m = Maker { w: bllama.schema.Writer.new(std.mem.take(mut p.docs)), needed: Needed { rules: Set.new(), tokens: [] }, depth: 0 }
+    p.write_grammar(mut m, lazy)?
+    let text = m.w.finish()?
+    p.docs = std.mem.take(mut m.w.docs)
+    text
+}
+
+fn Parser.write_grammar(mut p: Parser, mut m: Maker, lazy: bool) fails { PegError, bllama.schema.SchemaError } {
+    let names = p.rules.keys()
+    names.sort()
+    let triggers: Vec<(str, u32, u32, u32)> = []
+    let scans = false
+    for name in names {
+        let id = p.rules.lookup(name) ?? 0
+        if p.parts[id.to_u64()] is .Rule { trigger: true, start, rest, .. } {
+            triggers.push((name.clone(), id, start, rest))
+            if start != NONE { scans = true }
+        }
+    }
+    for (name, _id, start, _rest) in triggers {
+        if scans && start == NONE { fail PegError { why: "trigger rule without a start in a scanning grammar: $name" } }
+    }
+    if lazy {
+        for (_name, id, start, rest) in triggers {
+            if scans {
+                p.need(mut m.needed, start)
+                p.need(mut m.needed, rest)
+            } else {
+                p.need(mut m.needed, id)
+            }
+        }
+    } else {
+        p.need(mut m.needed, p.root)
+    }
+    m.needed.tokens.sort()
+    m.needed.tokens.dedup()
+
+    for name in names {
+        if !m.needed.rules.contains(name) { continue }
+        let id = p.rules.lookup(name) ?? 0
+        if p.parts[id.to_u64()] is .Rule { child, .. } {
+            let rule = p.gbnf_of(mut m, child)?
+            let _name = m.w.add_bytes(name, rule)?
+        }
+    }
+    if lazy && scans {
+        let starts = bllama.trie.Trie.new()
+        let rests: Vec<str> = []
+        for i in 0..triggers.len() {
+            let (name, _id, start, rest) = triggers[i]
+            let rule = p.gbnf_of(mut m, rest)?
+            rests.push(m.w.add_bytes("$name-rest", rule)?)
+            for end in p.insert_delimiter(mut starts, start, [0]) {
+                let owner = starts.mark(end, i.to_u32())
+                if owner != i.to_u32() { fail PegError { why: "trigger rules ${triggers[owner.to_u64()].0} and $name must not share a start" } }
+            }
+        }
+        let root = write_scan(mut m, "trigger", starts, .Some(rests), true)?
+        let _root = m.w.add_bytes("root", std.bytes.of_str(root))?
+    } else if lazy {
+        let all: Vec<str> = []
+        for (name, _id, _start, _rest) in triggers { all.push(name.clone()) }
+        let _root = m.w.add_bytes("root", std.bytes.of_str(std.text.join(all, " | ")))?
+    } else {
+        let rule = p.gbnf_of(mut m, p.root)?
+        let _root = m.w.add_bytes("root", rule)?
+    }
+}
+
+/// Collects what the grammar of a part needs.
+fn Parser.need(p: Parser, mut n: Needed, id: u32) {
+    if id == NONE { return }
+    match p.parts[id.to_u64()] {
+        .Token(token) => n.tokens.push(token),
+        .OtherToken(ids) => { for token in ids { n.tokens.push(token) } },
+        .Sequence(children) | .Choice(children) => { for child in children { p.need(mut n, child) } },
+        .Until { branches, .. } => { for b in branches { p.need(mut n, b.delimiter) } },
+        .Through { content, branches, .. } => {
+            p.need(mut n, content)
+            for b in branches {
+                p.need(mut n, b.delimiter)
+                p.need(mut n, b.rest)
+            }
+        },
+        .Repeat { child, .. } => p.need(mut n, child),
+        .Ahead(child) | .NotAhead(child) | .Atomic(child) => p.need(mut n, child),
+        .Tag { child, .. } => p.need(mut n, child),
+        .Gbnf { child, .. } => p.need(mut n, child),
+        .Schema { child, .. } => p.need(mut n, child),
+        .Rule { name, child, .. } => { if n.rules.insert(name.clone()) { p.need(mut n, child) } },
+        .Ref(name) => p.need(mut n, p.rules.lookup(name) ?? NONE),
+        _ => {},
+    }
+}
+
+/// Whether a value is written as the child has it, instead of as the schema.
+fn delegates(m: Maker, doc: u64, node: u64, raw: bool) -> bool { raw && m.w.docs[doc].may_be_text(node) }
+
+/// Whether the grammar of a part has more than one term, and so needs parentheses.
+fn Parser.is_compound(p: Parser, m: Maker, id: u32, sequences: bool) -> bool {
+    match p.parts[id.to_u64()] {
+        .Tag { child, .. } => p.is_compound(m, child, sequences),
+        .Atomic(child) => p.is_compound(m, child, sequences),
+        .Schema { child, doc, node, raw, .. } => delegates(m, doc, node, raw) && p.is_compound(m, child, sequences),
+        .Choice(_) => true,
+        .Sequence(_) => sequences,
+        _ => false,
+    }
+}
+
+fn Parser.term(p: Parser, mut m: Maker, id: u32, sequences: bool) -> Vec<u8> fails { PegError, bllama.schema.SchemaError } {
+    let text = p.gbnf_of(mut m, id)?
+    if text.is_empty() && sequences || !p.is_compound(m, id, sequences) { return text }
+    let out: Vec<u8> = ['(']
+    out.push_bytes(text)
+    out.push(')')
+    out
+}
+
+fn times(move out: Vec<u8>, least: i64, most: i64) -> Vec<u8> {
+    if least == 0 && most == 1 {
+        out.push('?')
+    } else if least == 0 && most == MANY {
+        out.push('*')
+    } else if least == 1 && most == MANY {
+        out.push('+')
+    } else if most == MANY {
+        out.push_str("{$least,}")
+    } else if least != most {
+        out.push_str("{$least,$most}")
+    } else if least != 1 {
+        out.push_str("{$least}")
+    }
+    out
+}
+
+fn Parser.gbnf_of(p: Parser, mut m: Maker, id: u32) -> Vec<u8> fails { PegError, bllama.schema.SchemaError } {
+    m.depth += 1
+    if m.depth > DEEP { fail PegError { why: "parser is nested more than ${DEEP} levels deep" } }
+    let text = p.write_part(mut m, id)?
+    m.depth -= 1
+    text
+}
+
+fn Parser.write_part(p: Parser, mut m: Maker, id: u32) -> Vec<u8> fails { PegError, bllama.schema.SchemaError } {
+    match p.parts[id.to_u64()] {
+        .Empty | .Start | .End | .Ahead(_) | .NotAhead(_) => [],
+        .Any => ['.'],
+        .Space => std.bytes.of_str("space"),
+        .Literal(text) => literal(text),
+        .Token(token) => std.bytes.of_str("<[$token]>"),
+        .OtherToken(ids) => std.bytes.of_str(token_set(ids, true)),
+        .Sequence(children) => {
+            let terms: Vec<Vec<u8>> = []
+            for child in children {
+                let term = p.term(mut m, child, true)?
+                if !term.is_empty() { terms.push(term) }
+            }
+            joined(terms, " ")
+        },
+        .Choice(children) => {
+            let out: Vec<u8> = []
+            for child in children {
+                if !out.is_empty() { out.push_str(" | ") }
+                out.push_bytes(p.term(mut m, child, false)?)
+            }
+            out
+        },
+        .Repeat { child, least, most } => {
+            let text = p.gbnf_of(mut m, child)?
+            if p.is_compound(m, child, true) {
+                text.insert(0, '(') catch { _ => {} }
+                text.push(')')
+            }
+            times(text, least, most)
+        },
+        .Chars { pattern, least, most, .. } => times(std.bytes.of_str(pattern), least, most),
+        .Quoted(quote) => {
+            let q = if quote == '"' { "\"" } else { "'" }
+            std.bytes.of_str("( [^$q\\\\] | \"\\\\\" ( [$q\\\\/ bfnrt] | \"u\" [0-9a-fA-F]{4} ) )*")
+        },
+        .Until { branches, matcher } => {
+            if branches.is_empty() { return std.bytes.of_str(".*") }
+            std.bytes.of_str(write_scan(mut m, "until-$id", matcher, .None, false)?)
+        },
+        .Through { branches, matcher, optional, .. } => {
+            let rests: Vec<str> = []
+            for i in 0..branches.len() {
+                if branches[i].rest == NONE {
+                    rests.push("")
+                    continue
+                }
+                let rule = p.gbnf_of(mut m, branches[i].rest)?
+                rests.push(m.w.add_bytes("until-$id-rest-$i", rule)?)
+            }
+            std.bytes.of_str(write_scan(mut m, "until-$id", matcher, .Some(rests), optional)?)
+        },
+        .Schema { child, name, doc, node, raw } => {
+            if delegates(m, doc, node, raw) { return p.gbnf_of(mut m, child)? }
+            std.bytes.of_str(m.w.schema(doc, node, name)?)
+        },
+        .Rule { name, .. } => std.bytes.of_str(name),
+        .Ref(name) => std.bytes.of_str(name),
+        .Tag { child, .. } => p.gbnf_of(mut m, child)?,
+        .Atomic(child) => p.gbnf_of(mut m, child)?,
+        .Gbnf { grammar, .. } => std.bytes.of_str(grammar),
+    }
+}
+
+fn literal(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = ['"']
+    for b in text {
+        match b {
+            13 => out.push_str("\\r"),
+            10 => out.push_str("\\n"),
+            34 => out.push_str("\\\""),
+            92 => out.push_str("\\\\"),
+            _ => out.push(b),
+        }
+    }
+    out.push('"')
+    out
+}
+
+fn token_set(ids: [u32], negated: bool) -> str {
+    let out = if negated { "!<[" } else { "<[" }
+    let i: u64 = 0
+    while i < ids.len() {
+        let j = i
+        while j + 1 < ids.len() && ids[j + 1] == ids[j] + 1 { j += 1 }
+        if i > 0 { out.push(",") }
+        out.push("${ids[i]}")
+        if j > i { out.push("-${ids[j]}") }
+        i = j + 1
+    }
+    out.push("]>")
+    out
+}
+
+fn char_set(chars: [u64], negated: bool) -> str {
+    let out = if negated { "[^" } else { "[" }
+    for c in chars {
+        if c == 10 {
+            out.push("\\n")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c >= 32 && c <= 126 {
+            if c == 45 || c == 93 || c == 91 || c == 92 { out.push("\\") }
+            out.push(std.text.from_utf8_lossy([c.to_u8()]))
+        } else {
+            let (mark, digits): (str, u64) = if c <= 255 { ("\\x", 2) } else if c <= 65535 { ("\\u", 4) } else { ("\\U", 8) }
+            out.push(mark)
+            for i in 0..digits {
+                let d = c >> ((digits - 1 - i) * 4) & 15
+                out.push("0123456789ABCDEF"[d..d + 1])
+            }
+        }
+    }
+    out.push("]")
+    out
+}
+
+/// Symbols that lead to the same place.
+struct Symbols { chars: Vec<u64>, tokens: Vec<u32> }
+
+fn Symbols.new() -> Symbols { Symbols { chars: [], tokens: [] } }
+
+fn Symbols.add(mut s: Symbols, symbol: u64) { if symbol >= bllama.trie.TOKEN { s.tokens.push((symbol - bllama.trie.TOKEN).to_u32()) } else { s.chars.push(symbol) } }
+
+fn Symbols.write(s: Symbols, mut out: Vec<str>, next: str) {
+    let tail = if next.is_empty() { "" } else { " $next" }
+    if !s.chars.is_empty() { out.push("${char_set(s.chars, false)}$tail") }
+    if !s.tokens.is_empty() { out.push("${token_set(s.tokens, false)}$tail") }
+}
+
+/// The symbols for a state, in the order of the states.
+fn symbols_for(mut all: Vec<(u32, Symbols)>, state: u32) -> u64 {
+    let at: u64 = 0
+    while at < all.len() && all[at].0 < state { at += 1 }
+    if at == all.len() || all[at].0 != state { all.insert(at, (state, Symbols.new())) catch { _ => return at } }
+    at
+}
+
+fn state_name(prefix: str, state: u32) -> str { if state == 0 { prefix.clone() } else if state < 10 { "$prefix-0$state" } else { "$prefix-$state" } }
+
+/// Rules for a text without any of the trie's patterns, or, if there are `rests`, for a text up to the first pattern
+/// and then the rest that belongs to it. Gives the name of the first rule.
+fn write_scan(mut m: Maker, prefix: str, trie: bllama.trie.Trie, rests: std.Option<Vec<str>>, optional: bool) -> str fails { bllama.schema.SchemaError } {
+    let a = bllama.trie.Automaton.of(trie.clone())
+    let only_tokens = true
+    for s in a.alphabet { if s < bllama.trie.TOKEN { only_tokens = false } }
+    for q in 0..a.count() {
+        if a.is_end(q) { continue }
+        let going: Vec<(u32, Symbols)> = []
+        let ending: Vec<(u32, Symbols)> = []
+        let special = Symbols.new()
+        for s in a.alphabet {
+            let to = a.next(q, s)
+            if to == 0 { continue }
+            special.add(s)
+            if a.is_end(to) {
+                let i = symbols_for(mut ending, to)
+                ending[i].1.add(s)
+            } else {
+                let i = symbols_for(mut going, to)
+                going[i].1.add(s)
+            }
+        }
+        let other = ""
+        if only_tokens {
+            other = token_set(special.tokens, true)
+        } else {
+            other = if special.chars.is_empty() { "." } else { char_set(special.chars, true) }
+            let others: Vec<u32> = []
+            for token in m.needed.tokens { if !special.tokens.contains(token) { others.push(token) } }
+            if !others.is_empty() { other = "($other | ${token_set(others, false)})" }
+        }
+        let ways: Vec<str> = []
+        let rule = "|"
+        if rests is .Some(rests) {
+            let last = Symbols.new()
+            for (state, symbols) in ending {
+                let (after, stops) = rests_at(a, state, rests)
+                if !after.is_empty() { symbols.write(mut ways, if after.len() == 1 { after[0].clone() } else { "(${std.text.join(after, " | ")})" }) }
+                if stops {
+                    for c in symbols.chars { last.chars.push(c) }
+                    for t in symbols.tokens { last.tokens.push(t) }
+                }
+            }
+            last.write(mut ways, "")
+            if !optional { rule = "" }
+        }
+        for (state, symbols) in going { symbols.write(mut ways, state_name(prefix, state)) }
+        ways.push("$other $prefix")
+        if !rule.is_empty() { rule.push(" ") }
+        rule.push(std.text.join(ways, " | "))
+        let _name = m.w.add_bytes(state_name(prefix, q), std.bytes.of_str(rule))?
+    }
+    prefix.clone()
+}
+
+/// What follows each pattern that ends at a state, and whether nothing follows one of them.
+fn rests_at(a: bllama.trie.Automaton, from: u32, rests: [str]) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    let stops = false
+    let state = from
+    while state != 0 {
+        let pattern = a.pattern(state)
+        if pattern != NONE {
+            let rest = rests[pattern.to_u64()]
+            if rest.is_empty() { stops = true } else if !out.contains(rest) { out.push(rest.clone()) }
+        }
+        state = a.shorter[state.to_u64()]
+    }
+    (out, stops)
+}

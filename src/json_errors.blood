@@ -1,0 +1,290 @@
+/// The error messages of nlohmann's JSON library, version 3.12, for texts that aren't JSON.
+namespace bllama.json
+
+@derive(Copy, Eq)
+enum Token { None, True, False, Null, Text, Number, OpenList, OpenObject, CloseList, CloseObject, Colon, Comma, Wrong, End, Value }
+
+fn Token.name(t: Token) -> str {
+    match t {
+        .None => "<uninitialized>",
+        .True => "true literal",
+        .False => "false literal",
+        .Null => "null literal",
+        .Text => "string literal",
+        .Number => "number literal",
+        .OpenList => "'['",
+        .OpenObject => "'{'",
+        .CloseList => "']'",
+        .CloseObject => "'}'",
+        .Colon => "':'",
+        .Comma => "','",
+        .Wrong => "<parse error>",
+        .End => "end of input",
+        .Value => "'[', '{', or a literal",
+    }
+}
+
+/// `b` is the last byte read, or -1 at the end.
+struct Lexer { text: Vec<u8>, at: u64, total: u64, line: u64, column: u64, b: i32, seen: Vec<u8>, why: str, last: Token, float: bool }
+
+/// Why a text can't be parsed, or an empty text if it can.
+pub fn why_not(text: str) -> str { why_not_bytes(std.bytes.of_str(text)) }
+
+pub fn why_not_bytes(text: [u8]) -> str {
+    let l = Lexer { text: text.to_vec(), at: 0, total: 0, line: 0, column: 0, b: -1, seen: [], why: "", last: .None, float: false }
+    let why = l.parse()
+    if why.is_empty() && l.next() != .End { why = l.error(.End, "value") }
+    why
+}
+
+fn Lexer.parse(mut l: Lexer) -> str {
+    let _first = l.next()
+    // Whether each open value is a list.
+    let open: Vec<bool> = []
+    loop {
+        // A value starts here.
+        match l.last {
+            .OpenObject => {
+                if l.next() != .CloseObject {
+                    if l.last != .Text { return l.error(.Text, "object key") }
+                    if l.next() != .Colon { return l.error(.Colon, "object separator") }
+                    open.push(false)
+                    let _value = l.next()
+                    continue
+                }
+            },
+            .OpenList => {
+                if l.next() != .CloseList {
+                    open.push(true)
+                    continue
+                }
+            },
+            .Number => { if l.float && l.overflows() { return "[json.exception.out_of_range.406] number overflow parsing '${l.shown()}'" } },
+            .True | .False | .Null | .Text => {},
+            .Wrong => return l.error(.None, "value"),
+            _ => {
+                if l.last == .End && l.total == 1 { return l.placed("attempting to parse an empty input; check that your input string or stream contains the expected JSON") }
+                return l.error(.Value, "value")
+            },
+        }
+        // What may end after it.
+        loop {
+            if open.is_empty() { return "" }
+            let in_list = open[open.len() - 1]
+            if l.next() == .Comma {
+                if !in_list {
+                    if l.next() != .Text { return l.error(.Text, "object key") }
+                    if l.next() != .Colon { return l.error(.Colon, "object separator") }
+                }
+                let _value = l.next()
+                break
+            }
+            if in_list && l.last != .CloseList { return l.error(.CloseList, "array") }
+            if !in_list && l.last != .CloseObject { return l.error(.CloseObject, "object") }
+            open.truncate(open.len() - 1)
+        }
+    }
+}
+
+fn Lexer.placed(l: Lexer, why: str) -> str { "[json.exception.parse_error.101] parse error at line ${l.line + 1}, column ${l.column}: $why" }
+
+fn Lexer.error(l: Lexer, expected: Token, context: str) -> str {
+    let out = "syntax error while parsing $context - "
+    if l.last == .Wrong { out.push("${l.why}; last read: '${l.shown()}'") } else { out.push("unexpected ${l.last.name()}") }
+    if expected != .None { out.push("; expected ${expected.name()}") }
+    l.placed(out)
+}
+
+/// What was read, with codes for control characters.
+fn Lexer.shown(l: Lexer) -> str {
+    let out: Vec<u8> = []
+    for b in l.seen { if b < 32 { out.push_str("<U+${hex4(b)}>") } else { out.push(b) } }
+    std.text.from_utf8_lossy(out)
+}
+
+fn hex4(b: u8) -> str {
+    let low = (b & 15).to_u64()
+    "${if b < 16 { "000" } else { "001" }}${"0123456789ABCDEF"[low..low + 1]}"
+}
+
+fn Lexer.get(mut l: Lexer) -> i32 {
+    l.total += 1
+    l.column += 1
+    if l.at < l.text.len() {
+        l.b = l.text[l.at].to_i32()
+        l.seen.push(l.text[l.at])
+        l.at += 1
+    } else {
+        l.b = -1
+    }
+    if l.b == 10 {
+        l.line += 1
+        l.column = 0
+    }
+    l.b
+}
+
+fn Lexer.back(mut l: Lexer) {
+    l.total -= 1
+    if l.column > 0 { l.column -= 1 } else if l.line > 0 { l.line -= 1 }
+    if l.b >= 0 {
+        l.seen.truncate(l.seen.len() - 1)
+        l.at -= 1
+    }
+}
+
+fn Lexer.wrong(mut l: Lexer, why: str) -> Token {
+    l.why = why.clone()
+    .Wrong
+}
+
+fn Lexer.next(mut l: Lexer) -> Token {
+    l.last = l.scan()
+    l.last
+}
+
+fn Lexer.scan(mut l: Lexer) -> Token {
+    if l.total == 0 {
+        if l.get() == 0xEF {
+            if l.get() != 0xBB || l.get() != 0xBF { return l.wrong("invalid BOM; must be 0xEF 0xBB 0xBF if given") }
+        } else {
+            l.back()
+        }
+    }
+    let b = l.get()
+    while b == 32 || b == 9 || b == 10 || b == 13 { b = l.get() }
+    match b {
+        91 => .OpenList,
+        93 => .CloseList,
+        123 => .OpenObject,
+        125 => .CloseObject,
+        58 => .Colon,
+        44 => .Comma,
+        116 => l.literal("rue", .True),
+        102 => l.literal("alse", .False),
+        110 => l.literal("ull", .Null),
+        34 => l.string(),
+        0 | -1 => .End,
+        _ => if b == 45 || b >= 48 && b <= 57 { l.number() } else { l.wrong("invalid literal") },
+    }
+}
+
+fn Lexer.literal(mut l: Lexer, rest: str, token: Token) -> Token {
+    for b in std.bytes.of_str(rest) { if l.get() != b.to_i32() { return l.wrong("invalid literal") } }
+    token
+}
+
+/// Starts a new token for the messages.
+fn Lexer.reset(mut l: Lexer) { l.seen = [l.b.to_u8()] }
+
+fn is_digit(b: i32) -> bool { b >= 48 && b <= 57 }
+
+fn Lexer.digits(mut l: Lexer) { while is_digit(l.get()) {} }
+
+fn Lexer.number(mut l: Lexer) -> Token {
+    l.reset()
+    l.float = false
+    if l.b == 45 { if !is_digit(l.get()) { return l.wrong("invalid number; expected digit after '-'") } }
+    if l.b == 48 { let _b = l.get() } else { l.digits() }
+    if l.b == 46 {
+        l.float = true
+        if !is_digit(l.get()) { return l.wrong("invalid number; expected digit after '.'") }
+        l.digits()
+    }
+    if l.b == 69 || l.b == 101 {
+        l.float = true
+        let b = l.get()
+        if b == 43 || b == 45 {
+            if !is_digit(l.get()) { return l.wrong("invalid number; expected digit after exponent sign") }
+        } else if !is_digit(b) {
+            return l.wrong("invalid number; expected '+', '-', or digit after exponent")
+        }
+        l.digits()
+    }
+    l.back()
+    // A whole number that is too large becomes a float.
+    if !l.float && l.seen.len() > 300 { l.float = true }
+    .Number
+}
+
+fn Lexer.overflows(l: Lexer) -> bool {
+    let x = std.num.parse_f64(std.text.from_utf8_lossy(l.seen)) catch { _ => return false }
+    !std.f64.is_finite(x)
+}
+
+const CONTROLS: [str; 32] = [
+    "NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "BEL", "BS", "HT", "LF", "VT", "FF", "CR", "SO", "SI", "DLE", "DC1", "DC2", "DC3", "DC4",
+    "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC", "FS", "GS", "RS", "US",
+]
+
+const HIGH: str = "invalid string: surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF"
+
+fn Lexer.string(mut l: Lexer) -> Token {
+    l.reset()
+    loop {
+        let b = l.get()
+        if b == 34 { return .Text }
+        if b == -1 { return l.wrong("invalid string: missing closing quote") }
+        if b < 32 {
+            let code = hex4(b.to_u8())
+            let short = match b {
+                8 => " or \\b",
+                9 => " or \\t",
+                10 => " or \\n",
+                12 => " or \\f",
+                13 => " or \\r",
+                _ => "",
+            }
+            return l.wrong("invalid string: control character U+$code (${CONTROLS[b.to_u64()]}) must be escaped to \\u$code$short")
+        }
+        if b == 92 {
+            let e = l.get()
+            if e == 117 {
+                let first = l.code()
+                if first < 0 { return l.wrong("invalid string: '\\u' must be followed by 4 hex digits") }
+                if first >= 0xDC00 && first <= 0xDFFF { return l.wrong("invalid string: surrogate U+DC00..U+DFFF must follow U+D800..U+DBFF") }
+                if first >= 0xD800 && first <= 0xDBFF {
+                    if l.get() != 92 || l.get() != 117 { return l.wrong(HIGH) }
+                    let second = l.code()
+                    if second < 0 { return l.wrong("invalid string: '\\u' must be followed by 4 hex digits") }
+                    if second < 0xDC00 || second > 0xDFFF { return l.wrong(HIGH) }
+                }
+            } else if !(e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116) {
+                return l.wrong("invalid string: forbidden character after backslash")
+            }
+            continue
+        }
+        if b < 128 { continue }
+        let more: u64 = if b >= 0xC2 && b <= 0xDF { 1 } else if b >= 0xE0 && b <= 0xEF { 2 } else if b >= 0xF0 && b <= 0xF4 { 3 } else { 0 }
+        let (least, most): (i32, i32) = (0x80, 0xBF)
+        match b {
+            0xE0 => least = 0xA0,
+            0xED => most = 0x9F,
+            0xF0 => least = 0x90,
+            0xF4 => most = 0x8F,
+            _ => {},
+        }
+        let fine = more > 0
+        for _i in 0..more {
+            let c = l.get()
+            if c < least || c > most {
+                fine = false
+                break
+            }
+            least = 0x80
+            most = 0xBF
+        }
+        if !fine { return l.wrong("invalid string: ill-formed UTF-8 byte") }
+    }
+}
+
+/// The value of four hex digits, or -1.
+fn Lexer.code(mut l: Lexer) -> i32 {
+    let out: i32 = 0
+    for _i in 0..4 {
+        let b = l.get()
+        let digit = if is_digit(b) { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 { b - 87 } else { return -1 }
+        out = out * 16 + digit
+    }
+    out
+}

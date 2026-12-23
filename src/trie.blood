@@ -1,0 +1,157 @@
+/// Finds which of several texts comes first in another, as llama.cpp's `common/trie.cpp` does. The texts can have
+/// special tokens in them.
+namespace bllama.trie
+
+/// No token, no pattern.
+pub const NONE: u32 = 4294967295
+
+/// Added to a token's ID to tell it from a character.
+pub const TOKEN: u64 = 4294967296
+
+@derive(Copy, Eq)
+pub enum Reading {
+    Good,
+    /// The text ends inside a character.
+    Cut,
+    Bad,
+}
+
+/// What is at a place in a text: a character or a token.
+@derive(Copy)
+pub struct Step { pub state: Reading, pub symbol: u64, pub len: u64 }
+
+@derive(Copy, Eq)
+pub enum Found { No, Partly, Whole }
+
+struct Branching { children: Vec<(u64, u32)>, pattern: u32 }
+
+pub struct Trie { nodes: Vec<Branching>, tokens: Vec<u32> }
+
+/// Reads a character, as loosely as llama.cpp does.
+pub fn read(text: [u8], at: u64) -> Step {
+    if at >= text.len() { return Step { state: .Cut, symbol: 0, len: 0 } }
+    let first = text[at].to_u64()
+    if first < 128 { return Step { state: .Good, symbol: first, len: 1 } }
+    if first < 192 || first >= 248 { return Step { state: .Bad, symbol: 0, len: 1 } }
+    let (len, char): (u64, u64) = if first < 224 { (2, first & 31) } else if first < 240 { (3, first & 15) } else { (4, first & 7) }
+    for i in 1..len {
+        if at + i >= text.len() { return Step { state: .Cut, symbol: 0, len: i } }
+        let b = text[at + i].to_u64()
+        if b & 192 != 128 { return Step { state: .Bad, symbol: 0, len: i } }
+        char = char << 6 | (b & 63)
+    }
+    Step { state: .Good, symbol: char, len }
+}
+
+fn Branching.child(b: Branching, symbol: u64) -> u32 {
+    for (s, node) in b.children { if s == symbol { return node } }
+    0
+}
+
+pub fn Trie.new() -> Trie { Trie { nodes: [Branching { children: [], pattern: NONE }], tokens: [] } }
+
+/// Reads a token if one of the texts has it, or a character. `tokens` has the ID of the token that starts at each
+/// place, or `NONE`.
+pub fn Trie.next(t: Trie, text: [u8], tokens: [u32], at: u64) -> Step {
+    if !t.tokens.is_empty() && at < tokens.len() {
+        let id = tokens[at]
+        for known in t.tokens {
+            if known != id { continue }
+            let end = at + 1
+            while end < tokens.len() && tokens[end] == NONE { end += 1 }
+            return Step { state: .Good, symbol: TOKEN + id.to_u64(), len: end - at }
+        }
+    }
+    read(text, at)
+}
+
+/// Whether one of the texts starts at `from`.
+pub fn Trie.check(t: Trie, text: [u8], tokens: [u32], from: u64) -> Found {
+    let node: u32 = 0
+    let at = from
+    while at < text.len() {
+        let step = t.next(text, tokens, at)
+        if step.state != .Good { break }
+        node = t.nodes[node.to_u64()].child(step.symbol)
+        if node == 0 { return .No }
+        at += step.len
+        if t.nodes[node.to_u64()].pattern != NONE { return .Whole }
+    }
+    if node == 0 { .No } else { .Partly }
+}
+
+/// The node after `node` for a symbol, made if there is none.
+pub fn Trie.extend(mut t: Trie, node: u32, symbol: u64) -> u32 {
+    if symbol >= TOKEN {
+        let id = (symbol - TOKEN).to_u32()
+        if !t.tokens.contains(id) { t.tokens.push(id) }
+    }
+    let known = t.nodes[node.to_u64()].child(symbol)
+    if known != 0 { return known }
+    let made = t.nodes.len().to_u32()
+    t.nodes.push(Branching { children: [], pattern: NONE })
+    let at: u64 = 0
+    for (s, _node) in t.nodes[node.to_u64()].children { if s < symbol { at += 1 } }
+    t.nodes[node.to_u64()].children.insert(at, (symbol, made)) catch { _ => return made }
+    made
+}
+
+/// Makes a node the end of a pattern, and gives the pattern that ends there: an earlier one stays.
+pub fn Trie.mark(mut t: Trie, node: u32, pattern: u32) -> u32 {
+    if t.nodes[node.to_u64()].pattern == NONE { t.nodes[node.to_u64()].pattern = pattern }
+    t.nodes[node.to_u64()].pattern
+}
+
+/// Follows a text and knows at each symbol which of the trie's texts just ended (Aho-Corasick).
+pub struct Automaton {
+    trie: Trie,
+    /// For each node, the one for the longest shorter ending.
+    pub shorter: Vec<u32>,
+    /// The longest pattern that ends at each node.
+    matched: Vec<u32>,
+    /// All symbols, sorted.
+    pub alphabet: Vec<u64>,
+}
+
+pub fn Automaton.of(move trie: Trie) -> Automaton {
+    let shorter: Vec<u32> = []
+    let matched: Vec<u32> = []
+    let alphabet: Vec<u64> = []
+    for node in trie.nodes {
+        shorter.push(0)
+        matched.push(node.pattern)
+        for (symbol, _child) in node.children { alphabet.push(symbol) }
+    }
+    alphabet.sort()
+    alphabet.dedup()
+    let order: Vec<u32> = [0]
+    let i: u64 = 0
+    while i < order.len() {
+        let u = order[i]
+        i += 1
+        if u != 0 && matched[u.to_u64()] == NONE { matched[u.to_u64()] = matched[shorter[u.to_u64()].to_u64()] }
+        for (symbol, v) in trie.nodes[u.to_u64()].children {
+            if u != 0 {
+                let f = shorter[u.to_u64()]
+                while f != 0 && trie.nodes[f.to_u64()].child(symbol) == 0 { f = shorter[f.to_u64()] }
+                let to = trie.nodes[f.to_u64()].child(symbol)
+                shorter[v.to_u64()] = if to == v { 0 } else { to }
+            }
+            order.push(v)
+        }
+    }
+    Automaton { trie, shorter, matched, alphabet }
+}
+
+pub fn Automaton.count(a: Automaton) -> u32 { a.trie.nodes.len().to_u32() }
+
+pub fn Automaton.is_end(a: Automaton, state: u32) -> bool { a.matched[state.to_u64()] != NONE }
+
+/// The pattern that ends at a state itself.
+pub fn Automaton.pattern(a: Automaton, state: u32) -> u32 { a.trie.nodes[state.to_u64()].pattern }
+
+pub fn Automaton.next(a: Automaton, state: u32, symbol: u64) -> u32 {
+    let at = state
+    while at != 0 && a.trie.nodes[at.to_u64()].child(symbol) == 0 { at = a.shorter[at.to_u64()] }
+    a.trie.nodes[at.to_u64()].child(symbol)
+}

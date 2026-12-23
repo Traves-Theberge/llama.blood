@@ -1,0 +1,398 @@
+/// Parts for replies of chat models: what is reasoning, content or a tool call, and the usual ways to write a call.
+///
+/// The same as llama.cpp's `common/chat-peg-parser.cpp`, down to the names of the rules.
+namespace bllama.peg
+
+/// More parts than this are not accepted in every order.
+const MAX_PERMUTE: u64 = 6
+
+/// A tool that a model can call.
+pub struct Function {
+    pub index: u64,
+    pub name: str,
+    pub parameters: bllama.json.Json,
+}
+
+/// A parameter of a tool. `doc` is the schema that has it.
+pub struct Argument {
+    pub index: u64,
+    pub name: str,
+    pub required: bool,
+    pub doc: u64,
+    pub node: u64,
+    /// Whether it may be a text.
+    pub is_text: bool,
+    /// The types that it can have, as in `bllama.schema`.
+    pub types: u32,
+}
+
+/// The functions in a list of tools.
+pub fn functions(tools: bllama.json.Json) -> Vec<Function> fails { PegError } {
+    let out: Vec<Function> = []
+    if tools is .List(items) {
+        for i in 0..items.len() {
+            let .Some(function) = items[i].get("function") else { continue }
+            if !(items[i].get("type") is .Some(kind) && kind is .Text(kind) && kind == "function") { continue }
+            let .Some(name) = function.get("name") else { fail PegError { why: "[json.exception.out_of_range.403] key 'name' not found" } }
+            let .Text(name) = name else { fail PegError { why: "[json.exception.type_error.302] type must be string" } }
+            out.push(Function { index: i, name: name.clone(), parameters: parameters(function) })
+        }
+    }
+    out
+}
+
+/// The schema of a function's arguments. Without one, there are no arguments.
+pub fn parameters(function: bllama.json.Json) -> bllama.json.Json {
+    if function.get("parameters") is .Some(given) { if !given.is_null() && !(given.is_object() && given.is_empty()) { return given.to_owned() } }
+    .Object([
+        bllama.json.Field { key: "type", value: .Text("object") },
+        bllama.json.Field { key: "properties", value: .Object([]) },
+    ])
+}
+
+/// What a tool's parameters are, to make parts of. Takes in their schema.
+pub fn Parser.arguments(mut p: Parser, f: Function) -> Vec<Argument> fails { PegError } {
+    let doc = bllama.schema.Document.read(f.parameters) catch { e => fail PegError { why: e.why.clone() } }
+    let out: Vec<Argument> = []
+    let id = p.docs.len()
+    for a in doc.parameters() {
+        out.push(Argument {
+            index: out.len(),
+            name: a.name.clone(),
+            required: a.required,
+            doc: id,
+            node: a.node,
+            is_text: doc.may_be_text(a.node),
+            types: doc.types(a.node),
+        })
+    }
+    let _id = p.document(doc)
+    out
+}
+
+/// JSON that fits a schema.
+pub fn Parser.json_of(mut p: Parser, name: str, schema: bllama.json.Json) -> u32 fails { PegError } {
+    p.schema(p.json(), name, schema) catch { e => fail PegError { why: e.why.clone() } }
+}
+
+/// All the arguments of a function as JSON.
+pub fn Parser.json_args(mut p: Parser, f: Function) -> u32 fails { PegError } { p.tool_args(p.json_of("tool-${f.index}-schema", f.parameters)?) }
+
+/// The value of one argument as JSON.
+pub fn Parser.json_arg(mut p: Parser, name: str, a: Argument) -> u32 { p.tool_arg_value(p.schema_part(p.json(), name, a.doc, a.node, false)) }
+
+/// JSON values of the types that the argument can have besides text.
+pub fn Parser.json_kinds(mut p: Parser, a: Argument) -> u32 {
+    let kinds: Vec<u32> = []
+    if a.types & bllama.schema.OBJECT != 0 { kinds.push(p.json_object()) }
+    if a.types & bllama.schema.LIST != 0 { kinds.push(p.json_array()) }
+    if a.types & (bllama.schema.NUMBER | bllama.schema.INTEGER) != 0 { kinds.push(p.json_number()) }
+    if a.types & bllama.schema.BOOLEAN != 0 { kinds.push(p.json_bool()) }
+    if a.types & bllama.schema.NULL != 0 { kinds.push(p.json_null()) }
+    p.choice(kinds)
+}
+
+/// The parts with optional space between them.
+pub fn Parser.spaced(mut p: Parser, ids: [u32]) -> u32 {
+    let all: Vec<u32> = []
+    for id in ids {
+        if !all.is_empty() { all.push(p.space()) }
+        all.push(id)
+    }
+    p.seq(all)
+}
+
+/// Everything before the first of the texts.
+pub fn Parser.until_texts(mut p: Parser, texts: [str]) -> u32 {
+    let all: Vec<Vec<u8>> = []
+    for t in texts { all.push(std.bytes.of_str(t)) }
+    p.until_any(all)
+}
+
+/// The text, if it is there.
+pub fn Parser.one(mut p: Parser, text: str) -> u32 { p.maybe(p.lit(text)) }
+
+// Tags that the mappers in `bllama.reply` look for.
+
+pub fn Parser.reasoning(mut p: Parser, child: u32) -> u32 { p.tag("reasoning", child) }
+
+pub fn Parser.content(mut p: Parser, child: u32) -> u32 { p.tag("content", child) }
+
+pub fn Parser.tool(mut p: Parser, child: u32) -> u32 { p.tag("tool", child) }
+
+pub fn Parser.tool_open(mut p: Parser, child: u32) -> u32 { p.atomic(p.tag("tool-open", child)) }
+
+pub fn Parser.tool_close(mut p: Parser, child: u32) -> u32 { p.atomic(p.tag("tool-close", child)) }
+
+pub fn Parser.tool_id(mut p: Parser, child: u32) -> u32 { p.atomic(p.tag("tool-id", child)) }
+
+pub fn Parser.tool_name(mut p: Parser, child: u32) -> u32 { p.atomic(p.tag("tool-name", child)) }
+
+/// The name of a tool, as it is.
+pub fn Parser.named_tool(mut p: Parser, name: str) -> u32 { p.tool_name(p.lit(name)) }
+
+pub fn Parser.tool_args(mut p: Parser, child: u32) -> u32 { p.tag("tool-args", child) }
+
+pub fn Parser.tool_arg(mut p: Parser, child: u32) -> u32 { p.tag("tool-arg", child) }
+
+pub fn Parser.tool_arg_open(mut p: Parser, child: u32) -> u32 { p.atomic(p.tag("tool-arg-open", child)) }
+
+pub fn Parser.tool_arg_close(mut p: Parser, child: u32) -> u32 { p.atomic(p.tag("tool-arg-close", child)) }
+
+pub fn Parser.tool_arg_name(mut p: Parser, child: u32) -> u32 { p.atomic(p.tag("tool-arg-name", child)) }
+
+pub fn Parser.named_arg(mut p: Parser, name: str) -> u32 { p.tool_arg_name(p.lit(name)) }
+
+pub fn Parser.tool_arg_value(mut p: Parser, child: u32) -> u32 { p.tag("tool-arg-value", child) }
+
+/// A value that is a text without quotes.
+pub fn Parser.tool_arg_text(mut p: Parser, child: u32) -> u32 { p.tag("tool-arg-string-value", child) }
+
+/// An argument that is a text and ends with `close`.
+pub fn Parser.text_arg(mut p: Parser, close: str) -> u32 { p.through(p.tool_arg_text(p.until_str(close)), p.tool_arg_close(p.lit(close))) }
+
+/// Every part once, in any order.
+pub fn Parser.permute(mut p: Parser, prefix: str, ids: [u32]) -> u32 {
+    if ids.is_empty() { return p.eps() }
+    if ids.len() == 1 || ids.len() > MAX_PERMUTE { return p.seq(ids) }
+    let done: Map<u64, u32> = Map.new()
+    p.remaining(prefix, ids, mut done, (1 << ids.len()) - 1)
+}
+
+fn Parser.remaining(mut p: Parser, prefix: str, ids: [u32], mut done: Map<u64, u32>, left: u64) -> u32 {
+    if left == 0 { return p.eps() }
+    if done.lookup(left) is .Some(rule) { return rule }
+    let ways: Vec<u32> = []
+    for i in 0..ids.len() {
+        let bit: u64 = 1 << i
+        if left & bit == 0 { continue }
+        let after = p.remaining(prefix, ids, mut done, left ^ bit)
+        ways.push(p.seq([ids[i], after]))
+    }
+    let rule = p.rule("$prefix-$left", p.choice(ways))
+    done.insert(left, rule)
+    rule
+}
+
+/// The text up to `delimiter`, or all of it if it doesn't have it or if that is empty.
+pub fn Parser.prefix(mut p: Parser, text: [u8], delimiter: [u8]) -> u32 {
+    if text.is_empty() { return p.eps() }
+    if delimiter.is_empty() { return p.bytes(text) }
+    p.bytes(text[..std.bytes.find(text, 0, text.len(), delimiter)])
+}
+
+/// The text, whose space at the start and the end can be missing.
+pub fn Parser.optspace(mut p: Parser, text: [u8]) -> u32 {
+    let (from, to): (u64, u64) = (0, text.len())
+    while from < text.len() && is_space(text[from]) { from += 1 }
+    while to > from && is_space(text[to - 1]) { to -= 1 }
+    let all: Vec<u32> = [p.eps()]
+    for i in 0..from { all.push(p.maybe(p.bytes([text[i]]))) }
+    all.push(p.bytes(text[from..to]))
+    for i in to..text.len() { all.push(p.maybe(p.bytes([text[i]]))) }
+    p.seq(all)
+}
+
+// Calls as JSON.
+
+/// How a model writes tool calls as JSON.
+pub struct JsonCalls {
+    pub start: Vec<u8>,
+    pub end: Vec<u8>,
+    pub parallel: bool,
+    pub required: bool,
+    /// The keys. With a dot, the part before it is the key of an object that has the other.
+    pub name_key: str,
+    pub args_key: str,
+    /// The calls are in a list.
+    pub in_list: bool,
+    /// The function's name is the key, and its arguments are the value.
+    pub name_is_key: bool,
+    pub id_key: str,
+    /// The key of a number that the model counts up.
+    pub count_key: str,
+    pub order: Vec<str>,
+    /// Allows `"type": "function"` in front.
+    pub wrapper: bool,
+}
+
+pub fn JsonCalls.new(move start: Vec<u8>, move end: Vec<u8>, parallel: bool, required: bool) -> JsonCalls {
+    JsonCalls {
+        start,
+        end,
+        parallel,
+        required,
+        name_key: "",
+        args_key: "",
+        in_list: false,
+        name_is_key: false,
+        id_key: "",
+        count_key: "",
+        order: [],
+        wrapper: false,
+    }
+}
+
+fn split_key(key: str) -> (str, str) {
+    let bytes = std.bytes.of_str(key)
+    let dot = std.bytes.find(bytes, 0, bytes.len(), ['.'])
+    if dot == bytes.len() { return ("", key.clone()) }
+    ("${key[..dot]}", "${key[dot + 1..]}")
+}
+
+/// A key and what separates it from its value.
+fn Parser.key(mut p: Parser, key: str) -> Vec<u32> { [p.lit("\"$key\""), p.space(), p.lit(":"), p.space()] }
+
+fn Parser.field(mut p: Parser, key: str, value: u32) -> u32 {
+    let all = p.key(key)
+    all.push(value)
+    p.seq(all)
+}
+
+fn Parser.quoted_id(mut p: Parser) -> u32 { p.seq([p.lit("\""), p.tool_id(p.quoted('"')), p.lit("\"")]) }
+
+/// A field with the call's ID, as a text and, if `count`, also as a number.
+fn Parser.id_field(mut p: Parser, key: str, count: bool) -> u32 {
+    let value = if count { p.choice([p.quoted_id(), p.tool_id(p.json_number())]) } else { p.quoted_id() }
+    p.atomic(p.field(key, value))
+}
+
+fn Parser.quoted_name(mut p: Parser, name: str) -> u32 { p.atomic(p.seq([p.lit("\""), p.named_tool(name), p.lit("\"")])) }
+
+/// Calls of the tools as JSON, between `start` and `end`.
+pub fn Parser.json_calls(mut p: Parser, tools: bllama.json.Json, c: JsonCalls) -> u32 fails { PegError } {
+    if tools.is_empty() || !(tools is .List(_)) { return p.eps() }
+    let name_key = if c.name_key.is_empty() { "name" } else { c.name_key.clone() }
+    let args_key = if c.args_key.is_empty() { "arguments" } else { c.args_key.clone() }
+    let ways: Vec<u32> = []
+    for f in functions(tools)? {
+        let call = if c.name_is_key {
+            p.call_by_key(f, c, args_key)?
+        } else if name_key.contains(".") || args_key.contains(".") {
+            p.nested_call(f, c, name_key, args_key)?
+        } else {
+            p.flat_call(f, c, name_key, args_key)?
+        }
+        ways.push(p.rule("tool-${f.index}", p.tool(call)))
+    }
+    let calls = p.choice(ways)
+    if c.parallel { calls = p.seq([calls, p.many(p.seq([p.space(), p.lit(","), p.space(), calls]))]) }
+    if c.in_list { calls = p.seq([p.lit("["), p.space(), calls, p.space(), p.lit("]")]) }
+    let section = p.trigger_rule("tool-call", p.seq([p.bytes(c.start), p.space(), calls, p.space(), p.bytes(c.end)]))
+    if c.required { section } else { p.maybe(section) }
+}
+
+/// `{"name": {...}}`
+fn Parser.call_by_key(mut p: Parser, f: Function, c: JsonCalls, args_key: str) -> u32 fails { PegError } {
+    let fields: Vec<u32> = []
+    for (key, count) in [(c.id_key.clone(), false), (c.count_key.clone(), true)] {
+        if key.is_empty() { continue }
+        let id = p.id_field(key, count)
+        fields.push(p.maybe(p.seq([id, p.space(), p.maybe(p.seq([p.lit(","), p.space()]))])))
+    }
+    let args = p.json_args(f)?
+    let bare = c.args_key.is_empty()
+    fields.push(if bare { args } else { p.field(args_key, args) })
+    let inner = fields[0]
+    if !(bare && fields.len() == 1) { inner = p.seq([p.lit("{"), p.space(), p.spaced(fields), p.space(), p.lit("}")]) }
+    p.seq([
+        p.tool_open(p.lit("{")), p.space(), p.lit("\""), p.named_tool(f.name), p.lit("\""), p.space(), p.lit(":"), p.space(), inner, p.space(),
+        p.tool_close(p.lit("}")),
+    ])
+}
+
+/// `{"function": {"name": "...", "arguments": {...}}}`
+fn Parser.nested_call(mut p: Parser, f: Function, c: JsonCalls, name_key: str, args_key: str) -> u32 fails { PegError } {
+    let (name_outer, name_inner) = split_key(name_key)
+    let (args_outer, args_inner) = split_key(args_key)
+    let outer = if name_outer.is_empty() { args_outer } else { name_outer }
+    let name = p.field(name_inner, p.quoted_name(f.name))
+    let args = p.field(args_inner, p.json_args(f)?)
+    let object = p.seq([p.lit("{"), p.space(), name, p.space(), p.lit(","), p.space(), args, p.space(), p.lit("}")])
+    let all: Vec<u32> = [p.tool_open(p.lit("{")), p.space()]
+    for (key, count) in [(c.id_key.clone(), false), (c.count_key.clone(), true)] {
+        if key.is_empty() || key.contains(".") && !key.starts_with(".") { continue }
+        all.push(p.maybe(p.seq([p.id_field(key, count), p.space(), p.lit(","), p.space()])))
+    }
+    all.push(p.field(outer, object))
+    all.push(p.space())
+    all.push(p.tool_close(p.lit("}")))
+    p.seq(all)
+}
+
+/// `{"name": "...", "arguments": {...}}`
+fn Parser.flat_call(mut p: Parser, f: Function, c: JsonCalls, name_key: str, args_key: str) -> u32 fails { PegError } {
+    let fields: Vec<(u64, u32)> = []
+    fields.push((place(c.order, name_key), p.field(name_key, p.quoted_name(f.name))))
+    fields.push((place(c.order, args_key), p.field(args_key, p.json_args(f)?)))
+    for key in [c.id_key.clone(), c.count_key.clone()] { if !key.is_empty() { fields.push((place(c.order, key), p.maybe(p.id_field(key, true)))) } }
+    let all: Vec<u32> = [p.tool_open(p.lit("{")), p.space()]
+    if c.wrapper {
+        let kind = p.field("type", p.lit("\"function\""))
+        all.push(p.maybe(p.seq([kind, p.space(), p.lit(","), p.space()])))
+    } else {
+        all.push(p.eps())
+    }
+    let first = true
+    // In the order of their places. Fields without one stay as they are.
+    for at in 0..c.order.len() + 1 {
+        for (want, field) in fields {
+            if want != at { continue }
+            if !first { for part in [p.space(), p.lit(","), p.space()] { all.push(part) } }
+            all.push(field)
+            first = false
+        }
+    }
+    all.push(p.space())
+    all.push(p.tool_close(p.lit("}")))
+    p.seq(all)
+}
+
+fn place(order: [str], key: str) -> u64 {
+    for i in 0..order.len() { if order[i] == key { return i } }
+    order.len()
+}
+
+// Calls as in Python.
+
+/// `[name(arg="text", other=1)]`. If `undeclared`, a call can be of any function.
+pub fn Parser.python_calls(mut p: Parser, tools: bllama.json.Json, parallel: bool, undeclared: bool) -> u32 fails { PegError } {
+    if tools.is_empty() || !(tools is .List(_)) { return p.eps() }
+    let ways: Vec<u32> = []
+    for f in functions(tools)? {
+        let args = p.eps()
+        if f.parameters.get("properties") is .Some(properties) {
+            let kinds: Vec<u32> = []
+            if properties is .Object(fields) {
+                for field in fields {
+                    let is_text = field.value.get("type") is .Some(kind) && kind is .Text(kind) && kind == "string"
+                    let value = if is_text { p.choice([p.between('"'), p.between('\'')]) } else { p.mixed_value() }
+                    kinds.push(p.python_arg(p.lit(field.key), value))
+                }
+            }
+            if !kinds.is_empty() { args = p.with_commas(p.choice(kinds)) }
+        }
+        ways.push(p.rule("tool-${f.index}", p.python_call(p.lit(f.name), args)))
+    }
+    if undeclared {
+        let ident = p.rule("tool-undeclared-ident", p.seq([p.chars("[a-zA-Z_]", 1, 1), p.chars("[a-zA-Z0-9_.]", 0, MANY)]))
+        let arg = p.python_arg(ident, p.mixed_value())
+        let args = p.maybe(p.with_commas(arg))
+        ways.push(p.rule("tool-undeclared", p.python_call(ident, args)))
+    }
+    let calls = p.choice(ways)
+    if parallel { calls = p.with_commas(calls) }
+    p.seq([p.lit("["), p.space(), calls, p.space(), p.lit("]")])
+}
+
+fn Parser.with_commas(mut p: Parser, item: u32) -> u32 { p.seq([item, p.many(p.seq([p.lit(","), p.space(), item]))]) }
+
+fn Parser.python_arg(mut p: Parser, name: u32, value: u32) -> u32 {
+    let open = p.tool_arg_open(p.seq([p.tool_arg_name(name), p.lit("=")]))
+    p.tool_arg(p.seq([open, p.tool_arg_value(value), p.tool_arg_close(p.eps())]))
+}
+
+fn Parser.python_call(mut p: Parser, name: u32, args: u32) -> u32 {
+    let open = p.tool_open(p.seq([p.tool_name(name), p.lit("(")]))
+    p.tool(p.seq([open, p.space(), p.tool_args(args), p.space(), p.tool_close(p.lit(")"))]))
+}
