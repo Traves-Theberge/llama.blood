@@ -1,8 +1,541 @@
-// ARCHITECTURAL SCAFFOLD — Checklist Item #15
-// Pre-alpha Blood stub: verify `@derive(http.Api)` and cancellation via `blood guide concurrency`.
-//
-// Endpoint: POST /v1/chat/completions
-// - Stream OpenAI `chat.completion.chunk` SSE events, terminating with `data: [DONE]\n\n`
-// - Scope each request under timeout + cancellation so disconnects abort decode immediately
-// - Test via loopback (`http.Call.Loopback`) and live `parity/bllama_parity.py verify-sse`
-// - Security: bind localhost behind Caddy/nginx (do NOT expose Blood's unaudited TLS directly)
+/// The OpenAI-compatible chat API, without the HTTP around it: Checklist Item #15.
+///
+/// Field names, limits, error texts and JSON shapes follow llama.cpp's `llama-server`. One rule is
+/// stricter: a field that asks for something bllama cannot do is an error, never silently ignored.
+namespace bllama.server
+
+pub const MAX_MESSAGES: u64 = 1024
+pub const MAX_STOPS: u64 = 64
+pub const MAX_STOP_LEN: u64 = 1024
+
+const MAX_I32: i64 = 2147483647
+const FINGERPRINT: str = "bllama"
+
+/// A request that cannot be served, in llama-server's terms.
+@derive(Show)
+pub struct ApiError {
+    pub status: u16,
+    pub kind: str,
+    pub message: str,
+    /// Prompt and context size, when the prompt is too long.
+    pub sizes: std.Option<(u64, u64)>,
+}
+
+pub fn invalid(message: str) -> ApiError {
+    ApiError { status: 400, kind: "invalid_request_error", message: message.clone(), sizes: .None }
+}
+
+pub fn not_found() -> ApiError {
+    ApiError { status: 404, kind: "not_found_error", message: "File Not Found", sizes: .None }
+}
+
+pub fn unavailable(message: str) -> ApiError {
+    ApiError { status: 503, kind: "unavailable_error", message: message.clone(), sizes: .None }
+}
+
+pub fn timed_out() -> ApiError {
+    ApiError { status: 504, kind: "timeout_error", message: "The request took too long", sizes: .None }
+}
+
+pub fn internal(message: str) -> ApiError {
+    ApiError { status: 500, kind: "server_error", message: message.clone(), sizes: .None }
+}
+
+pub fn ApiError.json(e: ApiError) -> str {
+    let sizes = if e.sizes is .Some((prompt, ctx)) { ",\"n_prompt_tokens\":$prompt,\"n_ctx\":$ctx" } else { "" }
+    "{\"error\":{\"code\":${e.status},\"message\":${quote(e.message)},\"type\":${quote(e.kind)}$sizes}}"
+}
+
+fn quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    std.text.from_utf8_lossy(out)
+}
+
+/// A checked chat request.
+pub struct Request {
+    pub messages: Vec<bllama.stand_in.Message>,
+    pub stream: bool,
+    /// Whether a stream ends with a chunk that counts the tokens.
+    pub include_usage: bool,
+    pub stops: Vec<str>,
+    /// Most tokens to generate; `None` fills the context.
+    pub max_tokens: std.Option<u64>,
+    pub settings: bllama.sampler.Settings,
+    /// Which of the names for `max_tokens` was used; a lower one wins.
+    priv limit_rank: u64,
+    priv has_messages: bool,
+}
+
+/// Reads a request body. `ctx` is the context size, and `seed` is used unless the request has its own.
+pub fn Request.parse(body: [u8], ctx: u64, seed: u32) -> Request fails { ApiError } {
+    let doc = std.json.Doc.parse_bytes(body) catch { _ => fail invalid("The body is not valid JSON") }
+    let root = doc.root()
+    if !root.is_object() { fail invalid("The body must be a JSON object") }
+    let r = Request {
+        messages: [], stream: false, include_usage: false, stops: [], max_tokens: .None,
+        settings: bllama.sampler.Settings.standard(), limit_rank: std.u64.MAX, has_messages: false,
+    }
+    r.settings.seed = seed
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        // Null asks for the default, except where a value is required.
+        if f.key_eq("messages") { r.read_messages(f.value)? } else if !f.value.is_null() { r.read_field(f.key_str(), f.value, ctx)? }
+    }
+    if !r.has_messages { fail invalid("'messages' is required") }
+    let n = r.messages.len()
+    if n >= 2 && r.messages[n - 1].role == "assistant" && r.messages[n - 2].role == "assistant" {
+        fail invalid("Cannot have 2 or more assistant messages at the end of the list.")
+    }
+    r.settings.check() catch { e => fail invalid("Cannot use these sampling settings: $e") }
+    r
+}
+
+fn Request.read_field(mut r: Request, key: str, v: std.json.DocNode, ctx: u64) fails { ApiError } {
+    match key {
+        "stream" => r.stream = flag(key, v)?,
+        "stream_options" => {
+            if !v.is_object() { fail invalid("Field 'stream_options': Value must be an object") }
+            if v.get("include_usage") is .Some(usage) {
+                if !usage.is_null() { r.include_usage = flag("include_usage", usage)? }
+            }
+        },
+        "stop" => r.read_stops(v)?,
+        "n_predict" => r.limit(0, key, v)?,
+        "max_completion_tokens" => r.limit(1, key, v)?,
+        "max_tokens" => r.limit(2, key, v)?,
+
+        "seed" => {
+            let n = whole(key, v, -1, std.u32.MAX.to_i64())?
+            if n >= 0 { r.settings.seed = n.to_u32() }
+        },
+        "temperature" => r.settings.temp = std.num.max(number(key, v)?, 0.0),
+        "top_k" => r.settings.top_k = std.num.max(whole(key, v, -MAX_I32, MAX_I32)?, 0),
+        "top_p" => r.settings.top_p = fraction(key, v)?,
+        "min_p" => r.settings.min_p = fraction(key, v)?,
+        "typical_p" => r.settings.typical_p = number(key, v)?,
+        "top_n_sigma" => r.settings.top_n_sigma = number(key, v)?,
+        "xtc_probability" => r.settings.xtc_probability = fraction(key, v)?,
+        "xtc_threshold" => r.settings.xtc_threshold = fraction(key, v)?,
+        "dynatemp_range" => r.settings.dynatemp_range = number(key, v)?,
+        "dynatemp_exponent" => r.settings.dynatemp_exponent = number(key, v)?,
+        "repeat_last_n" => r.settings.repeat_last_n = window(key, v, ctx)?,
+        "repeat_penalty" => r.settings.repeat_penalty = number(key, v)?,
+        "frequency_penalty" => r.settings.frequency_penalty = number(key, v)?,
+        "presence_penalty" => r.settings.presence_penalty = number(key, v)?,
+        "dry_multiplier" => r.settings.dry_multiplier = number(key, v)?,
+        "dry_base" => {
+            let base = number(key, v)?
+            if base >= 1.0 { r.settings.dry_base = base }
+        },
+        "dry_allowed_length" => r.settings.dry_allowed_length = whole(key, v, 0, MAX_I32)?.to_u64(),
+        "dry_penalty_last_n" => r.settings.dry_last_n = window(key, v, ctx)?,
+        "mirostat" => r.settings.mirostat = std.num.clamp(whole(key, v, -MAX_I32, MAX_I32)?, 0, 2).to_u64(),
+        "mirostat_tau" => r.settings.mirostat_tau = number(key, v)?,
+        "mirostat_eta" => r.settings.mirostat_eta = number(key, v)?,
+
+        // These never change the text.
+        "model" | "user" | "metadata" | "store" | "service_tier" | "safety_identifier" | "prompt_cache_key"
+        | "cache_prompt" | "id_slot" | "n_cache_reuse" | "n_keep" | "n_discard" | "parallel_tool_calls"
+        | "sse_ping_interval" | "backend_sampling" => (),
+
+        // These may only say what bllama does anyway.
+        "n" | "n_cmpl" => only(key, v.as_f64() == .Some(1.0))?,
+        "add_generation_prompt" => only(key, v.as_bool() == .Some(true))?,
+        "tool_choice" => only(key, v.as_str() is .Some(s) && (s == "auto" || s == "none"))?,
+        "response_format" => only(key, v.get("type") is .Some(t) && t.as_str() is .Some(s) && s == "text")?,
+        _ => only(key, is_off(v))?,
+    }
+}
+
+fn only(key: str, supported: bool) fails { ApiError } {
+    if !supported { fail invalid("Field '$key': bllama does not support this value") }
+}
+
+/// Whether `v` switches a feature off: false, zero or empty.
+fn is_off(v: std.json.DocNode) -> bool {
+    if v.as_bool() is .Some(b) { return !b }
+    if v.as_f64() is .Some(n) { return n == 0.0 }
+    if v.as_str() is .Some(s) { return s.is_empty() }
+    v.len() == 0
+}
+
+fn flag(key: str, v: std.json.DocNode) -> bool fails { ApiError } {
+    let .Some(b) = v.as_bool() else { fail invalid("Field '$key': Value must be a boolean") }
+    b
+}
+
+fn number(key: str, v: std.json.DocNode) -> f32 fails { ApiError } {
+    let .Some(n) = v.as_f64() else { fail invalid("Field '$key': Value must be a number") }
+    n.to_f32()
+}
+
+fn fraction(key: str, v: std.json.DocNode) -> f32 fails { ApiError } { std.num.clamp(number(key, v)?, 0.0, 1.0) }
+
+fn whole(key: str, v: std.json.DocNode, low: i64, high: i64) -> i64 fails { ApiError } {
+    let .Some(n) = v.as_i64() else { fail invalid("Field '$key': Value must be a whole number") }
+    if n < low || n > high { fail invalid("Field '$key': Value must be between $low <= value <= $high, but got $n") }
+    n
+}
+
+/// A number of recent tokens; -1 covers the whole context.
+fn window(key: str, v: std.json.DocNode, ctx: u64) -> u64 fails { ApiError } {
+    let n = whole(key, v, -1, MAX_I32)?
+    if n < 0 { ctx } else { n.to_u64() }
+}
+
+fn Request.limit(mut r: Request, rank: u64, key: str, v: std.json.DocNode) fails { ApiError } {
+    let n = whole(key, v, -1, MAX_I32)?
+    if rank > r.limit_rank { return }
+    r.limit_rank = rank
+    r.max_tokens = if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+
+fn Request.read_stops(mut r: Request, v: std.json.DocNode) fails { ApiError } {
+    r.stops = []
+    if v.as_str() is .Some(s) {
+        r.add_stop(s)?
+        return
+    }
+    if !v.is_array() { fail invalid("Field 'stop': Value must be a string or an array of strings") }
+    let it = v.elems()
+    while it.next(v) is .Some(e) {
+        let .Some(s) = e.as_str() else { fail invalid("Field 'stop': Value must be a string or an array of strings") }
+        r.add_stop(s)?
+    }
+}
+
+fn Request.add_stop(mut r: Request, s: str) fails { ApiError } {
+    if s.is_empty() { return }
+    if s.len() > MAX_STOP_LEN { fail invalid("Field 'stop': A stop string may have at most $MAX_STOP_LEN bytes") }
+    if r.stops.len() == MAX_STOPS { fail invalid("Field 'stop': There may be at most $MAX_STOPS stop strings") }
+    r.stops.push(s.clone())
+}
+
+fn Request.read_messages(mut r: Request, v: std.json.DocNode) fails { ApiError } {
+    if !v.is_array() { fail invalid("Expected 'messages' to be an array") }
+    if v.len() > MAX_MESSAGES { fail invalid("There may be at most $MAX_MESSAGES messages") }
+    r.has_messages = true
+    r.messages = []
+    let it = v.elems()
+    while it.next(v) is .Some(m) { r.messages.push(read_message(m)?) }
+}
+
+fn read_message(m: std.json.DocNode) -> bllama.stand_in.Message fails { ApiError } {
+    if !m.is_object() { fail invalid("Each message must be an object") }
+    let role: std.Option<str> = .None
+    let content: std.Option<str> = .None
+    let it = m.fields()
+    while it.next(m) is .Some(f) {
+        match f.key_str() {
+            "role" => {
+                role = f.value.as_str()
+                if role.is_none() { fail invalid("Expected 'role' to be a string") }
+            },
+            "content" => content = .Some(read_content(f.value)?),
+            // Templates do not show names.
+            "name" => (),
+            key => only(key, f.value.is_null() || is_off(f.value))?,
+        }
+    }
+    let .Some(role) = role else { fail invalid("Missing 'role' in message") }
+    let .Some(content) = content else {
+        if role == "assistant" { fail invalid("Assistant message must contain either 'content' or 'tool_calls'!") }
+        fail invalid("All non-assistant messages must contain 'content'")
+    }
+    bllama.stand_in.Message { role: if role == "developer" { "system" } else { role }, content }
+}
+
+/// A message's text: a string, or a list of text parts.
+fn read_content(v: std.json.DocNode) -> str fails { ApiError } {
+    if v.is_null() { return "" }
+    if v.as_str() is .Some(s) { return s }
+    if !v.is_array() { fail invalid("Expected 'content' to be a string or an array") }
+    let out = ""
+    let first = true
+    let it = v.elems()
+    while it.next(v) is .Some(part) {
+        let .Some(kind) = part.get("type") else { fail invalid("Missing content part type") }
+        if (kind.as_str() ?? "") != "text" { fail invalid("bllama only supports content parts of type 'text'") }
+        let .Some(text) = part.get("text") else { fail invalid("Missing 'text' in a content part") }
+        let .Some(text) = text.as_str() else { fail invalid("Expected 'text' to be a string") }
+        if !first { out.push("\n") }
+        out.push(text)
+        first = false
+    }
+    out
+}
+
+/// A loaded model and what the API says about it.
+pub struct Engine {
+    pub file: Vec<u8>,
+    pub tokenizer: bllama.tokenizer.Tokenizer,
+    pub model: bllama.model.Model,
+    pub template: bllama.stand_in.Template,
+    pub name: str,
+    pub ctx: u64,
+    priv params: u64,
+    priv size: u64,
+}
+
+@derive(Copy, Show)
+pub enum EngineError {
+    File { why: bllama.loader.LoadError },
+    Vocabulary { why: bllama.tokenizer.TokenizerError },
+    Weights { why: bllama.model.ModelError },
+    ChatTemplate,
+}
+
+/// Loads a GGUF file. A `ctx` of 0 uses the model's own context size.
+pub fn Engine.load(move file: Vec<u8>, name: str, ctx: u64) -> Engine fails { EngineError } {
+    let info = bllama.loader.open(file) catch { why => fail .File { why } }
+    let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch { why => fail .Vocabulary { why } }
+    let model = bllama.model.Model.load(file, info) catch { why => fail .Weights { why } }
+    let .Some(template) = bllama.stand_in.from_file(file) else { fail .ChatTemplate }
+    let params: u64 = 0
+    let size: u64 = 0
+    let it = gguf.TensorIter.new(info)
+    while it.next(file) is .Some(t) {
+        params += t.dims[0] * t.dims[1] * t.dims[2] * t.dims[3]
+        size += t.byte_len
+    }
+    let ctx = if ctx == 0 { model.config.train_ctx } else { ctx }
+    Engine { file, tokenizer, model, template, name: name.clone(), ctx, params, size }
+}
+
+/// The reply to `GET /v1/models`.
+pub fn Engine.models_json(e: Engine, created: u64) -> str {
+    let name = quote(e.name)
+    let c: view bllama.model.Config = e.model.config
+    let vocab_type: u64 = if (gguf.get_str(e.file, "tokenizer.ggml.model") ?? "") == "llama" { 1 } else { 2 }
+    let ftype = quote(file_type_name(gguf.get_u32(e.file, "general.file_type")))
+    let out = "{\"models\":[{\"name\":$name,\"model\":$name,\"modified_at\":\"\",\"size\":\"\",\"digest\":\"\",\"type\":\"model\","
+    out.push("\"description\":\"\",\"tags\":[\"\"],\"capabilities\":[\"completion\"],\"parameters\":\"\",")
+    out.push("\"details\":{\"parent_model\":\"\",\"format\":\"gguf\",\"family\":\"\",\"families\":[\"\"],")
+    out.push("\"parameter_size\":\"\",\"quantization_level\":\"\"}}],\"object\":\"list\",")
+    out.push("\"data\":[{\"id\":$name,\"aliases\":[],\"tags\":[],\"object\":\"model\",")
+    out.push("\"architecture\":{\"input_modalities\":[\"text\"],\"output_modalities\":[\"text\"]},")
+    out.push("\"created\":$created,\"owned_by\":\"llamacpp\",\"meta\":{\"vocab_type\":$vocab_type,")
+    out.push("\"n_vocab\":${c.vocab},\"n_ctx\":${e.ctx},\"n_ctx_train\":${c.train_ctx},\"n_embd\":${c.dim},")
+    out.push("\"n_params\":${e.params},\"size\":${e.size},\"ftype\":$ftype}}]}")
+    out
+}
+
+/// llama.cpp's names for `general.file_type`, for the types bllama can run.
+fn file_type_name(id: std.Option<u32>) -> str {
+    match id ?? std.u32.MAX {
+        0 => "all F32",
+        1 => "F16",
+        2 => "Q4_0",
+        7 => "Q8_0",
+        8 => "Q5_0",
+        14 => "Q4_K - Small",
+        15 => "Q4_K - Medium",
+        18 => "Q6_K",
+        _ => "unknown, may not work",
+    }
+}
+
+/// The tokens to feed the model. A final assistant message is left open, for the model to continue.
+pub fn Engine.prompt(e: Engine, r: Request) -> Vec<u32> fails { ApiError } {
+    let n = r.messages.len()
+    let tokens = if n > 0 && r.messages[n - 1].role == "assistant" {
+        let text = bllama.stand_in.render(e.template, r.messages[0..n - 1], true)
+        text.push(r.messages[n - 1].content)
+        e.tokenizer.encode(text, true)
+    } else {
+        bllama.stand_in.encode(e.tokenizer, e.template, r.messages, true)
+    }
+    let count = tokens.len()
+    if count == 0 { fail invalid("The prompt is empty") }
+    if count >= e.ctx {
+        fail ApiError {
+            status: 400, kind: "exceed_context_size_error", sizes: .Some((count, e.ctx)),
+            message: "request ($count tokens) exceeds the available context size (${e.ctx} tokens), try increasing it",
+        }
+    }
+    tokens
+}
+
+/// Passes text on until a stop string appears, holding back whatever may turn out to be the start of one.
+pub struct StopFilter { priv stops: Vec<str>, priv held: str, pub stopped: bool }
+
+pub fn StopFilter.new(stops: [str]) -> StopFilter {
+    let own: Vec<str> = []
+    for s in stops { own.push(s.clone()) }
+    StopFilter { stops: own, held: "", stopped: false }
+}
+
+/// Adds text and returns the part that is safe to show. `last` means that no more text follows.
+pub fn StopFilter.push(mut f: StopFilter, text: str, last: bool) -> str {
+    if f.stopped { return "" }
+    f.held.push(text)
+    let end = f.held.len()
+    for s in f.stops {
+        if f.held.find(s) is .Some(at) {
+            f.stopped = true
+            end = std.num.min(end, at)
+        }
+    }
+    if !f.stopped && !last {
+        for s in f.stops { end = std.num.min(end, f.held.len() - overlap(f.held, s)) }
+    }
+    let out: str = f.held[0..end].to_owned()
+    f.held = if f.stopped { "" } else { f.held[end..f.held.len()].to_owned() }
+    out
+}
+
+/// Length of the longest end of `text` that starts `stop`.
+fn overlap(text: str, stop: str) -> u64 {
+    let t = text.as_bytes()
+    let s = stop.as_bytes()
+    let n = std.num.min(t.len(), s.len())
+    while n > 0 && t[t.len() - n..t.len()] != s[0..n] { n -= 1 }
+    n
+}
+
+/// Why a generation was given up.
+@derive(Copy, Eq, Show)
+pub enum Halt { Cancelled, TimedOut }
+
+/// Follows one generation from outside: it receives the text and can end the work early.
+pub trait Listener {
+    /// Asked before every token.
+    fn halt(l: Self) -> std.Option<Halt>;
+    /// Takes the next piece of text, which is never empty.
+    fn text(mut l: Self, piece: str);
+}
+
+/// How a generation ended. Times are in nanoseconds.
+@derive(Copy)
+pub struct Ending {
+    /// Whether the model or a stop string ended it, rather than a limit.
+    pub natural: bool,
+    pub prompt_tokens: u64,
+    pub generated: u64,
+    pub prompt_time: u64,
+    pub generation_time: u64,
+}
+
+@derive(Show)
+pub enum GenerateError { Halted { why: Halt }, Failed { why: ApiError } }
+
+/// Runs `prompt` and generates the reply. `s` may hold an earlier conversation; it is overwritten.
+pub fn Engine.generate<L: Listener>(
+    e: Engine, mut s: bllama.model.Session, r: Request, prompt: [u32], mut listener: L,
+) -> Ending needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
+    let start = std.sys.Clock.now()
+    let sampler = bllama.sampler.Sampler.new(r.settings, e.tokenizer) catch {
+        why => fail .Failed { why: invalid("Cannot use these sampling settings: $why") }
+    }
+    s.pos = 0
+    for id in prompt {
+        e.step(mut s, id, listener)?
+        sampler.accept(id)
+    }
+    let prompt_end = std.sys.Clock.now()
+
+    let decoder = bllama.tokenizer.StreamDecoder.new()
+    let filter = StopFilter.new(r.stops)
+    let generated: u64 = 0
+    let natural = false
+    let open = r.max_tokens != .Some(0)
+    while open {
+        let id = sampler.pick(s.logits)
+        generated += 1
+        natural = e.tokenizer.is_end(id)
+        open = !natural && r.max_tokens != .Some(generated) && s.pos + 1 < s.ctx
+        let text = decoder.push(e.tokenizer, id) catch { why => fail .Failed { why: internal("Cannot decode token $id: $why") } }
+        if !open { text.push(decoder.finish()) }
+        let ready = filter.push(text, !open)
+        if !ready.is_empty() { listener.text(ready) }
+        if filter.stopped {
+            natural = true
+            open = false
+        }
+        if open { e.step(mut s, id, listener)? }
+    }
+    Ending {
+        natural, generated, prompt_tokens: prompt.len(),
+        prompt_time: prompt_end - start, generation_time: std.sys.Clock.now() - prompt_end,
+    }
+}
+
+fn Engine.step<L: Listener>(e: Engine, mut s: bllama.model.Session, id: u32, listener: L)
+needs { bllama.backend.ComputeBackend } fails { GenerateError } {
+    if listener.halt() is .Some(why) { fail .Halted { why } }
+    e.model.forward(e.file, mut s, id) catch { why => fail .Failed { why: internal("Cannot run the model: $why") } }
+}
+
+/// What every part of one reply repeats.
+pub struct Reply { pub id: str, pub created: u64, pub model: str }
+
+const ID_LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+/// `random` picks the letters of the ID and should have 32 bytes.
+pub fn Reply.new(model: str, created: u64, random: [u8]) -> Reply {
+    let id = "chatcmpl-"
+    for b in random {
+        let at = b.to_u64() % ID_LETTERS.len()
+        id.push(ID_LETTERS[at..at + 1])
+    }
+    Reply { id, created, model: model.clone() }
+}
+
+fn finish_reason(e: Ending) -> str { if e.natural { "stop" } else { "length" } }
+
+fn usage(e: Ending) -> str {
+    "{\"completion_tokens\":${e.generated},\"prompt_tokens\":${e.prompt_tokens},\"total_tokens\":${e.generated + e.prompt_tokens},\"prompt_tokens_details\":{\"cached_tokens\":0}}"
+}
+
+fn timings(e: Ending) -> str {
+    "{\"cache_n\":0,${pace("prompt", e.prompt_tokens, e.prompt_time)},${pace("predicted", e.generated, e.generation_time)}}"
+}
+
+fn pace(name: str, count: u64, time: u64) -> str {
+    let ms = time.to_f64() / 1000000.0
+    let n = count.to_f64()
+    let per_token = if count == 0 { 0.0 } else { ms / n }
+    let per_second = if time == 0 { 0.0 } else { n * 1000.0 / ms }
+    "\"${name}_n\":$count,\"${name}_ms\":${std.json.encode(ms)},\"${name}_per_token_ms\":${std.json.encode(per_token)},\"${name}_per_second\":${std.json.encode(per_second)}"
+}
+
+/// The whole reply to a request that does not stream.
+pub fn Reply.completion_json(r: Reply, content: str, e: Ending) -> str {
+    let out = "{\"choices\":[{\"finish_reason\":\"${finish_reason(e)}\",\"index\":0,"
+    out.push("\"message\":{\"role\":\"assistant\",\"content\":${quote(content)}}}],\"created\":${r.created},")
+    out.push("\"model\":${quote(r.model)},\"system_fingerprint\":\"$FINGERPRINT\",\"object\":\"chat.completion\",")
+    out.push("\"usage\":${usage(e)},\"id\":\"${r.id}\",\"timings\":${timings(e)}}")
+    out
+}
+
+/// One server-sent event. `extra` holds further fields, each with a comma before it.
+fn Reply.chunk(r: Reply, choices: str, extra: str) -> str {
+    let out = "data: {\"choices\":[$choices],\"created\":${r.created},\"id\":\"${r.id}\",\"model\":${quote(r.model)},"
+    out.push("\"system_fingerprint\":\"$FINGERPRINT\",\"object\":\"chat.completion.chunk\"$extra}\n\n")
+    out
+}
+
+pub fn Reply.first_event(r: Reply) -> str {
+    r.chunk("{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}", "")
+}
+
+pub fn Reply.text_event(r: Reply, piece: str) -> str {
+    r.chunk("{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":${quote(piece)}}}", "")
+}
+
+/// Everything after the last text of a stream.
+pub fn Reply.last_events(r: Reply, e: Ending, include_usage: bool) -> str {
+    let done = "{\"finish_reason\":\"${finish_reason(e)}\",\"index\":0,\"delta\":{}}"
+    let times = ",\"timings\":${timings(e)}"
+    let out = if include_usage {
+        "${r.chunk(done, "")}${r.chunk("", ",\"usage\":${usage(e)}$times")}"
+    } else {
+        r.chunk(done, times)
+    }
+    out.push("data: [DONE]\n\n")
+    out
+}
+
+/// Ends a stream that failed.
+pub fn ApiError.event(e: ApiError) -> str { "data: ${e.json()}\n\n" }
