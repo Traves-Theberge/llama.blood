@@ -1617,6 +1617,110 @@ def cmd_sampler_suite(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _user(text: str) -> dict[str, str]:
+    return {"role": "user", "content": text}
+
+
+# Chat requests for bllama-server. `split_stop` asks for a stop string that spans two tokens of the reply.
+SERVER_CASES: list[dict[str, Any]] = [
+    {"messages": [{"role": "system", "content": "You are a pirate."}, _user("Who are you?")], "temperature": 0, "max_tokens": 32},
+    {"messages": [_user("What is the capital of France?")], "temperature": 0, "max_tokens": 64},
+    {"messages": [_user("Repeat this: \U0001f99c\U0001f600 caf\u00e9 \u4f60\u597d \U0001f468\u200d\U0001f469\u200d\U0001f467")], "temperature": 0, "max_tokens": 48},
+    {"messages": [_user("Tell me about the sea.")], "temperature": 0, "max_tokens": 48, "split_stop": True},
+    {"messages": [_user("Hi"), {"role": "assistant", "content": "Hello!"}, _user("Name three colors.")], "temperature": 0, "max_tokens": 32},
+    {"messages": [_user("Count to five."), {"role": "assistant", "content": "1, 2,"}], "temperature": 0, "max_tokens": 16},
+    {"messages": [_user("Write a short story.")], "seed": 1, "max_tokens": 48},
+    {"messages": [_user("Write a poem.")], "seed": 4294967295 - 1, "temperature": 1.3, "top_k": 0, "repeat_penalty": 1.2, "max_tokens": 48},
+    {"messages": [_user("Write a letter.")], "seed": 3, "mirostat": 2, "max_tokens": 48},
+]
+
+
+def cmd_dump_server(args: argparse.Namespace) -> int:
+    """Answer SERVER_CASES with llama.cpp, one token per call as bllama does."""
+    import llama_cpp as lc  # type: ignore
+    import numpy as np
+    from llama_cpp.llama_chat_format import Jinja2ChatFormatter  # type: ignore
+
+    llm = lc.Llama(model_path=args.model, n_ctx=1024, type_k=0, type_v=0, verbose=False)
+    vocab, n = lc.llama_model_get_vocab(llm.model), llm.n_vocab()
+    dtype = np.dtype([("id", "<i4"), ("logit", "<f4"), ("p", "<f4")])
+    template = Jinja2ChatFormatter(llm.metadata["tokenizer.chat_template"], "", "")._environment
+    out = []
+    for case in SERVER_CASES:
+        request = {k: v for k, v in case.items() if k != "split_stop"}
+        messages, prefill = case["messages"], ""
+        if messages[-1]["role"] == "assistant":
+            messages, prefill = messages[:-1], messages[-1]["content"]
+        text = template.render(messages=messages, add_generation_prompt=True) + prefill
+        prompt = llm.tokenize(text.encode(), add_bos=True, special=True)
+        settings = {{"temperature": "temp"}.get(k, k): v for k, v in request.items() if k not in ("messages", "max_tokens")}
+        chain = reference_sampler(vocab, n, {**SAMPLER_DEFAULTS, **settings})
+        llm.reset()
+        for token in prompt:
+            llm.eval([token])
+            lc.llama_sampler_accept(chain, token)
+        ids: list[int] = []
+        pieces: list[bytes] = []
+        ended = False
+        while len(ids) < request["max_tokens"] and not ended:
+            if ids:
+                llm.eval([ids[-1]])
+            data = np.zeros(n, dtype)
+            data["id"] = np.arange(n)
+            data["logit"] = np.ctypeslib.as_array(lc.llama_get_logits_ith(llm.ctx, -1), (n,))
+            cur = lc.llama_token_data_array(
+                data=data.ctypes.data_as(lc.llama_token_data_p), size=n, selected=-1, sorted=False
+            )
+            lc.llama_sampler_apply(chain, ctypes.byref(cur))
+            ids.append(int(cur.data[cur.selected].id))
+            lc.llama_sampler_accept(chain, ids[-1])
+            ended = bool(lc.llama_vocab_is_eog(vocab, ids[-1]))
+            pieces.append(b"" if ended else llm.detokenize([ids[-1]], prev_tokens=prompt))
+        lc.llama_sampler_free(chain)
+        if case.get("split_stop"):
+            half = len(pieces) // 2
+            stop = (pieces[half][-2:] + pieces[half + 1][:2]).decode()
+            request["stop"] = [stop]
+            used = 1
+            while stop.encode() not in b"".join(pieces[:used]):
+                used += 1
+            ids, pieces, ended = ids[:used], [b"".join(pieces[:used]).split(stop.encode())[0]], True
+        out.append({
+            "request": json.dumps(request), "content": b"".join(pieces).decode("utf-8", errors="replace"),
+            "finish_reason": "stop" if ended else "length", "prompt_tokens": len(prompt), "completion_tokens": len(ids),
+        })
+        print(json.dumps(out[-1]))
+    Path(args.output).write_text(json.dumps({"cases": out}, indent=1) + "\n", encoding="utf-8")
+    print(f"Wrote {len(out)} chat replies to {args.output}")
+    return 0
+
+
+def cmd_server_suite(args: argparse.Namespace) -> int:
+    """Send the requests of `dump-server` to a running bllama-server and compare its replies with llama.cpp's."""
+    failed = 0
+    for i, case in enumerate(json.loads(Path(args.ref).read_text(encoding="utf-8"))["cases"]):
+        for stream in (False, True):
+            body = {**json.loads(case["request"]), "stream": stream, "stream_options": {"include_usage": True}}
+            req = urllib.request.Request(args.url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=args.timeout) as resp:
+                raw = resp.read().decode("utf-8")
+            if stream:
+                events = [json.loads(line[6:]) for line in raw.split("\n") if line.startswith("data: {")]
+                choices = [e["choices"][0] for e in events if e["choices"]]
+                content = "".join(c["delta"].get("content") or "" for c in choices)
+                finish, usage = choices[-1]["finish_reason"], events[-1]["usage"]
+            else:
+                reply = json.loads(raw)
+                content = reply["choices"][0]["message"]["content"]
+                finish, usage = reply["choices"][0]["finish_reason"], reply["usage"]
+            got = {"content": content, "finish_reason": finish,
+                   "prompt_tokens": usage["prompt_tokens"], "completion_tokens": usage["completion_tokens"]}
+            same = got == {k: case[k] for k in got}
+            failed += not same
+            print(json.dumps({"case": i, "stream": stream, "identical": same, **({} if same else {"got": got})}))
+    return 1 if failed else 0
+
+
 def cmd_dump_libm(args: argparse.Namespace) -> int:
     """Results of the C library's F32 functions, as bits."""
     libm = ctypes.CDLL("libm.so.6")
@@ -1858,6 +1962,17 @@ def main() -> int:
     sp.add_argument("-p", "--prompt", default="Once upon a time, there was")
     sp.add_argument("-n", "--max-tokens", type=int, default=200)
     sp.set_defaults(func=cmd_sampler_suite)
+
+    sp = sub.add_parser("dump-server", help="Dump chat replies via llama-cpp-python")
+    sp.add_argument("-m", "--model", required=True)
+    sp.add_argument("-o", "--output", default=str(FIXTURES_DIR / "golden" / "ref_server.json"))
+    sp.set_defaults(func=cmd_dump_server)
+
+    sp = sub.add_parser("server-suite", help="Compare a running bllama-server with llama.cpp")
+    sp.add_argument("--url", default="http://127.0.0.1:8080/v1/chat/completions")
+    sp.add_argument("--ref", default=str(FIXTURES_DIR / "golden" / "ref_server.json"))
+    sp.add_argument("--timeout", type=float, default=60.0)
+    sp.set_defaults(func=cmd_server_suite)
 
     sp = sub.add_parser("dump-libm", help="Dump the C library's expf, logf, log2f and powf")
     sp.add_argument("-o", "--output", default=str(FIXTURES_DIR / "golden" / "ref_libm.json"))
