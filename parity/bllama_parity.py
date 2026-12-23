@@ -1758,6 +1758,7 @@ def cmd_server_suite(args: argparse.Namespace) -> int:
 
 def cmd_text_suite(args: argparse.Namespace) -> int:
     """Compare how bllama and llama.cpp print JSON, turn schemas into grammars and follow grammars."""
+    import chat_cases
     import jinja_cases
     import text_cases
 
@@ -1783,9 +1784,35 @@ def cmd_text_suite(args: argparse.Namespace) -> int:
         word, _, data = line.partition(" ")
         return f"{word} {bytes.fromhex(data).decode('utf-8', errors='replace')}"
 
+    def requests(case: str, want: str, got: str) -> list[tuple[str, str, str]]:
+        """A row for each request of a chat case."""
+        if plain(want) == "error std::exception" and got.startswith("error "):
+            # llama.cpp loses the message when it can't read a template.
+            got = want
+        if not (want.startswith("ok ") and got.startswith("ok ")):
+            return [(case, want, got)]
+        given = json.loads(case)
+        pairs = zip(given.pop("requests"), json.loads(plain(want)[3:]), json.loads(plain(got)[3:]), strict=True)
+        out = []
+        for request, a, b in pairs:
+            for side in (a, b):
+                if isinstance(side, dict):
+                    side["grammar"] = chat_cases.plain_grammar(side["grammar"])
+            lines = [("ok " if isinstance(x, dict) else "error ") + json.dumps(x).encode().hex() for x in (a, b)]
+            out.append((json.dumps({**given, "requests": [request]}, ensure_ascii=False), *lines))
+        return out
+
+    def shorter(line: str) -> str:
+        """With only the number of rules of each grammar, because their names differ."""
+        out = json.loads(line[3:])
+        for made in out:
+            if isinstance(made, dict):
+                made["grammar"] = made["grammar"].count("::=")
+        return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+
     failed = 0
     with tempfile.TemporaryDirectory() as folder:
-        only = args.only.split(",") if args.only else ["json", "schema", "grammar", "jinja", "caps"]
+        only = args.only.split(",") if args.only else ["json", "why", "schema", "grammar", "jinja", "caps", "chat"]
         results = {}
         if "json" in only:
             results["json"] = both("json", text_cases.values(args.seed, args.count * 10), folder)
@@ -1797,6 +1824,11 @@ def cmd_text_suite(args: argparse.Namespace) -> int:
             results["grammar"] = both("grammar", text_cases.grammars(args.seed, args.count, made[: args.count // 4] + shipped), folder)
         if "jinja" in only:
             results["jinja"] = both("jinja", jinja_cases.cases(args.seed, args.count * 5, args.templates), folder)
+        if "why" in only:
+            results["why"] = both("why", chat_cases.broken(args.seed, args.count * 10), folder)
+        if "chat" in only:
+            rows = both("chat", chat_cases.cases(args.seed, max(4, args.count // 25), args.templates) + chat_cases.small(), folder)
+            results["chat"] = [part for row in rows for part in requests(*row)]
         if "caps" in only:
             results["caps"] = both("caps", jinja_cases.sources(args.seed, args.count, args.templates), folder)
     for mode, rows in results.items():
@@ -1805,7 +1837,11 @@ def cmd_text_suite(args: argparse.Namespace) -> int:
         # A character that is cut in two is not a text in bllama's messages.
         wrong = sorted((r for r in rows if r[1] != r[2] and r[1] != "endless " and (r[1].startswith("ok ") or plain(r[1]) != plain(r[2]))), key=lambda r: len(r[0]))
         failed += len(wrong)
-        for case, want, got in wrong[:3]:
+        if args.failures and wrong:
+            shown = [json.dumps({"mode": mode, "case": c, "want": plain(w), "got": plain(g)}, ensure_ascii=False) for c, w, g in wrong]
+            with Path(args.failures).open("a", encoding="utf-8") as f:
+                f.write("\n".join(shown) + "\n")
+        for case, want, got in [] if args.failures else wrong[:3]:
             print(json.dumps({"mode": mode, "case": case, "want": plain(want), "got": plain(got)}, ensure_ascii=False))
         kinds = {"accepted": sum(w.startswith("ok ") and plain(w) != "ok refused" for _, w, _ in rows)}
         print(json.dumps({"mode": mode, "cases": len(rows), "endless": endless, **kinds, "identical": len(rows) - len(wrong) - endless}))
@@ -1813,11 +1849,19 @@ def cmd_text_suite(args: argparse.Namespace) -> int:
         # Mostly accepted ones, each on a line of its own.
         picked = {}
         for mode, rows in results.items():
+            if mode in ("why", "chat"):
+                continue
             short = [r for r in rows if len(r[0]) < 3000 and r[1] != "endless "]
             good = [r for r in short if r[1].startswith("ok ") and plain(r[1]) != "ok refused"]
             bad = [r for r in short if r not in good]
             some = lambda all_, n: all_[:: max(1, len(all_) // n)][:n]  # noqa: E731
             picked[mode] = [{"input": case, "output": plain(want)} for case, want, _ in some(good, 100) + some(bad, 30)]
+        if "why" in results:
+            picked["why"] = [{"input": case, "output": plain(want)} for case, want, _ in results["why"][:200]]
+        if "chat" in results:
+            with tempfile.TemporaryDirectory() as folder:
+                made = both("chat", chat_cases.small(), folder)
+            picked["chat"] = [{"input": case, "output": shorter(plain(want))} for case, want, _ in made]
         body = ",\n".join(f'"{m}": [\n' + ",\n".join(json.dumps(c, ensure_ascii=False) for c in rows) + "\n]" for m, rows in picked.items())
         Path(args.dump).write_text("{" + body + "}\n", encoding="utf-8", newline="\n")
     return 1 if failed else 0
@@ -2268,7 +2312,8 @@ def main() -> int:
     sp.add_argument("--ref-text", required=True, help="Built from parity/ref_text.cpp")
     sp.add_argument("--grammars", help="Folder with more grammars, such as llama.cpp's grammars/")
     sp.add_argument("--templates", help="Folder with chat templates, such as llama.cpp's models/templates/")
-    sp.add_argument("--only", help="Which of json, schema, grammar, jinja and caps to compare, with commas between")
+    sp.add_argument("--failures", help="File to add all cases to that differ, instead of printing three")
+    sp.add_argument("--only", help="Which of json, why, schema, grammar, jinja, caps and chat to compare, with commas between")
     sp.add_argument("--count", type=int, default=2000)
     sp.add_argument("--seed", type=int, default=1)
     sp.add_argument("--dump", help="Write some of llama.cpp's answers here for the unit tests")

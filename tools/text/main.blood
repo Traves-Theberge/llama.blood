@@ -4,7 +4,7 @@ namespace text_tool
 
 @derive(cli.Command)
 struct Args {
-    @cli.Command(positional: true, help: "schema, json, grammar, jinja or caps")
+    @cli.Command(positional: true, help: "schema, json, grammar, jinja, caps, chat or why")
     mode: str,
     @cli.Command(positional: true, help: "File with one case per line")
     cases: str,
@@ -29,18 +29,25 @@ pub fn main() -> () fails { cli.Usage, std.sys.IoError, std.Malformed, bllama.to
             let tokenizer = bllama.tokenizer.Tokenizer.load(std.sys.Fs.read(a.model)?)?
             for line in lines.lines() { follow(mut out, tokenizer, line) }
         } else {
-            for line in lines.lines() { answer(mut out, a.mode, line) }
+            // Only chat requests use it, because llama.cpp can only render them with the current date.
+            let now = bllama.strftime.Moment.now()
+            for line in lines.lines() { answer(mut out, a.mode, line, now) }
         }
         std.sys.Fs.write(a.out, out)?
     }
 }
 
-fn answer(mut out: Vec<u8>, mode: str, line: str) {
+fn answer(mut out: Vec<u8>, mode: str, line: str, now: bllama.strftime.Moment) {
     let value = bllama.json.Json.parse(line) catch { _ => return write(mut out, "bad", []) }
     if mode == "jinja" || mode == "caps" {
         let made = write_template(mode, value) catch { why => return write(mut out, "error", std.bytes.of_str(why.why)) }
         return write(mut out, "ok", made)
     }
+    if mode == "chat" {
+        let made = chat(value, now) catch { why => return write(mut out, "error", std.bytes.of_str(why.why)) }
+        return write(mut out, "ok", std.bytes.of_str(made.dump()))
+    }
+    if mode == "why" { return write(mut out, "error", std.bytes.of_str(bllama.json.why_not(bllama.template.text_of(value) catch { _ => "" }))) }
     if mode == "json" { return write(mut out, "ok", std.bytes.of_str(value.dump())) }
     let grammar = bllama.schema.to_grammar(value) catch { why => return write(mut out, "error", std.bytes.of_str(why.why)) }
     write(mut out, "ok", grammar)
@@ -76,6 +83,214 @@ fn describe(c: bllama.json.Json) -> Vec<u8> fails { bllama.jinja.TemplateError }
     let .Text { s: source } = field(c, "source") else { return [] }
     let t = bllama.jinja.Template.parse(source)?
     std.bytes.of_str(bllama.jinja.Caps.of(t)?.describe())
+}
+
+// Chat requests.
+
+/// Each byte as a character, so that any bytes can go into JSON.
+fn wide(text: [u8]) -> bllama.json.Json {
+    let out: Vec<u8> = []
+    for b in text {
+        if b < 128 {
+            out.push(b)
+        } else {
+            out.push(0xC0 | b >> 6)
+            out.push(0x80 | b & 63)
+        }
+    }
+    .Text(std.text.from_utf8_lossy(out))
+}
+
+fn wide_all(texts: [Vec<u8>]) -> bllama.json.Json {
+    let out: Vec<bllama.json.Json> = []
+    for t in texts { out.push(wide(t)) }
+    .List(out)
+}
+
+fn list(value: bllama.json.Json, name: str) -> Vec<bllama.json.Json> { if field(value, name) is .List { items } { items.clone() } else { [] } }
+
+fn texts(value: bllama.json.Json, name: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for v in list(value, name) { if v is .Text { s } { out.push(std.bytes.of_str(s)) } }
+    out
+}
+
+fn on(value: bllama.json.Json, name: str) -> bool { field(value, name) is .Bool(true) }
+
+/// Splits off special tokens. All other bytes are tokens of their own.
+fn split(text: [u8], specials: Map<str, u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let (id, len): (u32, u64) = (1000 + text[i].to_u32(), 1)
+        for (special, token) in specials.entries() {
+            let s = std.bytes.of_str(special)
+            if s.len() > len && std.bytes.starts_with(text[i..], s) {
+                len = s.len()
+                id = token
+            }
+        }
+        out.push(id)
+        for _k in 1..len { out.push(bllama.peg.NONE) }
+        i += len
+    }
+    out
+}
+
+fn show(r: bllama.reply.Reply) -> bllama.json.Json {
+    let calls: Vec<bllama.json.Json> = []
+    for c in r.calls { calls.push(.List([wide(c.name), wide(c.args), wide(c.id)])) }
+    .List([wide(r.content), wide(r.reasoning), .List(calls)])
+}
+
+struct Picker { seed: u32 }
+
+fn Picker.pick(mut p: Picker, n: u64) -> u64 {
+    p.seed = p.seed.wrapping_mul(1664525).wrapping_add(1013904223)
+    (p.seed >> 8).to_u64() % n
+}
+
+/// Deletes, repeats or inserts a piece, or cuts off the end.
+fn damage(text: [u8], pieces: [Vec<u8>], mut p: Picker) -> Vec<u8> {
+    let op = p.pick(4)
+    let a = p.pick(text.len() + 1)
+    let b = a + p.pick(12)
+    if b > text.len() { b = text.len() }
+    let out = text[..a].to_vec()
+    if op == 3 { return out }
+    if op == 1 { out.push_bytes(text[a..b]) }
+    if op == 2 { out.push_bytes(pieces[p.pick(pieces.len())]) }
+    if op != 0 { out.push_bytes(text[a..b]) }
+    out.push_bytes(text[b..])
+    out
+}
+
+/// What the parser makes of a text at every `step` bytes, and of all of it. Shows only changes.
+fn read_all(text: [u8], step: u64, f: bllama.template.Format, specials: Map<str, u32>) -> bllama.json.Json {
+    let out: Vec<bllama.json.Json> = []
+    let last = ""
+    let before = split(f.opening, specials)
+    let n: u64 = 0
+    loop {
+        let partial = n <= text.len()
+        let shown = if partial { text[..n].to_vec() } else { text.to_vec() }
+        let tokens = before.clone()
+        for id in split(shown, specials) { tokens.push(id) }
+        let all = f.opening.clone()
+        all.push_bytes(shown)
+        let what: bllama.json.Json = .Null
+        let read = f.read(all, tokens, partial) catch { e => {
+            what = wide(std.bytes.of_str(e.why))
+            bllama.reply.Reply.new()
+        } }
+        if what.is_null() { what = show(read) }
+        let now = what.dump()
+        if !partial || now != last {
+            last = now
+            out.push(.List([.Int(if partial { n.to_i64() } else { -1 }), what]))
+        }
+        if !partial { return .List(out) }
+        n += step
+    }
+}
+
+fn number(value: bllama.json.Json) -> u32 { if value is .Int { n } { n.to_u32() } else { 0 } }
+
+fn text_at(value: bllama.json.Json, name: str) -> str { if field(value, name) is .Text { s } { s.clone() } else { "" } }
+
+/// Prompts, grammars and parsed replies for the requests of a case.
+pub fn chat(c: bllama.json.Json, now: bllama.strftime.Moment) -> bllama.json.Json fails { bllama.jinja.TemplateError } {
+    let ts = bllama.template.Templates.new(text_at(c, "source"), "", text_at(c, "bos"), text_at(c, "eos"), now)?
+    if field(c, "specials") is .Object { fields } { for f in fields { ts.specials.insert(f.key.clone(), number(f.value)) } }
+    let out: Vec<bllama.json.Json> = []
+    for r in list(c, "requests") { out.push(chat_one(ts, r, now) catch { e => wide(std.bytes.of_str(e.why)) }) }
+    .List(out)
+}
+
+fn chat_one(ts: bllama.template.Templates, r: bllama.json.Json, now: bllama.strftime.Moment) -> bllama.json.Json fails { bllama.template.ChatError } {
+    let q = bllama.template.Request.new(bllama.template.read_messages(field(r, "messages"))?)
+    q.tools = bllama.template.read_tools(field(r, "tools"))?
+    q.choice = bllama.template.read_choice(text_at(r, "tool_choice"))?
+    q.continuation = bllama.template.read_continuation(field(r, "continue"))?
+    q.grammar = text_at(r, "grammar")
+    q.schema = field(r, "schema")
+    q.parallel = on(r, "parallel")
+    q.reasoning = on(r, "reasoning")
+    q.thinking = on(r, "thinking")
+    q.add_prompt = on(r, "add_prompt")
+    q.pure_content = on(r, "pure")
+    q.kwargs = field(r, "kwargs")
+    let f = ts.apply(q, now)?
+    let out: bllama.json.Json = .Object([])
+    out.set("format", .Text(f.style.name()))
+    let parts: Vec<bllama.json.Json> = []
+    for part in f.prompt { parts.push(.List([.Bool(part.input), wide(part.text)])) }
+    out.set("prompt", .List(parts))
+    out.set("opening", wide(f.opening))
+    out.set("grammar", wide(f.grammar))
+    out.set("lazy", .Bool(f.lazy))
+    out.set("thinks", .Bool(f.thinks))
+    out.set("think_start", wide(f.think_start))
+    out.set("think_ends", wide_all(f.think_ends))
+    out.set("preserved", wide_all(f.preserved))
+    out.set("stops", wide_all(f.stops))
+    let triggers: Vec<bllama.json.Json> = []
+    for t in f.triggers {
+        triggers.push(match t {
+            .Word(text) => .List([.Bool(true), wide(text)]),
+            .Pattern(text) => .List([.Bool(false), wide(std.bytes.of_str(text))]),
+        })
+    }
+    out.set("triggers", .List(triggers))
+    let marks: Vec<bllama.json.Json> = []
+    for m in f.marks {
+        let role: i64 = match m.role {
+            .Unknown => 0,
+            .System => 1,
+            .Assistant => 2,
+            .User => 3,
+            .Tool => 4,
+        }
+        marks.push(.List([.Int(role), wide(m.text)]))
+    }
+    out.set("marks", .List(marks))
+
+    // The replies are how the template itself writes some messages.
+    let (pieces, ends, replies) = (texts(r, "pieces"), texts(r, "ends"), texts(r, "replies"))
+    let base = bllama.template.whole(f.prompt)
+    for answer in list(r, "answers") {
+        let more = q.clone()
+        more.add_prompt = false
+        if more.continuation != .No { more.messages.truncate(more.messages.len() - 1) }
+        more.continuation = .No
+        for m in bllama.template.read_messages(.List([answer.clone()]))? { more.messages.push(m.clone()) }
+        let refused = false
+        let made = ts.apply(more, now) catch { _ => {
+            refused = true
+            f.clone()
+        } }
+        if refused { continue }
+        let text = bllama.template.whole(made.prompt)
+        let same: u64 = 0
+        while same < base.len() && same < text.len() && base[same] == text[same] { same += 1 }
+        text = text[same..].to_vec()
+        replies.push(text.clone())
+        let cut = text.len()
+        for end in ends { if std.bytes.rfind(text, end) is .Some(at) { if at < cut { cut = at } } }
+        if cut < text.len() { replies.push(text[..cut].to_vec()) }
+    }
+    let p = Picker { seed: number(field(r, "seed")) }
+    let read: Vec<bllama.json.Json> = []
+    for reply in replies {
+        read.push(.List([wide(reply), read_all(reply, 1 + reply.len() / 200, f, ts.specials)]))
+        for k in 0..4 {
+            let text = damage(reply, pieces, mut p)
+            if k > 1 { text = damage(text, pieces, mut p) }
+            read.push(.List([wide(text), read_all(text, 1 + text.len() / 12, f, ts.specials)]))
+        }
+    }
+    out.set("replies", .List(read))
+    out
 }
 
 /// Goes along a text picked by the case's seed, and tells what the grammar allows at each token.

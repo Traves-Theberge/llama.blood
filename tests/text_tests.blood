@@ -6,7 +6,7 @@ namespace bllama.text_tests
 struct Case { input: str, output: str }
 
 @derive(std.Json)
-struct Cases { json: Vec<Case>, schema: Vec<Case>, grammar: Vec<Case> }
+struct Cases { json: Vec<Case>, schema: Vec<Case>, grammar: Vec<Case>, why: Vec<Case>, chat: Vec<Case> }
 
 @derive(std.Json)
 struct Walk { grammar: str, seed: u32 }
@@ -83,5 +83,38 @@ test "a grammar that can be followed in too many ways is refused" {
         let source = "root ::= .{2} y{2}\ny ::= [^x] x \"n\"\nx ::= z* \"y\" [^o] z | z* [o-p] [e]\nz ::= y z\n"
         let g = walk(Walk { grammar: source, seed: 3695346470 }, t) catch { bllama.grammar.GrammarError.TooComplex => "complex", _ => "other" }
         assert g == "complex"
+    }
+}
+
+test "texts that aren't JSON give the errors of llama.cpp" {
+    provide { std.sys.Host } {
+        for c in cases()?.why {
+            let text = bllama.template.text_of(bllama.json.Json.parse(c.input) catch { _ => continue }) catch { _ => continue }
+            assert "error ${bllama.json.why_not(text)}" == c.output
+        }
+    }
+}
+
+fn rules(grammar: str) -> i64 {
+    let n: i64 = 0
+    for line in grammar.lines() { if line.contains("::=") { n += 1 } }
+    n
+}
+
+test "chat requests give the prompts, grammars and replies of llama.cpp" {
+    provide { std.sys.Host } {
+        let now = bllama.strftime.Moment.of(std.time.Timestamp { ns: 0 }, 0)
+        for c in cases()?.chat {
+            let made = text_tool.chat(bllama.json.Json.parse(c.input) catch { _ => continue }, now)?
+            let .List(items) = made else { continue }
+            let shown: Vec<bllama.json.Json> = []
+            for item in items {
+                let one = item.clone()
+                if item.get("grammar") is .Some(grammar) { if grammar is .Text(g) { one.set("grammar", .Int(rules(g))) } }
+                shown.push(one)
+            }
+            let shown: bllama.json.Json = .List(shown)
+            assert shown.dump() == c.output
+        }
     }
 }
