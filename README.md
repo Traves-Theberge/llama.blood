@@ -61,6 +61,21 @@ curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15
 
 `--help` also lists typical, top-n-sigma, XTC, DRY, dynamic temperature and Mirostat sampling. The same seed picks the same tokens as llama.cpp.
 
+### As a server
+
+`bllama-server` answers the same chat requests as llama.cpp's `llama-server`, so OpenAI clients work with it.
+
+```sh
+./blood.sh build bllama_server.main --release -o "$HOME/bllama-server"
+~/bllama-server -m models/SmolLM2-135M-Instruct-Q4_K_M.gguf --port 8080
+
+curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user", "content": "Hello!"}], "stream": true}'
+```
+
+- **Endpoints:** `/v1/chat/completions` (streamed or not), `/v1/models` and `/health`.
+- **Local only:** it listens on 127.0.0.1 without encryption or keys. To share it, put a proxy such as Caddy or nginx in front.
+- **Not supported:** tools, grammars, JSON schemas and log probabilities. Requests that need them get an error.
+
 ### In the browser
 
 The same engine builds to WebAssembly, with a small page that runs a model from your disk in a browser tab. Nothing is uploaded.
@@ -136,7 +151,7 @@ These are rough: `bllama` was timed as a whole program with startup subtracted, 
 | Quantized models (`Q8_0`, `Q5_0`, `Q4_0`, `Q4_K`, `Q6_K`) | Done |
 | Chat templates | Done; all 55 of llama.cpp's built-in formats |
 | Sampling | Done; llama.cpp's whole default chain, and Mirostat |
-| OpenAI-compatible HTTP server | In progress |
+| OpenAI-compatible HTTP server | Done; chat completions, without tools or grammars |
 | KV cache shift, truncate and clear | Done; bookkeeping proved correct for caches of up to 6 tokens |
 | Parser fuzzing | In progress |
 | WebAssembly build | Done; the optional GPU backend is not |

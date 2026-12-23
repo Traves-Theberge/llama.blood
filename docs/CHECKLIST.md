@@ -60,8 +60,9 @@ Check off items only after passing their corresponding parity gate in `docs/HAND
 - [x] **#14 — Build the streaming CLI (bllama-cli)**
   - Use @derive for CLI flags and stream decoded tokens to stdout as they are generated
   - Passed 2026-12-23: reading stdout unbuffered over three runs (emoji, Chinese, English) gave 61, 30 and 201 separate chunks, every one valid UTF-8
-- [ ] **#15 — Build OpenAI-compatible HTTP server (bllama-server)**
+- [x] **#15 — Build OpenAI-compatible HTTP server (bllama-server)**
   - Expose /v1/chat/completions with Server-Sent Events (SSE) using Blood's built-in HTTP and structured concurrency
+  - Passed 2026-12-23: against a live server on 127.0.0.1, `verify-sse` exits 0 and `server-suite` reports `identical: true` for 11 conversations, streamed and not. Hostile requests (bad JSON, 200,000 nested arrays, 3 MB bodies) get errors, and decoding stops when the client leaves
 
 ## 6. Verification & Backends
 
