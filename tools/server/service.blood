@@ -9,9 +9,13 @@ namespace bllama_server
 const SECOND: u64 = 1000000000
 const JSON: str = "application/json; charset=utf-8"
 
+// Each path has its own route ID, with or without `/v1`.
 const HEALTH: u32 = 1
-const MODELS: u32 = 2
-const CHAT: u32 = 3
+const HEALTH_V1: u32 = 2
+const MODELS: u32 = 3
+const MODELS_V1: u32 = 4
+const CHAT: u32 = 5
+const CHAT_V1: u32 = 6
 
 /// Most bytes handed to a connection at once.
 const MAX_SEND: u64 = 65536
@@ -223,17 +227,17 @@ layer Site(e: bllama.server.Engine, d: Desk, max_body: u64): http.Exchange needs
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let plain = http.RoutePolicy { body_plan: .Discard }
         b.add(.Get, "/health", HEALTH, plain)?
-        b.add(.Get, "/v1/health", HEALTH, plain)?
+        b.add(.Get, "/v1/health", HEALTH_V1, plain)?
         b.add(.Get, "/models", MODELS, plain)?
-        b.add(.Get, "/v1/models", MODELS, plain)?
+        b.add(.Get, "/v1/models", MODELS_V1, plain)?
         let worker = http.RoutePolicy { body_plan: .Worker { max_bytes: .Some(max_body) } }
         b.add(.Post, "/chat/completions", CHAT, worker)?
-        b.add(.Post, "/v1/chat/completions", CHAT, worker)?
+        b.add(.Post, "/v1/chat/completions", CHAT_V1, worker)?
     }
     fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         .Reply(match meta.route_id {
-            HEALTH => json(200, "{\"status\":\"ok\"}"),
-            MODELS => json(200, e.models_json(now())),
+            HEALTH | HEALTH_V1 => json(200, "{\"status\":\"ok\"}"),
+            MODELS | MODELS_V1 => json(200, e.models_json(now())),
             _ => refuse(bllama.server.not_found()),
         })
     }
@@ -242,7 +246,7 @@ layer Site(e: bllama.server.Engine, d: Desk, max_body: u64): http.Exchange needs
     }
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
         // A request turned away because the workers are full ends with Overflow.
-        if meta.route_id == CHAT { d.end(meta.request_id, reason != .Overflow) }
+        if meta.route_id == CHAT || meta.route_id == CHAT_V1 { d.end(meta.request_id, reason != .Overflow) }
     }
 }
 

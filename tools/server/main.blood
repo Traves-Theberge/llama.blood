@@ -63,7 +63,10 @@ needs {
     let (server, handle) = bind(options)?
     defer handle.release()
     std.sys.Stdio.eprintln("bllama-server: $name is ready on http://127.0.0.1:${handle.port()}")
-    serve(engine, options, move server, handle, signals) catch { _ => fail Failure { message: "the server stopped unexpectedly" } }
+    serve(engine, options, move server, handle, signals) catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "the server stopped: $kind" },
+        _ => fail Failure { message: "the server could not start" },
+    }
 }
 
 fn file_name(path: str) -> str {
