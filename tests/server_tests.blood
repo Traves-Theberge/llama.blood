@@ -194,7 +194,7 @@ test "generation obeys stop strings, limits and the listener" {
         let halted = try {
             let _ = e.generate(mut s, r, prompt, mut brief)?
             false
-        } catch { bllama.server.GenerateError.Halted { why } => why == .Cancelled, _ => false }
+        } catch { bllama.server.GenerateError.Halted { why } => why == .Cancelled, e => fail e }
         assert halted && s.session.pos < prompt.len() + 4
     }
 }

@@ -322,9 +322,9 @@ pub fn Engine.load(move file: Vec<u8>, name: str, ctx: u64, shift: bool) -> Engi
         params += t.dims[0] * t.dims[1] * t.dims[2] * t.dims[3]
         size += t.byte_len
     }
-    let ctx = if ctx == 0 { model.config.train_ctx } else { ctx }
-    if ctx > MAX_CTX { fail .Context }
-    Engine { file, tokenizer, model, template, name: name.clone(), ctx: (ctx + 255) / 256 * 256, shift, params, size }
+    let wanted = if ctx == 0 { model.config.train_ctx } else { ctx }
+    if wanted > MAX_CTX { fail .Context }
+    Engine { file, tokenizer, model, template, name: name.clone(), ctx: (wanted + 255) / 256 * 256, shift, params, size }
 }
 
 /// The reply to `GET /v1/models`.

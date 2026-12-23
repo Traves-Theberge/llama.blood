@@ -68,11 +68,9 @@ fn Calls.find(c: Calls, id: u64) -> std.Option<u64> {
 /// Registers a request. Returns false if its connection has already ended.
 fn Desk.begin(d: Desk, id: u64) -> bool {
     d.calls.with({ mut c =>
-        for i in 0..c.gone.len() {
-            if c.gone[i] == id {
-                let _ = try c.gone.swap_remove(i)
-                return false
-            }
+        if c.gone.contains(id) {
+            c.gone.retain({ other => other != id })
+            return false
         }
         c.open.push(Call { id, out: std.bytes.Bytes.new(), finished: false })
         true
@@ -82,7 +80,11 @@ fn Desk.begin(d: Desk, id: u64) -> bool {
 /// Forgets a request whose connection is done with it. `started` tells whether a worker has it or will.
 fn Desk.end(d: Desk, id: u64, started: bool) {
     d.calls.with({ mut c =>
-        if c.find(id) is .Some(i) { let _ = try c.open.swap_remove(i) } else if started { c.gone.push(id) }
+        if c.find(id).is_some() {
+            c.open.retain({ call => call.id != id })
+        } else if started {
+            c.gone.push(id)
+        }
     })
 }
 
@@ -177,8 +179,8 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } {
     }
 }
 
-fn failure(why: bllama.server.GenerateError) -> bllama.server.ApiError {
-    match why {
+fn failure(e: bllama.server.GenerateError) -> bllama.server.ApiError {
+    match e {
         .Failed { why } => why.clone(),
         .Halted { why: .TimedOut } => bllama.server.timed_out(),
         .Halted { why: .Cancelled } => bllama.server.unavailable("The request was cancelled"),
