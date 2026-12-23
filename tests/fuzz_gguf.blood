@@ -61,6 +61,9 @@ fn use_tokenizer(mut t: std.Tape, mut seen: Tally, file: Vec<u8>, limit: u64) ne
         },
     }
     within(start, limit, "Tokenizer.load")
+    let count = array_len(file, "tokenizer.ggml.tokens")
+    assert array_len(file, "tokenizer.ggml.token_type") == count
+    assert !is_token(tokenizer, count.to_u32())
     seen.add("tokenizer: ${gguf.get_str(file, "tokenizer.ggml.model") ?? ""}")
 
     let text = bllama.fuzz_files.text(mut t)
@@ -91,6 +94,10 @@ fn use_tokenizer(mut t: std.Tape, mut seen: Tally, file: Vec<u8>, limit: u64) ne
     assert streamed == std.text.from_utf8_lossy(whole)
     // A token decodes to at most a few copies of its piece, plus a bounded amount for odd pieces.
     within(before, (262144 + file.len() * 8) * (ids.len() + 1), "decoding")
+}
+
+fn array_len(file: [u8], key: str) -> u64 {
+    if gguf.get_array_info(file, key) is .Some(info) { info.count } else { 0 }
 }
 
 /// Whether the tokenizer can decode `id`.
