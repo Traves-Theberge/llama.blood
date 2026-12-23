@@ -7,6 +7,10 @@ pub enum ModelError { MissingKey, Unsupported, BadShape, MissingTensor, ContextF
 /// Largest accepted value for any size in the metadata.
 const MAX_SIZE: u64 = 1048576
 
+/// Most tensors a file may have: llama.cpp allows 512 layers, and Llama layers have 9 tensors.
+/// Finding a tensor scans the whole list, so without a limit loading could take hours.
+const MAX_TENSORS: u64 = 8192
+
 pub struct Config {
     pub dim: u64,
     pub hidden: u64,
@@ -72,6 +76,7 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
 }
 
 fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
+    if info.tensor_count > MAX_TENSORS { fail .Unsupported }
     let dim = size(file, "llama.embedding_length")?
     let heads = size(file, "llama.attention.head_count")?
     let kv_heads = size_or(file, "llama.attention.head_count_kv", heads)?
