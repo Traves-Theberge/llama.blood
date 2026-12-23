@@ -1,6 +1,6 @@
 /// Choosing the next token: Checklist Item #13.
 ///
-/// Follows llama.cpp's default sampler chain, in its order and with its rounding, so the same seed
+/// Follows llama.cpp's samplers, in the same order and with the same rounding, so the same seed
 /// and logits give the same token. That includes the order of equal logits, which `gnu_sort` decides.
 namespace bllama.sampler
 
@@ -68,6 +68,61 @@ pub fn Settings.check(s: Settings) fails { SettingsError } {
     if s.mirostat > 2 { fail .BadMirostat }
 }
 
+/// A step that changes or drops candidates.
+@derive(Copy, Eq, Show)
+pub enum Step { Penalties, Dry, TopNSigma, TopK, Typical, TopP, MinP, Xtc, Temperature, Infill, Adaptive }
+
+/// Which steps to take, and settings that only the server has.
+pub struct Chain {
+    pub steps: Vec<Step>,
+    /// Some steps leave at least this many candidates.
+    pub min_keep: u64,
+    /// `Step.Adaptive` prefers tokens that keep the average probability near this; a negative one turns it off.
+    pub adaptive_target: f32,
+    /// How slowly that average forgets.
+    pub adaptive_decay: f32,
+    /// Texts that end a sequence for the DRY penalty.
+    pub breakers: Vec<str>,
+}
+
+/// llama.cpp's defaults.
+pub fn Chain.standard() -> Chain {
+    Chain {
+        steps: [.Penalties, .Dry, .TopNSigma, .TopK, .Typical, .TopP, .MinP, .Xtc, .Temperature],
+        min_keep: 0, adaptive_target: -1.0, adaptive_decay: 0.9, breakers: ["\n", ":", "\"", "*"],
+    }
+}
+
+const STEP_NAMES: [(str, str, Step); 11] = [
+    ("dry", "d", .Dry), ("top_k", "k", .TopK), ("typ_p", "y", .Typical), ("top_p", "p", .TopP), ("top_n_sigma", "s", .TopNSigma),
+    ("min_p", "m", .MinP), ("temperature", "t", .Temperature), ("xtc", "x", .Xtc), ("infill", "i", .Infill), ("penalties", "e", .Penalties),
+    ("adaptive_p", "a", .Adaptive),
+]
+
+/// The step that llama.cpp knows by `name`.
+pub fn step_named(name: str) -> std.Option<Step> {
+    let lower = std.text.ascii_lower_str(name)
+    match lower {
+        "nucleus" => return .Some(.TopP),
+        "temp" => return .Some(.Temperature),
+        "typ" => return .Some(.Typical),
+        _ => {},
+    }
+    for (known, _, step) in STEP_NAMES {
+        if lower == known || lower == known.replace("_", "-") || lower == known.replace("_", "") { return .Some(step) }
+    }
+    .None
+}
+
+/// The steps with these letters, in the same order.
+pub fn steps_of(letters: str) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for i in 0..letters.len() {
+        for (_, letter, step) in STEP_NAMES { if letters.byte(i) == letter.byte(0) { out.push(step) } }
+    }
+    out
+}
+
 /// A token still in the running. `p` is its probability once `softmax` has run.
 @derive(Copy)
 pub struct Candidate { pub id: u32, pub logit: f32, pub p: f32 }
@@ -75,9 +130,11 @@ pub struct Candidate { pub id: u32, pub logit: f32, pub p: f32 }
 pub struct Sampler {
     priv settings: Settings,
     priv history: Vec<u32>,
-    /// Whether each token ends a sequence for the DRY penalty; empty when that is off.
-    priv breaks: Vec<bool>,
-    priv xtc_random: bllama.mt19937.Random,
+    priv chain: Chain,
+    /// What ends a sequence for the DRY penalty; empty when that is off.
+    priv breaks: Map<u32, Vec<Vec<u32>>>,
+    /// One for each XTC step.
+    priv xtc_random: Vec<bllama.mt19937.Random>,
     priv random: bllama.mt19937.Random,
     /// Mirostat's running limit on surprise.
     priv mu: f32,
@@ -85,6 +142,14 @@ pub struct Sampler {
     pub candidates: Vec<Candidate>,
     /// Whether `candidates` is known to run from highest to lowest logit.
     priv sorted: bool,
+    /// Whether candidate `i` is still token `i`.
+    priv whole: bool,
+    /// For `Step.Adaptive`: the fading sum of probabilities and of their weights, and the probability of the token that was
+    /// just chosen.
+    priv adaptive: (f32, f32, std.Option<f32>),
+    /// For `Step.Infill`: the text of every token, and the ones that end a reply.
+    priv texts: Vec<Vec<u8>>,
+    priv ends: Vec<u32>,
     /// What the tokens picked by `pick_allowed` must follow.
     pub grammar: std.Option<bllama.grammar.Grammar>,
     /// How long the model may think. While it thinks, a grammar that waits for its start is not looked at.
@@ -97,13 +162,30 @@ pub struct Sampler {
     pub weigh: bool,
 }
 
-pub fn Sampler.new(s: Settings, t: bllama.tokenizer.Tokenizer) -> Sampler fails { SettingsError } {
+pub fn Sampler.new(s: Settings, t: bllama.tokenizer.Tokenizer) -> Sampler fails { SettingsError } { Sampler.with(s, Chain.standard(), t)? }
+
+/// A sampler that takes other steps than the usual ones. Mirostat ignores them.
+pub fn Sampler.with(s: Settings, chain: Chain, t: bllama.tokenizer.Tokenizer) -> Sampler fails { SettingsError } {
     s.check()?
-    let breaks: Vec<bool> = if s.dry_multiplier != 0.0 { t.sequence_breaks() } else { [] }
+    let breaks: Map<u32, Vec<Vec<u32>>> = if s.dry_multiplier != 0.0 && chain.steps.contains(.Dry) { t.sequence_breaks(chain.breakers) } else { Map.new() }
+    let xtc_random: Vec<bllama.mt19937.Random> = []
+    for step in chain.steps { if step == .Xtc { xtc_random.push(bllama.mt19937.Random.new(s.seed)) } }
+    let texts: Vec<Vec<u8>> = []
+    if chain.steps.contains(.Infill) {
+        for id in 0..t.count() {
+            let text = std.bytes.Bytes.new()
+            let _ = try { t.push_piece(id.to_u32(), mut text)? }
+            texts.push(text.into_vec())
+        }
+    }
+    let weight = 1.0 / (1.0 - chain.adaptive_decay)
+    let biases: Vec<(u32, f32)> = []
+    for id in t.suppressed { biases.push((id, std.f32.NEG_INFINITY)) }
     Sampler {
-        settings: s.clone(), history: [], breaks,
-        xtc_random: bllama.mt19937.Random.new(s.seed), random: bllama.mt19937.Random.new(s.seed),
-        mu: 2.0 * s.mirostat_tau, candidates: [], sorted: false, grammar: .None, budget: .None, lazy: false, biases: [], weigh: false,
+        settings: s.clone(), chain: chain.clone(), history: [], breaks, xtc_random, random: bllama.mt19937.Random.new(s.seed),
+        mu: 2.0 * s.mirostat_tau, candidates: [], sorted: false, whole: false,
+        adaptive: (chain.adaptive_target / (1.0 - chain.adaptive_decay), weight, .None), texts, ends: t.ends.clone(),
+        grammar: .None, budget: .None, lazy: false, biases, weigh: false,
     }
 }
 
@@ -114,8 +196,18 @@ pub fn Sampler.accept(mut s: Sampler, id: u32) { s.history.push(id) }
 pub fn Sampler.pick(mut s: Sampler, logits: [f32]) -> u32 {
     s.load(logits)
     let id = s.choose()
-    s.history.push(id)
+    s.keep(id)
     id
+}
+
+/// Records the chosen token.
+fn Sampler.keep(mut s: Sampler, id: u32) {
+    s.history.push(id)
+    let (sum, weight, chosen) = s.adaptive
+    if chosen is .Some(p) {
+        let decay = s.chain.adaptive_decay
+        s.adaptive = (p + decay * sum, 1.0 + decay * weight, .None)
+    }
 }
 
 /// `pick`, but only among the tokens that `grammar` and `budget` allow. Like llama.cpp, this first tries a
@@ -147,7 +239,7 @@ fails { bllama.grammar.GrammarError } {
     } else {
         s.think(t, id)
     }
-    s.history.push(id)
+    s.keep(id)
     id
 }
 
@@ -172,6 +264,7 @@ fn Sampler.load(mut s: Sampler, logits: [f32]) {
     s.candidates.clear()
     for id in 0..logits.len() { s.candidates.push(Candidate { id: id.to_u32(), logit: logits[id], p: 0.0 }) }
     s.sorted = false
+    s.whole = true
 }
 
 /// Picks one of `candidates`, which must hold every token in order.
@@ -183,7 +276,9 @@ fn Sampler.choose(mut s: Sampler) -> u32 {
         s.mirostat_v1(vocab)
     } else if mirostat == 2 {
         s.mirostat_v2()
-    } else if s.settings.temp <= 0.0 && !s.weigh {
+    } else if s.chain.steps.contains(.Adaptive) {
+        s.adapt()
+    } else if s.is_greedy() {
         s.likeliest()
     } else {
         s.draw()
@@ -191,19 +286,41 @@ fn Sampler.choose(mut s: Sampler) -> u32 {
     s.candidates[at].id
 }
 
+/// Whether the last step leaves one token, so that there is nothing to draw.
+fn Sampler.is_greedy(s: Sampler) -> bool {
+    let n = s.chain.steps.len()
+    if s.weigh || n == 0 { return false }
+    match s.chain.steps[n - 1] {
+        .Temperature => s.settings.temp <= 0.0 && s.settings.dynatemp_range <= 0.0,
+        .TopK => s.settings.top_k == 1,
+        _ => false,
+    }
+}
+
 /// Everything before the final draw. Afterwards `candidates` holds the tokens left and their logits.
 fn Sampler.filter(mut s: Sampler) {
     for (id, bias) in s.biases { s.candidates[id.to_u64()].logit += bias }
     if s.settings.mirostat == 0 {
-        s.penalize()
-        s.penalize_sequences()
-        s.keep_near_best()
-        s.keep_top_k()
-        s.keep_typical()
-        s.keep_top_p()
-        s.keep_min_p()
-        s.drop_likeliest()
-        s.vary_temperature()
+        let xtc: u64 = 0
+        for i in 0..s.chain.steps.len() {
+            match s.chain.steps[i] {
+                .Penalties => s.penalize(),
+                .Dry => s.penalize_sequences(),
+                .TopNSigma => s.keep_near_best(),
+                .TopK => s.keep_top_k(),
+                .Typical => s.keep_typical(),
+                .TopP => s.keep_top_p(),
+                .MinP => s.keep_min_p(),
+                .Xtc => {
+                    s.drop_likeliest(xtc)
+                    xtc += 1
+                },
+                .Temperature => s.vary_temperature(),
+                .Infill => s.keep_infill(),
+                // Always the last one.
+                .Adaptive => {},
+            }
+        }
     } else {
         s.apply_temperature(s.settings.temp)
     }
@@ -259,6 +376,7 @@ fn Sampler.sort(mut s: Sampler) {
     if s.sorted { return }
     s.candidates = highest(s.candidates, s.candidates.len())
     s.sorted = true
+    s.whole = false
 }
 
 /// Sets every `p`. The sum is taken in the candidates' order, which affects its rounding.
@@ -282,21 +400,36 @@ fn Sampler.likeliest(s: Sampler) -> u64 {
     best
 }
 
-/// Repetition, frequency and presence penalties. Runs first, while candidate `i` is still token `i`.
+/// Where the candidates for these tokens are, if there are any.
+fn Sampler.places(s: Sampler, ids: [u32]) -> Vec<std.Option<u64>> {
+    let out: Vec<std.Option<u64>> = []
+    if s.whole {
+        for id in ids { out.push(.Some(id.to_u64())) }
+        return out
+    }
+    let at: Map<u32, u64> = Map.new()
+    for i in 0..s.candidates.len() { at.insert(s.candidates[i].id, i) }
+    for id in ids { out.push(at.lookup(id)) }
+    out
+}
+
+/// Repetition, frequency and presence penalties.
 fn Sampler.penalize(mut s: Sampler) {
     let repeat = s.settings.repeat_penalty
     let frequency = s.settings.frequency_penalty
     let presence = s.settings.presence_penalty
-    if repeat == 1.0 && frequency == 0.0 && presence == 0.0 { return }
+    if s.settings.repeat_last_n == 0 || repeat == 1.0 && frequency == 0.0 && presence == 0.0 { return }
+    s.sorted = false
     let recent = s.history.len() - std.num.min(s.history.len(), s.settings.repeat_last_n)
     let counts: Map<u32, u64> = Map.new()
     for i in recent..s.history.len() {
         let id = s.history[i]
         counts.insert(id, (counts.lookup(id) ?? 0) + 1)
     }
+    let places = s.places(s.history[recent..])
     for i in recent..s.history.len() {
         let .Some(count) = counts.remove(s.history[i]) else { continue }
-        let at = s.history[i].to_u64()
+        let .Some(at) = places[i - recent] else { continue }
         let logit = s.candidates[at].logit
         // Dividing a negative logit would make the token more likely.
         logit = if logit <= 0.0 { logit * repeat } else { logit / repeat }
@@ -305,7 +438,7 @@ fn Sampler.penalize(mut s: Sampler) {
 }
 
 /// The DRY penalty: find tokens that would continue an earlier sequence, and penalize them more the
-/// longer that sequence already is. Also needs candidate `i` to be token `i`.
+/// longer that sequence already is.
 fn Sampler.penalize_sequences(mut s: Sampler) {
     let allowed = s.settings.dry_allowed_length
     let count = std.num.min(s.history.len(), s.settings.dry_last_n)
@@ -315,8 +448,15 @@ fn Sampler.penalize_sequences(mut s: Sampler) {
     // Repeats do not reach back past a line break or similar.
     let limit = count
     for i in 0..count {
-        if s.breaks[s.history[end - 1 - i].to_u64()] {
-            limit = i
+        let .Some(ways) = s.breaks.lookup(s.history[end - 1 - i]) else { continue }
+        let longest: std.Option<u64> = .None
+        for way in ways {
+            if way.len() > i || longest is .Some(n) && way.len() <= n { continue }
+            // The rest of the sequence comes after its first token.
+            if s.history[end - i..end - i + way.len()] == way[..] { longest = .Some(way.len()) }
+        }
+        if longest is .Some(n) {
+            limit = i - n
             break
         }
     }
@@ -349,18 +489,21 @@ fn Sampler.penalize_sequences(mut s: Sampler) {
         if repeats[k] < allowed { continue }
         longest.insert(id, std.num.max(repeats[k], longest.lookup(id) ?? 0))
     }
+    s.sorted = false
+    let places = s.places(s.history[end - count..])
     let base = s.settings.dry_base
     // Keeps the power below the largest F32.
     let most = if base > 1.000001 { (88.72284 / bllama.mathf.log(base)).to_u64() } else { 0 }
     for k in 1..count {
         let id = s.history[end - k]
         let .Some(length) = longest.remove(id) else { continue }
-        if s.breaks[id.to_u64()] { continue }
+        let .Some(at) = places[count - k] else { continue }
+        if s.breaks.lookup(id) is .Some(ways) { if ways.contains([]) { continue } }
         let exponent = length - allowed
         if most > 0 { exponent = std.num.min(exponent, most) }
         let power = 1.0f64
         for _i in 0..exponent { power *= base.to_f64() }
-        s.candidates[id.to_u64()].logit -= (s.settings.dry_multiplier.to_f64() * power).to_f32()
+        s.candidates[at].logit -= (s.settings.dry_multiplier.to_f64() * power).to_f32()
     }
 }
 
@@ -393,8 +536,13 @@ fn Sampler.keep_near_best(mut s: Sampler) {
 fn Sampler.keep_top_k(mut s: Sampler) {
     if s.settings.top_k <= 0 { return }
     let k = std.num.min(s.settings.top_k.to_u64(), s.candidates.len())
+    if s.sorted {
+        s.candidates.truncate(k)
+        return
+    }
     s.candidates = highest(s.candidates, k)
     s.sorted = true
+    s.whole = false
 }
 
 /// Locally typical sampling: prefer tokens whose surprise is close to the average.
@@ -416,10 +564,11 @@ fn Sampler.keep_typical(mut s: Sampler) {
         let c = s.candidates[entry.at]
         kept.push(c)
         sum += c.p
-        if sum > s.settings.typical_p { break }
+        if sum > s.settings.typical_p && kept.len() >= s.chain.min_keep { break }
     }
     s.candidates = kept
     s.sorted = false
+    s.whole = false
 }
 
 fn Sampler.keep_top_p(mut s: Sampler) {
@@ -429,50 +578,59 @@ fn Sampler.keep_top_p(mut s: Sampler) {
     // The answer is usually among the first few, so avoid sorting the whole vocabulary.
     if !s.sorted && s.candidates.len() > 1024 {
         let few = highest(s.candidates, 256)
-        if reach(few, top_p) is .Some(n) {
+        if reach(few, top_p, s.chain.min_keep) is .Some(n) {
             few.truncate(n)
             s.candidates = few
             s.sorted = true
+            s.whole = false
             return
         }
     }
     s.sort()
-    if reach(s.candidates, top_p) is .Some(n) { s.candidates.truncate(n) }
+    if reach(s.candidates, top_p, s.chain.min_keep) is .Some(n) { s.candidates.truncate(n) }
 }
 
-/// How many candidates it takes for their probabilities to add up to `p`.
-fn reach(all: [Candidate], p: f32) -> std.Option<u64> {
+/// How many candidates it takes for their probabilities to add up to `p`, but at least `least`.
+fn reach(all: [Candidate], p: f32, least: u64) -> std.Option<u64> {
     let sum: f32 = 0.0
     for i in 0..all.len() {
         sum += all[i].p
-        if sum >= p { return .Some(i + 1) }
+        if sum >= p && i + 1 >= least { return .Some(i + 1) }
     }
     .None
 }
 
 fn Sampler.keep_min_p(mut s: Sampler) {
     if s.settings.min_p <= 0.0 { return }
-    let best = s.candidates[s.likeliest()]
-    let lowest = best.logit + bllama.mathf.log(s.settings.min_p)
-    let kept: Vec<Candidate> = []
-    for c in s.candidates {
-        if c.logit >= lowest { kept.push(c) }
+    let least = std.num.max(s.chain.min_keep, 1)
+    let below = bllama.mathf.log(s.settings.min_p)
+    if !s.sorted {
+        let lowest = s.candidates[s.likeliest()].logit + below
+        let kept: Vec<Candidate> = []
+        for c in s.candidates { if c.logit >= lowest { kept.push(c) } }
+        if kept.len() >= least {
+            if kept.len() < s.candidates.len() { s.whole = false }
+            s.candidates = kept
+            return
+        }
+        s.sort()
     }
-    // Only possible when `min_p` is above 1.
-    if kept.is_empty() { kept.push(best) }
-    s.candidates = kept
+    let lowest = s.candidates[0].logit + below
+    let n: u64 = 1
+    while n < s.candidates.len() && (n < least || !(s.candidates[n].logit < lowest)) { n += 1 }
+    s.candidates.truncate(n)
 }
 
 /// XTC: now and then, drop the likeliest tokens to force a less usual choice.
-fn Sampler.drop_likeliest(mut s: Sampler) {
+fn Sampler.drop_likeliest(mut s: Sampler, which: u64) {
     let threshold = s.settings.xtc_threshold
     if s.settings.xtc_probability <= 0.0 || threshold > 0.5 || s.candidates.len() < 2 { return }
-    if s.xtc_random.next_f32() > s.settings.xtc_probability { return }
+    if s.xtc_random[which].next_f32() > s.settings.xtc_probability { return }
     s.sort()
     s.softmax()
     let above: u64 = 0
     while above < s.candidates.len() && s.candidates[above].p >= threshold { above += 1 }
-    if above < 2 { return }
+    if above < 2 || s.candidates.len() - (above - 1) < s.chain.min_keep { return }
     let kept: Vec<Candidate> = []
     for i in above - 1..s.candidates.len() { kept.push(s.candidates[i]) }
     s.candidates = kept
@@ -508,8 +666,88 @@ fn Sampler.apply_temperature(mut s: Sampler, temp: f32) {
     }
 }
 
+/// For filling in the middle of a text: ends it when the end is likely enough, and joins tokens that start alike.
+fn Sampler.keep_infill(mut s: Sampler) {
+    s.sort()
+    s.softmax()
+    let (text, end) = (0.0f32, 0.0f32)
+    for c in s.candidates { if s.ends.contains(c.id) { end += c.p } else { text += c.p } }
+    if 3.0 * end * s.candidates.len().to_f32() > text {
+        let kept: Vec<Candidate> = []
+        for c in s.candidates { if s.ends.contains(c.id) { kept.push(c) } }
+        s.candidates = kept
+        return
+    }
+    let n = s.candidates.len()
+    for i in 0..n {
+        let first: [u8] = s.texts[s.candidates[i].id.to_u64()]
+        if first.is_empty() { continue }
+        for j in 0..n {
+            if s.candidates[i].logit == std.f32.NEG_INFINITY { break }
+            if i == j || s.candidates[j].logit == std.f32.NEG_INFINITY { continue }
+            if !std.bytes.starts_with(s.texts[s.candidates[j].id.to_u64()], first) { continue }
+            // The likelier one gets both probabilities.
+            let (to, from) = if s.candidates[j].p > s.candidates[i].p { (j, i) } else { (i, j) }
+            let p = s.candidates[from].p
+            s.candidates[to].p += p
+            s.candidates[from].p = 0.0
+            s.candidates[from].logit = std.f32.NEG_INFINITY
+        }
+    }
+    let texts = s.keep_probable(0.2)
+    if texts == 0 {
+        // Any token that ends a reply does the same.
+        s.candidates = [Candidate { id: s.ends[0], logit: 1.0, p: 1.0 }]
+        return
+    }
+    let _ = s.keep_probable((1.0 / (texts + 1).to_f64()).to_f32())
+}
+
+/// Keeps the tokens with at least probability `least` and those that end a reply. Returns how many of the first there are.
+fn Sampler.keep_probable(mut s: Sampler, least: f32) -> u64 {
+    let kept: Vec<Candidate> = []
+    let sum: f32 = 0.0
+    let texts: u64 = 0
+    for c in s.candidates {
+        let ends = s.ends.contains(c.id)
+        if c.p < least && !ends { continue }
+        if !ends { texts += 1 }
+        sum += c.p
+        kept.push(c)
+    }
+    for c in mut kept { c.p /= sum }
+    s.candidates = kept
+    texts
+}
+
+/// Picks a candidate at random, but prefers those whose probability brings the average closer to a target.
+fn Sampler.adapt(mut s: Sampler) -> u64 {
+    s.softmax()
+    if s.chain.adaptive_target < 0.0 { return s.draw_discrete() }
+    let before: Vec<f32> = []
+    for c in s.candidates { before.push(c.p) }
+    let target = std.num.clamp(s.chain.adaptive_target, 0.0, 1.0)
+    let (sum, weight, _) = s.adaptive
+    let wanted = std.num.clamp(if weight == 0.0 { target } else { 2.0 * target - sum / weight }, 0.0, 1.0)
+    let scale: f32 = 1.0f32 / 0.3f32
+    for c in mut s.candidates {
+        if c.logit == std.f32.NEG_INFINITY { continue }
+        let distance = std.f32.abs((c.p - wanted) * scale)
+        c.logit = 5.0 - 10.0 * distance * distance / (1.0 + distance)
+    }
+    s.softmax()
+    let at = s.draw_discrete()
+    s.adaptive = (sum, weight, .Some(before[at]))
+    at
+}
+
 /// Picks a candidate at random, by probability.
 fn Sampler.draw(mut s: Sampler) -> u64 {
+    if s.candidates.len() == 1 {
+        let _ = s.random.next_f64()
+        s.candidates[0].p = 1.0
+        return 0
+    }
     let high = s.candidates[s.likeliest()].logit
     let sum: f64 = 0.0
     for c in mut s.candidates {

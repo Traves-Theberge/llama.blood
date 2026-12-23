@@ -64,6 +64,8 @@ pub struct Tokenizer {
     priv add_bos: bool,
     priv add_eos: bool,
     priv add_space_prefix: bool,
+    /// Tokens that the model file says must never be picked.
+    pub suppressed: Vec<u32>,
 }
 
 struct Bpe {
@@ -153,6 +155,14 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
         }
     }
 
+    let suppressed: Vec<u32> = []
+    if gguf.find_kv(file, "tokenizer.ggml.suppress_tokens").is_some() {
+        let .Some(info) = gguf.get_array_info(file, "tokenizer.ggml.suppress_tokens") else { fail .BadVocab }
+        if info.count > count { fail .BadVocab }
+        // A negative one is large as an unsigned number.
+        for id in words(file, "tokenizer.ggml.suppress_tokens", .Int32, info.count)? { if id.to_u64() < count { suppressed.push(id) } }
+    }
+
     let bpe: std.Option<Bpe> = if is_bpe { .Some(load_bpe(file)?) } else { .None }
     let bos_by_default = if bpe is .Some(b) { b.splitter == .Llama3 } else { true }
     Tokenizer {
@@ -160,6 +170,7 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
         add_bos: gguf.get_bool(file, "tokenizer.ggml.add_bos_token") ?? bos_by_default,
         add_eos: gguf.get_bool(file, "tokenizer.ggml.add_eos_token") ?? false,
         add_space_prefix: gguf.get_bool(file, "tokenizer.ggml.add_space_prefix") ?? !is_bpe,
+        suppressed,
     }
 }
 
@@ -459,19 +470,52 @@ fn Tokenizer.push_known(t: Tokenizer, id: u32, mut out: std.bytes.Bytes) {
     out.push_str(t.pieces[i].replace(SPACE, " "))
 }
 
-/// For each token, whether its text has a character that ends a sequence for the DRY penalty.
-/// The characters are llama.cpp's defaults.
-pub fn Tokenizer.sequence_breaks(t: Tokenizer) -> Vec<bool> {
-    let out: Vec<bool> = Vec.with_capacity(t.pieces.len())
+/// The text of a token, with the names of control tokens.
+pub fn Tokenizer.full_text(t: Tokenizer, id: u32) -> Vec<u8> {
     let text = std.bytes.Bytes.new()
-    for id in 0..t.pieces.len() {
-        text.clear()
-        t.push_known(id.to_u32(), mut text)
-        // Control tokens print nothing, but llama.cpp searches their names.
-        if text.is_empty() { text.push_str(t.pieces[id]) }
-        let found = false
-        for b in text.view_of() { found = found || b == 10 || b == 34 || b == 42 || b == 58 }
-        out.push(found)
+    t.push_known(id, mut text)
+    // Control tokens print nothing, but llama.cpp searches their names.
+    if text.is_empty() { text.push_str(t.pieces[id.to_u64()]) }
+    text.into_vec()
+}
+
+/// How `breakers`, which end a sequence for the DRY penalty, can be written: maps each token that can start one to the
+/// tokens that must follow, which can be none.
+pub fn Tokenizer.sequence_breaks(t: Tokenizer, breakers: [str]) -> Map<u32, Vec<Vec<u32>>> {
+    let out: Map<u32, Vec<Vec<u32>>> = Map.new()
+    let texts: Vec<Vec<u8>> = Vec.with_capacity(t.pieces.len())
+    for id in 0..t.pieces.len() { texts.push(t.full_text(id.to_u32())) }
+    for name in breakers {
+        let want = std.bytes.of_str(name)
+        want.truncate(std.num.min(std.num.min(want.len(), 40), std.bytes.find_byte(want, 0, want.len(), 0)))
+        if want.is_empty() { continue }
+        // What must follow after the first `i` bytes.
+        let rests: Vec<std.Option<Vec<u32>>> = []
+        for _i in 0..=want.len() { rests.push(.None) }
+        for id in 0..texts.len() {
+            let text: [u8] = texts[id]
+            let ways: Vec<Vec<u32>> = []
+            if std.bytes.find(text, 0, text.len(), want) < text.len() {
+                ways.push([])
+            } else {
+                for at in 0..text.len() {
+                    if text[at] != want[0] { continue }
+                    let n: u64 = 1
+                    while n < want.len() && at + n < text.len() && text[at + n] == want[n] { n += 1 }
+                    if n < want.len() && at + n < text.len() { continue }
+                    if rests[n].is_none() {
+                        let rest = t.encode_part(std.text.from_utf8_lossy(want[n..]), false)
+                        rest.truncate(20)
+                        rests[n] = .Some(rest)
+                    }
+                    if rests[n] is .Some(rest) { ways.push(rest.clone()) }
+                }
+            }
+            if ways.is_empty() { continue }
+            let all = out.lookup(id.to_u32()) ?? []
+            for way in ways { if !all.contains(way) { all.push(way.clone()) } }
+            out.insert(id.to_u32(), all)
+        }
     }
     out
 }

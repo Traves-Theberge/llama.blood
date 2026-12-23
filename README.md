@@ -81,7 +81,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 - **Log probabilities:** `logprobs` with `top_logprobs`.
 - **Tool calls:** `tools`, `tool_choice` and `parallel_tool_calls`, in the format that the model was trained on.
 - **Reasoning:** thoughts arrive in `reasoning_content`. `reasoning_budget_tokens` limits them, and `chat_template_kwargs` can turn them off.
-- **Not supported:** images, audio, several replies at once (`n`), and changing the order of samplers. Requests that need them get an error.
+- **Sampling:** all of llama.cpp's samplers, in the order that `samplers` gives.
+- **Not supported:** images, audio, and several replies at once (`n`). Requests that need them get an error.
 
 ### In the browser
 

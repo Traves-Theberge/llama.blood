@@ -57,6 +57,7 @@ pub struct Request {
     /// Whether to report the odds in the final draw instead of the model's own.
     pub odds_after: bool,
     pub settings: bllama.sampler.Settings,
+    pub chain: bllama.sampler.Chain,
     /// Added to the logits of tokens.
     pub biases: Vec<(u32, f32)>,
     /// A grammar in GBNF that the reply must follow, or nothing.
@@ -346,14 +347,14 @@ fn string(values: bllama.json.Json, key: str) -> str fails { ApiError } {
 }
 
 /// Fields that would change the reply in ways that bllama can't, unless they are off.
-const MISSING: [str; 5] = ["verbose", "return_progress", "min_keep", "samplers", "dry_sequence_breakers"]
+const MISSING: [str; 2] = ["verbose", "return_progress"]
 
 /// Reads the parameters. `seed` is used unless they have one.
 pub fn Request.read(values: bllama.json.Json, seed: u32) -> Request fails { ApiError } {
     for key in MISSING { if value_of(values, key) is .Some(v) { if !is_off(v) { fail bad_field(key, "bllama does not support this value") } } }
     let r = Request {
         stream: false, include_usage: false, timings: false, stops: [], max_tokens: .None, indent: 0, time: -1, reuse: true, keep: 0, discard: 0,
-        odds: 0, odds_after: false, settings: bllama.sampler.Settings.standard(), biases: [], grammar: [],
+        odds: 0, odds_after: false, settings: bllama.sampler.Settings.standard(), chain: bllama.sampler.Chain.standard(), biases: [], grammar: [],
     }
     r.timings = flag(values, "timings_per_token", false)?
     r.stream = flag(values, "stream", false)?
@@ -396,20 +397,51 @@ pub fn Request.read(values: bllama.json.Json, seed: u32) -> Request fails { ApiE
     s.mirostat = std.num.clamp(mirostat, 0, 2).to_u64()
     s.mirostat_tau = any_number(values, "mirostat_tau", s.mirostat_tau)?
     s.mirostat_eta = any_number(values, "mirostat_eta", s.mirostat_eta)?
+    r.chain.adaptive_target = number(values, "adaptive_target", -std.f32.MAX, 1.0, r.chain.adaptive_target)?
+    r.chain.adaptive_decay = any_number(values, "adaptive_decay", r.chain.adaptive_decay)?
+    if !(r.chain.adaptive_decay >= 0.0 && r.chain.adaptive_decay <= 0.99) {
+        fail bad_field("adaptive_decay", "Value must be between 0.000000 <= value <= 0.990000, but got ${six_decimals(r.chain.adaptive_decay)}")
+    }
     // The largest seed, which -1 becomes too, asks for a random one.
     let wanted = (whole(values, ["seed"], -MAX_I32 - 1, MAX_I32, -1)? & 0xffffffff).to_u32()
     s.seed = if wanted == std.u32.MAX { seed } else { wanted }
     r.settings = s
     let odds = whole(values, ["n_probs", "logprobs"], -MAX_I32 - 1, MAX_I32, 0)?
     r.odds = std.num.max(odds, 0).to_u64()
+    r.chain.min_keep = whole(values, ["min_keep"], 0, MAX_I32, 0)?.to_u64()
     let _backend = flag(values, "backend_sampling", false)?
     r.odds_after = flag(values, "post_sampling_probs", false)?
     if value_of(values, "lora") is .Some(v) {
         if !(v is .List(_)) { fail bad_field("lora", "Error: 'lora' must be an array of objects with 'id' and 'scale' fields") }
-        if !v.is_empty() { fail bad_field("lora", "bllama does not support this value") }
+        // Like llama-server without adapters, this accepts any.
     }
+    if value_of(values, "dry_sequence_breakers") is .Some(v) { r.chain.breakers = breakers_of(v)? }
     r.stops = stops_of(values)?
+    match value_of(values, "samplers") ?? .Null {
+        .List(names) => {
+            r.chain.steps = []
+            for name in names {
+                let .Text(name) = name else { fail bad_field("samplers", mistyped("string", name)) }
+                if bllama.sampler.step_named(name) is .Some(step) { r.chain.steps.push(step) }
+            }
+        },
+        .Text(letters) => r.chain.steps = bllama.sampler.steps_of(letters),
+        _ => {},
+    }
     r
+}
+
+/// Like C's `%f`.
+fn six_decimals(x: f32) -> str {
+    let size = x.abs().to_f64()
+    if !(size < 1000000000000.0) { return bllama.json.number(x.to_f64()) }
+    // This product is exact, because `x` has only 24 significant bits.
+    let millionths = size * 1000000.0
+    let n = millionths.to_u64()
+    let rest = millionths - n.to_f64()
+    if rest > 0.5 || rest == 0.5 && n % 2 == 1 { n += 1 }
+    let tail = "${n % 1000000}"
+    "${if x < 0.0 { "-" } else { "" }}${n / 1000000}.${"0".repeat(6 - tail.len())}$tail"
 }
 
 fn milliseconds(v: bllama.json.Json) -> i64 fails { ApiError } {
@@ -422,6 +454,19 @@ fn milliseconds(v: bllama.json.Json) -> i64 fails { ApiError } {
     }
     if n < -1 { fail bad_field("t_max_predict_ms", "Value must be between -1 <= value <= ${std.i64.MAX}, but got $n") }
     n
+}
+
+fn breakers_of(v: bllama.json.Json) -> Vec<str> fails { ApiError } {
+    let out: Vec<str> = []
+    let bad = v.is_empty()
+    if v is .List(items) {
+        for item in items { if item is .Text(s) { if !out.contains(s) { out.push(s.clone()) } } else { bad = true } }
+    } else {
+        bad = true
+    }
+    if bad { fail bad_field("dry_sequence_breakers", "Error: dry_sequence_breakers must be a non-empty array of strings") }
+    if out.len() > 64 { fail bad_field("dry_sequence_breakers", "Error: dry_sequence_breakers must contain at most 64 distinct entries") }
+    out
 }
 
 /// Whether `v` switches a feature off: false, zero or empty.
@@ -542,8 +587,10 @@ pub fn Engine.read(e: Engine, body: [u8], seed: u32, key: [u8], now: bllama.strf
     let budget = read_budget(c.values, t, c.format.lazy)?
     for text in c.format.stops { r.stops.push(text.clone()) }
 
-    let sampler = bllama.sampler.Sampler.new(r.settings, t) catch { why => fail unusable(why) }
-    sampler.biases = r.biases.clone()
+    let sampler = bllama.sampler.Sampler.with(r.settings, r.chain, t) catch { why => fail unusable(why) }
+    let biases = r.biases.clone()
+    for b in sampler.biases { biases.push(b) }
+    sampler.biases = biases
     sampler.weigh = r.odds > 0
     sampler.lazy = c.format.lazy
     let opening = bllama.turn.tokens_of(t, c.format.opening)

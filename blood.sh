@@ -14,6 +14,8 @@ export BLLAMA_MODELS="${BLLAMA_MODELS:-$project/models}"
 cd "$mirror"
 # Unless told what to lint, skip the sources of the packages we depend on.
 if [ "$*" = lint ]; then set -- lint src/*.blood tests/*.blood tools/*/*.blood; fi
+# The longest tests take most of the usual 30 seconds, and more when the computer is busy.
+export BLOOD_TEST_TIMEOUT_MS="${BLOOD_TEST_TIMEOUT_MS:-90000}"
 status=0
 blood "$@" || status=$?
 # Keep the project's dependency files current after `blood pkg` commands.

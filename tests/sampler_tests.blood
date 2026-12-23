@@ -59,6 +59,40 @@ fn summarize(candidates: [bllama.sampler.Candidate]) -> (u64, u64) {
     (kept, sum)
 }
 
+/// What a sampler with these steps picks and leaves of four candidates.
+fn left(chain: bllama.sampler.Chain, s: bllama.sampler.Settings, t: bllama.tokenizer.Tokenizer, logits: [f32]) -> (u32, Vec<u32>)
+fails { bllama.sampler.SettingsError } {
+    let sampler = bllama.sampler.Sampler.with(s, chain, t)?
+    let id = sampler.pick(logits)
+    let ids: Vec<u32> = []
+    for c in sampler.candidates { ids.push(c.id) }
+    (id, ids)
+}
+
+test "steps run in the given order" {
+    provide { std.sys.Host } {
+        let t = bllama.tokenizer.Tokenizer.load(bllama.testing_tests.model("stories15M.gguf")?)?
+        let logits: [f32; 4] = [1.0, 4.0, 3.9, 0.0]
+        let s = bllama.sampler.Settings.standard()
+        s.temp = 100.0
+        s.min_p = 0.5
+        let chain = bllama.sampler.Chain.standard()
+        // A high temperature evens out the odds, so it matters whether it comes first.
+        chain.steps = [.MinP, .Temperature]
+        assert left(chain, s, t, logits)?.1 == [1u32, 2]
+        chain.steps = [.Temperature, .MinP]
+        assert left(chain, s, t, logits)?.1.len() == 4
+        chain.steps = [.MinP]
+        chain.min_keep = 3
+        assert left(chain, s, t, logits)?.1 == [1u32, 2, 0]
+        s.top_k = 1
+        chain.steps = [.TopK]
+        assert left(chain, s, t, logits)? == (1u32, [1u32])
+        chain.steps = []
+        assert left(chain, s, t, logits)?.1.len() == 4
+    }
+}
+
 test "unusable settings are refused" {
     let s = bllama.sampler.Settings.standard()
     s.check()?

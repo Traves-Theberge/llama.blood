@@ -56,6 +56,7 @@ Check off items only after passing their corresponding parity gate in `docs/HAND
 - [x] **#13 — Implement token samplers**
   - Temperature, Top-K, Top-P (nucleus), Min-P, and repetition penalty
   - Passed 2026-12-23: `./blood.sh test` compares 38 settings x 32 steps with llama.cpp's own sampler chain (candidates, logit bits and picks), and `sampler-suite` reports `identical: true` for all 4 seeded runs of up to 200 tokens on both stories15M Q4_0 and SmolLM2 Q4_K_M
+  - Extended 2026-12-23 to every step in any order, with `min_keep`, adaptive-p, infill and custom DRY breakers: `api_suite.py --samplers` gives the same replies as `llama-server` for all 172 requests, 150 of them with random settings
 - [x] **#18 — Implement chat templates**
   - Format messages exactly as llama.cpp does for the template named in the model's metadata; refuse templates that aren't recognized
   - Passed 2026-12-23: `./blood.sh test` compares 55 formats x 15 conversations and 1,648 template sources with llama.cpp. `bllama-cli --chat` gives the same prompt and reply tokens as llama.cpp for 3 SmolLM2 conversations rendered with its real Jinja template

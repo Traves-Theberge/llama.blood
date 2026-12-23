@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
 import urllib.error
 import urllib.request
@@ -251,6 +252,47 @@ CHAT_CASES: list[dict[str, Any]] = [
     {"max_tokens": 3},
 ]
 
+
+def sampler_cases(count: int) -> list[dict[str, Any]]:
+    """Requests with random sampling settings. They always report the odds after sampling, which show what each step left."""
+    rng = random.Random(20261223)
+    steps = ["dry", "top_k", "top-p", "typ_p", "min_p", "topnsigma", "temperature", "xtc", "infill", "penalties", "adaptive_p", "Nucleus", "temp", "what"]
+    ranges: dict[str, list[Any]] = {
+        "temperature": [0, 0.3, 0.8, 1.0, 1.7], "top_k": [0, 1, 5, 40, 300], "top_p": [0.3, 0.9, 0.99, 1.0], "min_p": [0, 0.01, 0.1, 0.5],
+        "typical_p": [0.4, 0.9, 1.0], "top_n_sigma": [-1, 2.0, 5.0], "xtc_probability": [0, 0.5, 1.0], "xtc_threshold": [0.02, 0.1],
+        "dynatemp_range": [0, 0.5], "min_keep": [0, 1, 3, 50], "repeat_penalty": [1.0, 1.3], "presence_penalty": [0, 0.5], "repeat_last_n": [0, 5, 64],
+        "dry_multiplier": [0, 0.8, 3.0], "dry_allowed_length": [0, 1, 2], "dry_penalty_last_n": [0, 10, 500], "adaptive_target": [-1, 0.0, 0.3, 0.7, 1.0],
+        "adaptive_decay": [0, 0.5, 0.9, 0.99], "mirostat": [0, 0, 0, 0, 0, 1, 2],
+        "dry_sequence_breakers": [["\n"], ["the", " and"], [", there was"], ["\u00e9", "Lily", "Lily"]],
+    }
+    cases = []
+    for i in range(count):
+        more: dict[str, Any] = {key: rng.choice(values) for key, values in ranges.items() if rng.random() < 0.4}
+        kind = rng.random()
+        if kind < 0.6:
+            order = rng.sample(steps, rng.randint(0, 8))
+            # Slow on a whole vocabulary, in llama.cpp too.
+            if "infill" in order:
+                order = ["top_k", *[s for s in order if s != "top_k"]]
+                more["top_k"] = rng.choice([5, 40, 300])
+            more["samplers"] = order
+        elif kind < 0.7:
+            more["samplers"] = "".join(rng.sample("dkypsmtxeaz?", 6))
+        text = "Repeat: Once upon a time, there was a girl named Lily, and once upon a time, there was a girl named Ann."
+        cases.append(ask(text, **{"max_tokens": 12, "n_probs": rng.choice([0, 3, 12]), "post_sampling_probs": True, "seed": i, **more}))
+    return cases
+
+
+SAMPLER_CASES = [
+    *sampler_cases(150),
+    ask("Hi", samplers=[], seed=1), ask("Hi", samplers="", seed=1), ask("Hi", samplers=[1]), ask("Hi", samplers=5, max_tokens=3), ask("Hi", samplers={"a": 1}, max_tokens=3),
+    ask("Hi", min_keep=-1), ask("Hi", min_keep="x"), ask("Hi", adaptive_decay=1.0), ask("Hi", adaptive_decay=-0.5), ask("Hi", adaptive_decay=1.2345678), ask("Hi", adaptive_target=5, max_tokens=3),
+    ask("Hi", dry_sequence_breakers=[]), ask("Hi", dry_sequence_breakers="x"), ask("Hi", dry_sequence_breakers=[1]), ask("Hi", dry_sequence_breakers=None, max_tokens=3),
+    ask("Hi", dry_sequence_breakers=[str(i) for i in range(65)]), ask("Hi", dry_sequence_breakers=["a"] * 70, max_tokens=3),
+    ask("Hi", lora=[], max_tokens=3), ask("Hi", lora=[{"id": 3, "scale": 1}], max_tokens=3), ask("Hi", lora=5),
+    ask("Hi", backend_sampling=True, max_tokens=3), ask("Hi", return_tokens=True, max_tokens=3),
+]
+
 # These differ from run to run or name the program.
 VOLATILE = ("id", "created", "model", "system_fingerprint")
 
@@ -289,11 +331,12 @@ def main() -> int:
     p.add_argument("--dump", help="Write the replies here as the reference")
     p.add_argument("--ref", help="Compare the replies with these")
     p.add_argument("--chat", action="store_true", help="Send the requests for tools, thoughts and continued replies")
+    p.add_argument("--samplers", action="store_true", help="Send requests with random sampling settings, not streamed")
     p.add_argument("--timeout", type=float, default=120)
     args = p.parse_args()
     replies = []
-    for body in CHAT_CASES if args.chat else CASES:
-        for stream in (False, True):
+    for body in SAMPLER_CASES if args.samplers else CHAT_CASES if args.chat else CASES:
+        for stream in (False,) if args.samplers else (False, True):
             request = {**body, "stream": True} if stream else body
             # Numbers keep their digits as text, so that they are compared exactly.
             replies.append({"request": json.dumps(request), "got": send(args.url, request, args.timeout)})

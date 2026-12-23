@@ -70,11 +70,19 @@ test "bad requests are refused as in llama-server" {
     assert refusal("{").contains("[json.exception.parse_error.101]")
 }
 
+test "a request can change the order of the samplers" {
+    let r = parse(with(r#""samplers":["top_k","Nucleus","what","min-p","temp"],"min_keep":3,"adaptive_target":0.5,"dry_sequence_breakers":["a","b","a"]"#))?
+    assert r.chain.steps == [bllama.sampler.Step.TopK, .TopP, .MinP, .Temperature]
+    assert r.chain.min_keep == 3 && r.chain.adaptive_target == 0.5 && r.chain.breakers == ["a", "b"]
+    assert parse(with(r#""samplers":"kt?""#))?.chain.steps == [bllama.sampler.Step.TopK, .Temperature]
+    assert parse(with(r#""samplers":[]"#))?.chain.steps.is_empty()
+    assert refusal(with(r#""adaptive_decay":-0.5"#)) == "Field 'adaptive_decay': Value must be between 0.000000 <= value <= 0.990000, but got -0.500000"
+    assert refusal(with(r#""adaptive_decay":1.2345678"#)).ends_with("but got 1.234568")
+}
+
 test "options that would change the reply are refused unless they are off" {
-    for field in ["\"samplers\":[\"top_k\"]", "\"min_keep\":3", "\"verbose\":true", "\"lora\":[{\"id\":0}]"] {
-        assert refusal(with(field)).contains("bllama does not support this value")
-    }
-    for field in ["\"n\":1", "\"samplers\":[]", "\"min_keep\":0", "\"user\":\"u\"", "\"never_heard_of\":1"] {
+    assert refusal(with("\"verbose\":true")).contains("bllama does not support this value")
+    for field in ["\"n\":1", "\"verbose\":false", "\"lora\":[{\"id\":0}]", "\"user\":\"u\"", "\"never_heard_of\":1"] {
         assert refusal(with(field)) == ""
     }
 }
