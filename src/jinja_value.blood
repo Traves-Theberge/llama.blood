@@ -1,0 +1,872 @@
+/// The values of a Jinja template that runs: numbers, texts, lists and objects, with llama.cpp's rules for them.
+///
+/// A template can hold the same list in two places and change it through one of them, so values live in a
+/// `Heap` and are known by their number there. Nothing is freed until the template is done; a limit on the
+/// work bounds how much that can be.
+namespace bllama.jinja
+
+/// Nested deeper than this, a value can't be read or written, as in llama.cpp.
+pub const MAX_LEVELS: u64 = 128
+
+/// How much a template may do: about one for each byte written, and 16 for each value and part of a text.
+/// llama.cpp has no such limit, and runs out of memory or never ends.
+pub const MAX_WORK: u64 = 60000000
+
+/// Why a template stops.
+pub enum Stop {
+    Wrong { why: str },
+    /// `Wrong` with the place in the template added.
+    Told { why: str },
+    /// Something that llama.cpp says it doesn't support.
+    Missing { why: str },
+    Break,
+    Continue,
+}
+
+pub fn wrong(why: str) -> Stop { .Wrong { why: why.clone() } }
+
+fn too_much() -> Stop { .Told { why: "the template does too much work" } }
+
+fn too_deep() -> Stop { wrong("value is nested more than $MAX_LEVELS levels deep") }
+
+/// Part of a text. Text that a user wrote is told apart from the template's own.
+pub struct Part { pub input: bool, pub text: Vec<u8> }
+
+pub enum Value {
+    Int { n: i64 },
+    Float { x: f64 },
+    Text { parts: Vec<Part> },
+    Bool { on: bool },
+    /// `fixed` for a tuple.
+    List { at: u32, fixed: bool },
+    Object { at: u32 },
+    None,
+    /// `hint` tells what was not found.
+    Undefined { hint: str },
+    /// A function that comes with llama.cpp; `of` is the value it is a method of.
+    Builtin { name: str, of: std.Option<u32> },
+    /// A macro, defined by node `node`.
+    Macro { name: str, node: u32 },
+    /// The body of the call block `node`, with the variables it saw.
+    Caller { node: u32, saved: u32 },
+    Keyword { name: str, value: u32 },
+}
+
+pub struct Object {
+    pub pairs: Vec<(u32, u32)>,
+    /// Where each key is in `pairs`; see `Heap.key`.
+    index: Map<Vec<u8>, u64>,
+    /// Has no methods, so that they can't hide a field.
+    pub bare: bool,
+}
+
+pub struct Heap {
+    pub values: Vec<Value>,
+    pub lists: Vec<Vec<u32>>,
+    pub objects: Vec<Object>,
+    /// The work that is left, see `MAX_WORK`.
+    left: u64,
+    /// Whether to keep track of what the template uses.
+    pub watch: bool,
+    used: Set<u32>,
+    ops: Set<(u32, str)>,
+}
+
+/// Values that every heap starts with.
+pub const NOTHING: u32 = 0
+
+pub const FALSE: u32 = 1
+
+pub const TRUE: u32 = 2
+
+pub const NONE: u32 = 3
+
+pub fn Heap.new(watch: bool) -> Heap {
+    Heap {
+        values: [.Undefined { hint: "" }, .Bool(false), .Bool(true), .None],
+        lists: [],
+        objects: [],
+        left: MAX_WORK,
+        watch,
+        used: Set.new(),
+        ops: Set.new(),
+    }
+}
+
+pub fn text_value(text: str) -> Value { .Text { parts: [Part { input: false, text: std.bytes.of_str(text) }] } }
+
+pub fn Heap.spend(mut h: Heap, work: u64) fails { Stop } {
+    if work > h.left { fail too_much() }
+    h.left -= work
+}
+
+pub fn Heap.add(mut h: Heap, move value: Value) -> u32 fails { Stop } {
+    h.spend(16)?
+    h.values.push(value)
+    h.values.len().to_u32() - 1
+}
+
+pub fn flag(on: bool) -> u32 { if on { TRUE } else { FALSE } }
+
+pub fn Heap.int(mut h: Heap, n: i64) -> u32 fails { Stop } { h.add(.Int(n))? }
+
+pub fn Heap.float(mut h: Heap, x: f64) -> u32 fails { Stop } { h.add(.Float(x))? }
+
+pub fn Heap.undefined(mut h: Heap, hint: str) -> u32 fails { Stop } { h.add(.Undefined { hint: hint.clone() })? }
+
+pub fn Heap.text(mut h: Heap, move text: Vec<u8>) -> u32 fails { Stop } {
+    let part = Part { input: false, text }
+    h.parts([part])?
+}
+
+pub fn Heap.str(mut h: Heap, text: str) -> u32 fails { Stop } { h.text(std.bytes.of_str(text))? }
+
+pub fn Heap.parts(mut h: Heap, move parts: Vec<Part>) -> u32 fails { Stop } {
+    let work = parts.len() * 16
+    for part in parts { work += part.text.len() }
+    h.spend(work)?
+    h.add(.Text { parts })?
+}
+
+pub fn Heap.list(mut h: Heap, move items: Vec<u32>, fixed: bool) -> u32 fails { Stop } {
+    h.spend(items.len())?
+    h.lists.push(items)
+    h.add(.List { at: h.lists.len().to_u32() - 1, fixed })?
+}
+
+pub fn Heap.object(mut h: Heap, bare: bool) -> u32 fails { Stop } {
+    h.objects.push(Object { pairs: [], index: Map.new(), bare })
+    h.add(.Object(h.objects.len().to_u32() - 1))?
+}
+
+/// Another object with the same fields.
+pub fn Heap.duplicate(mut h: Heap, r: u32) -> u32 fails { Stop } {
+    let pairs = h.pairs(r)?
+    let out = h.object(false)?
+    for (key, value) in pairs { h.insert(out, key, value)? }
+    out
+}
+
+/// The name of the type of `r` in messages.
+pub fn Heap.kind(h: Heap, r: u32) -> str {
+    match h.values[r.to_u64()] {
+        .Int { .. } => "Integer",
+        .Float { .. } => "Float",
+        .Text { .. } => "String",
+        .Bool { .. } => "Boolean",
+        .List { fixed, .. } => if fixed { "Tuple" } else { "Array" },
+        .Object { .. } => "Object",
+        .None => "None",
+        .Undefined { hint } => if hint.is_empty() { "Undefined" } else { "Undefined (hint: '$hint')" },
+        .Builtin { .. } | .Macro { .. } | .Caller { .. } => "Function",
+        .Keyword { .. } => "KwArg",
+    }
+}
+
+pub fn Heap.is_int(h: Heap, r: u32) -> bool { h.values[r.to_u64()] is .Int { .. } }
+
+pub fn Heap.is_float(h: Heap, r: u32) -> bool { h.values[r.to_u64()] is .Float { .. } }
+
+pub fn Heap.is_number(h: Heap, r: u32) -> bool { h.is_int(r) || h.is_float(r) }
+
+pub fn Heap.is_text(h: Heap, r: u32) -> bool { h.values[r.to_u64()] is .Text { .. } }
+
+pub fn Heap.is_bool(h: Heap, r: u32) -> bool { h.values[r.to_u64()] is .Bool { .. } }
+
+pub fn Heap.is_list(h: Heap, r: u32) -> bool { h.values[r.to_u64()] is .List { .. } }
+
+pub fn Heap.is_fixed(h: Heap, r: u32) -> bool { h.values[r.to_u64()] is .List { fixed: true, .. } }
+
+pub fn Heap.is_object(h: Heap, r: u32) -> bool { h.values[r.to_u64()] is .Object { .. } }
+
+pub fn Heap.is_none(h: Heap, r: u32) -> bool { h.values[r.to_u64()] is .None }
+
+pub fn Heap.is_undefined(h: Heap, r: u32) -> bool { h.values[r.to_u64()] is .Undefined { .. } }
+
+pub fn Heap.is_keyword(h: Heap, r: u32) -> bool { h.values[r.to_u64()] is .Keyword { .. } }
+
+pub fn Heap.is_function(h: Heap, r: u32) -> bool {
+    match h.values[r.to_u64()] {
+        .Builtin { .. } | .Macro { .. } | .Caller { .. } => true,
+        _ => false,
+    }
+}
+
+/// The nearest whole number towards 0, within what fits.
+pub fn whole(x: f64) -> i64 {
+    if std.f64.is_nan(x) { return 0 }
+    if x >= 9223372036854775808.0 { return 9223372036854775807 }
+    if x <= -9223372036854775808.0 { return -9223372036854775807 - 1 }
+    x.to_i64()
+}
+
+fn wide(n: i64) -> f64 {
+    let x = n.to_f64()
+    if whole(x) == n { x } else if n < 0 { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+}
+
+/// A number or a boolean, as a whole number and as a fraction. They are equal to others if both are.
+fn Heap.number(h: Heap, r: u32) -> std.Option<(i64, f64)> {
+    match h.values[r.to_u64()] {
+        .Int { n } => .Some((n, wide(n))),
+        .Float { x } => .Some((if std.f64.is_finite(x) { whole(x) } else { 0 }, x)),
+        .Bool { on } => .Some(if on { (1, 1.0) } else { (0, 0.0) }),
+        _ => .None,
+    }
+}
+
+pub fn Heap.as_int(h: Heap, r: u32) -> i64 fails { Stop } {
+    let .Some((n, _)) = h.number(r) else { fail wrong("${h.kind(r)} is not an int value") }
+    n
+}
+
+pub fn Heap.as_float(h: Heap, r: u32) -> f64 fails { Stop } {
+    let .Some((_, x)) = h.number(r) else { fail wrong("${h.kind(r)} is not a float value") }
+    x
+}
+
+pub fn Heap.as_bool(h: Heap, r: u32) -> bool fails { Stop } {
+    match h.values[r.to_u64()] {
+        .Int { n } => n != 0,
+        .Float { x } => x != 0.0,
+        .Text { parts } => !is_empty(parts),
+        .Bool { on } => on,
+        .List { at, .. } => !h.lists[at.to_u64()].is_empty(),
+        .Object { at } => !h.objects[at.to_u64()].pairs.is_empty(),
+        .None | .Undefined { .. } => false,
+        _ => fail wrong("${h.kind(r)} is not a bool value"),
+    }
+}
+
+/// A copy of the items of a list.
+pub fn Heap.items(mut h: Heap, r: u32) -> Vec<u32> fails { Stop } {
+    let .List { at, .. } = h.values[r.to_u64()] else { fail wrong("${h.kind(r)} is not an array value") }
+    h.spend(h.lists[at.to_u64()].len())?
+    h.lists[at.to_u64()].clone()
+}
+
+/// A copy of the fields of an object.
+pub fn Heap.pairs(mut h: Heap, r: u32) -> Vec<(u32, u32)> fails { Stop } {
+    let .Object { at } = h.values[r.to_u64()] else { fail wrong("${h.kind(r)} is not an object value") }
+    h.spend(h.objects[at.to_u64()].pairs.len())?
+    h.objects[at.to_u64()].pairs.clone()
+}
+
+/// How many items or fields `r` has.
+pub fn Heap.count(h: Heap, r: u32) -> u64 {
+    match h.values[r.to_u64()] {
+        .List { at, .. } => h.lists[at.to_u64()].len(),
+        .Object { at } => h.objects[at.to_u64()].pairs.len(),
+        _ => 0,
+    }
+}
+
+fn is_empty(parts: [Part]) -> bool {
+    for part in parts { if !part.text.is_empty() { return false } }
+    true
+}
+
+pub fn is_input(parts: [Part]) -> bool {
+    for part in parts { if !part.input { return false } }
+    true
+}
+
+pub fn joined(parts: [Part]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { out.push_bytes(part.text) }
+    out
+}
+
+/// What `r` is as a text, in its parts.
+pub fn Heap.as_text(mut h: Heap, r: u32) -> Vec<Part> fails { Stop } {
+    if h.values[r.to_u64()] is .Text { parts } {
+        let work = parts.len() * 16
+        for part in parts { work += part.text.len() }
+        let out = parts.clone()
+        h.spend(work)?
+        return out
+    }
+    [Part { input: false, text: h.bytes(r)? }]
+}
+
+/// What `r` is as a text.
+pub fn Heap.bytes(mut h: Heap, r: u32) -> Vec<u8> fails { Stop } {
+    let out: Vec<u8> = []
+    let left = h.left
+    h.write(mut out, r, 0, mut left)?
+    h.left = left
+    h.spend(out.len())?
+    out
+}
+
+fn Heap.write(h: Heap, mut out: Vec<u8>, r: u32, depth: u64, mut left: u64) fails { Stop } {
+    if out.len() >= left { fail too_much() }
+    if depth > MAX_LEVELS { fail too_deep() }
+    match h.values[r.to_u64()] {
+        .Int { n } => out.push_str("$n"),
+        .Float { x } => out.push_str(fixed(x)),
+        .Text { parts } => for part in parts { out.push_bytes(part.text) },
+        .Bool { on } => out.push_str(if on { "True" } else { "False" }),
+        .List { at, fixed } => {
+            let items = h.lists[at.to_u64()]
+            out.push(if fixed { 40 } else { 91 })
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                h.write_inner(mut out, items[i], depth + 1, mut left)?
+            }
+            if fixed && items.len() == 1 { out.push(44) }
+            out.push(if fixed { 41 } else { 93 })
+        },
+        .Object { at } => {
+            let pairs = h.objects[at.to_u64()].pairs
+            out.push(123)
+            for i in 0..pairs.len() {
+                if i > 0 { out.push_str(", ") }
+                h.write_inner(mut out, pairs[i].0, depth + 1, mut left)?
+                out.push_str(": ")
+                h.write_inner(mut out, pairs[i].1, depth + 1, mut left)?
+            }
+            out.push(125)
+        },
+        .None => out.push_str("None"),
+        _ => fail wrong("${h.kind(r)} is not a string value"),
+    }
+}
+
+/// Writes a value inside a list or an object.
+fn Heap.write_inner(h: Heap, mut out: Vec<u8>, r: u32, depth: u64, mut left: u64) fails { Stop } {
+    match h.values[r.to_u64()] {
+        .Text { parts } => {
+            let quoted = false
+            for part in parts { if std.bytes.find_byte_opt(part.text, 39) is .Some(_) { quoted = true } }
+            if quoted { return h.write_json(mut out, r, JsonStyle.plain(), 0, mut left)? }
+            out.push(39)
+            for part in parts { out.push_bytes(part.text) }
+            out.push(39)
+        },
+        .Undefined { .. } | .Keyword { .. } => out.push_str(h.kind(r)),
+        .Builtin { name, of } => {
+            out.push_str("Function<$name>(")
+            if of is .Some(value) { h.write_marked(mut out, value, depth + 1, mut left)? }
+            out.push(41)
+        },
+        .Macro { name, .. } => out.push_str("Function<$name>()"),
+        .Caller { .. } => out.push_str("Function<caller>()"),
+        _ => h.write(mut out, r, depth, mut left)?,
+    }
+}
+
+/// Writes what a method belongs to.
+fn Heap.write_marked(h: Heap, mut out: Vec<u8>, r: u32, depth: u64, mut left: u64) fails { Stop } {
+    let .Text { parts } = h.values[r.to_u64()] else { return h.write_inner(mut out, r, depth, mut left)? }
+    for part in parts {
+        out.push_str(if part.input { "INPUT: " } else { "TMPL:  " })
+        out.push_bytes(part.text)
+        out.push(10)
+    }
+}
+
+/// How to write JSON. Below 0, `indent` puts everything on one line.
+pub struct JsonStyle { pub indent: i64, pub item: Vec<u8>, pub key: Vec<u8>, pub sorted: bool }
+
+pub fn JsonStyle.plain() -> JsonStyle { JsonStyle { indent: -1, item: std.bytes.of_str(", "), key: std.bytes.of_str(": "), sorted: false } }
+
+pub fn Heap.json(mut h: Heap, r: u32, style: JsonStyle) -> Vec<u8> fails { Stop } {
+    let out: Vec<u8> = []
+    let left = h.left
+    h.write_json(mut out, r, style, 0, mut left)?
+    h.left = left
+    h.spend(out.len())?
+    out
+}
+
+fn Heap.write_json(h: Heap, mut out: Vec<u8>, r: u32, style: JsonStyle, depth: u64, mut left: u64) fails { Stop } {
+    if out.len() >= left { fail too_much() }
+    match h.values[r.to_u64()] {
+        .Int { n } => out.push_str("$n"),
+        .Float { x } => out.push_str(json_float(x)),
+        .Text { parts } => {
+            out.push(34)
+            for part in parts { escape(mut out, part.text) }
+            out.push(34)
+        },
+        .Bool { on } => out.push_str(if on { "true" } else { "false" }),
+        .List { at, .. } => {
+            if depth >= MAX_LEVELS { fail too_deep() }
+            let items = h.lists[at.to_u64()]
+            out.push(91)
+            if !items.is_empty() {
+                if style.indent >= 0 { out.push(10) }
+                for i in 0..items.len() {
+                    write_indent(mut out, style, depth + 1, left)?
+                    h.write_json(mut out, items[i], style, depth + 1, mut left)?
+                    if i + 1 < items.len() { out.push_bytes(style.item) }
+                    if style.indent >= 0 { out.push(10) }
+                }
+                write_indent(mut out, style, depth, left)?
+            }
+            out.push(93)
+        },
+        .Object { at } => {
+            if depth >= MAX_LEVELS { fail too_deep() }
+            let pairs = h.objects[at.to_u64()].pairs
+            let keys: Vec<Vec<u8>> = []
+            let order: Vec<u64> = []
+            for i in 0..pairs.len() {
+                let key: Vec<u8> = []
+                if h.values[pairs[i].0.to_u64()] is .Float { x } { key.push_str(json_float(x)) } else { h.write(mut key, pairs[i].0, 0, mut left)? }
+                if key.len() >= left { fail too_much() }
+                left -= key.len()
+                keys.push(key)
+                order.push(i)
+            }
+            if style.sorted {
+                order.sort_by(|a: u64, b: u64| -> Ordering {
+                    match std.bytes.cmp(keys[a], keys[b]) {
+                        .Equal => if a < b { .Less } else if a > b { .Greater } else { .Equal },
+                        other => other,
+                    }
+                })
+            }
+            out.push(123)
+            if !pairs.is_empty() {
+                if style.indent >= 0 { out.push(10) }
+                for i in 0..order.len() {
+                    write_indent(mut out, style, depth + 1, left)?
+                    out.push(34)
+                    escape(mut out, keys[order[i]])
+                    out.push(34)
+                    out.push_bytes(style.key)
+                    h.write_json(mut out, pairs[order[i]].1, style, depth + 1, mut left)?
+                    if i + 1 < order.len() { out.push_bytes(style.item) }
+                    if style.indent >= 0 { out.push(10) }
+                }
+                write_indent(mut out, style, depth, left)?
+            }
+            out.push(125)
+        },
+        _ => out.push_str("null"),
+    }
+}
+
+fn write_indent(mut out: Vec<u8>, style: JsonStyle, depth: u64, left: u64) fails { Stop } {
+    if style.indent <= 0 { return }
+    let width = style.indent.to_u64() * depth
+    if width >= left { fail too_much() }
+    for _i in 0..width { out.push(32) }
+}
+
+fn escape(mut out: Vec<u8>, text: [u8]) {
+    for b in text {
+        match b {
+            34 => out.push_str("\\\""),
+            92 => out.push_str("\\\\"),
+            8 => out.push_str("\\b"),
+            12 => out.push_str("\\f"),
+            10 => out.push_str("\\n"),
+            13 => out.push_str("\\r"),
+            9 => out.push_str("\\t"),
+            _ => if b < 32 { escape_unit(mut out, b.to_u32()) } else { out.push(b) },
+        }
+    }
+}
+
+fn escape_unit(mut out: Vec<u8>, unit: u32) {
+    out.push_str("\\u")
+    out.push_hex(unit.to_u64(), 4, .Lower)
+}
+
+/// Writes the characters beyond ASCII in the strings of `json` as escapes.
+pub fn to_ascii(json: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let inside = false
+    let at: u64 = 0
+    while at < json.len() {
+        let b = json[at]
+        if !inside || b < 128 {
+            if b == 34 { inside = !inside }
+            out.push(b)
+            at += 1
+            if inside && b == 92 && at < json.len() {
+                out.push(json[at])
+                at += 1
+            }
+            continue
+        }
+        let (char, len) = character(json, at)
+        if len == 0 {
+            out.push_str("\\ufffd")
+            at += 1
+            continue
+        }
+        if char <= 65535 {
+            escape_unit(mut out, char)
+        } else {
+            escape_unit(mut out, 55296 + ((char - 65536) >> 10 & 1023))
+            escape_unit(mut out, 56320 + ((char - 65536) & 1023))
+        }
+        at += len
+    }
+    out
+}
+
+/// The character at `at` and its length, which is 0 if it is not one. Allows forms that UTF-8 doesn't, as llama.cpp does.
+fn character(text: [u8], at: u64) -> (u32, u64) {
+    let b = text[at].to_u32()
+    let (len, char): (u64, u32) = if b >= 248 || b < 192 { return (0, 0) } else if b >= 240 { (4, b & 7) } else if b >= 224 { (3, b & 15) } else { (2, b & 31) }
+    if at + len > text.len() { return (0, 0) }
+    for i in 1..len {
+        if text[at + i] & 192 != 128 { return (0, 0) }
+        char = char << 6 | (text[at + i] & 63).to_u32()
+    }
+    (char, len)
+}
+
+/// `x` with 6 decimals, like C's `%f`, but without the zeros at its end.
+pub fn fixed(x: f64) -> str {
+    let sign = if std.f64.to_bits(x) >> 63 == 1 { "-" } else { "" }
+    if std.f64.is_nan(x) { return "${sign}nan" }
+    if !std.f64.is_finite(x) { return "${sign}inf" }
+    let size = std.f64.abs(x)
+    let above = std.f64.trunc(size)
+    // Exact: `size` times 10^6 is split in two products that fit.
+    let bits = std.f64.to_bits(size - above)
+    let decimals: u64 = 0
+    let shift = 1075 - (bits >> 52)
+    if bits != 0 && shift < 80 {
+        let mantissa = bits & 4503599627370495 | 4503599627370496
+        let low = (mantissa & 4294967295) * 1000000
+        let high = (mantissa >> 32) * 1000000 + (low >> 32)
+        low = low & 4294967295
+        // The product is high * 2^32 + low; what is below 2^shift is rounded, to an even number if it is half.
+        let (rest, half): (u64, u64) = if shift > 32 {
+            decimals = high >> (shift - 32).to_u32()
+            (high - (decimals << (shift - 32).to_u32()), 1u64 << (shift - 33).to_u32())
+        } else {
+            (0, 1)
+        }
+        if rest > half || rest == half && (low > 0 || decimals & 1 == 1) { decimals += 1 }
+    }
+    let whole_part = big(above)
+    if decimals == 1000000 {
+        // Only below 2^33, where adding 1 is exact.
+        whole_part = big(above + 1.0)
+        decimals = 0
+    }
+    if decimals == 0 { return "$sign$whole_part.0" }
+    let digits = "${1000000 + decimals}"
+    let end = digits.len()
+    while std.text.byte(digits, end - 1) == 48 { end -= 1 }
+    "$sign$whole_part.${std.text.from_utf8_lossy(std.bytes.of_str(digits)[1..end])}"
+}
+
+/// The digits of a whole number.
+fn big(x: f64) -> str {
+    if x < 18446744073709551616.0 { return "${x.to_u64()}" }
+    // The number is its mantissa, doubled a number of times; 9 digits in each place.
+    let bits = std.f64.to_bits(x)
+    let places: Vec<u64> = []
+    let rest = bits & 4503599627370495 | 4503599627370496
+    while rest > 0 {
+        places.push(rest % 1000000000)
+        rest = rest / 1000000000
+    }
+    for _i in 0..(bits >> 52) - 1075 {
+        let carry: u64 = 0
+        for p in 0..places.len() {
+            let doubled = places[p] * 2 + carry
+            places[p] = doubled % 1000000000
+            carry = doubled / 1000000000
+        }
+        if carry > 0 { places.push(carry) }
+    }
+    let out = "${places[places.len() - 1]}"
+    for back in 2..=places.len() {
+        let digits = "${1000000000 + places[places.len() - back]}"
+        out.push(std.text.from_utf8_lossy(std.bytes.of_str(digits)[1..]))
+    }
+    out
+}
+
+/// `x` like Python writes it.
+pub fn python_float(x: f64) -> str {
+    if std.f64.is_nan(x) { return "nan" }
+    if !std.f64.is_finite(x) { return if x < 0.0 { "-inf" } else { "inf" } }
+    let sign = if std.f64.to_bits(x) >> 63 == 1 { "-" } else { "" }
+    // The shortest digits, wherever Blood puts the point.
+    let digits: Vec<u8> = []
+    let point: i64 = 0
+    let (seen_point, power, negative) = (false, 0i64, false)
+    let text = std.bytes.of_str("${std.f64.abs(x)}")
+    let i: u64 = 0
+    while i < text.len() && text[i] != 101 {
+        if text[i] == 46 { seen_point = true } else {
+            if !digits.is_empty() || text[i] != 48 { digits.push(text[i]) } else if seen_point { point -= 1 }
+            if !seen_point && !digits.is_empty() { point += 1 }
+        }
+        i += 1
+    }
+    i += 1
+    while i < text.len() {
+        if text[i] == 45 { negative = true } else if text[i] != 43 { power = power * 10 + (text[i] - 48).to_i64() }
+        i += 1
+    }
+    if digits.is_empty() { return "${sign}0.0" }
+    point += if negative { -power } else { power }
+    while digits.len() > 1 && digits[digits.len() - 1] == 48 { digits.truncate(digits.len() - 1) }
+    let n = digits.len().to_i64()
+    if point > -4 && point <= 16 {
+        if point <= 0 { return "${sign}0.${"0".repeat((-point).to_u64())}${part_of(digits, 0, n)}" }
+        if point >= n { return "$sign${part_of(digits, 0, n)}${"0".repeat((point - n).to_u64())}.0" }
+        return "$sign${part_of(digits, 0, point)}.${part_of(digits, point, n)}"
+    }
+    let size = if point < 1 { 1 - point } else { point - 1 }
+    "$sign${part_of(digits, 0, 1)}${if n > 1 { "." } else { "" }}${part_of(digits, 1, n)}e${if point < 1 { "-" } else { "+" }}${if size < 10 { "0" } else { "" }}$size"
+}
+
+fn part_of(digits: [u8], from: i64, to: i64) -> str { std.text.from_utf8_lossy(digits[from.to_u64()..to.to_u64()]) }
+
+fn json_float(x: f64) -> str {
+    if std.f64.is_nan(x) { return "NaN" }
+    if !std.f64.is_finite(x) { return if x < 0.0 { "-Infinity" } else { "Infinity" } }
+    python_float(x)
+}
+
+/// Whether `r` can be a field's name, apart from being changeable.
+pub fn Heap.is_hashable(mut h: Heap, r: u32) -> bool fails { Stop } {
+    let left = h.left
+    let out = h.hashable(r, 0, mut left)?
+    h.left = left
+    out
+}
+
+fn Heap.hashable(h: Heap, r: u32, depth: u64, mut left: u64) -> bool fails { Stop } {
+    if left == 0 { fail too_much() }
+    left -= 1
+    if depth > MAX_LEVELS { fail too_deep() }
+    match h.values[r.to_u64()] {
+        .List { at, .. } => {
+            for item in h.lists[at.to_u64()] { if !h.is_key(item, depth + 1, mut left)? { return false } }
+            true
+        },
+        .Object { at } => {
+            for (_, value) in h.objects[at.to_u64()].pairs { if !h.is_key(value, depth + 1, mut left)? { return false } }
+            true
+        },
+        .Undefined { .. } | .Builtin { .. } | .Macro { .. } | .Caller { .. } => false,
+        _ => true,
+    }
+}
+
+/// Whether `r` can't change, and nothing in it.
+fn Heap.is_key(h: Heap, r: u32, depth: u64, mut left: u64) -> bool fails { Stop } {
+    match h.values[r.to_u64()] {
+        .List { fixed: false, .. } | .Object { .. } => false,
+        _ => h.hashable(r, depth, mut left)?,
+    }
+}
+
+/// Bytes that are the same for equal keys only.
+fn Heap.key(mut h: Heap, r: u32) -> Vec<u8> fails { Stop } {
+    let left = h.left
+    if !h.is_key(r, 0, mut left)? { fail wrong("Object key of unhashable type: ${h.kind(r)}") }
+    let out: Vec<u8> = []
+    h.write_key(mut out, r, mut left)?
+    h.left = left
+    h.spend(out.len())?
+    out
+}
+
+fn Heap.write_key(h: Heap, mut out: Vec<u8>, r: u32, mut left: u64) fails { Stop } {
+    if out.len() >= left { fail too_much() }
+    match h.values[r.to_u64()] {
+        .Text { parts } => {
+            let len: u64 = 0
+            for part in parts { len += part.text.len() }
+            out.push_str("t$len:")
+            for part in parts { out.push_bytes(part.text) }
+        },
+        .List { at, .. } => {
+            let items = h.lists[at.to_u64()]
+            out.push_str("l${items.len()}:")
+            for item in items { h.write_key(mut out, item, mut left)? }
+        },
+        .None => out.push(110),
+        .Keyword { name, value } => out.push_str("k${name.len()}:$name$value;"),
+        _ => if h.number(r) is .Some((n, x)) {
+            // Not a number is not equal to itself.
+            if std.f64.is_nan(x) { out.push_str("u$r;$left;") } else if n.to_f64() == x || h.is_int(r) { out.push_str("i$n;") } else { out.push_str("f${std.f64.to_bits(x)};") }
+        },
+    }
+}
+
+/// Sets a field of the object `r`.
+pub fn Heap.insert(mut h: Heap, r: u32, key: u32, value: u32) fails { Stop } {
+    let bytes = h.key(key)?
+    h.spend(8)?
+    let .Object { at } = h.values[r.to_u64()] else { fail wrong("${h.kind(r)} is not an object value") }
+    let o = at.to_u64()
+    if h.objects[o].index.lookup(bytes) is .Some(i) {
+        h.objects[o].pairs[i].1 = value
+    } else {
+        h.objects[o].index.insert(bytes, h.objects[o].pairs.len())
+        h.objects[o].pairs.push((key, value))
+    }
+}
+
+pub fn Heap.insert_str(mut h: Heap, r: u32, key: str, value: u32) fails { Stop } {
+    let name = h.str(key)?
+    h.insert(r, name, value)?
+}
+
+/// The field `key` of the object `r`.
+pub fn Heap.field(mut h: Heap, r: u32, key: u32) -> std.Option<u32> fails { Stop } {
+    let bytes = h.key(key)?
+    let .Object { at } = h.values[r.to_u64()] else { fail wrong("${h.kind(r)} is not an object value") }
+    let .Some(i) = h.objects[at.to_u64()].index.lookup(bytes) else { return .None }
+    .Some(h.objects[at.to_u64()].pairs[i].1)
+}
+
+/// Whether two values are the same to a template.
+pub fn Heap.equal(mut h: Heap, a: u32, b: u32) -> bool fails { Stop } {
+    let left = h.left
+    let out = h.same(a, b, 0, mut left)?
+    h.left = left
+    out
+}
+
+fn Heap.same(h: Heap, a: u32, b: u32, depth: u64, mut left: u64) -> bool fails { Stop } {
+    if left == 0 { fail too_much() }
+    left -= 1
+    if depth > MAX_LEVELS { fail too_deep() }
+    if h.is_function(a) { return h.is_function(b) }
+    match (h.values[a.to_u64()], h.values[b.to_u64()]) {
+        (.Text { parts: x }, .Text { parts: y }) => {
+            if x.len() == 1 && y.len() == 1 { return x[0].text == y[0].text }
+            joined(x) == joined(y)
+        },
+        (.List { at: x, fixed: one }, .List { at: y, fixed: other }) => {
+            if one != other || !h.hashable(a, depth, mut left)? || !h.hashable(b, depth, mut left)? { return false }
+            let left_items = h.lists[x.to_u64()]
+            let right_items = h.lists[y.to_u64()]
+            if left_items.len() != right_items.len() { return false }
+            for i in 0..left_items.len() { if !h.same(left_items[i], right_items[i], depth + 1, mut left)? { return false } }
+            true
+        },
+        (.Object { at: x }, .Object { at: y }) => {
+            if !h.hashable(a, depth, mut left)? || !h.hashable(b, depth, mut left)? { return false }
+            let left_pairs = h.objects[x.to_u64()].pairs
+            let right_pairs = h.objects[y.to_u64()].pairs
+            if left_pairs.len() != right_pairs.len() { return false }
+            for i in 0..left_pairs.len() {
+                if !h.same(left_pairs[i].0, right_pairs[i].0, depth + 1, mut left)? || !h.same(left_pairs[i].1, right_pairs[i].1, depth + 1, mut left)? { return false }
+            }
+            true
+        },
+        (.None, .None) | (.Undefined { .. }, .Undefined { .. }) => true,
+        (.Keyword { name: x, value: v }, .Keyword { name: y, value: w }) => x == y && v == w,
+        _ => {
+            let (.Some((n, x)), .Some((m, y))) = (h.number(a), h.number(b)) else { return false }
+            n == m && x == y
+        },
+    }
+}
+
+/// Compares like the tests and the sorting do. `op` is one of `==`, `!=`, `<`, `>` and `>=`.
+pub fn Heap.compare(mut h: Heap, a: u32, b: u32, op: str) -> bool fails { Stop } {
+    let (text_a, text_b) = (h.is_text(a), h.is_text(b))
+    let (number_a, number_b) = (h.is_number(a), h.is_number(b))
+    if number_a && number_b { return compare_floats(h.as_float(a)?, h.as_float(b)?, op) }
+    if (text_a || number_a) && (text_b || number_b) {
+        let (x, y) = (h.bytes(a)?, h.bytes(b)?)
+        return holds(std.bytes.cmp(x, y), op)
+    }
+    if h.is_bool(a) && h.is_bool(b) {
+        if op == "==" { return h.as_bool(a)? == h.as_bool(b)? }
+        if op == "!=" { return h.as_bool(a)? != h.as_bool(b)? }
+        fail wrong("Unsupported comparison operator for bool type")
+    }
+    false
+}
+
+pub fn compare_floats(x: f64, y: f64, op: str) -> bool {
+    match op {
+        "==" => x == y,
+        "!=" => x != y,
+        "<" => x < y,
+        ">" => x > y,
+        "<=" => x <= y,
+        _ => x >= y,
+    }
+}
+
+pub fn holds(order: Ordering, op: str) -> bool {
+    match op {
+        "==" => order == .Equal,
+        "!=" => order != .Equal,
+        "<" => order == .Less,
+        ">" => order == .Greater,
+        "<=" => order != .Greater,
+        _ => order != .Less,
+    }
+}
+
+/// The value for `json`. `input` marks its texts as the user's.
+pub fn Heap.of_json(mut h: Heap, json: bllama.json.Json, input: bool) -> u32 fails { Stop } { h.convert(json, input, 0)? }
+
+fn Heap.convert(mut h: Heap, json: bllama.json.Json, input: bool, depth: u64) -> u32 fails { Stop } {
+    match json {
+        .Null => h.add(.None)?,
+        .Bool { on } => h.add(.Bool(on))?,
+        .Int { n } => h.int(n)?,
+        .Big { n } => h.int(-(18446744073709551615 - n).to_i64() - 1)?,
+        .Float { x } => h.float(x)?,
+        .Text { s } => h.parts([Part { input, text: std.bytes.of_str(s) }])?,
+        .List { items } => {
+            if depth >= MAX_LEVELS { fail wrong("JSON is nested more than $MAX_LEVELS levels deep") }
+            let out: Vec<u32> = []
+            for item in items { out.push(h.convert(item, input, depth + 1)?) }
+            h.list(out, false)?
+        },
+        .Object { fields } => {
+            if depth >= MAX_LEVELS { fail wrong("JSON is nested more than $MAX_LEVELS levels deep") }
+            let out = h.object(false)?
+            for field in fields {
+                let value = h.convert(field.value, input, depth + 1)?
+                h.insert_str(out, field.key, value)?
+            }
+            out
+        },
+    }
+}
+
+/// Notes that the template used `r`, and if `deep` everything in it.
+pub fn Heap.mark(mut h: Heap, r: u32, deep: bool) fails { Stop } {
+    if h.watch { h.mark_all(r, deep, 0)? }
+}
+
+fn Heap.mark_all(mut h: Heap, r: u32, deep: bool, depth: u64) fails { Stop } {
+    h.spend(1)?
+    let _new = h.used.insert(r)
+    if !deep || !h.is_list(r) && !h.is_object(r) { return }
+    if depth >= MAX_LEVELS { fail too_deep() }
+    if h.is_list(r) {
+        for item in h.items(r)? { h.mark_all(item, deep, depth + 1)? }
+        return
+    }
+    for (key, value) in h.pairs(r)? {
+        h.mark_all(key, deep, depth + 1)?
+        h.mark_all(value, deep, depth + 1)?
+    }
+}
+
+/// Notes that the template used `r` and did `op` to it.
+pub fn Heap.note(mut h: Heap, r: u32, op: str) {
+    if !h.watch { return }
+    let _new = h.used.insert(r)
+    let _new = h.ops.insert((r, op.clone()))
+}
+
+pub fn Heap.was_used(h: Heap, r: u32) -> bool { h.used.contains(r) }
+
+pub fn Heap.had(h: Heap, r: u32, op: str) -> bool { h.ops.contains((r, op.clone())) }

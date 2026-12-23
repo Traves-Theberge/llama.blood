@@ -1,0 +1,75 @@
+/// Chat templates, compared with what llama.cpp made of the same random ones. More, with the templates of real
+/// models, are compared by `parity/bllama_parity.py text-suite`.
+namespace bllama.jinja_tests
+
+@derive(std.Json)
+struct Case { input: str, output: str }
+
+@derive(std.Json)
+struct Cases { jinja: Vec<Case>, caps: Vec<Case> }
+
+fn cases() -> Cases needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    std.json.decode<Cases>(std.sys.Fs.read_text("parity/fixtures/golden/ref_text.json")?)?
+}
+
+fn field(value: bllama.json.Json, name: str) -> bllama.json.Json {
+    if value is .Object { fields } { for f in fields { if f.key == name { return f.value.clone() } } }
+    .Null
+}
+
+fn moment(seconds: i64) -> bllama.strftime.Moment { bllama.strftime.Moment.of(std.time.Timestamp { ns: seconds * 1000000000 }, 0) }
+
+/// What `source` writes, each part with its kind and length.
+fn render(source: str, vars: bllama.json.Json, seconds: i64) -> str fails { bllama.jinja.TemplateError, bllama.jinja.Stop } {
+    let t = bllama.jinja.Template.parse(source)?
+    let r = bllama.jinja.Run.new(t, moment(seconds), false)
+    if vars is .Object { fields } { for f in fields { let _value = r.set_json(f.key, f.value, true)? } }
+    let out = ""
+    for part in r.render(t)? { out.push("${if part.input { "I" } else { "T" }}${part.text.len()}:${std.text.from_utf8_lossy(part.text)}") }
+    out
+}
+
+fn answer(source: str, vars: bllama.json.Json, seconds: i64) -> str {
+    try { "ok ${render(source, vars, seconds)?}" } catch {
+        bllama.jinja.TemplateError { why } => "error $why",
+        why => "error ${bllama.jinja.reason(why)}",
+    }
+}
+
+test "templates write the same as in llama.cpp" {
+    provide { std.sys.Host } {
+        for c in cases()?.jinja {
+            let case = bllama.json.Json.parse(c.input) catch { _ => continue }
+            let .Text { s: source } = field(case, "source") else { continue }
+            let .Int { n: seconds } = field(case, "time") else { continue }
+            let got = answer(source, field(case, "vars"), seconds)
+            assert got == c.output
+        }
+    }
+}
+
+test "templates support the same as in llama.cpp" {
+    provide { std.sys.Host } {
+        for c in cases()?.caps {
+            let case = bllama.json.Json.parse(c.input) catch { _ => continue }
+            let .Text { s: source } = field(case, "source") else { continue }
+            let got = try { "ok ${bllama.jinja.Caps.of(bllama.jinja.Template.parse(source)?)?.describe()}" } catch { why => "error ${why.why}" }
+            assert got == c.output
+        }
+    }
+}
+
+test "templates that never end are stopped" {
+    // llama.cpp runs out of memory, time or stack for these.
+    for source in [
+        "{% for i in range(1000000000000) %}x{% endfor %}",
+        "{{ 'abc' * 9223372036854775807 }}",
+        "{% set a = [1] %}{% set _ = a.append(a) %}{{ a | string }}",
+        "{% set ns = namespace(a=[1]) %}{% for i in range(99) %}{% set ns.a = [ns.a, ns.a] %}{% endfor %}{{ ns.a }}",
+        "{% set ns = namespace(a='xy') %}{% for i in range(99) %}{% set ns.a = ns.a ~ ns.a %}{% endfor %}{{ ns.a }}",
+        "{% macro m(n) %}${"{% if 1 %}".repeat(20)}{{ m(n) }}${"{% endif %}".repeat(20)}{% endmacro %}{{ m(0) }}",
+    ] {
+        assert answer(source, .Null, 0).starts_with("error ")
+    }
+    assert answer("{{ ${"1+".repeat(20000)}1 }}", .Null, 0) == "ok T5:20001"
+}

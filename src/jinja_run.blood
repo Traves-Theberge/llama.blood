@@ -1,0 +1,864 @@
+/// Runs a Jinja template, step by step as llama.cpp's `common/jinja/runtime.cpp` does.
+namespace bllama.jinja
+
+/// How deep one part of a template may run in another. Keeps the stack from running out.
+const MAX_DEPTH: u64 = 1000
+
+/// How deep macros can call each other, as in llama.cpp.
+const MAX_MACROS: u64 = 128
+
+/// The first of the template's own literals in the heap.
+const LITERALS: u32 = 4
+
+struct Scope {
+    vars: Map<str, u32>,
+    /// Where to look for what is not in `vars`.
+    parent: std.Option<u32>,
+    macros: u64,
+}
+
+pub struct Run {
+    pub heap: Heap,
+    scopes: Vec<Scope>,
+    /// The variables that the call blocks saw.
+    saved: Vec<Map<str, u32>>,
+    depth: u64,
+    pub now: bllama.strftime.Moment,
+}
+
+/// Gets ready to run `t`. `watch` is for finding out what the template uses.
+pub fn Run.new(t: Template, now: bllama.strftime.Moment, watch: bool) -> Run {
+    let heap = Heap.new(watch)
+    for value in t.values { heap.values.push(value.clone()) }
+    let r = Run { heap, scopes: [], saved: [], depth: 0, now }
+    let vars: Map<str, u32> = Map.new()
+    vars.insert("true", TRUE)
+    vars.insert("True", TRUE)
+    vars.insert("false", FALSE)
+    vars.insert("False", FALSE)
+    vars.insert("none", NONE)
+    vars.insert("None", NONE)
+    r.scopes.push(Scope { vars, parent: .None, macros: 0 })
+    r
+}
+
+/// Sets a variable for the whole template.
+pub fn Run.set(mut r: Run, name: str, value: u32) { r.scopes[0].vars.insert(name.clone(), value) }
+
+/// Sets a variable to a JSON value; `input` marks its texts as the user's.
+pub fn Run.set_json(mut r: Run, name: str, json: bllama.json.Json, input: bool) -> u32 fails { Stop } {
+    let value = r.heap.of_json(json, input)?
+    r.set(name, value)
+    value
+}
+
+/// What the template makes of the variables. Neighbouring parts are of different kinds.
+pub fn Run.render(mut r: Run, t: Template) -> Vec<Part> fails { Stop } {
+    let done: Vec<u32> = []
+    for id in t.body { done.push(execute(t, mut r, id, 0)?) }
+    let out: Vec<Part> = []
+    for part in gather(mut r, done)? {
+        if !out.is_empty() && out[out.len() - 1].input == part.input {
+            out[out.len() - 1].text.push_bytes(part.text)
+        } else {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+/// Why a template stopped, in words.
+pub fn reason(stop: Stop) -> str {
+    match stop {
+        .Wrong { why } | .Told { why } => why.clone(),
+        .Missing { why } => "NotImplemented: $why",
+        .Break => "Break statement executed",
+        .Continue => "Continue statement executed",
+    }
+}
+
+/// The text of what a block did. Done at its end, so later changes to a list that was written show.
+@inline(never)
+fn gather(mut r: Run, done: [u32]) -> Vec<Part> fails { Stop } {
+    let out: Vec<Part> = []
+    for value in done { gather_one(mut r, mut out, value, 1)? }
+    out
+}
+
+fn gather_one(mut r: Run, mut out: Vec<Part>, value: u32, depth: u64) fails { Stop } {
+    r.heap.spend(1)?
+    if r.heap.is_list(value) {
+        if depth >= MAX_LEVELS { fail wrong("value is nested more than ${MAX_LEVELS} levels deep") }
+        for item in r.heap.items(value)? { gather_one(mut r, mut out, item, depth + 1)? }
+    } else if r.heap.is_text(value) || r.heap.is_number(value) || r.heap.is_bool(value) {
+        for part in r.heap.as_text(value)? { out.push(part.clone()) }
+    }
+}
+
+/// Runs the nodes of a block and makes one text of them.
+@inline(never)
+fn run_block(t: Template, mut r: Run, body: [u32], scope: u32) -> u32 fails { Stop } {
+    let done: Vec<u32> = []
+    for id in body { done.push(execute(t, mut r, id, scope)?) }
+    let parts = gather(mut r, done)?
+    r.heap.parts(parts)?
+}
+
+fn Run.enter(mut r: Run, parent: std.Option<u32>, macros: u64) -> u32 {
+    r.scopes.push(Scope { vars: Map.new(), parent, macros })
+    r.scopes.len().to_u32() - 1
+}
+
+fn Run.inside(mut r: Run, scope: u32) -> u32 { r.enter(.Some(scope), r.scopes[scope.to_u64()].macros) }
+
+fn Run.leave(mut r: Run) {
+    let _gone = r.scopes.pop() catch { _ => return }
+}
+
+fn Run.let(mut r: Run, scope: u32, name: str, value: u32) { r.scopes[scope.to_u64()].vars.insert(name.clone(), value) }
+
+fn Run.find(r: Run, scope: u32, name: str) -> std.Option<u32> {
+    let at = scope
+    loop {
+        if r.scopes[at.to_u64()].vars.lookup(name) is .Some(value) { return .Some(value) }
+        let .Some(parent) = r.scopes[at.to_u64()].parent else { return .None }
+        at = parent
+    }
+}
+
+/// The variable `name`, for reading what it was after a run.
+pub fn Run.variable(r: Run, name: str) -> u32 { r.scopes[0].vars.lookup(name) ?? NOTHING }
+
+fn kind_of(node: Node, t: Template) -> str {
+    match node {
+        .Literal { value } => match t.values[value.to_u64()] {
+            .Int { .. } => "IntegerLiteral",
+            .Float { .. } => "FloatLiteral",
+            _ => "StringLiteral",
+        },
+        .Name { .. } => "Identifier",
+        .Comment => "Comment",
+        .Noop => "Noop",
+        .Blank => "BlankExpression",
+        .Break => "Break",
+        .Continue => "Continue",
+        .If { .. } => "If",
+        .For { .. } => "For",
+        .Set { .. } => "Set",
+        .Macro { .. } => "Macro",
+        .CallBlock { .. } => "CallStatement",
+        .FilterBlock { .. } => "FilterStatement",
+        .Member { .. } => "MemberExpression",
+        .Call { .. } => "CallExpression",
+        .List { .. } => "ArrayLiteral",
+        .Tuple { .. } => "TupleLiteral",
+        .Dict { .. } => "ObjectLiteral",
+        .Binary { .. } => "BinaryExpression",
+        .Chain { .. } => "ComparisonChainExpression",
+        .Filter { .. } => "FilterExpression",
+        .Select { .. } => "SelectExpression",
+        .Ternary { .. } => "Ternary",
+        .Test { .. } => "TestExpression",
+        .Unary { .. } => "UnaryExpression",
+        .Slice { .. } => "SliceExpression",
+        .Keyword { .. } => "KeywordArgumentExpression",
+        .Spread { .. } => "SpreadExpression",
+    }
+}
+
+fn node_kind(t: Template, id: u32) -> str { kind_of(t.nodes[id.to_u64()], t) }
+
+/// The name that node `id` is, if it is one.
+fn name_of(t: Template, id: u32) -> std.Option<str> {
+    if t.nodes[id.to_u64()] is .Name { name, .. } { .Some(name.clone()) } else { .None }
+}
+
+/// Runs node `id`, and says where it went wrong if it did.
+fn execute(t: Template, mut r: Run, id: u32, scope: u32) -> u32 fails { Stop } {
+    r.heap.spend(4)?
+    r.depth += 1
+    if r.depth > MAX_DEPTH { fail .Told { why: "the template is nested too deep" } }
+    let out = run_node(t, mut r, id, scope) catch {
+        bllama.jinja.Stop.Wrong { why } => fail .Told { why: placed(t, id, why) },
+        other => fail other,
+    }
+    r.depth -= 1
+    out
+}
+
+@inline(never)
+fn placed(t: Template, id: u32, why: str) -> str {
+    let at = t.places[id.to_u64()]
+    let (line, column): (u64, u64) = (1, 1)
+    let text = std.bytes.of_str(t.source)
+    for i in 0..std.num.min(at, text.len()) {
+        column += 1
+        if text[i] == 10 {
+            line += 1
+            column = 1
+        }
+    }
+    "\n------------\nWhile executing ${node_kind(t, id)} at line $line, column $column in source:\n${excerpt(t.source, at)}\nError: $why"
+}
+
+fn run_node(t: Template, mut r: Run, id: u32, scope: u32) -> u32 fails { Stop } {
+    match t.nodes[id.to_u64()] {
+        .Literal { value } => run_literal(t, mut r, value, scope)?,
+        .Name { name, .. } => run_name(t, mut r, name, scope)?,
+        .Comment | .Noop | .Blank => NOTHING,
+        .Break => fail .Break,
+        .Continue => fail .Continue,
+        .If { cond, body, other } => run_if(t, mut r, cond, body, other, scope)?,
+        .For { item, over, body, other } => run_loop(t, mut r, item, over, body, other, scope)?,
+        .Set { target, value, body } => run_set(t, mut r, target, value, body, scope)?,
+        .Macro { name, .. } => define_macro(t, mut r, id, name, scope)?,
+        .CallBlock { call, .. } => run_call_block(t, mut r, id, call, scope)?,
+        .FilterBlock { filter, body } => run_filter_block(t, mut r, filter, body, scope)?,
+        .Member { object, property, computed } => member(t, mut r, object, property, computed, scope)?,
+        .Call { callee, args } => run_call(t, mut r, callee, args, scope)?,
+        .List { items } => run_items(t, mut r, items, false, scope)?,
+        .Tuple { items } => run_items(t, mut r, items, true, scope)?,
+        .Dict { items } => run_dict(t, mut r, items, scope)?,
+        .Binary { .. } => run_binary(t, mut r, id, scope)?,
+        .Chain { items, ops } => run_chain(t, mut r, items, ops, scope)?,
+        .Filter { of, filter } => run_filter(t, mut r, of, filter, scope)?,
+        .Select { of, cond } => run_select(t, mut r, of, cond, scope)?,
+        .Ternary { cond, yes, no } => run_ternary(t, mut r, cond, yes, no, scope)?,
+        .Test { of, negate, cond } => run_test(t, mut r, of, negate, cond, scope)?,
+        .Unary { op, of } => run_unary(t, mut r, op, of, scope)?,
+        .Slice { .. } => fail wrong("must be handled by MemberExpression"),
+        .Keyword { key, value } => run_keyword(t, mut r, key, value, scope)?,
+        .Spread { .. } => fail wrong("cannot exec SpreadExpression"),
+    }
+}
+
+@inline(never)
+fn run_if(t: Template, mut r: Run, cond: u32, body: [u32], other: [u32], scope: u32) -> u32 fails { Stop } {
+    let value = execute(t, mut r, cond, scope)?
+    if r.heap.as_bool(value)? { run_block(t, mut r, body, scope)? } else { run_block(t, mut r, other, scope)? }
+}
+
+@inline(never)
+fn run_set(t: Template, mut r: Run, target: u32, value: std.Option<u32>, body: [u32], scope: u32) -> u32 fails { Stop } {
+    let made = if value is .Some(from) { execute(t, mut r, from, scope)? } else { run_block(t, mut r, body, scope)? }
+    assign(t, mut r, target, made, scope)?
+    NOTHING
+}
+
+@inline(never)
+fn define_macro(t: Template, mut r: Run, id: u32, name: u32, scope: u32) -> u32 fails { Stop } {
+    let .Some(word) = name_of(t, name) else { fail wrong("Macro name must be an identifier") }
+    let value = r.heap.add(.Macro { name: word.clone(), node: id })?
+    r.let(scope, word, value)
+    NOTHING
+}
+
+@inline(never)
+fn run_filter_block(t: Template, mut r: Run, filter: u32, body: [u32], scope: u32) -> u32 fails { Stop } {
+    let value = run_block(t, mut r, body, scope)?
+    apply_filter(t, mut r, filter, value, scope)?
+}
+
+@inline(never)
+fn run_filter(t: Template, mut r: Run, of: u32, filter: u32, scope: u32) -> u32 fails { Stop } {
+    let value = execute(t, mut r, of, scope)?
+    apply_filter(t, mut r, filter, value, scope)?
+}
+
+/// `a if test`. llama.cpp doesn't add the place of a failure for these two.
+@inline(never)
+fn run_select(t: Template, mut r: Run, of: u32, cond: u32, scope: u32) -> u32 fails { Stop } {
+    let value = run_node(t, mut r, cond, scope)?
+    if r.heap.as_bool(value)? { run_node(t, mut r, of, scope)? } else { NOTHING }
+}
+
+@inline(never)
+fn run_ternary(t: Template, mut r: Run, cond: u32, yes: u32, no: u32, scope: u32) -> u32 fails { Stop } {
+    let value = execute(t, mut r, cond, scope)?
+    if r.heap.as_bool(value)? { execute(t, mut r, yes, scope)? } else { execute(t, mut r, no, scope)? }
+}
+
+@inline(never)
+fn run_literal(t: Template, mut r: Run, value: u32, scope: u32) -> u32 fails { Stop } {
+    // What the template uses is kept apart for each use of a literal.
+    if r.heap.watch { r.heap.add(t.values[value.to_u64()].clone())? } else { LITERALS + value }
+}
+
+@inline(never)
+fn run_dict(t: Template, mut r: Run, items: [(u32, u32)], scope: u32) -> u32 fails { Stop } {
+    let out = r.heap.object(false)?
+    for (key, value) in items {
+        let name = execute(t, mut r, key, scope)?
+        let made = execute(t, mut r, value, scope)?
+        r.heap.insert(out, name, made)?
+    }
+    out
+}
+
+/// `a < b <= c`: stops at the first that doesn't hold.
+@inline(never)
+fn run_chain(t: Template, mut r: Run, items: [u32], ops: [str], scope: u32) -> u32 fails { Stop } {
+    let left = execute(t, mut r, items[0], scope)?
+    let out = NOTHING
+    for i in 0..ops.len() {
+        let right = execute(t, mut r, items[i + 1], scope)?
+        out = combine(mut r.heap, ops[i], left, right)?
+        if !r.heap.as_bool(out)? { break }
+        left = right
+    }
+    out
+}
+
+@inline(never)
+fn run_test(t: Template, mut r: Run, of: u32, negate: bool, cond: u32, scope: u32) -> u32 fails { Stop } {
+    let value = execute(t, mut r, of, scope)?
+    let given: Vec<u32> = [value]
+    let name = if name_of(t, cond) is .Some(word) { word } else if t.nodes[cond.to_u64()] is .Call { callee, args } {
+        let .Some(word) = name_of(t, callee) else { fail wrong("Test callee must be an identifier") }
+        for arg in arguments(t, mut r, args, scope)? { given.push(arg) }
+        word
+    } else {
+        fail wrong("Invalid test expression")
+    }
+    let full = "test_is_$name"
+    if !is_global(full) { fail wrong("Unknown test '$name'") }
+    r.heap.note(value, full)
+    let out = global(mut r, full, "", given)?
+    if negate { flag(!r.heap.as_bool(out)?) } else { out }
+}
+
+@inline(never)
+fn run_unary(t: Template, mut r: Run, op: str, of: u32, scope: u32) -> u32 fails { Stop } {
+    let value = execute(t, mut r, of, scope)?
+    if op == "not" { return flag(!r.heap.as_bool(value)?) }
+    if !r.heap.is_number(value) { fail wrong("Unary $op operator requires numeric operand") }
+    if op == "+" { return value }
+    if r.heap.is_int(value) { r.heap.int(0i64.wrapping_sub(r.heap.as_int(value)?))? } else { r.heap.float(-r.heap.as_float(value)?)? }
+}
+
+@inline(never)
+fn run_name(t: Template, mut r: Run, name: str, scope: u32) -> u32 fails { Stop } {
+    if r.find(scope, name) is .Some(value) {
+        if !r.heap.is_undefined(value) {
+            r.heap.mark(value, false)?
+            return value
+        }
+    }
+    if is_global(name) { return r.heap.add(.Builtin { name: name.clone(), of: .None })? }
+    r.heap.undefined(name)?
+}
+
+@inline(never)
+fn run_call(t: Template, mut r: Run, callee: u32, args: [u32], scope: u32) -> u32 fails { Stop } {
+    let given = arguments(t, mut r, args, scope)?
+    let function = execute(t, mut r, callee, scope)?
+    if !r.heap.is_function(function) { fail wrong("Callee is not a function: got ${r.heap.kind(function)}") }
+    call(t, mut r, function, given, scope)?
+}
+
+@inline(never)
+fn run_keyword(t: Template, mut r: Run, key: u32, value: u32, scope: u32) -> u32 fails { Stop } {
+    let .Some(name) = name_of(t, key) else { fail wrong("Keyword argument key must be identifiers") }
+    let made = execute(t, mut r, value, scope)?
+    r.heap.add(.Keyword { name, value: made })?
+}
+
+@inline(never)
+fn run_items(t: Template, mut r: Run, items: [u32], fixed: bool, scope: u32) -> u32 fails { Stop } {
+    let out: Vec<u32> = []
+    for item in items { out.push(execute(t, mut r, item, scope)?) }
+    r.heap.list(out, fixed)?
+}
+
+/// Runs `a + b + c` from the left without going deeper for each `+`, because there can be many.
+@inline(never)
+fn run_binary(t: Template, mut r: Run, id: u32, scope: u32) -> u32 fails { Stop } {
+    let nodes: Vec<u32> = []
+    let at = id
+    while t.nodes[at.to_u64()] is .Binary { left, .. } {
+        nodes.push(at)
+        at = left
+    }
+    let value = execute(t, mut r, at, scope)?
+    for back in 1..=nodes.len() {
+        r.heap.spend(4)?
+        let node = nodes[nodes.len() - back]
+        value = run_operator(t, mut r, node, value, scope) catch {
+            bllama.jinja.Stop.Wrong { why } => fail if node == id { wrong(why) } else { bllama.jinja.Stop.Told { why: placed(t, node, why) } },
+            other => fail other,
+        }
+    }
+    value
+}
+
+/// One operator, whose left side is `first`.
+@inline(never)
+fn run_operator(t: Template, mut r: Run, id: u32, first: u32, scope: u32) -> u32 fails { Stop } {
+    let .Binary { op, right, .. } = t.nodes[id.to_u64()] else { return first }
+    if op == "and" || op == "or" {
+        if r.heap.as_bool(first)? == (op == "or") { return first }
+        return execute(t, mut r, right, scope)?
+    }
+    let second = execute(t, mut r, right, scope)?
+    combine(mut r.heap, op, first, second)?
+}
+
+@inline(never)
+fn arguments(t: Template, mut r: Run, args: [u32], scope: u32) -> Vec<u32> fails { Stop } {
+    let out: Vec<u32> = []
+    for arg in args {
+        let .Spread { of, named } = t.nodes[arg.to_u64()] else {
+            out.push(execute(t, mut r, arg, scope)?)
+            continue
+        }
+        let value = execute(t, mut r, of, scope)?
+        if named {
+            if !r.heap.is_object(value) { fail wrong("Argument after ** must be an object, got ${r.heap.kind(value)}") }
+            for (key, item) in r.heap.pairs(value)? {
+                if !r.heap.is_text(key) { fail wrong("Keyword argument key must be a string, got ${r.heap.kind(key)}") }
+                let name = std.text.from_utf8_lossy(r.heap.bytes(key)?)
+                out.push(r.heap.add(.Keyword { name, value: item })?)
+            }
+        } else {
+            if !r.heap.is_list(value) { fail wrong("Argument after * must be an array, got ${r.heap.kind(value)}") }
+            for item in r.heap.items(value)? { out.push(item) }
+        }
+    }
+    out
+}
+
+/// Calls a function. `scope` is where it is called from.
+@inline(never)
+pub fn call(t: Template, mut r: Run, function: u32, args: Vec<u32>, scope: u32) -> u32 fails { Stop } {
+    r.heap.spend(args.len())?
+    match r.heap.values[function.to_u64()].clone() {
+        .Builtin { name, of } => {
+            let .Some(value) = of else { return global(mut r, name, name, args)? }
+            let all: Vec<u32> = [value]
+            for arg in args { all.push(arg) }
+            method(t, mut r, name, all, scope)?
+        },
+        .Macro { name, node } => {
+            let .Macro { args: wanted, body, .. } = t.nodes[node.to_u64()] else { fail wrong("Function is not a function value") }
+            let macros = r.scopes[scope.to_u64()].macros
+            if macros >= MAX_MACROS { fail wrong("macro calls are nested more than $MAX_MACROS levels deep") }
+            let own = r.enter(.Some(scope), macros + 1)
+            bind(t, mut r, name, wanted, args, scope, own)?
+            let out = run_block(t, mut r, body, own)?
+            r.leave()
+            out
+        },
+        .Caller { node, saved } => {
+            let .CallBlock { args: wanted, body, .. } = t.nodes[node.to_u64()] else { fail wrong("Function is not a function value") }
+            let macros = r.scopes[scope.to_u64()].macros
+            if macros >= MAX_MACROS { fail wrong("macro calls are nested more than $MAX_MACROS levels deep") }
+            r.heap.spend(r.saved[saved.to_u64()].len() * 8)?
+            r.scopes.push(Scope { vars: r.saved[saved.to_u64()].clone(), parent: .None, macros })
+            let own = r.inside(r.scopes.len().to_u32() - 1)
+            r.scopes[own.to_u64()].macros = macros + 1
+            bind(t, mut r, "caller", wanted, args, scope, own)?
+            let out = run_block(t, mut r, body, own)?
+            r.leave()
+            r.leave()
+            out
+        },
+        _ => fail wrong("${r.heap.kind(function)} is not a function value"),
+    }
+}
+
+/// Gives a macro's parameters their values in the scope `own`.
+@inline(never)
+fn bind(t: Template, mut r: Run, name: str, wanted: [u32], args: [u32], scope: u32, own: u32) fails { Stop } {
+    for i in 0..wanted.len() {
+        let given = i < args.len()
+        let (key, otherwise): (u32, std.Option<u32>) = match t.nodes[wanted[i].to_u64()] {
+            .Keyword { key, value } => (key, .Some(value)),
+            _ => (wanted[i], .None),
+        }
+        if !given && otherwise is .None { fail wrong("Not enough arguments provided to '$name'") }
+        let .Some(word) = name_of(t, key) else {
+            fail wrong(if otherwise is .None { "Invalid parameter type in '$name'" } else { "Keyword argument key must be an identifier in '$name'" })
+        }
+        let value = if given { named_or_at(r.heap, args, word, i) } else { execute(t, mut r, otherwise ?? 0, scope)? }
+        r.let(own, word, value)
+    }
+}
+
+@inline(never)
+fn run_call_block(t: Template, mut r: Run, id: u32, inner: u32, scope: u32) -> u32 fails { Stop } {
+    let .Call { callee, args } = t.nodes[inner.to_u64()] else { fail wrong("Call statement requires a valid call expression") }
+    let function = execute(t, mut r, callee, scope)?
+    if !r.heap.is_function(function) { fail wrong("Callee is not a function: got ${r.heap.kind(function)}") }
+    // The body can be called after this scope is gone, so it keeps a copy of the variables.
+    let vars: Map<str, u32> = Map.new()
+    let at = scope
+    loop {
+        for (name, value) in r.scopes[at.to_u64()].vars.entries() { if vars.lookup(name) is .None { vars.insert(name.clone(), value) } }
+        let .Some(parent) = r.scopes[at.to_u64()].parent else { break }
+        at = parent
+    }
+    r.heap.spend(vars.len() * 8)?
+    r.saved.push(vars)
+    let body = r.heap.add(.Caller { node: id, saved: r.saved.len().to_u32() - 1 })?
+    let given = arguments(t, mut r, args, scope)?
+    let own = r.inside(scope)
+    r.let(own, "caller", body)
+    let out = call(t, mut r, function, given, own)?
+    r.leave()
+    out
+}
+
+@inline(never)
+fn assign(t: Template, mut r: Run, target: u32, value: u32, scope: u32) fails { Stop } {
+    match t.nodes[target.to_u64()] {
+        .Name { name, .. } => r.let(scope, name, value),
+        .Tuple { items: names } => {
+            if !r.heap.is_list(value) { fail wrong("Cannot unpack non-iterable type in set: ${r.heap.kind(value)}") }
+            let items = r.heap.items(value)?
+            if items.len() != names.len() { fail wrong("Too ${if names.len() > items.len() { "few" } else { "many" }} items to unpack in set") }
+            for i in 0..names.len() {
+                let .Some(name) = name_of(t, names[i]) else { fail wrong("Cannot unpack to non-identifier in set: ${node_kind(t, names[i])}") }
+                r.let(scope, name, items[i])
+            }
+        },
+        .Member { object, property, computed } => {
+            if computed { fail wrong("Cannot assign to computed member") }
+            let .Name { key, .. } = t.nodes[property.to_u64()] else { fail wrong("Cannot assign to member with non-identifier property") }
+            let owner = execute(t, mut r, object, scope)?
+            if !r.heap.is_object(owner) { fail wrong("Cannot assign to member of non-object") }
+            r.heap.insert(owner, LITERALS + key, value)?
+        },
+        _ => fail wrong("Invalid LHS inside assignment expression: ${node_kind(t, target)}"),
+    }
+}
+
+/// Gives the variables of a loop their values for one item.
+fn assign_item(t: Template, mut r: Run, target: u32, item: u32, of_object: bool, scope: u32) fails { Stop } {
+    if name_of(t, target) is .Some(name) {
+        let value = if of_object { r.heap.items(item)?[0] } else { item }
+        r.let(scope, name, value)
+        return
+    }
+    let .Tuple { items: names } = t.nodes[target.to_u64()] else { return }
+    let items = r.heap.items(item)?
+    for i in 0..names.len() {
+        let .Some(name) = name_of(t, names[i]) else { fail wrong("Cannot unpack non-identifier type: ${node_kind(t, names[i])}") }
+        // The item can have become shorter; llama.cpp reads past its end then.
+        if i >= items.len() { fail wrong("Too few items to unpack") }
+        r.let(scope, name, items[i])
+    }
+}
+
+@inline(never)
+fn run_loop(t: Template, mut r: Run, target: u32, over: u32, body: [u32], other: [u32], scope: u32) -> u32 fails { Stop } {
+    let outer = r.inside(scope)
+    let (from, filter): (u32, std.Option<u32>) = match t.nodes[over.to_u64()] {
+        .Select { of, cond } => (of, .Some(cond)),
+        _ => (over, .None),
+    }
+    let whole = execute(t, mut r, from, outer)?
+    r.heap.note(whole, "array_access")
+    let of_object = r.heap.is_object(whole)
+    let items: Vec<u32> = []
+    if of_object {
+        for (key, value) in r.heap.pairs(whole)? { items.push(r.heap.list([key, value], true)?) }
+        r.heap.note(whole, "object_access")
+    } else if r.heap.is_list(whole) {
+        items = r.heap.items(whole)?
+    } else if !r.heap.is_undefined(whole) {
+        fail wrong("Expected iterable or object type in for loop: got ${r.heap.kind(whole)}")
+    }
+
+    let kept: Vec<u32> = []
+    // What `loop.previtem` and `loop.nextitem` are.
+    let shown: Vec<u32> = []
+    for item in items {
+        let current = item
+        match t.nodes[target.to_u64()] {
+            .Name { .. } => if of_object { current = r.heap.items(item)?[0] },
+            .Tuple { items: names } => {
+                if !r.heap.is_list(item) { fail wrong("Cannot unpack non-iterable type: ${r.heap.kind(item)}") }
+                let n = r.heap.count(item)
+                if names.len() != n { fail wrong("Too ${if names.len() > n { "few" } else { "many" }} items to unpack") }
+            },
+            _ => fail wrong("Invalid loop variable(s): ${node_kind(t, target)}"),
+        }
+        if filter is .Some(cond) {
+            let own = r.inside(outer)
+            assign_item(t, mut r, target, item, of_object, own)?
+            let fits = execute(t, mut r, cond, own)?
+            r.leave()
+            if !r.heap.as_bool(fits)? { continue }
+        }
+        kept.push(item)
+        shown.push(current)
+    }
+
+    let done: Vec<u32> = []
+    let ran = false
+    let n = kept.len()
+    for i in 0..n {
+        let own = r.inside(outer)
+        let state = r.heap.object(true)?
+        let index = i.to_i64()
+        for (name, value) in [("index", index + 1), ("index0", index), ("revindex", n.to_i64() - index), ("revindex0", n.to_i64() - index - 1)] {
+            let number = r.heap.int(value)?
+            r.heap.insert_str(state, name, number)?
+        }
+        r.heap.insert_str(state, "first", flag(i == 0))?
+        r.heap.insert_str(state, "last", flag(i + 1 == n))?
+        let length = r.heap.int(n.to_i64())?
+        r.heap.insert_str(state, "length", length)?
+        let previous = if i > 0 { shown[i - 1] } else { r.heap.undefined("previtem")? }
+        r.heap.insert_str(state, "previtem", previous)?
+        let next = if i + 1 < n { shown[i + 1] } else { r.heap.undefined("nextitem")? }
+        r.heap.insert_str(state, "nextitem", next)?
+        r.let(own, "loop", state)
+        assign_item(t, mut r, target, kept[i], of_object, own)?
+        let (scopes, depth) = (r.scopes.len(), r.depth)
+        let end = run_body(t, mut r, body, own, mut done)?
+        // Leaves everything that a `break` jumped out of.
+        while r.scopes.len() > scopes { r.leave() }
+        r.depth = depth
+        r.leave()
+        if end == .Break { break }
+        // An iteration that ends early doesn't count: the `else` can still run.
+        if end == .Whole { ran = true }
+    }
+    if !ran { for id in other { done.push(execute(t, mut r, id, scope)?) } }
+    r.leave()
+    let parts = gather(mut r, done)?
+    r.heap.parts(parts)?
+}
+
+@derive(Copy, Eq)
+enum End { Whole, Break, Continue }
+
+@inline(never)
+fn run_body(t: Template, mut r: Run, body: [u32], scope: u32, mut done: Vec<u32>) -> End fails { Stop } {
+    for id in body {
+        let value = execute(t, mut r, id, scope) catch {
+            bllama.jinja.Stop.Break => return .Break,
+            bllama.jinja.Stop.Continue => return .Continue,
+            other => fail other,
+        }
+        done.push(value)
+    }
+    .Whole
+}
+
+@inline(never)
+fn apply_filter(t: Template, mut r: Run, filter: u32, value: u32, scope: u32) -> u32 fails { Stop } {
+    if name_of(t, filter) is .Some(name) { return filter_by_name(t, mut r, name, value, [], scope)? }
+    let .Call { callee, args } = t.nodes[filter.to_u64()] else { fail wrong("Invalid filter expression") }
+    let .Some(name) = name_of(t, callee) else { fail wrong("Filter callee must be an identifier") }
+    let given = arguments(t, mut r, args, scope)?
+    filter_by_name(t, mut r, name, value, given, scope)?
+}
+
+const OF_TEXTS: [str; 7] = ["capitalize", "lower", "replace", "strip", "title", "upper", "wordcount"]
+
+@inline(never)
+pub fn filter_by_name(t: Template, mut r: Run, given: str, value: u32, args: Vec<u32>, scope: u32) -> u32 fails { Stop } {
+    let name = match given {
+        "count" => "length",
+        "d" => "default",
+        "e" => "escape",
+        "trim" => "strip",
+        _ => given.clone(),
+    }
+    let of = value
+    if !r.heap.is_undefined(value) && !r.heap.is_text(value) && is_one_of(OF_TEXTS, name) {
+        let parts = r.heap.as_text(value)?
+        of = r.heap.parts(parts)?
+    }
+    let .Some(function) = method_of(mut r, name, of)? else { fail wrong("Unknown (built-in) filter '$name' for type ${r.heap.kind(of)}") }
+    call(t, mut r, function, args, scope)?
+}
+
+/// The method `name` of a value.
+@inline(never)
+fn method_of(mut r: Run, name: str, of: u32) -> std.Option<u32> fails { Stop } {
+    r.heap.note(of, name)
+    if r.heap.is_function(of) || r.heap.is_keyword(of) { fail wrong("${r.heap.kind(of)} has no builtins") }
+    if !has_method(r.heap, of, name) { return .None }
+    .Some(r.heap.add(.Builtin { name: name.clone(), of: .Some(of) })?)
+}
+
+/// The method that is named by the text `property`, or an undefined value.
+fn method_or_nothing(mut r: Run, property: u32, of: u32) -> u32 fails { Stop } {
+    let name = std.text.from_utf8_lossy(r.heap.bytes(property)?)
+    if method_of(mut r, name, of)? is .Some(function) { return function }
+    r.heap.undefined(name)?
+}
+
+@inline(never)
+fn member(t: Template, mut r: Run, object: u32, by: u32, computed: bool, scope: u32) -> u32 fails { Stop } {
+    let of = execute(t, mut r, object, scope)?
+    let property = NOTHING
+    let node = t.nodes[by.to_u64()]
+    if computed {
+        if node is .Slice { start, stop, step } { return slice(t, mut r, of, start, stop, step, scope)? }
+        property = execute(t, mut r, by, scope)?
+    } else if node_kind(t, by) == "IntegerLiteral" {
+        property = execute(t, mut r, by, scope)?
+        if r.heap.as_int(property)? < 0 { fail wrong("Static member property cannot be negative") }
+    } else {
+        let .Name { name, key } = node else { fail wrong("Static member property must be an identifier") }
+        // A method hides a field with its name.
+        if method_of(mut r, name, of)? is .Some(function) { return function }
+        property = if r.heap.watch { r.heap.add(t.values[key.to_u64()].clone())? } else { LITERALS + key }
+    }
+    if r.heap.is_undefined(property) { return r.heap.undefined("object_property")? }
+    if !r.heap.is_hashable(property)? { fail wrong("Type: ${r.heap.kind(property)} is not allowed as object key") }
+    if r.heap.is_undefined(of) { return r.heap.undefined("object_property")? }
+
+    let found: std.Option<u32> = .None
+    let by_number = r.heap.is_int(property) || r.heap.is_bool(property)
+    if r.heap.is_object(of) {
+        found = r.heap.field(of, property)?
+        let missing = if found is .Some(value) { r.heap.is_undefined(value) } else { true }
+        if missing { found = .Some(method_or_nothing(mut r, property, of)?) }
+    } else if r.heap.is_list(of) || r.heap.is_text(of) {
+        if by_number {
+            let index = r.heap.as_int(property)?
+            if r.heap.is_list(of) { found = item_at(r.heap, of, index) } else if index >= 0 {
+                let byte = byte_at(r.heap, of, index.to_u64())
+                if byte is .Some(b) { found = .Some(r.heap.text([b])?) }
+            }
+        } else if r.heap.is_text(property) {
+            found = .Some(method_or_nothing(mut r, property, of)?)
+        }
+    } else {
+        if !r.heap.is_text(property) { fail wrong("Cannot access property with non-string: got ${r.heap.kind(property)}") }
+        found = .Some(method_or_nothing(mut r, property, of)?)
+    }
+    let out = if found is .Some(value) { value } else { r.heap.undefined("object_property")? }
+    if r.heap.watch {
+        r.heap.mark(out, false)?
+        r.heap.mark(property, false)?
+        if r.heap.is_object(of) || !by_number { r.heap.note(of, "object_access") } else { r.heap.note(of, "array_access") }
+    }
+    out
+}
+
+fn byte_at(h: Heap, text: u32, index: u64) -> std.Option<u8> {
+    let .Text { parts } = h.values[text.to_u64()] else { return .None }
+    let at = index
+    for part in parts {
+        if at < part.text.len() { return .Some(part.text[at]) }
+        at -= part.text.len()
+    }
+    .None
+}
+
+@inline(never)
+fn slice(t: Template, mut r: Run, of: u32, start: std.Option<u32>, stop: std.Option<u32>, step: std.Option<u32>, scope: u32) -> u32 fails { Stop } {
+    let size: i64 = 0
+    if r.heap.is_list(of) { size = r.heap.count(of).to_i64() }
+    if r.heap.values[of.to_u64()] is .Text { parts } { for part in parts { size += part.text.len().to_i64() } }
+    let by = if step is .Some(node) { execute(t, mut r, node, scope)? } else { r.heap.int(1)? }
+    let from = if start is .Some(node) { execute(t, mut r, node, scope)? } else {
+        let backwards = r.heap.as_int(by)? < 0
+        r.heap.int(if backwards { size - 1 } else { 0 })?
+    }
+    let to = if stop is .Some(node) { execute(t, mut r, node, scope)? } else {
+        let backwards = r.heap.as_int(by)? < 0
+        r.heap.int(if backwards { -1 } else { size })?
+    }
+    let .Some(function) = method_of(mut r, "slice", of)? else { fail wrong("Unknown (built-in) filter 'slice' for type ${r.heap.kind(of)}") }
+    call(t, mut r, function, [from, to, by], scope)?
+}
+
+/// `a op b`.
+@inline(never)
+fn combine(mut h: Heap, op: str, a: u32, b: u32) -> u32 fails { Stop } {
+    if op == "==" { return flag(h.equal(a, b)?) }
+    if op == "!=" { return flag(!h.equal(a, b)?) }
+    let among = op == "in" || op == "not in"
+    let joins = op == "+" || op == "~"
+    let (none_a, none_b) = (h.is_none(a) || h.is_undefined(a), h.is_none(b) || h.is_undefined(b))
+    if h.is_undefined(a) || h.is_undefined(b) {
+        if h.is_undefined(b) && among { return flag(op == "not in") }
+        if joins && (h.is_text(a) || h.is_text(b)) { return join_texts(mut h, a, b)? }
+        fail wrong("Cannot perform operation $op on undefined values")
+    }
+    if none_a || none_b {
+        if !none_b && among { return flag(is_in(mut h, a, b)? == (op == "in")) }
+        if joins && (h.is_text(a) || h.is_text(b)) { return join_texts(mut h, a, b)? }
+        fail wrong("Cannot perform operation on null values")
+    }
+
+    if h.is_number(a) && h.is_number(b) {
+        let (x, y) = (h.as_float(a)?, h.as_float(b)?)
+        let ints = h.is_int(a) && h.is_int(b)
+        match op {
+            "+" => return h.result(x + y, ints)?,
+            "-" => return h.result(x - y, ints)?,
+            "*" => return h.result(x * y, ints)?,
+            "/" => return h.float(x / y)?,
+            "%" => return h.result(x % y, ints)?,
+            "//" => {
+                if !ints { return h.float(std.f64.floor(x / y))? }
+                let (n, m) = (h.as_int(a)?, h.as_int(b)?)
+                if m == 0 { fail wrong("integer division by zero") }
+                if m == -1 { return h.int(0i64.wrapping_sub(n))? }
+                let quotient = n / m
+                return h.int(if n % m != 0 && (n < 0) != (m < 0) { quotient - 1 } else { quotient })?
+            },
+            "<" | ">" | "<=" | ">=" => return flag(compare_floats(x, y, op)),
+            _ => {},
+        }
+    }
+
+    if h.is_list(a) && h.is_list(b) {
+        if op == "+" {
+            let items = h.items(a)?
+            for item in h.items(b)? { items.push(item) }
+            return h.list(items, false)?
+        }
+    } else if h.is_list(b) && among {
+        return flag(is_in(mut h, a, b)? == (op == "in"))
+    }
+    if (h.is_text(a) || h.is_text(b)) && joins { return join_texts(mut h, a, b)? }
+    if op == "*" && (h.is_text(a) && h.is_int(b) || h.is_int(a) && h.is_text(b)) {
+        let (text, times) = if h.is_text(a) { (a, h.as_int(b)?) } else { (b, h.as_int(a)?) }
+        let once = h.as_text(text)?
+        let out: Vec<Part> = []
+        let i: i64 = 0
+        while i < times {
+            h.spend(1)?
+            for part in once {
+                h.spend(part.text.len() + 16)?
+                out.push(part.clone())
+            }
+            i += 1
+        }
+        return h.parts(out)?
+    }
+    if h.is_text(a) && h.is_text(b) {
+        if among { return flag(is_in(mut h, a, b)? == (op == "in")) }
+        if op == "<" || op == ">" || op == "<=" || op == ">=" {
+            let (x, y) = (h.bytes(a)?, h.bytes(b)?)
+            return flag(holds(std.bytes.cmp(x, y), op))
+        }
+    }
+    if h.is_object(b) {
+        let member = is_in(mut h, a, b)?
+        if among { return flag(member == (op == "in")) }
+    }
+    fail wrong("Unknown operator \"$op\" between ${h.kind(a)} and ${h.kind(b)}")
+}
+
+/// The number `x`, whole if `ints`.
+fn Heap.result(mut h: Heap, x: f64, ints: bool) -> u32 fails { Stop } { if ints { h.int(whole(x))? } else { h.float(x)? } }
+
+/// Two texts after each other. One can be missing.
+fn join_texts(mut h: Heap, a: u32, b: u32) -> u32 fails { Stop } {
+    let out: Vec<Part> = []
+    for value in [a, b] {
+        if h.is_undefined(value) || h.is_none(value) { continue }
+        for part in h.as_text(value)? { out.push(part.clone()) }
+    }
+    h.parts(out)?
+}

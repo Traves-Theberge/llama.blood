@@ -4,7 +4,7 @@ namespace text_tool
 
 @derive(cli.Command)
 struct Args {
-    @cli.Command(positional: true, help: "schema, json or grammar")
+    @cli.Command(positional: true, help: "schema, json, grammar, jinja or caps")
     mode: str,
     @cli.Command(positional: true, help: "File with one case per line")
     cases: str,
@@ -37,9 +37,45 @@ pub fn main() -> () fails { cli.Usage, std.sys.IoError, std.Malformed, bllama.to
 
 fn answer(mut out: Vec<u8>, mode: str, line: str) {
     let value = bllama.json.Json.parse(line) catch { _ => return write(mut out, "bad", []) }
+    if mode == "jinja" || mode == "caps" {
+        let made = write_template(mode, value) catch { why => return write(mut out, "error", std.bytes.of_str(why.why)) }
+        return write(mut out, "ok", made)
+    }
     if mode == "json" { return write(mut out, "ok", std.bytes.of_str(value.dump())) }
     let grammar = bllama.schema.to_grammar(value) catch { why => return write(mut out, "error", std.bytes.of_str(why.why)) }
     write(mut out, "ok", grammar)
+}
+
+fn field(value: bllama.json.Json, name: str) -> bllama.json.Json {
+    if value is .Object { fields } { for f in fields { if f.key == name { return f.value.clone() } } }
+    .Null
+}
+
+fn write_template(mode: str, c: bllama.json.Json) -> Vec<u8> fails { bllama.jinja.TemplateError } { if mode == "jinja" { render(c)? } else { describe(c)? } }
+
+/// What a chat template writes, in parts: from the template (T) or the variables (I).
+fn render(c: bllama.json.Json) -> Vec<u8> fails { bllama.jinja.TemplateError } {
+    let .Text { s: source } = field(c, "source") else { return [] }
+    let .Int { n: time } = field(c, "time") else { return [] }
+    let t = bllama.jinja.Template.parse(source)?
+    let now = bllama.strftime.Moment.of(std.time.Timestamp { ns: time * 1000000000 }, 0)
+    let r = bllama.jinja.Run.new(t, now, false)
+    let out: Vec<u8> = []
+    if field(c, "vars") is .Object { fields } {
+        for f in fields { let _value = r.set_json(f.key, f.value, true) catch { why => fail bllama.jinja.TemplateError { why: bllama.jinja.reason(why) } } }
+    }
+    let parts = r.render(t) catch { why => fail bllama.jinja.TemplateError { why: bllama.jinja.reason(why) } }
+    for part in parts {
+        out.push_str("${if part.input { "I" } else { "T" }}${part.text.len()}:")
+        out.push_bytes(part.text)
+    }
+    out
+}
+
+fn describe(c: bllama.json.Json) -> Vec<u8> fails { bllama.jinja.TemplateError } {
+    let .Text { s: source } = field(c, "source") else { return [] }
+    let t = bllama.jinja.Template.parse(source)?
+    std.bytes.of_str(bllama.jinja.Caps.of(t)?.describe())
 }
 
 /// Goes along a text picked by the case's seed, and tells what the grammar allows at each token.

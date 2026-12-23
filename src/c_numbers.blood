@@ -1,0 +1,137 @@
+/// Reads numbers at the start of a text like C's `strtol` and `strtod` do, as glibc has them.
+namespace bllama.c_numbers
+
+fn digit(b: u8) -> u64 { if b >= 48 && b <= 57 { (b - 48).to_u64() } else if (b | 32) >= 97 && (b | 32) <= 122 { ((b | 32) - 87).to_u64() } else { 99 } }
+
+fn at_or_0(text: [u8], i: u64) -> u8 { if i < text.len() { text[i] } else { 0 } }
+
+/// Where the number starts, and whether a minus is before it.
+fn start_of(text: [u8]) -> (u64, bool) {
+    let i: u64 = 0
+    while i < text.len() && bllama.jinja.is_space(text[i]) { i += 1 }
+    let sign = at_or_0(text, i)
+    (if sign == 45 || sign == 43 { i + 1 } else { i }, sign == 45)
+}
+
+/// Like `std::stoi`: nothing if there is no number or it doesn't fit in 32 bits. Base 0 goes by the prefix.
+pub fn whole(text: [u8], base: u64) -> std.Option<i64> {
+    let (i, negative) = start_of(text)
+    let radix = base
+    let letter = at_or_0(text, i + 1) | 32
+    if at_or_0(text, i) == 48 {
+        if letter == 120 && (base == 0 || base == 16) && digit(at_or_0(text, i + 2)) < 16 {
+            i += 2
+            radix = 16
+        } else if letter == 98 && (base == 0 || base == 2) && digit(at_or_0(text, i + 2)) < 2 {
+            i += 2
+            radix = 2
+        } else if base == 0 {
+            radix = 8
+        }
+    }
+    if radix == 0 { radix = 10 }
+    if digit(at_or_0(text, i)) >= radix { return .None }
+    let n: u64 = 0
+    while digit(at_or_0(text, i)) < radix {
+        n = std.num.min(n * radix + digit(text[i]), 1u64 << 40)
+        i += 1
+    }
+    if n > (if negative { 2147483648 } else { 2147483647 }) { return .None }
+    .Some(if negative { -n.to_i64() } else { n.to_i64() })
+}
+
+/// Like `std::stod`: nothing if there is no number, or it is too large or too small.
+pub fn fraction(text: [u8]) -> std.Option<f64> {
+    let (start, negative) = start_of(text)
+    let size = if has(text, start, "inf") {
+        std.f64.INFINITY
+    } else if has(text, start, "nan") {
+        std.f64.from_bits(9221120237041090560)
+    } else {
+        let hex = at_or_0(text, start) == 48 && (at_or_0(text, start + 1) | 32) == 120 && (digit(at_or_0(text, start + 2)) < 16 || at_or_0(text, start + 2) == 46 && digit(at_or_0(text, start + 3)) < 16)
+        let .Some(x) = if hex { hexadecimal(text, start + 2) } else { decimal(text, start) } else { return .None }
+        x
+    }
+    .Some(if negative { -size } else { size })
+}
+
+/// Whether `word` is at `at`, in small or capital letters.
+fn has(text: [u8], at: u64, word: str) -> bool {
+    let letters = std.bytes.of_str(word)
+    for i in 0..letters.len() { if (at_or_0(text, at + i) | 32) != letters[i] { return false } }
+    true
+}
+
+/// The exponent after `letter`, or 0. Large ones are cut off.
+fn exponent(text: [u8], at: u64, letter: u8) -> i64 {
+    if (at_or_0(text, at) | 32) != letter { return 0 }
+    let sign = at_or_0(text, at + 1)
+    let i = if sign == 45 || sign == 43 { at + 2 } else { at + 1 }
+    let n: i64 = 0
+    while digit(at_or_0(text, i)) < 10 {
+        n = std.num.min(n * 10 + digit(text[i]).to_i64(), 1000000000)
+        i += 1
+    }
+    if sign == 45 { -n } else { n }
+}
+
+fn decimal(text: [u8], start: u64) -> std.Option<f64> {
+    let i = start
+    let digits = ""
+    let (nonzero, point) = (false, false)
+    // How many digits are after the point.
+    let after: i64 = 0
+    loop {
+        let b = at_or_0(text, i)
+        if b == 46 && !point {
+            point = true
+        } else if digit(b) < 10 {
+            nonzero = nonzero || b != 48
+            digits.push("${b - 48}")
+            if point { after += 1 }
+        } else {
+            break
+        }
+        i += 1
+    }
+    if digits.is_empty() { return .None }
+    if !nonzero { return .Some(0.0) }
+    let x = std.num.parse_f64("${digits}e${exponent(text, i, 101) - after}") catch { _ => return .None }
+    if !std.f64.is_finite(x) || x < std.f64.MIN_POSITIVE { .None } else { .Some(x) }
+}
+
+fn hexadecimal(text: [u8], start: u64) -> std.Option<f64> {
+    let (i, n, power, point): (u64, u64, i64, bool) = (start, 0, 0, false)
+    loop {
+        let b = at_or_0(text, i)
+        if b == 46 && !point {
+            point = true
+        } else if digit(b) < 16 {
+            if n < 1u64 << 58 {
+                n = n * 16 + digit(b)
+                if point { power -= 4 }
+            } else {
+                // Too small to count, apart from deciding which way to round.
+                if digit(b) > 0 { n = n | 1 }
+                if !point { power += 4 }
+            }
+        } else {
+            break
+        }
+        i += 1
+    }
+    if n == 0 { return .Some(0.0) }
+    let x = n.to_f64()
+    let left = std.num.max(-3000, std.num.min(3000, power + exponent(text, i, 112)))
+    while left > 0 {
+        x = x * 2.0
+        left -= 1
+    }
+    while left < 0 {
+        let half = x / 2.0
+        if half * 2.0 != x { return .None }
+        x = half
+        left += 1
+    }
+    if std.f64.is_finite(x) { .Some(x) } else { .None }
+}

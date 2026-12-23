@@ -18,7 +18,7 @@ Subcommands:
   compare-logits   Compare bllama vs. reference logits (max diff, RMSE, cosine, KL, top-1)
   compare-tokens   Compare bllama vs. reference token-ID sequences
   parity-suite     Run many prompts through llama.cpp and bllama and compare every step
-  text-suite       Compare JSON, schemas and grammars with llama.cpp on random cases
+  text-suite       Compare JSON, schemas, grammars and chat templates with llama.cpp on random cases
   bench-suite      Compare speed with llama-bench, record it per commit and catch regressions
   verify-sse       Validate /v1/chat/completions SSE streaming schema on a running server
 """
@@ -1758,6 +1758,7 @@ def cmd_server_suite(args: argparse.Namespace) -> int:
 
 def cmd_text_suite(args: argparse.Namespace) -> int:
     """Compare how bllama and llama.cpp print JSON, turn schemas into grammars and follow grammars."""
+    import jinja_cases
     import text_cases
 
     jobs = max(1, (os.cpu_count() or 2) // 2)
@@ -1784,16 +1785,25 @@ def cmd_text_suite(args: argparse.Namespace) -> int:
 
     failed = 0
     with tempfile.TemporaryDirectory() as folder:
-        schemas = both("schema", text_cases.schemas(args.seed, args.count * 10), folder)
-        made = [plain(want)[3:] for _, want, _ in schemas if want.startswith("ok ")]
-        shipped = [p.read_text(encoding="utf-8") for p in sorted(Path(args.grammars).glob("*.gbnf"))] if args.grammars else []
-        grammars = text_cases.grammars(args.seed, args.count, made[: args.count // 4] + shipped)
-        results = {"json": both("json", text_cases.values(args.seed, args.count * 10), folder), "schema": schemas,
-                   "grammar": both("grammar", grammars, folder)}
+        only = args.only.split(",") if args.only else ["json", "schema", "grammar", "jinja", "caps"]
+        results = {}
+        if "json" in only:
+            results["json"] = both("json", text_cases.values(args.seed, args.count * 10), folder)
+        if "schema" in only or "grammar" in only:
+            results["schema"] = both("schema", text_cases.schemas(args.seed, args.count * 10), folder)
+        if "grammar" in only:
+            made = [plain(want)[3:] for _, want, _ in results["schema"] if want.startswith("ok ")]
+            shipped = [p.read_text(encoding="utf-8") for p in sorted(Path(args.grammars).glob("*.gbnf"))] if args.grammars else []
+            results["grammar"] = both("grammar", text_cases.grammars(args.seed, args.count, made[: args.count // 4] + shipped), folder)
+        if "jinja" in only:
+            results["jinja"] = both("jinja", jinja_cases.cases(args.seed, args.count * 5, args.templates), folder)
+        if "caps" in only:
+            results["caps"] = both("caps", jinja_cases.sources(args.seed, args.count, args.templates), folder)
     for mode, rows in results.items():
-        # llama.cpp does not finish some grammars, which bllama refuses.
+        # llama.cpp does not finish some grammars and templates, which bllama refuses.
         endless = sum(want == "endless " for _, want, _ in rows)
-        wrong = sorted((r for r in rows if r[1] != r[2] and r[1] != "endless "), key=lambda r: len(r[0]))
+        # A character that is cut in two is not a text in bllama's messages.
+        wrong = sorted((r for r in rows if r[1] != r[2] and r[1] != "endless " and (r[1].startswith("ok ") or plain(r[1]) != plain(r[2]))), key=lambda r: len(r[0]))
         failed += len(wrong)
         for case, want, got in wrong[:3]:
             print(json.dumps({"mode": mode, "case": case, "want": plain(want), "got": plain(got)}, ensure_ascii=False))
@@ -1803,9 +1813,11 @@ def cmd_text_suite(args: argparse.Namespace) -> int:
         # Mostly accepted ones, each on a line of its own.
         picked = {}
         for mode, rows in results.items():
-            good = [r for r in rows if r[1].startswith("ok ") and plain(r[1]) != "ok refused"]
-            bad = [r for r in rows if r[1] != "endless " and r not in good[:100]]
-            picked[mode] = [{"input": case, "output": plain(want)} for case, want, _ in good[:100] + bad[:30]]
+            short = [r for r in rows if len(r[0]) < 3000 and r[1] != "endless "]
+            good = [r for r in short if r[1].startswith("ok ") and plain(r[1]) != "ok refused"]
+            bad = [r for r in short if r not in good]
+            some = lambda all_, n: all_[:: max(1, len(all_) // n)][:n]  # noqa: E731
+            picked[mode] = [{"input": case, "output": plain(want)} for case, want, _ in some(good, 100) + some(bad, 30)]
         body = ",\n".join(f'"{m}": [\n' + ",\n".join(json.dumps(c, ensure_ascii=False) for c in rows) + "\n]" for m, rows in picked.items())
         Path(args.dump).write_text("{" + body + "}\n", encoding="utf-8", newline="\n")
     return 1 if failed else 0
@@ -2250,11 +2262,13 @@ def main() -> int:
     sp.add_argument("--timeout", type=float, default=60.0)
     sp.set_defaults(func=cmd_server_suite)
 
-    sp = sub.add_parser("text-suite", help="Compare JSON, schemas and grammars with llama.cpp on random cases")
+    sp = sub.add_parser("text-suite", help="Compare JSON, schemas, grammars and chat templates with llama.cpp on random cases")
     sp.add_argument("-m", "--model", required=True, help="GGUF model whose vocabulary the grammars use")
     sp.add_argument("--tool", required=True, help="Built from tools/text")
     sp.add_argument("--ref-text", required=True, help="Built from parity/ref_text.cpp")
     sp.add_argument("--grammars", help="Folder with more grammars, such as llama.cpp's grammars/")
+    sp.add_argument("--templates", help="Folder with chat templates, such as llama.cpp's models/templates/")
+    sp.add_argument("--only", help="Which of json, schema, grammar, jinja and caps to compare, with commas between")
     sp.add_argument("--count", type=int, default=2000)
     sp.add_argument("--seed", type=int, default=1)
     sp.add_argument("--dump", help="Write some of llama.cpp's answers here for the unit tests")

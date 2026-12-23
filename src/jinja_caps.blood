@@ -1,0 +1,246 @@
+/// Finds out what a chat template supports, by trying it on small conversations as llama.cpp's
+/// `common/jinja/caps.cpp` does.
+namespace bllama.jinja
+
+pub struct Caps {
+    pub string_content: bool,
+    /// Texts as lists of parts.
+    pub typed_content: bool,
+    pub tools: bool,
+    pub tool_calls: bool,
+    pub parallel_tool_calls: bool,
+    pub system_role: bool,
+    /// Keeps the reasoning of all earlier replies.
+    pub preserve_reasoning: bool,
+    pub reasoning_effort: bool,
+    /// Takes a tool call's arguments as an object instead of a text.
+    pub object_arguments: bool,
+    /// The efforts that make a difference, from low to high.
+    pub levels: Vec<str>,
+    /// The efforts that the template refuses.
+    pub rejected: Vec<str>,
+}
+
+const USER: str = "{\"role\":\"user\",\"content\":\"User message\"}"
+
+const TOOLS: str = "[{\"name\":\"tool\",\"type\":\"function\",\"function\":{\"name\":\"tool1\",\"description\":\"Tool description\",\"parameters\":{\"type\":\"object\",\"properties\":{\"arg\":{\"type\":\"string\",\"description\":\"Arg description\"}},\"required\":[\"arg\"]}}}]"
+
+const LEVELS: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+/// What came of one try.
+struct Trial { run: Run, messages: u32, tools: u32, output: std.Option<Vec<u8>> }
+
+fn json(text: str) -> bllama.json.Json { bllama.json.Json.parse(text) catch { _ => bllama.json.Json.Null } }
+
+/// Renders `messages`. `effort` and `reasoning` set the variables for those.
+fn attempt(t: Template, messages: bllama.json.Json, tools: str, effort: str, reasoning: bool) -> Trial fails { Stop } {
+    let now = bllama.strftime.Moment.of(std.time.Timestamp { ns: 1700000000000000000 }, 0)
+    let r = Run.new(t, now, true)
+    let given = r.set_json("messages", messages, true)?
+    let known = r.set_json("tools", json(tools), true)?
+    let _bos = r.set_json("bos_token", .Text(""), true)?
+    let _eos = r.set_json("eos_token", .Text(""), true)?
+    let _prompt = r.set_json("add_generation_prompt", .Bool(true), true)?
+    if reasoning || !effort.is_empty() { r.set_flag("enable_thinking", true)? }
+    if reasoning { r.preserve_reasoning(true)? }
+    if !effort.is_empty() { r.set_effort(effort)? }
+    let output: std.Option<Vec<u8>> = .None
+    let failed = false
+    let parts: Vec<Part> = r.render(t) catch { _ => {
+        failed = true
+        []
+    } }
+    if !failed { output = .Some(joined(parts)) }
+    Trial { run: r, messages: given, tools: known, output }
+}
+
+/// Like `attempt`, but tries once more with an empty reasoning if the template fails without.
+fn try_template(t: Template, messages: str, tools: str, effort: str, reasoning: bool) -> Trial fails { Stop } {
+    let given = json(messages)
+    let first = attempt(t, given, tools, effort, reasoning)?
+    if first.output is .Some(_) { return first }
+    let added = false
+    let out: Vec<bllama.json.Json> = []
+    if given is .List { items } {
+        for item in items {
+            let .Object { fields } = item else { continue }
+            let (assistant, reasons) = (false, false)
+            for f in fields {
+                if f.value is .Text { s: role } { if f.key == "role" && role == "assistant" { assistant = true } }
+                if f.key == "reasoning_content" { reasons = true }
+            }
+            let all = fields.clone()
+            if assistant && !reasons {
+                all.push(bllama.json.Field { key: "reasoning_content", value: .Text("") })
+                added = true
+            }
+            out.push(.Object(all))
+        }
+    }
+    if added { attempt(t, .List(out), tools, effort, reasoning)? } else { first }
+}
+
+/// The value at the end of `path`, whose parts are numbers and names.
+fn Trial.at(mut trial: Trial, from: u32, path: [str]) -> u32 fails { Stop } {
+    let at = from
+    for name in path {
+        if trial.run.heap.is_list(at) {
+            let index = std.num.parse_i64(name) catch { _ => fail wrong("not an index") }
+            let .Some(item) = item_at(trial.run.heap, at, index) else { fail wrong("Index $index out of bounds") }
+            at = item
+        } else {
+            let key = trial.run.heap.str(name)?
+            let .Some(value) = trial.run.heap.field(at, key)? else { fail wrong("Key '$name' not found") }
+            at = value
+        }
+    }
+    at
+}
+
+fn Trial.was_list(trial: Trial, value: u32) -> bool { trial.run.heap.had(value, "selectattr") || trial.run.heap.had(value, "array_access") }
+
+pub fn Run.set_flag(mut r: Run, name: str, on: bool) fails { Stop } { r.set(name, r.heap.add(.Bool(on))?) }
+
+/// Sets what templates call the wish to keep the reasoning of earlier replies.
+pub fn Run.preserve_reasoning(mut r: Run, on: bool) fails { Stop } {
+    r.set_flag("preserve_thinking", on)?
+    r.set_flag("clear_thinking", !on)?
+    r.set_flag("truncate_history_thinking", !on)?
+    r.set_flag("drop_thinking", !on)?
+}
+
+pub fn Run.set_effort(mut r: Run, effort: str) fails { Stop } {
+    let value = r.heap.str(effort)?
+    r.set("reasoning_effort", value)
+    r.set("reasoning_strength", value)
+}
+
+/// A conversation with calls of a tool, whose arguments are `args` in JSON.
+fn with_calls(args: str, two: bool) -> str {
+    let call = "{\"id\":\"call00001\",\"type\":\"function\",\"function\":{\"name\":\"tool1\",\"arguments\":$args}}"
+    let calls = if two { "$call,${call.replace("call00001", "call00002")}" } else { call }
+    "[$USER,{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[$calls]},{\"role\":\"tool\",\"content\":\"Tool response\",\"tool_call_id\":\"call00001\"},{\"role\":\"assistant\",\"content\":\"The tool response was 'tool response'\"},$USER]"
+}
+
+const AS_OBJECT: str = "{\"arg\":\"value\"}"
+
+const AS_TEXT: str = "\"{\\\"arg\\\": \\\"value\\\"}\""
+
+/// What `t` supports. Fails only if the template takes apart the conversations it is tried on.
+pub fn Caps.of(t: Template) -> Caps fails { TemplateError } {
+    find_caps(t) catch { why => fail TemplateError { why: reason(why) } }
+}
+
+fn find_caps(t: Template) -> Caps fails { Stop } {
+    let c = Caps {
+        string_content: true,
+        typed_content: false,
+        tools: true,
+        tool_calls: true,
+        parallel_tool_calls: true,
+        system_role: true,
+        preserve_reasoning: false,
+        reasoning_effort: false,
+        object_arguments: false,
+        levels: [],
+        rejected: [],
+    }
+    let trial = try_template(t, "[{\"role\":\"user\",\"content\":\"STRING_MARKER\"}]", "[]", "", false)?
+    let content = trial.at(trial.messages, ["0", "content"])?
+    let as_list = trial.was_list(content)
+    c.typed_content = as_list
+    if trial.output is .Some(text) {
+        // It can be looked at without being written.
+        if as_list && find(text, 0, std.bytes.of_str("STRING_MARKER")) is .None { c.string_content = false }
+    } else {
+        c.string_content = false
+    }
+    if trial.run.heap.had(content, "test_is_string") {
+        trial = try_template(t, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"STRING_MARKER\"}]}]", "[]", "", false)?
+        content = trial.at(trial.messages, ["0", "content"])?
+        if trial.was_list(content) && trial.output is .Some(_) { c.typed_content = true }
+    }
+
+    trial = try_template(t, "[{\"role\":\"system\",\"content\":\"System message\"},$USER]", "[]", "", false)?
+    content = trial.at(trial.messages, ["0", "content"])?
+    c.system_role = trial.run.heap.was_used(content)
+
+    trial = try_template(t, with_calls(AS_OBJECT, false), TOOLS, "", false)?
+    if trial.output is .Some(_) {
+        c.look_at_calls(mut trial)?
+        if c.tool_calls {
+            let arg = trial.at(trial.messages, ["1", "tool_calls", "0", "function", "arguments", "arg"])?
+            c.object_arguments = trial.run.heap.was_used(arg)
+        }
+    }
+    if !c.object_arguments {
+        trial = try_template(t, with_calls(AS_TEXT, false), TOOLS, "", false)?
+        if trial.output is .Some(_) { c.look_at_calls(mut trial)? } else {
+            c.tool_calls = false
+            c.tools = false
+        }
+    }
+    trial = try_template(t, with_calls(if c.object_arguments { AS_OBJECT } else { AS_TEXT }, true), TOOLS, "", false)?
+    if trial.output is .Some(_) {
+        let second = trial.at(trial.messages, ["1", "tool_calls", "1", "function"])?
+        c.parallel_tool_calls = trial.run.heap.was_used(second)
+    } else {
+        c.parallel_tool_calls = false
+    }
+
+    let mark = "<REASONING_CONTENT_PLACEHOLDER>"
+    let reply = "{\"role\":\"assistant\",\"content\":\"Assistant message\",\"reasoning_content\":\"$mark\"}"
+    trial = try_template(t, "[$USER,$reply,$USER,${reply.replace(mark, "Reasoning content")},$USER]", "[]", "", true)?
+    if trial.output is .Some(text) { c.preserve_reasoning = find(text, 0, std.bytes.of_str(mark)) is .Some(_) }
+
+    trial = try_template(t, "[$USER]", "[]", "low", false)?
+    c.reasoning_effort = trial.run.heap.was_used(trial.run.variable("reasoning_effort"))
+    if !c.reasoning_effort { return c }
+    // What the template makes of a level that it doesn't know. Levels that give the same are not told apart.
+    let unknown = try_template(t, "[$USER]", "[]", "REASONING_EFFORT_UNKNOWN", false)?.output
+    let texts: Vec<Vec<u8>> = []
+    let rejected: Vec<str> = []
+    for level in LEVELS {
+        let .Some(text) = try_template(t, "[$USER]", "[]", level, false)?.output else {
+            if level != "none" { rejected.push(level.clone()) }
+            continue
+        }
+        if unknown is .Some(other) { if other == text { continue } }
+        let known = false
+        for i in 0..texts.len() {
+            if texts[i] == text {
+                c.levels[i] = level.clone()
+                known = true
+                break
+            }
+        }
+        if !known {
+            texts.push(text)
+            c.levels.push(level.clone())
+        }
+    }
+    if !c.levels.is_empty() { c.rejected = rejected }
+    c
+}
+
+/// Whether the template used the tools and the calls of them.
+fn Caps.look_at_calls(mut c: Caps, mut trial: Trial) fails { Stop } {
+    let name = trial.at(trial.tools, ["0", "function", "name"])?
+    if !trial.run.heap.was_used(name) { c.tools = false }
+    let calls = trial.at(trial.messages, ["1", "tool_calls"])?
+    if !trial.run.heap.was_used(calls) { c.tool_calls = false }
+}
+
+/// All of it on one line, as `parity/ref_text.cpp` writes it.
+pub fn Caps.describe(c: Caps) -> str {
+    let out = ""
+    let all = [
+        ("object_arguments", c.object_arguments), ("parallel_tool_calls", c.parallel_tool_calls), ("preserve_reasoning", c.preserve_reasoning),
+        ("reasoning_effort", c.reasoning_effort), ("string_content", c.string_content), ("system_role", c.system_role),
+        ("tool_calls", c.tool_calls), ("tools", c.tools), ("typed_content", c.typed_content),
+    ]
+    for (name, on) in all { out.push("supports_$name=${if on { "1" } else { "0" }} ") }
+    for level in c.levels { out.push("+$level") }
+    for level in c.rejected { out.push("-$level") }
+    out
+}

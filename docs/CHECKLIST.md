@@ -90,4 +90,6 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - Passed 2026-12-23: `parity/api_suite.py` finds all 180 replies of `bllama-server` identical to those of `llama-server` (SmolLM2-135M F16, `--no-jinja`), streamed and not, with their odds and errors. IDs, dates and measured times are not compared
   - Passed 2026-12-23: `text-suite` finds no difference from llama.cpp in 60,020 schemas, 122,751 JSON values and 7,506 grammars. Each grammar was followed for up to 12 tokens, comparing which of the 49,152 tokens it allows. llama.cpp did not finish 2 more grammars, which bllama refuses
   - `llama-server` also keeps earlier conversations in memory (`--cache-ram`) and `bllama-server` does not. That changes speed and `cached_tokens`, not replies
-- [ ] **Server:** Jinja templates and tool calls
+- [x] **Jinja templates:** the engine, and finding out what a template supports
+  - Passed 2026-12-23: `text-suite` finds 216,894 of 216,900 renders identical to llama.cpp's, errors included: random templates and the ones in its `models/templates/`. It didn't finish the other 6 (endless or out of memory), which bllama stops with an error. All 6,082 capability checks are the same
+- [ ] **Server and CLI:** use the Jinja templates; tool calls

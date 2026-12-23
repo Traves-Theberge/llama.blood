@@ -1,0 +1,983 @@
+/// The functions, tests and filters of Jinja templates, as in llama.cpp's `common/jinja/value.cpp`.
+namespace bllama.jinja
+
+const GLOBALS: [str; 38] = [
+    "raise_exception", "dict", "namespace", "strftime_now", "range", "tojson", "test_is_boolean", "test_is_callable", "test_is_odd",
+    "test_is_even", "test_is_false", "test_is_true", "test_is_divisibleby", "test_is_string", "test_is_integer", "test_is_float",
+    "test_is_number", "test_is_iterable", "test_is_sequence", "test_is_mapping", "test_is_lower", "test_is_upper", "test_is_none",
+    "test_is_defined", "test_is_undefined", "test_is_eq", "test_is_equalto", "test_is_ge", "test_is_gt", "test_is_greaterthan",
+    "test_is_lt", "test_is_lessthan", "test_is_ne", "test_is_in", "test_is_test", "test_is_sameas", "test_is_escaped",
+    "test_is_filter",
+]
+
+const OF_INT: [str; 7] = ["default", "abs", "int", "float", "safe", "string", "tojson"]
+
+const OF_BOOL: [str; 6] = ["default", "int", "float", "safe", "string", "tojson"]
+
+const OF_TEXT: [str; 22] = [
+    "default", "upper", "lower", "strip", "rstrip", "lstrip", "title", "capitalize", "length", "startswith", "endswith", "split",
+    "rsplit", "replace", "format", "int", "float", "string", "slice", "safe", "tojson", "indent",
+]
+
+const OF_LIST: [str; 22] = [
+    "default", "list", "first", "last", "length", "slice", "selectattr", "select", "rejectattr", "reject", "sum", "join", "string",
+    "tojson", "map", "append", "pop", "sort", "reverse", "min", "max", "unique",
+]
+
+const OF_OBJECT: [str; 10] = ["get", "keys", "list", "values", "items", "tojson", "string", "length", "dictsort", "join"]
+
+const OF_NONE: [str; 11] = ["default", "tojson", "string", "safe", "items", "map", "reject", "rejectattr", "select", "selectattr", "unique"]
+
+const OF_UNDEFINED: [str; 28] = [
+    "default", "capitalize", "first", "items", "join", "last", "length", "list", "lower", "map", "max", "min", "reject", "rejectattr",
+    "replace", "reverse", "safe", "select", "selectattr", "sort", "string", "strip", "sum", "title", "truncate", "unique", "upper", "wordcount",
+]
+
+pub fn is_global(name: str) -> bool { is_one_of(GLOBALS, name) }
+
+pub fn has_method(h: Heap, of: u32, name: str) -> bool {
+    match h.values[of.to_u64()] {
+        .Int { .. } | .Float { .. } => is_one_of(OF_INT, name),
+        .Bool { .. } => is_one_of(OF_BOOL, name),
+        .Text { .. } => is_one_of(OF_TEXT, name) || name == "join",
+        .List { .. } => is_one_of(OF_LIST, name),
+        .Object { at } => !h.objects[at.to_u64()].bare && is_one_of(OF_OBJECT, name),
+        .None => is_one_of(OF_NONE, name),
+        .Undefined { .. } => is_one_of(OF_UNDEFINED, name),
+        _ => false,
+    }
+}
+
+fn is_one_of(names: [str], name: str) -> bool {
+    for known in names { if known == name { return true } }
+    false
+}
+
+/// `n` in 32 bits, as C++ makes an `int` of it.
+fn low_half(n: i64) -> i64 { ((n & 4294967295) ^ 2147483648) - 2147483648 }
+
+fn missing(why: str) -> Stop { .Missing { why: why.clone() } }
+
+/// The arguments of a call.
+struct Args { name: str, items: Vec<u32> }
+
+/// The keyword argument `name`.
+fn named(h: Heap, args: [u32], name: str) -> u32 {
+    for arg in args { if h.values[arg.to_u64()] is .Keyword { name: word, value } { if word == name { return value } } }
+    NOTHING
+}
+
+/// The keyword argument `name`, or else the argument at `at`.
+pub fn named_or_at(h: Heap, args: [u32], name: str, at: u64) -> u32 {
+    let value = named(h, args, name)
+    if h.is_undefined(value) && at < args.len() && !h.is_keyword(args[at]) { args[at] } else { value }
+}
+
+fn Args.pick(a: Args, h: Heap, name: str, at: u64) -> u32 { named_or_at(h, a.items, name, at) }
+
+fn Args.at(a: Args, i: u64) -> u32 fails { Stop } {
+    if i >= a.items.len() { fail wrong("Function '${a.name}' expected at least ${i + 1} arguments, got ${a.items.len()}") }
+    a.items[i]
+}
+
+fn Args.count(a: Args, least: u64, most: u64) fails { Stop } {
+    let n = a.items.len()
+    if n < least || n > most { fail wrong("Function '${a.name}' expected between $least and $most arguments, got $n") }
+}
+
+/// Fails if there is a keyword argument that is not one of `names`.
+fn Args.only(a: Args, h: Heap, names: [str]) fails { Stop } {
+    for arg in a.items {
+        if h.values[arg.to_u64()] is .Keyword { name, .. } {
+            if !is_one_of(names, name) { fail wrong("Function '${a.name}' got an unexpected keyword argument '$name'") }
+        }
+    }
+}
+
+fn fits(h: Heap, r: u32, kind: str) -> bool {
+    match kind {
+        "int" => h.is_int(r),
+        "float" => h.is_float(r),
+        "string" => h.is_text(r),
+        "bool" => h.is_bool(r),
+        "array" => h.is_list(r),
+        _ => h.is_object(r),
+    }
+}
+
+/// Fails if an argument is not of the kind that `kinds` has in its place.
+fn Args.need(a: Args, h: Heap, kinds: [str]) fails { Stop } {
+    a.count(kinds.len(), 999)?
+    for i in 0..kinds.len() { a.need_one(h, a.items[i], kinds[i])? }
+}
+
+fn Args.need_one(a: Args, h: Heap, r: u32, kind: str) fails { Stop } {
+    if fits(h, r, kind) { return }
+    // The name of the type as llama.cpp's compiler writes it.
+    let name = "value_${kind}_t"
+    fail wrong("Function '${a.name}' expected value of type St10shared_ptrIN5jinja${name.len()}${name}EE, got ${h.kind(r)}")
+}
+
+/// Calls a function that is not a method. `shown` is its name in messages.
+@inline(never)
+pub fn global(mut r: Run, name: str, shown: str, items: Vec<u32>) -> u32 fails { Stop } {
+    let a = Args { name: shown.clone(), items: items.clone() }
+    let value = if items.is_empty() { NOTHING } else { items[0] }
+    match name {
+        "raise_exception" => {
+            a.need(r.heap, ["string"])?
+            fail wrong("Jinja Exception: ${std.text.from_utf8_lossy(r.heap.bytes(value)?)}")
+        },
+        "dict" => to_object(mut r.heap, a, false)?,
+        "namespace" => to_object(mut r.heap, a, true)?,
+        "strftime_now" => {
+            a.need(r.heap, ["string"])?
+            let out = r.now.format(std.text.from_utf8_lossy(r.heap.bytes(value)?))
+            if out.is_empty() || out.len() >= 100 { fail wrong("strftime_now: failed to format time") }
+            r.heap.str(out)?
+        },
+        "range" => range(mut r.heap, a)?,
+        "tojson" => to_json(mut r.heap, a)?,
+        "test_is_odd" => {
+            a.need(r.heap, ["int"])?
+            flag(r.heap.as_int(value)? % 2 != 0)
+        },
+        "test_is_even" => {
+            a.need(r.heap, ["int"])?
+            flag(r.heap.as_int(value)? % 2 == 0)
+        },
+        "test_is_divisibleby" => {
+            a.need(r.heap, ["int", "int"])?
+            let (n, m) = (r.heap.as_int(value)?, r.heap.as_int(items[1])?)
+            if m == 0 { fail wrong("divisibleby: division by zero") }
+            flag(m == -1 || n % m == 0)
+        },
+        "test_is_lower" | "test_is_upper" => {
+            a.need(r.heap, ["string"])?
+            let (first, last): (u8, u8) = if name == "test_is_lower" { (65, 90) } else { (97, 122) }
+            for b in r.heap.bytes(value)? { if b >= first && b <= last { return FALSE } }
+            TRUE
+        },
+        "test_is_eq" | "test_is_equalto" => compare(mut r.heap, a, "==")?,
+        "test_is_ge" => compare(mut r.heap, a, ">=")?,
+        "test_is_gt" | "test_is_greaterthan" => compare(mut r.heap, a, ">")?,
+        "test_is_lt" | "test_is_lessthan" => compare(mut r.heap, a, "<")?,
+        "test_is_ne" => compare(mut r.heap, a, "!=")?,
+        "test_is_in" => {
+            a.count(2, 999)?
+            flag(is_in(mut r.heap, value, items[1])?)
+        },
+        "test_is_test" => {
+            a.need(r.heap, ["string"])?
+            flag(is_global("test_is_${std.text.from_utf8_lossy(r.heap.bytes(value)?)}"))
+        },
+        "test_is_sameas" => {
+            a.count(2, 999)?
+            flag(is_same(r.heap, value, items[1])?)
+        },
+        "test_is_escaped" => fail missing("escaped test not implemented"),
+        "test_is_filter" => fail missing("filter test not implemented"),
+        _ => {
+            a.count(1, 999)?
+            let h = r.heap
+            flag(match name {
+                "test_is_boolean" => h.is_bool(value),
+                "test_is_callable" => h.is_function(value),
+                "test_is_false" => value == FALSE || h.is_bool(value) && !h.as_bool(value)?,
+                "test_is_true" => value == TRUE || h.is_bool(value) && h.as_bool(value)?,
+                "test_is_string" => h.is_text(value),
+                "test_is_integer" => h.is_int(value),
+                "test_is_float" => h.is_float(value),
+                "test_is_number" => h.is_number(value),
+                "test_is_iterable" | "test_is_sequence" => h.is_object(value) || h.is_list(value) || h.is_text(value) || h.is_undefined(value),
+                "test_is_mapping" => h.is_object(value),
+                "test_is_none" => h.is_none(value),
+                "test_is_defined" => !h.is_undefined(value),
+                _ => h.is_undefined(value),
+            })
+        },
+    }
+}
+
+fn compare(mut h: Heap, a: Args, op: str) -> u32 fails { Stop } {
+    a.count(2, 2)?
+    flag(h.compare(a.items[0], a.items[1], op)?)
+}
+
+fn is_same(h: Heap, a: u32, b: u32) -> bool fails { Stop } {
+    if h.is_undefined(a) || h.is_undefined(b) { return false }
+    if h.is_none(a) && h.is_none(b) { return true }
+    if h.is_bool(a) && h.is_bool(b) { return h.as_bool(a)? == h.as_bool(b)? }
+    if h.is_int(a) && h.is_int(b) {
+        let n = h.as_int(a)?
+        return n >= -5 && n <= 256 && n == h.as_int(b)?
+    }
+    a == b
+}
+
+/// Whether `value` is in the list, text or object `whole`.
+pub fn is_in(mut h: Heap, value: u32, all: u32) -> bool fails { Stop } {
+    if h.is_undefined(all) { return false }
+    if h.is_list(all) {
+        for item in h.items(all)? { if h.equal(value, item)? { return true } }
+        return false
+    }
+    if h.is_text(all) {
+        if !h.is_text(value) { fail wrong("'in' test expects args[1] as string when args[0] is string, got args[1] as ${h.kind(value)}") }
+        let (text, part) = (h.bytes(all)?, h.bytes(value)?)
+        return find(text, 0, part) is .Some(_)
+    }
+    if h.is_object(all) { return h.field(all, value)? is .Some(_) }
+    fail wrong("'in' test expects iterable as first argument, got ${h.kind(all)}")
+}
+
+fn find(text: [u8], from: u64, part: [u8]) -> std.Option<u64> {
+    if from > text.len() || part.len() > text.len() - from { return .None }
+    if part.is_empty() { return .Some(from) }
+    let at = std.bytes.find(text, from, text.len(), part)
+    if at < text.len() { .Some(at) } else { .None }
+}
+
+fn to_object(mut h: Heap, a: Args, bare: bool) -> u32 fails { Stop } {
+    let out = h.object(bare)?
+    let first = if a.items.is_empty() { NOTHING } else { a.items[0] }
+    let skip = h.is_list(first) || h.is_object(first)
+    if h.is_list(first) {
+        for item in h.items(first)? {
+            if !h.is_list(item) || h.count(item) != 2 { fail wrong("namespace/dict() iterable argument must consist of tuples, not ${h.kind(item)}") }
+            let pair = h.items(item)?
+            h.insert(out, pair[0], pair[1])?
+        }
+    } else if h.is_object(first) {
+        for (key, value) in h.pairs(first)? { h.insert(out, key, value)? }
+    }
+    for i in 0..a.items.len() {
+        let word: std.Option<(str, u32)> = if h.values[a.items[i].to_u64()] is .Keyword { name, value } { .Some((name.clone(), value)) } else { .None }
+        if word is .Some((name, value)) { h.insert_str(out, name, value)? } else if i > 0 || !skip {
+            fail wrong("namespace/dict() arguments must be kwargs, dict and/or iterable of tuples, not ${h.kind(a.items[i])}")
+        }
+    }
+    out
+}
+
+/// The start, stop and step that follow the first `skip` arguments. llama.cpp counts all arguments for them.
+fn steps(h: Heap, a: Args, skip: u64) -> (i64, i64, i64) fails { Stop } {
+    let (first, second, third) = (a.at(skip)?, if a.items.len() > skip + 1 { a.items[skip + 1] } else { NOTHING }, if a.items.len() > skip + 2 { a.items[skip + 2] } else { NOTHING })
+    match a.items.len() {
+        1 => (0, h.as_int(first)?, 1),
+        2 => (h.as_int(first)?, h.as_int(second)?, 1),
+        _ => (h.as_int(first)?, h.as_int(second)?, h.as_int(third)?),
+    }
+}
+
+fn range(mut h: Heap, a: Args) -> u32 fails { Stop } {
+    a.count(1, 3)?
+    a.need(h, ["int"])?
+    let (start, stop, step) = steps(h, a, 0)?
+    if step == 0 { fail wrong("range() step argument must not be zero") }
+    let out: Vec<u32> = []
+    let i = start
+    while step > 0 && i < stop || step < 0 && i > stop {
+        out.push(h.int(i)?)
+        i = i.checked_add(step) catch { _ => break }
+    }
+    h.list(out, false)?
+}
+
+fn to_json(mut h: Heap, a: Args) -> u32 fails { Stop } {
+    a.count(1, 5)?
+    let value = a.items[0]
+    let (ascii, indent, separators, sorted) = (a.pick(h, "ensure_ascii", 1), a.pick(h, "indent", 2), a.pick(h, "separators", 3), a.pick(h, "sort_keys", 4))
+    h.mark(value, true)?
+    let style = JsonStyle.plain()
+    // Only the low 32 bits count.
+    if h.is_int(indent) { style.indent = low_half(h.as_int(indent)?) }
+    style.sorted = h.as_bool(sorted)?
+    let only_ascii = h.as_bool(ascii)?
+    if style.indent >= 0 { style.item = [44] }
+    if h.is_list(separators) {
+        let marks = h.items(separators)?
+        if marks.len() > 0 { style.item = h.bytes(marks[0])? }
+        if marks.len() > 1 { style.key = h.bytes(marks[1])? }
+    }
+    let out = h.json(value, style)?
+    h.text(if only_ascii { to_ascii(out) } else { out })?
+}
+
+/// Item `index` of a list, from the end if it is below 0.
+pub fn item_at(h: Heap, list: u32, index: i64) -> std.Option<u32> {
+    let .List { at, .. } = h.values[list.to_u64()] else { return .None }
+    let n = h.lists[at.to_u64()].len().to_i64()
+    let i = if index < 0 { index + n } else { index }
+    if i < 0 || i >= n { return .None }
+    .Some(h.lists[at.to_u64()][i.to_u64()])
+}
+
+/// The item or field `name` of a value, or `otherwise`.
+fn attribute(mut h: Heap, value: u32, name: u32, otherwise: u32) -> u32 fails { Stop } {
+    if h.is_undefined(name) { return otherwise }
+    if h.is_object(value) { return h.field(value, name)? ?? otherwise }
+    if !h.is_list(value) { return otherwise }
+    if h.is_int(name) || h.is_bool(name) { return item_at(h, value, h.as_int(name)?) ?? otherwise }
+    if !h.is_text(name) { return otherwise }
+    let digits = std.text.from_utf8_lossy(h.bytes(name)?)
+    for b in std.bytes.of_str(digits) { if b < 48 || b > 57 { return otherwise } }
+    let index = std.num.parse_i64(digits) catch { _ => return otherwise }
+    item_at(h, value, index) ?? otherwise
+}
+
+@inline(never)
+fn select(mut r: Run, a: Args, by_field: bool, keep: bool) -> u32 fails { Stop } {
+    let at: u64 = if by_field { 2 } else { 1 }
+    a.count(at, 999)?
+    a.need_one(r.heap, a.items[0], "array")?
+    if by_field { a.need_one(r.heap, a.items[1], "string")? }
+    let rule: std.Option<str> = .None
+    if a.items.len() > at {
+        a.need_one(r.heap, a.items[at], "string")?
+        let name = std.text.from_utf8_lossy(r.heap.bytes(a.items[at])?)
+        if !is_global("test_is_$name") { fail wrong("${a.name}: unknown test '$name'") }
+        rule = .Some("test_is_$name")
+    }
+    let out: Vec<u32> = []
+    for item in r.heap.items(a.items[0])? {
+        let value = if by_field { attribute(mut r.heap, item, a.items[1], NOTHING)? } else { item }
+        let result = value
+        if rule is .Some(name) {
+            let given: Vec<u32> = [value]
+            for i in at + 1..a.items.len() { given.push(a.items[i]) }
+            result = global(mut r, name, "", given)?
+        }
+        if r.heap.as_bool(result)? == keep { out.push(item) }
+    }
+    r.heap.list(out, false)?
+}
+
+/// Calls the method `name` of the first of `items`, which has it.
+@inline(never)
+pub fn method(t: Template, mut r: Run, name: str, items: Vec<u32>, scope: u32) -> u32 fails { Stop } {
+    let a = Args { name: name.clone(), items: items.clone() }
+    let of = items[0]
+    if name == "tojson" { return to_json(mut r.heap, a)? }
+    if name == "default" {
+        a.count(2, 3)?
+        let strict = r.heap.as_bool(a.pick(r.heap, "boolean", 2))?
+        let empty = if strict { !r.heap.as_bool(of)? } else { r.heap.is_undefined(of) || r.heap.is_none(of) }
+        return if empty { items[1] } else { of }
+    }
+    if r.heap.is_text(of) { return text_method(mut r.heap, name, a)? }
+    if r.heap.is_list(of) { return list_method(t, mut r, name, a, scope)? }
+    if r.heap.is_object(of) { return object_method(mut r.heap, name, a)? }
+    if r.heap.is_undefined(of) { return undefined_method(mut r.heap, name, a)? }
+    if r.heap.is_none(of) { return if name == "string" || name == "safe" { r.heap.str("None")? } else { r.heap.list([], false)? } }
+    let h = r.heap
+    if h.is_bool(of) {
+        a.count(1, 999)?
+        let on = h.as_bool(of)?
+        return match name {
+            "int" => r.heap.int(if on { 1 } else { 0 })?,
+            "float" => r.heap.float(if on { 1.0 } else { 0.0 })?,
+            _ => r.heap.str(if on { "True" } else { "False" })?,
+        }
+    }
+    let is_int = h.is_int(of)
+    match name {
+        "abs" => if is_int {
+            let n = h.as_int(of)?
+            r.heap.int(if n < 0 { 0i64.wrapping_sub(n) } else { n })?
+        } else {
+            let x = h.as_float(of)?
+            r.heap.float(if x < 0.0 { -x } else { x })?
+        },
+        "int" => {
+            let n = if is_int { h.as_int(of)? } else { whole(h.as_float(of)?) }
+            r.heap.int(n)?
+        },
+        "float" => {
+            let x = if is_int { h.as_int(of)?.to_f64() } else { h.as_float(of)? }
+            r.heap.float(x)?
+        },
+        _ => {
+            if is_int { return to_json(mut r.heap, a)? }
+            r.heap.str(python_float(h.as_float(of)?))?
+        },
+    }
+}
+
+@inline(never)
+fn undefined_method(mut h: Heap, name: str, a: Args) -> u32 fails { Stop } {
+    match name {
+        "first" | "last" | "max" | "min" => NOTHING,
+        "length" | "sum" | "wordcount" => h.int(0)?,
+        "items" | "list" | "map" | "reject" | "rejectattr" | "reverse" | "select" | "selectattr" | "sort" | "unique" => h.list([], false)?,
+        _ => {
+            match name {
+                "capitalize" | "lower" | "title" | "upper" => {
+                    a.only(h, [])?
+                    a.count(1, 1)?
+                },
+                "join" => {
+                    a.only(h, ["d", "attribute"])?
+                    a.count(1, 3)?
+                },
+                "strip" => {
+                    a.only(h, ["chars"])?
+                    a.count(1, 2)?
+                },
+                _ => {},
+            }
+            h.parts([])?
+        },
+    }
+}
+
+fn upper(b: u8) -> u8 { if b >= 97 && b <= 122 { b - 32 } else { b } }
+
+fn lower(b: u8) -> u8 { if b >= 65 && b <= 90 { b + 32 } else { b } }
+
+/// Drops characters at the start and the end. Parts that become empty go too.
+fn strip(mut parts: Vec<Part>, left: bool, right: bool, chars: std.Option<Vec<u8>>) {
+    let first: u64 = 0
+    if left {
+        while first < parts.len() {
+            let start: u64 = 0
+            while start < parts[first].text.len() && is_dropped(parts[first].text[start], chars) { start += 1 }
+            if start < parts[first].text.len() {
+                parts[first].text = parts[first].text[start..].to_vec()
+                break
+            }
+            first += 1
+        }
+    }
+    parts.drop_front(first)
+    while right && !parts.is_empty() {
+        let last = parts.len() - 1
+        let end = parts[last].text.len()
+        while end > 0 && is_dropped(parts[last].text[end - 1], chars) { end -= 1 }
+        parts[last].text.truncate(end)
+        if end > 0 { break }
+        parts.truncate(last)
+    }
+}
+
+fn is_dropped(b: u8, chars: std.Option<Vec<u8>>) -> bool { if chars is .Some(all) { all.contains(b) } else { is_space(b) } }
+
+/// A text that counts as the user's if all of `from` was.
+fn like(mut h: Heap, move text: Vec<u8>, from: u32) -> u32 fails { Stop } {
+    let input = if h.values[from.to_u64()] is .Text { parts } { is_input(parts) } else { false }
+    h.parts([Part { input, text }])?
+}
+
+@inline(never)
+fn text_method(mut h: Heap, name: str, a: Args) -> u32 fails { Stop } {
+    let of = a.items[0]
+    match name {
+        "upper" | "lower" | "title" | "capitalize" => {
+            a.only(h, [])?
+            a.count(1, 1)?
+            let parts = h.as_text(of)?
+            for p in 0..parts.len() {
+                let start = true
+                for i in 0..parts[p].text.len() {
+                    let b = parts[p].text[i]
+                    let up = name == "upper" || name != "lower" && start
+                    parts[p].text[i] = if up { upper(b) } else { lower(b) }
+                    start = name == "title" && is_space(b)
+                }
+            }
+            h.parts(parts)?
+        },
+        "strip" | "rstrip" | "lstrip" => {
+            if name == "strip" {
+                a.only(h, ["chars"])?
+                a.count(1, 2)?
+            }
+            let given = a.pick(h, "chars", 1)
+            let parts = h.as_text(of)?
+            let chars: std.Option<Vec<u8>> = if h.is_undefined(given) { .None } else { .Some(h.bytes(given)?) }
+            h.spend(if chars is .Some(all) { all.len() } else { 0 })?
+            strip(mut parts, name != "rstrip", name != "lstrip", chars)
+            h.parts(parts)?
+        },
+        "length" => {
+            let n = h.bytes(of)?.len().to_i64()
+            h.int(n)?
+        },
+        "startswith" | "endswith" => {
+            a.need(h, ["string", "string"])?
+            let (text, part) = (h.bytes(of)?, h.bytes(a.items[1])?)
+            flag(if name == "startswith" { std.bytes.starts_with(text, part) } else { std.bytes.ends_with(text, part) })
+        },
+        "split" | "rsplit" => split_text(mut h, a, name == "split")?,
+        "replace" => {
+            a.need(h, ["string", "string", "string"])?
+            let (text, old, new) = (h.bytes(of)?, h.bytes(a.items[1])?, h.bytes(a.items[2])?)
+            if a.items.len() > 3 && h.as_int(a.items[3])? > 0 { fail missing("String replace with count argument not implemented") }
+            if old == new { return like(mut h, text, of)? }
+            let out: Vec<u8> = []
+            if old.is_empty() {
+                h.spend(new.len() * (text.len() + 1))?
+                out.push_bytes(new)
+                for b in text {
+                    out.push(b)
+                    out.push_bytes(new)
+                }
+                return like(mut h, out, of)?
+            }
+            let at: u64 = 0
+            while find(text, at, old) is .Some(next) {
+                h.spend(new.len())?
+                out.push_bytes(text[at..next])
+                out.push_bytes(new)
+                at = next + old.len()
+            }
+            out.push_bytes(text[at..])
+            like(mut h, out, of)?
+        },
+        "format" => fill(mut h, a)?,
+        "int" => {
+            let (otherwise, given) = (a.pick(h, "default", 1), a.pick(h, "base", 2))
+            let base = if h.is_undefined(given) { 10 } else { low_half(h.as_int(given)?) }
+            if base != 0 && (base < 2 || base > 36) { fail wrong("int() base must be 0 or between 2 and 36") }
+            let text = h.bytes(of)?
+            let n = if bllama.c_numbers.whole(text, base.to_u64()) is .Some(n) { n } else if h.is_undefined(otherwise) { 0 } else { h.as_int(otherwise)? }
+            h.int(n)?
+        },
+        "float" => {
+            let otherwise = a.pick(h, "default", 1)
+            let text = h.bytes(of)?
+            let x = if bllama.c_numbers.fraction(text) is .Some(x) { x } else if h.is_undefined(otherwise) { 0.0 } else { h.as_float(otherwise)? }
+            h.float(x)?
+        },
+        "string" => {
+            let parts = h.as_text(of)?
+            h.parts(parts)?
+        },
+        "slice" => {
+            a.count(1, 4)?
+            a.need(h, ["string", "int"])?
+            let (start, stop, step) = steps(h, a, 1)?
+            if step == 0 { fail wrong("slice step cannot be zero") }
+            let text = h.bytes(of)?
+            let out: Vec<u8> = []
+            for i in sliced(text.len().to_i64(), start, stop, step) { out.push(text[i]) }
+            like(mut h, out, of)?
+        },
+        "safe" => of,
+        "indent" => indent_text(mut h, a)?,
+        _ => fail missing("String join builtin not implemented"),
+    }
+}
+
+/// The places that `start:stop:step` picks.
+fn sliced(len: i64, start: i64, stop: i64, step: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let (from, to) = if step > 0 {
+        (if start < 0 { std.num.max(len + start, 0) } else { std.num.min(start, len) }, if stop < 0 { std.num.max(len + stop, 0) } else { std.num.min(stop, len) })
+    } else {
+        (if start < 0 { std.num.max(len + start, 0) } else { std.num.min(start, len - 1) }, if stop < -1 { std.num.max(len + stop, -1) } else { std.num.min(stop, len - 1) })
+    }
+    let i = from
+    while step > 0 && i < to || step < 0 && i > to {
+        if i >= 0 && i < len { out.push(i.to_u64()) }
+        i = i.checked_add(step) catch { _ => break }
+    }
+    out
+}
+
+fn split_text(mut h: Heap, a: Args, forwards: bool) -> u32 fails { Stop } {
+    a.count(1, 3)?
+    let text = h.bytes(a.items[0])?
+    let mark: Vec<u8> = if a.items.len() > 1 { h.bytes(a.items[1])? } else { [32] }
+    if mark.is_empty() { fail wrong("empty separator") }
+    // Below 0 is without a limit.
+    let most = if a.items.len() > 2 { h.as_int(a.items[2])? } else { -1 }
+    let places: Vec<u64> = []
+    if forwards {
+        let at: u64 = 0
+        while most < 0 || places.len().to_i64() < most {
+            let .Some(next) = find(text, at, mark) else { break }
+            places.push(next)
+            at = next + mark.len()
+        }
+    } else {
+        let end = text.len()
+        while most < 0 || places.len().to_i64() < most {
+            let .Some(next) = std.bytes.rfind(text[0..end], mark) else { break }
+            places.push(next)
+            end = next
+        }
+        places.reverse()
+    }
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    for i in 0..=places.len() {
+        let end = if i < places.len() { places[i] } else { text.len() }
+        let piece = text[at..end].to_vec()
+        // Only the last piece that was found keeps the mark of the user's texts.
+        out.push(if i == (if forwards { places.len() } else { 0 }) { like(mut h, piece, a.items[0])? } else { h.text(piece)? })
+        at = end + mark.len()
+    }
+    h.list(out, false)?
+}
+
+fn fill(mut h: Heap, a: Args) -> u32 fails { Stop } {
+    let source = h.as_text(a.items[0])?
+    let input = is_input(source)
+    let text = joined(source)
+    let out: Vec<Part> = []
+    let literal: Vec<u8> = []
+    let (next, i): (u64, u64) = (1, 0)
+    while i < text.len() {
+        if text[i] != 123 {
+            literal.push(text[i])
+            i += 1
+            continue
+        }
+        if i + 1 >= text.len() || text[i + 1] != 125 { fail missing("format() only supports simple '{}' placeholders") }
+        i += 2
+        if !literal.is_empty() {
+            out.push(Part { input, text: literal.clone() })
+            literal.clear()
+        }
+        for part in h.as_text(a.at(next)?)? { out.push(part.clone()) }
+        next += 1
+    }
+    if !literal.is_empty() { out.push(Part { input, text: literal }) }
+    h.parts(out)?
+}
+
+fn indent_text(mut h: Heap, a: Args) -> u32 fails { Stop } {
+    a.count(1, 4)?
+    let width = a.pick(h, "width", 1)
+    let first = h.as_bool(a.pick(h, "first", 2))?
+    let blank = h.as_bool(a.pick(h, "blank", 3))?
+    let space: Vec<u8> = [32, 32, 32, 32]
+    if h.is_int(width) {
+        let n = h.as_int(width)?
+        if n < 0 { fail wrong("basic_string::_M_replace_aux") }
+        h.spend(n.to_u64())?
+        space.clear()
+        for _i in 0..n { space.push(32) }
+    } else if h.is_text(width) {
+        space = h.bytes(width)?
+    }
+    let text = h.bytes(a.items[0])?
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), 10)
+        if !out.is_empty() { out.push(10) }
+        if (if out.is_empty() { first } else { end > at || blank }) {
+            h.spend(space.len())?
+            out.push_bytes(space)
+        }
+        out.push_bytes(text[at..end])
+        at = end + 1
+    }
+    if !text.is_empty() && text[text.len() - 1] == 10 {
+        out.push(10)
+        if blank { out.push_bytes(space) }
+    }
+    like(mut h, out, a.items[0])?
+}
+
+@inline(never)
+fn object_method(mut h: Heap, name: str, a: Args) -> u32 fails { Stop } {
+    let of = a.items[0]
+    match name {
+        "get" => {
+            a.count(2, 3)?
+            if !h.is_text(a.items[1]) { fail wrong("get: second argument must be a string (key)") }
+            let found = h.field(of, a.items[1])?
+            found ?? if a.items.len() == 3 { a.items[2] } else { NONE }
+        },
+        "keys" | "list" | "values" => {
+            let out: Vec<u32> = []
+            for (key, value) in h.pairs(of)? { out.push(if name == "values" { value } else { key }) }
+            h.list(out, false)?
+        },
+        "items" => {
+            let out: Vec<u32> = []
+            for (key, value) in h.pairs(of)? { out.push(h.list([key, value], true)?) }
+            h.list(out, false)?
+        },
+        "string" => {
+            h.mark(of, true)?
+            let text = h.bytes(of)?
+            h.text(text)?
+        },
+        "length" => h.int(h.count(of).to_i64())?,
+        "dictsort" => {
+            let (by, given) = (a.pick(h, "by", 2), a.pick(h, "reverse", 3))
+            let reverse = h.as_bool(given)?
+            let by_value = h.is_text(by) && h.bytes(by)? == std.bytes.of_str("value")
+            let out = h.duplicate(of)?
+            let pairs = h.pairs(of)?
+            let order: Vec<(u32, u32)> = []
+            for i in 0..pairs.len() { order.push((if by_value { pairs[i].1 } else { pairs[i].0 }, i.to_u32())) }
+            sort(mut h, mut order, Order { attribute: NOTHING, op: if reverse { ">" } else { "<" } })?
+            // Only the pairs move: looking up a key still finds what is in its old place, as in llama.cpp.
+            if h.values[out.to_u64()] is .Object { at } {
+                for i in 0..order.len() { h.objects[at.to_u64()].pairs[i] = pairs[order[i].1.to_u64()] }
+            }
+            out
+        },
+        _ => fail missing("object join not implemented"),
+    }
+}
+
+@inline(never)
+fn list_method(t: Template, mut r: Run, name: str, a: Args, scope: u32) -> u32 fails { Stop } {
+    let of = a.items[0]
+    let fixed = r.heap.is_fixed(of)
+    match name {
+        "list" => {
+            let items = r.heap.items(of)?
+            r.heap.list(items, false)?
+        },
+        "first" => item_at(r.heap, of, 0) ?? NOTHING,
+        "last" => item_at(r.heap, of, -1) ?? NOTHING,
+        "length" => r.heap.int(r.heap.count(of).to_i64())?,
+        "slice" => {
+            a.count(1, 4)?
+            a.need(r.heap, ["array", "int"])?
+            let (start, stop, step) = steps(r.heap, a, 1)?
+            if step == 0 { fail wrong("slice step cannot be zero") }
+            let items = r.heap.items(of)?
+            let out: Vec<u32> = []
+            for i in sliced(items.len().to_i64(), start, stop, step) { out.push(items[i]) }
+            r.heap.list(out, fixed)?
+        },
+        "selectattr" => select(mut r, a, true, true)?,
+        "select" => select(mut r, a, false, true)?,
+        "rejectattr" => select(mut r, a, true, false)?,
+        "reject" => select(mut r, a, false, false)?,
+        "sum" => sum(mut r.heap, a)?,
+        "join" => join_items(mut r.heap, a)?,
+        "string" => {
+            r.heap.mark(of, true)?
+            let text = r.heap.bytes(of)?
+            r.heap.text(text)?
+        },
+        "map" => map(t, mut r, a, scope)?,
+        "append" => {
+            a.count(2, 999)?
+            if fixed { fail wrong("Attempting to modify immutable type") }
+            if r.heap.values[of.to_u64()] is .List { at, .. } { r.heap.lists[at.to_u64()].push(a.items[1]) }
+            of
+        },
+        "pop" => {
+            a.count(1, 2)?
+            let index = if a.items.len() == 2 { r.heap.as_int(a.items[1])? } else { -1 }
+            if fixed { fail wrong("Attempting to modify immutable type") }
+            let n = r.heap.count(of).to_i64()
+            let i = if index < 0 { n + index } else { index }
+            if i < 0 || i >= n { fail wrong("Index $i out of bounds for array of size $n") }
+            r.heap.spend(n.to_u64())?
+            let .List { at, .. } = r.heap.values[of.to_u64()] else { return NOTHING }
+            r.heap.lists[at.to_u64()].remove(i.to_u64()) ?? NOTHING
+        },
+        "sort" => {
+            a.count(1, 4)?
+            let (given, by) = (a.pick(r.heap, "reverse", 1), a.pick(r.heap, "attribute", 3))
+            let reverse = r.heap.as_bool(given)?
+            let order: Vec<(u32, u32)> = []
+            for item in r.heap.items(of)? { order.push((item, item)) }
+            sort(mut r.heap, mut order, Order { attribute: by, op: if reverse { ">" } else { "<" } })?
+            let out: Vec<u32> = []
+            for (item, _) in order { out.push(item) }
+            r.heap.list(out, fixed)?
+        },
+        "reverse" => {
+            let items = r.heap.items(of)?
+            items.reverse()
+            r.heap.list(items, fixed)?
+        },
+        "min" | "max" => {
+            a.count(1, 4)?
+            let order = Order { attribute: a.pick(r.heap, "attribute", 2), op: if name == "min" { "<" } else { ">" } }
+            let items = r.heap.items(of)?
+            if items.is_empty() { return NOTHING }
+            let best = items[0]
+            for item in items { if order.first(mut r.heap, item, best)? { best = item } }
+            best
+        },
+        _ => {
+            a.count(1, 3)?
+            let by = a.pick(r.heap, "attribute", 2)
+            let out: Vec<u32> = []
+            let seen: Vec<u32> = []
+            for item in r.heap.items(of)? {
+                let key = if r.heap.is_undefined(by) { item } else { attribute(mut r.heap, item, by, NOTHING)? }
+                let known = false
+                for other in seen {
+                    r.heap.spend(1)?
+                    if r.heap.compare(other, key, "==")? {
+                        known = true
+                        break
+                    }
+                }
+                if known { continue }
+                seen.push(key)
+                out.push(item)
+            }
+            r.heap.list(out, false)?
+        },
+    }
+}
+
+fn sum(mut h: Heap, a: Args) -> u32 fails { Stop } {
+    a.only(h, ["attribute", "start"])?
+    a.count(1, 3)?
+    let (by, start) = (a.pick(h, "attribute", 1), a.pick(h, "start", 2))
+    let ints = !h.is_float(start)
+    let total = if h.is_undefined(start) { 0.0 } else { h.as_float(start)? }
+    for item in h.items(a.items[0])? {
+        let value = if h.is_undefined(by) { item } else { attribute(mut h, item, by, NOTHING)? }
+        if h.is_undefined(value) && !h.is_undefined(by) {
+            fail wrong("sum: ${h.kind(item)} has no attribute '${std.text.from_utf8_lossy(h.bytes(by)?)}'")
+        }
+        if !h.is_number(value) { fail wrong("sum: unsupported operand type ${h.kind(value)}") }
+        ints = ints && h.is_int(value)
+        total += h.as_float(value)?
+    }
+    if ints { h.int(whole(total))? } else { h.float(total)? }
+}
+
+fn join_items(mut h: Heap, a: Args) -> u32 fails { Stop } {
+    a.only(h, ["d", "attribute"])?
+    a.count(1, 3)?
+    let (mark, by) = (a.pick(h, "d", 1), a.pick(h, "attribute", 2))
+    let between: Vec<u8> = if h.is_undefined(mark) { [] } else { h.bytes(mark)? }
+    let out: Vec<u8> = []
+    let items = h.items(a.items[0])?
+    for i in 0..items.len() {
+        let value = if h.is_undefined(by) { items[i] } else { attribute(mut h, items[i], by, NOTHING)? }
+        if !h.is_text(value) && !h.is_number(value) { fail wrong("join() can only join arrays of strings or numerics") }
+        out.push_bytes(h.bytes(value)?)
+        if i + 1 < items.len() {
+            h.spend(between.len())?
+            out.push_bytes(between)
+        }
+    }
+    h.text(out)?
+}
+
+@inline(never)
+fn map(t: Template, mut r: Run, a: Args, scope: u32) -> u32 fails { Stop } {
+    a.count(2, 999)?
+    let (of, out): (u32, Vec<u32>) = (a.items[0], [])
+    let items = r.heap.items(of)?
+    if r.heap.is_keyword(a.items[1]) {
+        let (by, otherwise) = (a.pick(r.heap, "attribute", 1), named(r.heap, a.items, "default"))
+        for item in items { out.push(attribute(mut r.heap, item, by, otherwise)?) }
+    } else {
+        if !r.heap.is_text(a.items[1]) { fail wrong("map: filter name must be a string") }
+        let name = std.text.from_utf8_lossy(r.heap.bytes(a.items[1])?)
+        let rest = a.items[2..].to_vec()
+        for item in items { out.push(filter_by_name(t, mut r, name, item, rest, scope)?) }
+    }
+    r.heap.list(out, r.heap.is_fixed(of))?
+}
+
+/// What comes first when sorting: what is `op` than the other, by a field if `attribute` is defined.
+struct Order { attribute: u32, op: str }
+
+fn Order.first(o: Order, mut h: Heap, a: u32, b: u32) -> bool fails { Stop } {
+    h.spend(2)?
+    if h.is_undefined(o.attribute) { return h.compare(a, b, o.op)? }
+    let (x, y) = (attribute(mut h, a, o.attribute, NOTHING)?, attribute(mut h, b, o.attribute, NOTHING)?)
+    h.compare(x, y, o.op)?
+}
+
+/// Sorts by the first number of each pair, in the steps of GNU's `std::sort`: values that compare as equal end up
+/// in the same order as there.
+fn sort(mut h: Heap, mut v: Vec<(u32, u32)>, o: Order) fails { Stop } {
+    if v.len() < 2 { return }
+    let depth: u64 = 0
+    while v.len() >> (depth.to_u32() + 1) > 0 { depth += 1 }
+    split_sort(mut h, mut v, o, 0, v.len(), 2 * depth)?
+    for i in 1..v.len() {
+        let value = v[i]
+        let hole = i
+        if i < 16 && o.first(mut h, value.0, v[0].0)? {
+            while hole > 0 {
+                v[hole] = v[hole - 1]
+                hole -= 1
+            }
+        } else {
+            while hole > 0 && o.first(mut h, value.0, v[hole - 1].0)? {
+                v[hole] = v[hole - 1]
+                hole -= 1
+            }
+        }
+        v[hole] = value
+    }
+}
+
+fn split_sort(mut h: Heap, mut v: Vec<(u32, u32)>, o: Order, from: u64, to: u64, depth: u64) fails { Stop } {
+    let end = to
+    for used in 0..=depth {
+        if end - from <= 16 { return }
+        if used == depth {
+            heap_sort(mut h, mut v, o, from, end - from)?
+            return
+        }
+        let (a, b, c) = (from + 1, from + (end - from) / 2, end - 1)
+        let median = if o.first(mut h, v[a].0, v[b].0)? {
+            if o.first(mut h, v[b].0, v[c].0)? { b } else if o.first(mut h, v[a].0, v[c].0)? { c } else { a }
+        } else {
+            if o.first(mut h, v[a].0, v[c].0)? { a } else if o.first(mut h, v[b].0, v[c].0)? { c } else { b }
+        }
+        v.swap(from, median)
+        let pivot = v[from].0
+        let (low, high) = (from + 1, end)
+        loop {
+            // Values that can't be compared can lead past the ends, where llama.cpp would go on.
+            while low < end && o.first(mut h, v[low].0, pivot)? { low += 1 }
+            high -= 1
+            while high > from && o.first(mut h, pivot, v[high].0)? { high -= 1 }
+            if low >= high { break }
+            v.swap(low, high)
+            low += 1
+        }
+        split_sort(mut h, mut v, o, low, end, depth - used - 1)?
+        end = low
+    }
+}
+
+fn heap_sort(mut h: Heap, mut v: Vec<(u32, u32)>, o: Order, from: u64, n: u64) fails { Stop } {
+    for back in 0..=(n - 2) / 2 {
+        let parent = (n - 2) / 2 - back
+        let value = v[from + parent]
+        sift(mut h, mut v, o, from, parent, n, value)?
+    }
+    for back in 1..n {
+        let last = n - back
+        let value = v[from + last]
+        v[from + last] = v[from]
+        sift(mut h, mut v, o, from, 0, last, value)?
+    }
+}
+
+fn sift(mut h: Heap, mut v: Vec<(u32, u32)>, o: Order, from: u64, at: u64, len: u64, value: (u32, u32)) fails { Stop } {
+    let hole = at
+    let child = at
+    while child < (len - 1) / 2 {
+        child = 2 * (child + 1)
+        if o.first(mut h, v[from + child].0, v[from + child - 1].0)? { child -= 1 }
+        v[from + hole] = v[from + child]
+        hole = child
+    }
+    if len % 2 == 0 && child == (len - 2) / 2 {
+        child = 2 * (child + 1)
+        v[from + hole] = v[from + child - 1]
+        hole = child - 1
+    }
+    while hole > at && o.first(mut h, v[from + (hole - 1) / 2].0, value.0)? {
+        v[from + hole] = v[from + (hole - 1) / 2]
+        hole = (hole - 1) / 2
+    }
+    v[from + hole] = value
+}
