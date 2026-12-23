@@ -1,0 +1,80 @@
+/// Development tool: what bllama makes of schemas, numbers and grammars, for `parity/bllama_parity.py text-suite` to
+/// compare with llama.cpp. Reads one case per line and writes a word and the result in hexadecimal.
+namespace text_tool
+
+@derive(cli.Command)
+struct Args {
+    @cli.Command(positional: true, help: "schema, json or grammar")
+    mode: str,
+    @cli.Command(positional: true, help: "File with one case per line")
+    cases: str,
+    @cli.Command(positional: true, help: "Where to write the results")
+    out: str,
+    @cli.Command(positional: true, default: "", help: "For grammars, a model with the vocabulary to use")
+    model: str,
+}
+
+@derive(std.Json)
+struct Case { grammar: str, seed: u32 }
+
+/// How many tokens to follow a grammar for.
+const STEPS: u64 = 12
+
+pub fn main() -> () fails { cli.Usage, std.sys.IoError, std.Malformed, bllama.tokenizer.TokenizerError } {
+    provide { std.sys.Host } {
+        let a = cli.parse<Args>(std.os.args())?
+        let out: Vec<u8> = []
+        let lines = std.sys.Fs.read_text(a.cases)?
+        if a.mode == "grammar" {
+            let tokenizer = bllama.tokenizer.Tokenizer.load(std.sys.Fs.read(a.model)?)?
+            for line in lines.lines() { follow(mut out, tokenizer, line) }
+        } else {
+            for line in lines.lines() { answer(mut out, a.mode, line) }
+        }
+        std.sys.Fs.write(a.out, out)?
+    }
+}
+
+fn answer(mut out: Vec<u8>, mode: str, line: str) {
+    let value = bllama.json.Json.parse(line) catch { _ => return write(mut out, "bad", []) }
+    if mode == "json" { return write(mut out, "ok", std.bytes.of_str(value.dump())) }
+    let grammar = bllama.schema.to_grammar(value) catch { why => return write(mut out, "error", std.bytes.of_str(why.why)) }
+    write(mut out, "ok", grammar)
+}
+
+/// Goes along a text picked by the case's seed, and tells what the grammar allows at each token.
+fn follow(mut out: Vec<u8>, t: bllama.tokenizer.Tokenizer, line: str) {
+    let c = std.json.decode<Case>(line) catch { _ => return write(mut out, "bad", []) }
+    let grammar = bllama.grammar.Grammar.parse(std.bytes.of_str(c.grammar), t) catch {
+        bllama.grammar.GrammarError.Syntax { .. } => return write(mut out, "ok", std.bytes.of_str("refused")),
+        why => return write(mut out, "complex", std.bytes.of_str("$why")),
+    }
+    let ids: Vec<u32> = []
+    for i in 0..t.count() { ids.push(i.to_u32()) }
+    let told = ""
+    let seed = c.seed
+    for _step in 0..STEPS {
+        let fits = grammar.allowed(t, ids) catch { why => return write(mut out, "complex", std.bytes.of_str("$why")) }
+        let allowed: Vec<u32> = []
+        let hash: u32 = 2166136261
+        for i in 0..ids.len() {
+            if !fits[i] { continue }
+            allowed.push(ids[i])
+            hash = (hash ^ ids[i]).wrapping_mul(16777619)
+        }
+        told.push("${allowed.len()}:$hash")
+        if allowed.is_empty() { break }
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        let id = allowed[(seed >> 8).to_u64() % allowed.len()]
+        told.push(":$id ")
+        if t.is_end(id) { break }
+        grammar.accept(t, id) catch { why => return write(mut out, "complex", std.bytes.of_str("$why")) }
+    }
+    write(mut out, "ok", std.bytes.of_str(told))
+}
+
+fn write(mut out: Vec<u8>, word: str, text: [u8]) {
+    out.push_str("$word ")
+    for b in text { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.push(10)
+}

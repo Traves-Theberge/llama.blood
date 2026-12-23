@@ -1,6 +1,6 @@
 # Third-party notices
 
-`src/backend.blood`, `src/quant.blood`, `src/mathf.blood`, `src/sampler.blood`, `src/chat.blood` and `src/server.blood` port algorithms from ggml / llama.cpp:
+`src/backend.blood`, `src/quant.blood`, `src/mathf.blood`, `src/sampler.blood`, `src/chat.blood`, `src/server.blood`, `src/grammar.blood` and `src/schema.blood` port algorithms from ggml / llama.cpp:
 
 ```text
 MIT License
@@ -49,3 +49,5 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+`number` and its table in `src/json.blood` port the Grisu2 implementation of JSON for Modern C++ by Niels Lohmann, which is based on work by Florian Loitsch. Both are under the MIT License: see [docs/licenses/nlohmann-json.txt](docs/licenses/nlohmann-json.txt).

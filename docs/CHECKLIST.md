@@ -86,4 +86,8 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - Passed 2026-12-23: `parity-suite --tier exact` reports `max_abs_diff 0.0` over 384 steps for a tiny model of each kind, and context shifts match. No full-size model was tried
 - [x] **More tensor types:** `BF16`, `Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, the IQ types, `TQ1_0`, `TQ2_0` and `MXFP4`
   - Passed 2026-12-23: `parity-suite --tier exact` reports `max_abs_diff 0.0` for SmolLM2-135M in Q2_K, Q3_K_S, Q3_K_M, Q3_K_L, Q5_K_S, Q5_K_M, IQ3_XS, IQ3_M and IQ4_XS, and for 24 tiny models with one tensor type each. Decoded rows and row products also match ggml's in `./blood.sh test`
-- [ ] **Server:** log probabilities, grammars, JSON schemas, Jinja templates and tool calls
+- [x] **Server:** log probabilities, grammars and JSON schemas
+  - Passed 2026-12-23: `parity/api_suite.py` finds all 180 replies of `bllama-server` identical to those of `llama-server` (SmolLM2-135M F16, `--no-jinja`), streamed and not, with their odds and errors. IDs, dates and measured times are not compared
+  - Passed 2026-12-23: `text-suite` finds no difference from llama.cpp in 60,020 schemas, 122,751 JSON values and 7,506 grammars. Each grammar was followed for up to 12 tokens, comparing which of the 49,152 tokens it allows. llama.cpp did not finish 2 more grammars, which bllama refuses
+  - `llama-server` also keeps earlier conversations in memory (`--cache-ram`) and `bllama-server` does not. That changes speed and `cached_tokens`, not replies
+- [ ] **Server:** Jinja templates and tool calls

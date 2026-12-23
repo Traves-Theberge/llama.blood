@@ -1,0 +1,313 @@
+/// JSON values that keep the order of an object's fields, written the way llama.cpp writes them.
+///
+/// Its JSON library is nlohmann's. The digits of a number come from Florian Loitsch's Grisu2 as that library
+/// has it (docs/licenses/nlohmann-json.txt), because Grisu2 does not always find the shortest digits.
+namespace bllama.json
+
+/// Deepest nesting of arrays and objects.
+const MAX_DEPTH: u64 = 512
+
+@derive(Eq)
+pub enum Json {
+    Null,
+    Bool { on: bool },
+    Int { n: i64 },
+    /// A whole number above the largest `i64`.
+    Big { n: u64 },
+    Float { x: f64 },
+    Text { s: str },
+    List { items: Vec<Json> },
+    Object { fields: Vec<Field> },
+}
+
+@derive(Eq)
+pub struct Field { pub key: str, pub value: Json }
+
+pub struct Bad {}
+
+/// Copies a parsed value. Of fields with the same name, the last value stays, in the first one's place.
+pub fn Json.of(v: std.json.DocNode) -> Json fails { Bad } { convert(v, 0)? }
+
+pub fn Json.parse(text: str) -> Json fails { Bad } {
+    let doc = read(std.bytes.of_str(text))?
+    convert(doc.root(), 0)?
+}
+
+/// Parses JSON, refusing what llama.cpp's library refuses.
+pub fn read(text: [u8]) -> std.json.Doc fails { Bad } {
+    std.json.Doc.parse_bytes_with(text, std.json.ParseOptions { max_depth: MAX_DEPTH, surrogates: .Reject }) catch { _ => fail Bad {} }
+}
+
+fn convert(v: std.json.DocNode, depth: u64) -> Json fails { Bad } {
+    if depth > MAX_DEPTH { fail Bad {} }
+    if v.is_null() { return .Null }
+    if v.as_bool() is .Some(on) { return .Bool(on) }
+    if v.as_str() is .Some(s) { return .Text(s) }
+    if v.is_array() {
+        let items: Vec<Json> = []
+        let it = v.elems()
+        while it.next(v) is .Some(e) { items.push(convert(e, depth + 1)?) }
+        return .List(items)
+    }
+    if v.is_object() {
+        let fields: Vec<Field> = []
+        let places: Map<str, u64> = Map.new()
+        let it = v.fields()
+        while it.next(v) is .Some(f) {
+            let key = f.key_str()
+            let value = convert(f.value, depth + 1)?
+            if places.lookup(key) is .Some(i) {
+                fields[i].value = value
+            } else {
+                places.insert(key.clone(), fields.len())
+                fields.push(Field { key, value })
+            }
+        }
+        return .Object(fields)
+    }
+    let whole = true
+    for b in v.raw_bytes() { if b == 46 || b == 69 || b == 101 { whole = false } }
+    if whole {
+        if v.as_i64() is .Some(n) { return .Int(n) }
+        if v.as_u64() is .Some(n) { return .Big(n) }
+    }
+    let .Some(x) = v.as_f64() else { fail Bad {} }
+    .Float(x)
+}
+
+/// A field's value, if this is an object that has it.
+pub fn Json.get(j: Json, key: str) -> std.Option<view Json> from { j } {
+    if j is .Object(fields) {
+        for i in 0..fields.len() { if fields[i].key == key { return .Some(fields[i].value) } }
+    }
+    .None
+}
+
+pub fn Json.has(j: Json, key: str) -> bool { j.get(key).is_some() }
+
+pub fn Json.is_object(j: Json) -> bool { j is .Object(_) }
+
+/// Whether this holds nothing: null, or a list or an object without values.
+pub fn Json.is_empty(j: Json) -> bool {
+    match j {
+        .Null => true,
+        .List(items) => items.is_empty(),
+        .Object(fields) => fields.is_empty(),
+        _ => false,
+    }
+}
+
+pub fn Json.is_null(j: Json) -> bool { j is .Null }
+
+/// The value as text, without spaces.
+pub fn Json.dump(j: Json) -> str {
+    let out = ""
+    j.write(mut out)
+    out
+}
+
+fn Json.write(j: Json, mut out: str) {
+    match j {
+        .Null => out.push("null"),
+        .Bool(on) => out.push(if on { "true" } else { "false" }),
+        .Int(n) => out.push("$n"),
+        .Big(n) => out.push("$n"),
+        .Float(x) => out.push(number(x)),
+        .Text(s) => write_text(mut out, s),
+        .List(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                items[i].write(mut out)
+            }
+            out.push("]")
+        },
+        .Object(fields) => {
+            out.push("{")
+            for i in 0..fields.len() {
+                if i > 0 { out.push(",") }
+                write_text(mut out, fields[i].key)
+                out.push(":")
+                fields[i].value.write(mut out)
+            }
+            out.push("}")
+        },
+    }
+}
+
+/// Text in quotes, with nothing escaped that need not be.
+pub fn quoted(s: str) -> str {
+    let out = ""
+    write_text(mut out, s)
+    out
+}
+
+fn write_text(mut out: str, s: str) {
+    out.push("\"")
+    let from: u64 = 0
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 32 && b != 34 && b != 92 { continue }
+        out.push(s[from..i])
+        from = i + 1
+        match b {
+            8 => out.push("\\b"),
+            9 => out.push("\\t"),
+            10 => out.push("\\n"),
+            12 => out.push("\\f"),
+            13 => out.push("\\r"),
+            34 => out.push("\\\""),
+            92 => out.push("\\\\"),
+            _ => {
+                out.push(if b < 16 { "\\u000" } else { "\\u001" })
+                let low = (b & 15).to_u64()
+                out.push("0123456789abcdef"[low..low + 1])
+            },
+        }
+    }
+    out.push(s[from..])
+    out.push("\"")
+}
+
+/// A number the way nlohmann's library prints it: `1.0`, `0.0001`, `1e-05`, `1.5e+20`.
+pub fn number(x: f64) -> str {
+    let bits = x.to_bits()
+    let out = if bits >> 63 == 1 { "-" } else { "" }
+    let magnitude = bits & 0x7fffffffffffffff
+    if magnitude >= 0x7ff0000000000000 { return "null" }
+    if magnitude == 0 {
+        out.push("0.0")
+        return out
+    }
+    let (digits, exponent) = shortest(magnitude)
+    let k = digits.len().to_i64()
+    let n = k + exponent
+    if n >= k && n <= 15 {
+        out.push(digits)
+        for _i in k..n { out.push("0") }
+        out.push(".0")
+    } else if n > 0 && n <= 15 {
+        out.push("${digits[0..n.to_u64()]}.${digits[n.to_u64()..]}")
+    } else if n > -4 && n <= 0 {
+        out.push("0.")
+        for _i in n..0 { out.push("0") }
+        out.push(digits)
+    } else {
+        out.push(digits[0..1])
+        if k > 1 { out.push(".${digits[1..]}") }
+        let power = n - 1
+        out.push(if power < 0 { "e-" } else { "e+" })
+        let size = std.i64.unsigned_abs(power)
+        if size < 10 { out.push("0") }
+        out.push("$size")
+    }
+    out
+}
+
+/// `f * 2^e`.
+@derive(Copy)
+struct Scaled { f: u64, e: i64 }
+
+fn Scaled.normal(x: Scaled) -> Scaled {
+    let shift = x.f.leading_zeros()
+    Scaled { f: x.f << shift, e: x.e - shift.to_i64() }
+}
+
+/// The product's upper 64 bits, rounded.
+@overflow(wrap)
+fn Scaled.times(x: Scaled, y: Scaled) -> Scaled {
+    let (x_low, x_high) = (x.f & 0xffffffff, x.f >> 32)
+    let (y_low, y_high) = (y.f & 0xffffffff, y.f >> 32)
+    let (p1, p2) = (x_low * y_high, x_high * y_low)
+    let middle = (x_low * y_low >> 32) + (p1 & 0xffffffff) + (p2 & 0xffffffff) + 0x80000000
+    Scaled { f: x_high * y_high + (p2 >> 32) + (p1 >> 32) + (middle >> 32), e: x.e + y.e + 64 }
+}
+
+/// Grisu2: digits and a power of ten for a positive, finite number given by its bits.
+fn shortest(bits: u64) -> (str, i64) {
+    let field = bits >> 52
+    let fraction = bits & 0xfffffffffffff
+    let v = if field == 0 { Scaled { f: fraction, e: -1074 } } else { Scaled { f: fraction + 0x10000000000000, e: field.to_i64() - 1075 } }
+    let above = Scaled { f: 2 * v.f + 1, e: v.e - 1 }.normal()
+    let below = if fraction == 0 && field > 1 { Scaled { f: 4 * v.f - 1, e: v.e - 2 } } else { Scaled { f: 2 * v.f - 1, e: v.e - 1 } }
+    below = Scaled { f: below.f << (below.e - above.e).to_u32(), e: above.e }
+
+    // A power of ten that brings the exponent between -60 and -32. C rounds the division towards zero.
+    let f = -61 - above.e
+    let k = f * 78913 / 262144 + if f > 0 { 1 } else { 0 }
+    let index = (300 + k + 7) / 8
+    let power = 8 * index - 300
+    let scale = Scaled { f: POWERS[index.to_u64()], e: (power * 217706 >> 16) - 63 }
+    let w = v.normal().times(scale)
+    let high = above.times(scale)
+    high.f -= 1
+    let low = below.times(scale).f + 1
+
+    let delta = high.f - low
+    let distance = high.f - w.f
+    let shift = (-high.e).to_u32()
+    let one = 1u64 << shift
+    let whole = high.f >> shift
+    let part = high.f & (one - 1)
+    let digits: Vec<u8> = []
+    let exponent = -power
+    let ten: u64 = 1
+    let n: i64 = 1
+    while whole / ten >= 10 {
+        ten *= 10
+        n += 1
+    }
+    while n > 0 {
+        digits.push((48 + whole / ten).to_u8())
+        whole = whole % ten
+        n -= 1
+        let rest = (whole << shift) + part
+        if rest <= delta {
+            round_last(mut digits, distance, delta, rest, ten << shift)
+            return (std.text.from_utf8_lossy(digits), exponent + n)
+        }
+        ten = ten / 10
+    }
+    loop {
+        part *= 10
+        digits.push((48 + (part >> shift)).to_u8())
+        part = part & (one - 1)
+        exponent -= 1
+        delta *= 10
+        distance *= 10
+        if part <= delta { break }
+    }
+    round_last(mut digits, distance, delta, part, one)
+    (std.text.from_utf8_lossy(digits), exponent)
+}
+
+@overflow(wrap)
+fn round_last(mut digits: Vec<u8>, distance: u64, delta: u64, from: u64, ten: u64) {
+    let last = digits.len() - 1
+    let rest = from
+    while rest < distance && delta - rest >= ten && (rest + ten < distance || distance - rest > rest + ten - distance) {
+        digits[last] -= 1
+        rest += ten
+    }
+}
+
+/// The top 64 bits of 10 to the powers -300, -292, ..., 324.
+const POWERS: [u64; 79] = [
+    0xab70fe17c79ac6ca, 0xff77b1fcbebcdc4f, 0xbe5691ef416bd60c, 0x8dd01fad907ffc3c, 0xd3515c2831559a83,
+    0x9d71ac8fada6c9b5, 0xea9c227723ee8bcb, 0xaecc49914078536d, 0x823c12795db6ce57, 0xc21094364dfb5637,
+    0x9096ea6f3848984f, 0xd77485cb25823ac7, 0xa086cfcd97bf97f4, 0xef340a98172aace5, 0xb23867fb2a35b28e,
+    0x84c8d4dfd2c63f3b, 0xc5dd44271ad3cdba, 0x936b9fcebb25c996, 0xdbac6c247d62a584, 0xa3ab66580d5fdaf6,
+    0xf3e2f893dec3f126, 0xb5b5ada8aaff80b8, 0x87625f056c7c4a8b, 0xc9bcff6034c13053, 0x964e858c91ba2655,
+    0xdff9772470297ebd, 0xa6dfbd9fb8e5b88f, 0xf8a95fcf88747d94, 0xb94470938fa89bcf, 0x8a08f0f8bf0f156b,
+    0xcdb02555653131b6, 0x993fe2c6d07b7fac, 0xe45c10c42a2b3b06, 0xaa242499697392d3, 0xfd87b5f28300ca0e,
+    0xbce5086492111aeb, 0x8cbccc096f5088cc, 0xd1b71758e219652c, 0x9c40000000000000, 0xe8d4a51000000000,
+    0xad78ebc5ac620000, 0x813f3978f8940984, 0xc097ce7bc90715b3, 0x8f7e32ce7bea5c70, 0xd5d238a4abe98068,
+    0x9f4f2726179a2245, 0xed63a231d4c4fb27, 0xb0de65388cc8ada8, 0x83c7088e1aab65db, 0xc45d1df942711d9a,
+    0x924d692ca61be758, 0xda01ee641a708dea, 0xa26da3999aef774a, 0xf209787bb47d6b85, 0xb454e4a179dd1877,
+    0x865b86925b9bc5c2, 0xc83553c5c8965d3d, 0x952ab45cfa97a0b3, 0xde469fbd99a05fe3, 0xa59bc234db398c25,
+    0xf6c69a72a3989f5c, 0xb7dcbf5354e9bece, 0x88fcf317f22241e2, 0xcc20ce9bd35c78a5, 0x98165af37b2153df,
+    0xe2a0b5dc971f303a, 0xa8d9d1535ce3b396, 0xfb9b7cd9a4a7443c, 0xbb764c4ca7a44410, 0x8bab8eefb6409c1a,
+    0xd01fef10a657842c, 0x9b10a4e5e9913129, 0xe7109bfba19c0c9d, 0xac2820d9623bf429, 0x80444b5e7aa7cf85,
+    0xbf21e44003acdd2d, 0x8e679c2f5e44ff8f, 0xd433179d9c8cb841, 0x9e19db92b4e31ba9,
+]

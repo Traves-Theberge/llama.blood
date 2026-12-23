@@ -1,0 +1,1108 @@
+/// JSON schemas as GBNF grammars, for answers that must have a given shape.
+///
+/// Gives the same grammar, byte for byte, as llama.cpp's `json_schema_to_grammar`, and the same errors. As
+/// a schema comes from a request, the work it can cause is limited too.
+namespace bllama.schema
+
+/// llama.cpp's limit on nesting of every kind.
+const MAX_DEPTH: u64 = 128
+/// bllama's own limits.
+const MAX_NODES: u64 = 100000
+const MAX_VISITS: u64 = 200000
+const MAX_BYTES: u64 = 16777216
+
+/// As a number of repetitions or a length: no limit.
+const UNLIMITED: i64 = 2147483647
+const TOO_DEEP: str = "JSON schema is nested more than 128 levels deep"
+
+/// Why a schema has no grammar, in llama.cpp's words.
+@derive(Eq, Show)
+pub struct SchemaError { pub why: str }
+
+fn refuse(why: str) -> SchemaError { SchemaError { why: why.clone() } }
+
+fn failed(why: str) -> SchemaError { refuse("JSON schema conversion failed:\n$why") }
+
+fn wrong(path: str, why: str) -> SchemaError { failed("JSON schema error at $path: $why") }
+
+@derive(Copy, Eq)
+enum Format { Plain, Date, Time, DateTime, Uuid }
+
+struct Property { name: str, node: u64, required: bool }
+
+enum Node {
+    Any, Null, Boolean, Number,
+    /// Stands for the node that `Document.targets` has for this name.
+    Ref { name: str },
+    AnyOf { children: Vec<u64> },
+    AllOf { children: Vec<u64> },
+    /// The value as a grammar's literal.
+    Const { literal: str },
+    Enum { literals: Vec<str> },
+    Integer { low: i64, high: i64 },
+    Text { pattern: str, format: Format, least: i64, most: i64 },
+    List { item: u64, least: i64, most: i64 },
+    Tuple { items: Vec<u64> },
+    Object { properties: Vec<Property>, extra: std.Option<u64> },
+}
+
+/// A schema that has been read and checked.
+struct Document { nodes: Vec<Node>, targets: Map<str, u64> }
+
+struct Reader {
+    nodes: Vec<Node>,
+    /// The `$ref`s met so far, and their nodes once those are ready.
+    targets: Map<str, std.Option<u64>>,
+    depth: u64,
+}
+
+/// The grammar for a schema.
+pub fn to_grammar(schema: bllama.json.Json) -> Vec<u8> fails { SchemaError } {
+    let r = Reader { nodes: [], targets: Map.new(), depth: 0 }
+    let root = r.node(schema, schema, .None, "#")?
+    let doc = Document { nodes: std.mem.take(mut r.nodes), targets: Map.new() }
+    for (name, target) in r.targets.entries() { if target is .Some(t) { doc.targets.insert(name.clone(), t) } }
+    let w = Writer { doc, rules: Map.new(), added: [], resolving: Set.new(), errors: [], depth: 0, visits: 0, bytes: 0 }
+    w.put("space", "| \" \" | \"\\n\"{1,2} [ \\t]{0,20}")
+    w.visit(root, "")?
+    if !w.errors.is_empty() { fail failed(std.text.join(w.errors, "\n")) }
+
+    let names = w.rules.keys()
+    names.sort()
+    let out: Vec<u8> = []
+    for name in names {
+        out.push_str(name)
+        out.push_str(" ::= ")
+        if w.rules.get_view(name) is .Some(rule) { out.push_bytes(rule.view_of()) }
+        out.push(10)
+    }
+    out
+}
+
+fn is_text(j: std.Option<view bllama.json.Json>) -> std.Option<str> {
+    if j is .Some(j) { if j is .Text(s) { return .Some(s.clone()) } }
+    .None
+}
+
+fn Reader.push(mut r: Reader, move n: Node) -> u64 fails { SchemaError } {
+    if r.nodes.len() == MAX_NODES { fail refuse("JSON schema is too large") }
+    r.nodes.push(move n)
+    r.nodes.len() - 1
+}
+
+/// Reads a schema that is part of `root`. `kind` replaces its `type`, for each one of a list of types.
+fn Reader.node(mut r: Reader, root: bllama.json.Json, schema: bllama.json.Json, kind: std.Option<view bllama.json.Json>, path: str) -> u64 fails { SchemaError } {
+    r.depth += 1
+    if r.depth > MAX_DEPTH { fail refuse(TOO_DEEP) }
+    let n = r.read(root, schema, kind, path)?
+    r.depth -= 1
+    n
+}
+
+fn Reader.read(mut r: Reader, root: bllama.json.Json, schema: bllama.json.Json, kind: std.Option<view bllama.json.Json>, path: str) -> u64 fails { SchemaError } {
+    if !schema.is_object() { fail wrong(path, "schema must be an object") }
+    if schema.get("$$ref") is .Some(ref) { return r.reference(root, ref, path)? }
+    if schema.get("oneOf") is .Some(list) { return r.push(.AnyOf(r.alternatives(root, list, "$path/oneOf")?))? }
+    if schema.get("anyOf") is .Some(list) { return r.push(.AnyOf(r.alternatives(root, list, "$path/anyOf")?))? }
+
+    let kind = if kind.is_some() { kind } else { schema.get("type") }
+    if kind is .Some(k) {
+        if k is .List(kinds) {
+            if kinds.is_empty() { fail wrong(path, "type must not be empty") }
+            let children: Vec<u64> = []
+            for i in 0..kinds.len() { children.push(r.node(root, schema, .Some(kinds[i]), "$path/type/$i")?) }
+            return r.push(.AnyOf(children))?
+        }
+    }
+    if schema.get("const") is .Some(value) { return r.push(.Const(literal(value.dump())))? }
+    if schema.get("enum") is .Some(values) {
+        let literals: Vec<str> = []
+        if values is .List(values) { for v in values { literals.push(literal(v.dump())) } }
+        if literals.is_empty() { fail wrong(path, "enum must be a non-empty array") }
+        return r.push(.Enum(literals))?
+    }
+    let name = is_text(kind)
+    if name.is_none() && kind is .Some(k) && !k.is_null() { fail wrong(path, "type must be a string or an array of strings") }
+
+    let shaped = schema.has("properties")
+    if schema.get("additionalProperties") is .Some(extra) { if !(extra is .Bool(on) && on) { shaped = true } }
+    match name ?? "" {
+        "" => {
+            if shaped { return r.object(root, schema, path)? }
+            if schema.get("allOf") is .Some(list) { return r.push(.AllOf(r.alternatives(root, list, "$path/allOf")?))? }
+            if schema.has("items") || schema.has("prefixItems") { return r.list(root, schema, path)? }
+            if schema.has("pattern") || schema.has("minLength") || schema.has("maxLength") || format(schema, path)? != .Plain {
+                return r.text(schema, path)?
+            }
+            r.push(.Any)?
+        },
+        "object" => {
+            if !shaped {
+                if schema.get("allOf") is .Some(list) { return r.push(.AllOf(r.alternatives(root, list, "$path/allOf")?))? }
+            }
+            r.object(root, schema, path)?
+        },
+        "string" => {
+            if schema.get("allOf") is .Some(list) { return r.push(.AllOf(r.alternatives(root, list, "$path/allOf")?))? }
+            r.text(schema, path)?
+        },
+        "array" => r.list(root, schema, path)?,
+        "integer" => r.integer(schema, path)?,
+        "number" => r.push(.Number)?,
+        "boolean" => r.push(.Boolean)?,
+        "null" => r.push(.Null)?,
+        other => fail wrong(path, "unrecognized type $other"),
+    }
+}
+
+fn Reader.reference(mut r: Reader, root: bllama.json.Json, ref: bllama.json.Json, path: str) -> u64 fails { SchemaError } {
+    let .Some(name) = is_text(.Some(ref)) else { fail wrong(path, "$$ref must be a string") }
+    if !name.starts_with("#/") { fail wrong(path, "unsupported $$ref $name, only references into the same document are supported") }
+    if r.targets.lookup(name).is_none() {
+        // A `$ref` back to this one from inside its target must not start over.
+        r.targets.insert(name.clone(), .None)
+        let target = r.node(root, find(root, name, path)?, .None, name)?
+        r.targets.insert(name.clone(), .Some(target))
+    }
+    r.push(.Ref(name.clone()))?
+}
+
+/// The value that `ref` points to.
+fn find(root: bllama.json.Json, ref: str, path: str) -> view bllama.json.Json from { root } fails { SchemaError } {
+    let at: view bllama.json.Json = root
+    let steps = ref.split("/")
+    for k in 1..steps.len() {
+        let step = steps[k]
+        if at.get(step) is .Some(next) {
+            at = next
+            continue
+        }
+        let .List(items) = at else { fail wrong(path, "cannot resolve $$ref $ref, $step not found") }
+        let i = leading_number(step)
+        if i >= items.len() { fail wrong(path, "cannot resolve $$ref $ref, $step is out of range") }
+        at = items[i]
+    }
+    at
+}
+
+/// The number a text starts with, or the largest one if it starts with none.
+fn leading_number(s: str) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    let at: u64 = 0
+    while at < bytes.len() && (bytes[at] == 32 || bytes[at] >= 9 && bytes[at] <= 13) { at += 1 }
+    if at < bytes.len() && bytes[at] == 43 { at += 1 }
+    let from = at
+    let n: u64 = 0
+    while at < bytes.len() && bytes[at] >= 48 && bytes[at] <= 57 {
+        n = std.u64.saturating_add(std.u64.saturating_mul(n, 10), (bytes[at] - 48).to_u64())
+        at += 1
+    }
+    if at == from { std.u64.MAX } else { n }
+}
+
+fn Reader.alternatives(mut r: Reader, root: bllama.json.Json, list: bllama.json.Json, path: str) -> Vec<u64> fails { SchemaError } {
+    let .List(items) = list else { fail wrong(path, "must be an array of schemas") }
+    if items.is_empty() { fail wrong(path, "must not be empty") }
+    let children: Vec<u64> = []
+    for i in 0..items.len() { children.push(r.node(root, items[i], .None, "$path/$i")?) }
+    children
+}
+
+fn Reader.object(mut r: Reader, root: bllama.json.Json, schema: bllama.json.Json, path: str) -> u64 fails { SchemaError } {
+    let required: Set<str> = Set.new()
+    if schema.get("required") is .Some(names) {
+        if names is .List(names) {
+            for name in names { if name is .Text(s) { required.insert(s.clone()) } }
+        }
+    }
+    let properties: Vec<Property> = []
+    let given = schema.get("properties")
+    if given is .Some(given) {
+        let .Object(fields) = given else { fail wrong(path, "properties must be an object") }
+        for i in 0..fields.len() {
+            let f: view bllama.json.Field = fields[i]
+            let node = r.node(root, f.value, .None, "$path/properties/${f.key}")?
+            properties.push(Property { name: f.key.clone(), node, required: required.contains(f.key) })
+        }
+    }
+    let extra: std.Option<u64> = .None
+    if schema.get("additionalProperties") is .Some(more) {
+        if more is .Bool(on) {
+            if on { extra = .Some(r.push(.Any)?) }
+        } else if more.is_object() {
+            extra = .Some(r.node(root, more, .None, "$path/additionalProperties")?)
+        } else {
+            fail wrong(path, "additionalProperties must be a boolean or a schema")
+        }
+    } else if given.is_none() {
+        extra = .Some(r.push(.Any)?)
+    }
+    r.push(.Object { properties, extra })?
+}
+
+fn Reader.list(mut r: Reader, root: bllama.json.Json, schema: bllama.json.Json, path: str) -> u64 fails { SchemaError } {
+    let key = if schema.has("items") { "items" } else { "prefixItems" }
+    let item = if schema.get(key) is .Some(given) {
+        if given is .List(given) {
+            let items: Vec<u64> = []
+            for i in 0..given.len() { items.push(r.node(root, given[i], .None, "$path/$key/$i")?) }
+            return r.push(.Tuple(items))?
+        }
+        r.node(root, given, .None, "$path/$key")?
+    } else {
+        r.push(.Any)?
+    }
+    r.push(.List { item, least: count(schema, "minItems", path, 0)?, most: count(schema, "maxItems", path, -1)? })?
+}
+
+fn Reader.text(mut r: Reader, schema: bllama.json.Json, path: str) -> u64 fails { SchemaError } {
+    let pattern = ""
+    if schema.get("pattern") is .Some(given) {
+        let .Some(s) = is_text(.Some(given)) else { fail wrong(path, "pattern must be a string") }
+        pattern = s.clone()
+    }
+    r.push(.Text { pattern, format: format(schema, path)?, least: count(schema, "minLength", path, 0)?, most: count(schema, "maxLength", path, -1)? })?
+}
+
+fn Reader.integer(mut r: Reader, schema: bllama.json.Json, path: str) -> u64 fails { SchemaError } {
+    let (low, high) = (std.i64.MIN, std.i64.MAX)
+    if schema.get("minimum") is .Some(v) {
+        low = bound(v, "minimum", path, true)?
+    } else if schema.get("exclusiveMinimum") is .Some(v) {
+        low = std.i64.wrapping_add(bound(v, "exclusiveMinimum", path, false)?, 1)
+    }
+    if schema.get("maximum") is .Some(v) {
+        high = bound(v, "maximum", path, false)?
+    } else if schema.get("exclusiveMaximum") is .Some(v) {
+        high = std.i64.wrapping_sub(bound(v, "exclusiveMaximum", path, true)?, 1)
+    }
+    r.push(.Integer { low, high })?
+}
+
+fn format(schema: bllama.json.Json, path: str) -> Format fails { SchemaError } {
+    let .Some(given) = schema.get("format") else { return .Plain }
+    let .Some(s) = is_text(.Some(given)) else { fail wrong(path, "format must be a string") }
+    match s {
+        "date" => .Date,
+        "time" => .Time,
+        "date-time" => .DateTime,
+        "uuid" | "uuid1" | "uuid2" | "uuid3" | "uuid4" | "uuid5" => .Uuid,
+        _ => .Plain,
+    }
+}
+
+/// The bits of a whole number, which C reads as an `int64_t` even if it is larger.
+fn whole(v: bllama.json.Json) -> std.Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        .Big(n) => .Some(std.u64.cast_signed(n)),
+        _ => .None,
+    }
+}
+
+/// A count, of which C keeps the lowest 32 bits.
+fn count(schema: bllama.json.Json, key: str, path: str, absent: i64) -> i64 fails { SchemaError } {
+    let .Some(v) = schema.get(key) else { return absent }
+    let .Some(n) = whole(v) else { fail wrong(path, "$key must be a non-negative integer") }
+    let low = n & 0xffffffff
+    if low > UNLIMITED { fail wrong(path, "$key must be a non-negative integer") }
+    low
+}
+
+/// A limit; a fraction is rounded towards the integers it still allows.
+fn bound(v: bllama.json.Json, key: str, path: str, up: bool) -> i64 fails { SchemaError } {
+    if whole(v) is .Some(n) { return n }
+    let .Float(x) = v else { fail wrong(path, "$key must be a number") }
+    let rounded = if up { x.ceil() } else { x.floor() }
+    if rounded >= -9223372036854775808.0 && rounded < 9223372036854775808.0 { rounded.to_i64() } else { std.i64.MIN }
+}
+
+/// The rules for values that are not limited, and the rules each one needs.
+fn rule_of(name: str) -> (str, Vec<str>) {
+    match name {
+        "boolean" => (r#"("true" | "false")"#, []),
+        "decimal-part" => ("[0-9]{1,16}", []),
+        "integral-part" => ("[0] | [1-9] [0-9]{0,15}", []),
+        "number" => (r#"("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?"#, ["integral-part", "decimal-part"]),
+        "integer" => (r#"("-"? integral-part)"#, ["integral-part"]),
+        "value" => ("object | array | string | number | boolean | null", ["object", "array", "string", "number", "boolean", "null"]),
+        "object" => (r#""{" space ( string ":" space value ("," space string ":" space value)* )? space "}""#, ["string", "value"]),
+        "array" => (r#""[" space ( value ("," space value)* )? space "]""#, ["value"]),
+        "uuid" => (r#""\"" [0-9a-fA-F]{8} "-" [0-9a-fA-F]{4} "-" [0-9a-fA-F]{4} "-" [0-9a-fA-F]{4} "-" [0-9a-fA-F]{12} "\"""#, []),
+        "char" => (r#"[^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})"#, []),
+        "string" => (r#""\"" char* "\"""#, ["char"]),
+        "null" => (r#""null""#, []),
+        "date" => (r#"[0-9]{4} "-" ( "0" [1-9] | "1" [0-2] ) "-" ( "0" [1-9] | [1-2] [0-9] | "3" [0-1] )"#, []),
+        "time" => (r#"([01] [0-9] | "2" [0-3]) ":" [0-5] [0-9] ":" [0-5] [0-9] ( "." [0-9]{3} )? ( "Z" | ( "+" | "-" ) ( [01] [0-9] | "2" [0-3] ) ":" [0-5] [0-9] )"#, []),
+        "date-time" => (r#"date "T" time"#, ["date", "time"]),
+        "date-string" => (r#""\"" date "\"""#, ["date"]),
+        "time-string" => (r#""\"" time "\"""#, ["time"]),
+        "date-time-string" => (r#""\"" date-time "\"""#, ["date-time"]),
+        _ => ("", []),
+    }
+}
+
+fn is_reserved(name: str) -> bool {
+    if name == "root" { return true }
+    let (rule, _needs) = rule_of(name)
+    !rule.is_empty()
+}
+
+/// Text as a literal of a grammar.
+fn literal(s: str) -> str {
+    let out = "\""
+    let from: u64 = 0
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let escape = match bytes[i] {
+            13 => "\\r",
+            10 => "\\n",
+            34 => "\\\"",
+            92 => "\\\\",
+            _ => continue,
+        }
+        out.push(s[from..i])
+        out.push(escape)
+        from = i + 1
+    }
+    out.push(s[from..])
+    out.push("\"")
+    out
+}
+
+/// A name with everything but letters, digits and dashes made a dash.
+fn rule_name(name: str) -> str {
+    let out: Vec<u8> = []
+    let gap = false
+    for b in std.bytes.of_str(name) {
+        if b >= 97 && b <= 122 || b >= 65 && b <= 90 || b >= 48 && b <= 57 || b == 45 {
+            out.push(b)
+            gap = false
+        } else if !gap {
+            out.push(45)
+            gap = true
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `item`, `least` to `most` times.
+fn repeated(item: [u8], least: i64, most: i64) -> Vec<u8> {
+    if most == 0 { return [] }
+    let out = item.to_vec()
+    let suffix = if least == 0 && most == 1 {
+        "?"
+    } else if most == UNLIMITED && least == 1 {
+        "+"
+    } else if most == UNLIMITED && least == 0 {
+        "*"
+    } else if most == UNLIMITED {
+        "{$least,}"
+    } else {
+        "{$least,$most}"
+    }
+    out.push_str(suffix)
+    out
+}
+
+/// `item`, `least` to `most` times, with commas between.
+fn listed(item: str, least: i64, most: i64) -> str {
+    if most == 0 { return "" }
+    if least == 0 && most == 1 { return "$item?" }
+    let more = repeated(std.bytes.of_str("(\",\" space $item)"), if least == 0 { 0 } else { least - 1 }, if most == UNLIMITED { most } else { most - 1 })
+    let out = "$item ${std.text.from_utf8_lossy(more)}"
+    if least == 0 { "($out)?" } else { out }
+}
+
+struct Writer {
+    doc: Document,
+    /// A pattern can split a character in two, so rules are bytes.
+    rules: Map<str, Vec<u8>>,
+    /// The names of the rules in the order they came.
+    added: Vec<str>,
+    resolving: Set<str>,
+    errors: Vec<str>,
+    depth: u64,
+    visits: u64,
+    bytes: u64,
+}
+
+fn Writer.put(mut w: Writer, name: str, rule: str) { w.rules.insert(name.clone(), std.bytes.of_str(rule)) }
+
+/// Adds a rule and gives its name, which gets a number if another rule has it.
+fn Writer.add(mut w: Writer, name: str, rule: str) -> str fails { SchemaError } { w.add_bytes(name, std.bytes.of_str(rule))? }
+
+fn Writer.add_bytes(mut w: Writer, name: str, rule: [u8]) -> str fails { SchemaError } {
+    let base = rule_name(name)
+    let key = base.clone()
+    let i: u64 = 0
+    while w.rules.get_view(key) is .Some(old) {
+        if old == rule { return key }
+        key = "$base$i"
+        i += 1
+    }
+    w.bytes += key.len() + rule.len()
+    if w.bytes > MAX_BYTES { fail refuse("JSON schema is too complex") }
+    w.rules.insert(key.clone(), rule.to_vec())
+    w.added.push(key.clone())
+    key
+}
+
+/// Adds a built-in rule under `name`, with the rules it needs.
+fn Writer.builtin(mut w: Writer, name: str, of: str) -> str fails { SchemaError } {
+    let (rule, needs) = rule_of(of)
+    let key = w.add(name, rule)?
+    for need in needs { if !w.rules.contains(need) { w.builtin(need, need)? } }
+    key
+}
+
+/// A whole value of a built-in kind. The root keeps its name.
+fn Writer.primitive(mut w: Writer, rule: str, of: str) -> str fails { SchemaError } { w.builtin(if rule == "root" { "root" } else { of }, of)? }
+
+fn joined(name: str, part: str) -> str { if name.is_empty() { part.clone() } else { "$name-$part" } }
+
+/// Adds the rules for a node and gives the name of the one that matches it.
+fn Writer.visit(mut w: Writer, node: u64, name: str) -> str fails { SchemaError } {
+    w.depth += 1
+    if w.depth > MAX_DEPTH { fail refuse(TOO_DEEP) }
+    w.visits += 1
+    if w.visits > MAX_VISITS { fail refuse("JSON schema is too complex") }
+    let key = w.write(node, name)?
+    w.depth -= 1
+    key
+}
+
+fn Writer.write(mut w: Writer, node: u64, name: str) -> str fails { SchemaError } {
+    let rule = if is_reserved(name) { "$name-" } else if name.is_empty() { "root" } else { name.clone() }
+    // Taken out so that it can be read while rules are added; a node is never visited inside itself, as the
+    // only way back up is through a `$$ref`, and that holds nothing but a name.
+    match w.doc.nodes[node].clone() {
+        .Any => w.add(rule, w.builtin("value", "value")?)?,
+        .Null => w.primitive(rule, "null")?,
+        .Boolean => w.primitive(rule, "boolean")?,
+        .Number => w.primitive(rule, "number")?,
+        .Ref(target) => w.add(rule, w.resolve(target)?)?,
+        .AnyOf(children) => {
+            let names: Vec<str> = []
+            for i in 0..children.len() { names.push(w.visit(children[i], if name.is_empty() { "alternative-$i" } else { "$name-$i" })?) }
+            w.add(rule, std.text.join(names, " | "))?
+        },
+        .AllOf(children) => w.all_of(children, name, rule)?,
+        .Const(value) => w.add(rule, value)?,
+        .Enum(values) => w.add(rule, "(${std.text.join(values, " | ")})")?,
+        .Integer { low, high } => w.integer(low, high, rule)?,
+        .Text { pattern, format, least, most } => {
+            if !pattern.is_empty() { return w.pattern(pattern, rule)? }
+            let kind = match format {
+                .Uuid => return w.primitive(rule, "uuid")?,
+                .Date => "date-string",
+                .Time => "time-string",
+                .DateTime => "date-time-string",
+                .Plain => "",
+            }
+            if !kind.is_empty() { return w.add(rule, w.builtin(kind, kind)?)? }
+            if least == 0 && most < 0 { return w.primitive(rule, "string")? }
+            let char = w.builtin("char", "char")?
+            let chars = repeated(std.bytes.of_str(char), least, if most < 0 { UNLIMITED } else { most })
+            w.add(rule, "\"\\\"\" ${std.text.from_utf8_lossy(chars)} \"\\\"\"")?
+        },
+        .List { item, least, most } => {
+            if least == 0 && most < 0 && w.doc.nodes[item] is .Any { return w.primitive(rule, "array")? }
+            let item = w.visit(item, joined(name, "item"))?
+            w.add(rule, "\"[\" space ${listed(item, least, if most < 0 { UNLIMITED } else { most })} space \"]\"")?
+        },
+        .Tuple(items) => {
+            let out = "\"[\" space "
+            for i in 0..items.len() {
+                if i > 0 { out.push(" \",\" space ") }
+                out.push(w.visit(items[i], joined(name, "tuple-$i"))?)
+            }
+            out.push(" space \"]\"")
+            w.add(rule, out)?
+        },
+        .Object { properties, extra } => {
+            if properties.is_empty() && extra is .Some(e) && w.doc.nodes[e] is .Any {
+                return w.add(rule, w.builtin("object", "object")?)?
+            }
+            let required: Set<str> = Set.new()
+            for p in properties { if p.required { required.insert(p.name.clone()) } }
+            w.add(rule, w.object(properties, required, name, extra)?)?
+        },
+    }
+}
+
+fn Writer.resolve(mut w: Writer, ref: str) -> str fails { SchemaError } {
+    let name = "ref${rule_name(ref[1..])}"
+    if w.rules.contains(name) || w.resolving.contains(ref) { return name }
+    let target = w.doc.targets.lookup(ref) ?? 0
+    w.resolving.insert(ref.clone())
+    let key = w.visit(target, name)?
+    w.resolving.remove(ref)
+    key
+}
+
+fn Writer.integer(mut w: Writer, low: i64, high: i64, rule: str) -> str fails { SchemaError } {
+    if low == std.i64.MIN && high == std.i64.MAX { return w.primitive(rule, "integer")? }
+    let out = "("
+    write_range(mut out, low, high, 16, true)?
+    out.push(")")
+    w.add(rule, out)?
+}
+
+/// The rule for an object. `required` has the names that must be there, and `extra` is the schema of others.
+fn Writer.object(mut w: Writer, properties: [Property], required: Set<str>, name: str, extra: std.Option<u64>) -> str fails { SchemaError } {
+    let needed: Vec<str> = []
+    let optional: Vec<str> = []
+    let pairs: Map<str, str> = Map.new()
+    for p in properties {
+        let value = w.visit(p.node, joined(name, p.name))?
+        let key = literal(bllama.json.quoted(p.name))
+        pairs.insert(p.name.clone(), w.add(joined(name, "${p.name}-kv"), "$key space \":\" space $value")?)
+        if required.contains(p.name) { needed.push(p.name.clone()) } else { optional.push(p.name.clone()) }
+    }
+    if extra is .Some(extra) {
+        let sub = joined(name, "additional")
+        let value = if w.doc.nodes[extra] is .Any { w.builtin("value", "value")? } else { w.visit(extra, "$sub-value")? }
+        let key = if properties.is_empty() { w.builtin("string", "string")? } else { w.add("$sub-k", w.other_names(properties)?)? }
+        pairs.insert("*", w.add("$sub-kv", "$key \":\" space $value")?)
+        optional.push("*")
+    }
+    if needed.is_empty() && optional.is_empty() { return "\"{\" space \"}\"" }
+
+    let out = "\"{\" space "
+    for i in 0..needed.len() {
+        if i > 0 { out.push(" \",\" space ") }
+        out.push(pairs.lookup(needed[i]) ?? "")
+    }
+    if !optional.is_empty() {
+        out.push(" (")
+        if !needed.is_empty() { out.push(" \",\" space ( ") }
+        // What may follow each optional property: any of the later ones, in order.
+        let count = optional.len()
+        let rests: Vec<str> = []
+        for _k in optional { rests.push("") }
+        for back in 1..count {
+            let i = count - 1 - back
+            let next = optional[i + 1]
+            let rest = "( \",\" space ${pairs.lookup(next) ?? ""} )${if next == "*" { "*" } else { "?" }}"
+            if i + 2 < count { rest.push(" ${rests[i + 1]}") }
+            rests[i] = w.add(joined(name, "${optional[i]}-rest"), rest)?
+        }
+        for i in 0..count {
+            if i > 0 { out.push(" | ") }
+            let pair = pairs.lookup(optional[i]) ?? ""
+            out.push(pair)
+            if optional[i] == "*" { out.push(" ( \",\" space $pair )*") }
+            if i + 1 < count { out.push(" ${rests[i]}") }
+        }
+        if !needed.is_empty() { out.push(" )") }
+        out.push(" )?")
+    }
+    out.push(" space \"}\"")
+    out
+}
+
+/// Characters that names share from the start.
+struct Letter { next: Map<u32, u64>, ends: bool }
+
+/// A rule for any string but the names of these properties.
+fn Writer.other_names(mut w: Writer, properties: [Property]) -> str fails { SchemaError } {
+    let tree: Vec<Letter> = [Letter { next: Map.new(), ends: false }]
+    for p in properties {
+        let at: u64 = 0
+        for c in p.name.chars() {
+            let c: u32 = c
+            if tree[at].next.lookup(c) is .Some(next) {
+                at = next
+            } else {
+                tree[at].next.insert(c, tree.len())
+                at = tree.len()
+                tree.push(Letter { next: Map.new(), ends: false })
+            }
+        }
+        tree[at].ends = true
+    }
+    let char = w.builtin("char", "char")?
+    let out = "[\"] ( "
+    write_others(mut out, tree, 0, 0, char)?
+    out.push(" )")
+    if !tree[0].ends { out.push("?") }
+    out.push(" [\"]")
+    out
+}
+
+fn write_others(mut out: str, tree: [Letter], at: u64, depth: u64, char: str) fails { SchemaError } {
+    if depth >= MAX_DEPTH { fail refuse("JSON schema property name is longer than 128 chars") }
+    let codes = tree[at].next.keys()
+    if codes.is_empty() { return }
+    codes.sort()
+    let rejects = ""
+    for i in 0..codes.len() {
+        let c = std.text.from_scalar(codes[i])
+        rejects.push(c)
+        if i > 0 { out.push(" | ") }
+        out.push("[$c]")
+        let next = tree[at].next.lookup(codes[i]) ?? 0
+        if tree[next].next.len() == 0 {
+            out.push(" $char+")
+        } else {
+            out.push(" (")
+            write_others(mut out, tree, next, depth + 1, char)?
+            out.push(")")
+        }
+    }
+    out.push(" | [^\"$rejects] $char*")
+}
+
+/// What the parts of an `allOf` ask for together.
+struct Merged { properties: Vec<Property>, required: Set<str>, values: Map<str, u64>, leaves: Vec<u64> }
+
+fn Writer.merge(w: Writer, mut m: Merged, node: u64, required: bool, depth: u64) fails { SchemaError } {
+    if depth >= MAX_DEPTH { fail refuse(TOO_DEEP) }
+    match w.doc.nodes[node] {
+        .Ref(name) => w.merge(mut m, w.doc.targets.lookup(name) ?? 0, required, depth + 1)?,
+        .Object { properties, .. } => {
+            for p in properties {
+                m.properties.push(p.clone())
+                if required { m.required.insert(p.name.clone()) }
+            }
+        },
+        .Enum(values) => { for v in values { m.values.insert(v.clone(), (m.values.lookup(v) ?? 0) + 1) } },
+        .Any => (),
+        _ => { if required { m.leaves.push(node) } },
+    }
+}
+
+fn Writer.all_of(mut w: Writer, children: [u64], name: str, rule: str) -> str fails { SchemaError } {
+    let m = Merged { properties: [], required: Set.new(), values: Map.new(), leaves: [] }
+    for child in children {
+        if w.doc.nodes[child] is .AnyOf(alternatives) {
+            for a in alternatives { w.merge(mut m, a, false, 0)? }
+        } else {
+            w.merge(mut m, child, true, 0)?
+        }
+    }
+    let common: Vec<str> = []
+    for (value, times) in m.values.entries() { if times == children.len() { common.push(value.clone()) } }
+    if !common.is_empty() {
+        common.sort()
+        return w.add(rule, "(${std.text.join(common, " | ")})")?
+    }
+    if m.properties.is_empty() && !m.leaves.is_empty() {
+        if m.leaves.len() == 1 { return w.visit(m.leaves[0], name)? }
+        let (low, high) = (std.i64.MIN, std.i64.MAX)
+        let (numeric, integer) = (true, false)
+        for leaf in m.leaves {
+            match w.doc.nodes[leaf] {
+                .Integer { low: l, high: h } => {
+                    integer = true
+                    low = std.num.max(low, l)
+                    high = std.num.min(high, h)
+                },
+                .Number => (),
+                _ => numeric = false,
+            }
+        }
+        if numeric {
+            if low > high { fail refuse("allOf has an empty numeric range") }
+            return if integer { w.integer(low, high, rule)? } else { w.visit(m.leaves[0], name)? }
+        }
+    }
+    w.add(rule, w.object(m.properties, m.required, name, .None)?)?
+}
+
+fn write_digits(mut out: str, from: u8, to: u8) {
+    out.push("[${std.text.from_scalar(from.to_u32())}")
+    if from != to { out.push("-${std.text.from_scalar(to.to_u32())}") }
+    out.push("]")
+}
+
+/// `least` to `most` more digits.
+fn write_more(mut out: str, least: i64, most: i64) {
+    out.push("[0-9]")
+    if least == most && least == 1 { return }
+    out.push(if least == most { "{$least}" } else { "{$least,$most}" })
+}
+
+/// The numbers from one text of digits to another, which has as many.
+fn write_between(mut out: str, from: str, to: str) {
+    let (a, b) = (std.bytes.of_str(from), std.bytes.of_str(to))
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a[i] == b[i] { i += 1 }
+    if i > 0 { out.push("\"${from[0..i]}\"") }
+    if i >= a.len() || i >= b.len() { return }
+    if i > 0 { out.push(" ") }
+    let rest = a.len() - i - 1
+    if rest == 0 {
+        out.push("[${from[i..i + 1]}-${to[i..i + 1]}]")
+        return
+    }
+    let from_rest = from[i + 1..]
+    let to_rest = to[i + 1..]
+    let zeros = "0".repeat(rest)
+    let nines = "9".repeat(rest)
+    let n = rest.to_i64()
+    let done = false
+    out.push("(")
+    if from_rest == zeros {
+        write_digits(mut out, a[i], b[i] - 1)
+        out.push(" ")
+        write_more(mut out, n, n)
+    } else {
+        out.push("[${from[i..i + 1]}] (")
+        write_between(mut out, from_rest, nines)
+        out.push(")")
+        if a[i] < b[i] - 1 {
+            out.push(" | ")
+            done = to_rest == nines
+            write_digits(mut out, a[i] + 1, if done { b[i] } else { b[i] - 1 })
+            out.push(" ")
+            write_more(mut out, n, n)
+        }
+    }
+    if !done {
+        out.push(" | ")
+        write_digits(mut out, b[i], b[i])
+        out.push(" ")
+        write_between(mut out, zeros, to_rest)
+    }
+    out.push(")")
+}
+
+/// The whole numbers from `low` to `high`, with up to `digits` digits where there is no limit. `first` says
+/// that no digits have come before.
+fn write_range(mut out: str, low: i64, high: i64, digits: i64, first: bool) fails { SchemaError } {
+    let fewer = std.num.max(digits - 1, 1)
+    if low != std.i64.MIN && high != std.i64.MAX {
+        if low < 0 && high < 0 {
+            out.push("\"-\" (")
+            write_range(mut out, std.i64.wrapping_sub(0, high), -low, digits, true)?
+            out.push(")")
+            return
+        }
+        if low < 0 {
+            out.push("\"-\" (")
+            write_range(mut out, 0, -low, digits, true)?
+            out.push(") | ")
+        }
+        let from = "${std.num.max(low, 0)}"
+        let to = "$high"
+        for size in from.len()..to.len() {
+            write_between(mut out, from, "9".repeat(size))
+            from = "1${"0".repeat(size)}"
+            out.push(" | ")
+        }
+        write_between(mut out, from, to)
+    } else if low != std.i64.MIN {
+        if low < 0 {
+            out.push("\"-\" (")
+            write_range(mut out, std.i64.MIN, -low, digits, false)?
+            out.push(") | [0] | [1-9] ")
+            write_more(mut out, 0, digits - 1)
+        } else if low == 0 {
+            if first {
+                out.push("[0] | [1-9] ")
+                write_more(mut out, 0, fewer)
+            } else {
+                write_more(mut out, 1, digits)
+            }
+        } else {
+            let text = "$low"
+            let c = std.bytes.of_str(text)[0]
+            let start: u8 = if first { 49 } else { 48 }
+            let size = text.len().to_i64()
+            if size == 1 {
+                if c > start {
+                    write_digits(mut out, start, c - 1)
+                    out.push(" ")
+                    write_more(mut out, 1, fewer)
+                    out.push(" | ")
+                }
+                write_digits(mut out, c, 57)
+                out.push(" ")
+                write_more(mut out, 0, fewer)
+                return
+            }
+            if c > 49 {
+                write_digits(mut out, start, c - 1)
+                out.push(" ")
+                write_more(mut out, size, fewer)
+                out.push(" | ")
+            }
+            write_digits(mut out, c, c)
+            out.push(" (")
+            write_range(mut out, leading_number(text[1..]).to_i64(), std.i64.MAX, fewer, false)?
+            out.push(")")
+            if c < 57 {
+                out.push(" | ")
+                write_digits(mut out, c + 1, 57)
+                out.push(" ")
+                write_more(mut out, size - 1, fewer)
+            }
+        }
+    } else if high != std.i64.MAX {
+        if high >= 0 {
+            if first {
+                out.push("\"-\" [1-9] ")
+                write_more(mut out, 0, fewer)
+                out.push(" | ")
+            }
+            write_range(mut out, 0, high, digits, true)?
+        } else {
+            out.push("\"-\" (")
+            write_range(mut out, std.i64.wrapping_sub(0, high), std.i64.MAX, digits, false)?
+            out.push(")")
+        }
+    } else {
+        fail failed("At least one of min_value or max_value must be set")
+    }
+}
+
+/// Why a pattern has no grammar.
+enum PatternError {
+    /// It is fine, but grammars cannot say it.
+    Unsupported,
+    Invalid { why: str },
+    Schema { why: SchemaError },
+}
+
+/// Part of a pattern: a rule, or text that has no quotes around it yet.
+struct Piece { text: Vec<u8>, plain: bool }
+
+fn Piece.rule(p: Piece) -> Vec<u8> {
+    if !p.plain { return p.text.clone() }
+    let out: Vec<u8> = [34]
+    out.push_bytes(p.text)
+    out.push(34)
+    out
+}
+
+struct Pattern {
+    at: u64,
+    /// Open parentheses.
+    depth: u64,
+    name: view str,
+    /// The rules made for parts that are repeated, by their text.
+    parts: Map<Vec<u8>, str>,
+}
+
+/// The rule for a string that matches a regular expression. If grammars cannot say it, any string is fine.
+fn Writer.pattern(mut w: Writer, pattern: str, name: str) -> str fails { SchemaError } {
+    let mark = w.added.len()
+    try { return w.pattern_rule(pattern, name)? } catch {
+        PatternError.Schema { why } => fail why,
+        PatternError.Unsupported => {
+            w.forget(mark)
+            w.add(name, w.builtin("string", "string")?)?
+        },
+        PatternError.Invalid { why } => {
+            w.forget(mark)
+            w.errors.push("Invalid pattern $pattern: $why")
+            ""
+        },
+    }
+}
+
+/// Takes back all rules but the first `mark`.
+fn Writer.forget(mut w: Writer, mark: u64) {
+    while w.added.len() > mark {
+        let name = w.added.pop() catch { _ => return }
+        w.rules.remove(name)
+    }
+}
+
+fn invalid(why: str) -> PatternError { .Invalid { why: why.clone() } }
+
+fn Writer.pattern_rule(mut w: Writer, pattern: str, name: str) -> str fails { PatternError } {
+    let bytes = std.bytes.of_str(pattern)
+    if bytes.len() < 2 || bytes[0] != 94 || bytes[bytes.len() - 1] != 36 { fail .Unsupported }
+    let p = Pattern { at: 0, depth: 0, name, parts: Map.new() }
+    let inner = w.sequence(mut p, bytes[1..bytes.len() - 1])?
+    if p.depth != 0 { fail invalid("unbalanced parentheses") }
+    let rule = std.bytes.of_str("\"\\\"\" (")
+    rule.push_bytes(inner)
+    rule.push_str(") \"\\\"\"")
+    w.add_bytes(name, rule) catch { why => fail .Schema { why } }
+}
+
+fn is_special(b: u8) -> bool {
+    match b {
+        // | . ( ) [ ] { } * + ? ^ $
+        124 | 46 | 40 | 41 | 91 | 93 | 123 | 125 | 42 | 43 | 63 | 94 | 36 => true,
+        _ => false,
+    }
+}
+
+/// The length of the escape at `at` if a grammar has the same one, or 0.
+fn escape_length(s: [u8], at: u64) -> u64 {
+    if at + 1 >= s.len() || s[at] != 92 { return 0 }
+    let digits: u64 = match s[at + 1] {
+        120 => 2,
+        117 => 4,
+        85 => 8,
+        116 | 114 | 110 | 92 | 34 | 91 | 93 | 45 => 0,
+        _ => return 0,
+    }
+    if at + 2 + digits > s.len() { return 0 }
+    for b in s[at + 2..at + 2 + digits] {
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102 || b >= 65 && b <= 70) { return 0 }
+    }
+    2 + digits
+}
+
+/// Reads the pattern `s` up to its end or a closing parenthesis.
+fn Writer.sequence(mut w: Writer, mut p: Pattern, s: [u8]) -> Vec<u8> fails { PatternError } {
+    let pieces: Vec<Piece> = []
+    while p.at < s.len() {
+        let c = s[p.at]
+        if c == 46 {
+            let dot = w.add("dot", "[^\\x0A\\x0D]") catch { why => fail .Schema { why } }
+            pieces.push(Piece { text: std.bytes.of_str(dot), plain: false })
+            p.at += 1
+        } else if c == 40 {
+            p.at += 1
+            if p.at < s.len() && s[p.at] == 63 {
+                if p.at + 1 >= s.len() || s[p.at + 1] != 58 { fail .Unsupported }
+                p.at += 2
+            }
+            p.depth += 1
+            if p.depth > MAX_DEPTH { fail .Unsupported }
+            let text: Vec<u8> = [40]
+            text.push_bytes(w.sequence(mut p, s)?)
+            text.push(41)
+            pieces.push(Piece { text, plain: false })
+        } else if c == 41 {
+            p.at += 1
+            if p.depth == 0 { fail invalid("unbalanced parentheses") }
+            p.depth -= 1
+            break
+        } else if c == 94 || c == 36 {
+            fail .Unsupported
+        } else if c == 91 {
+            let from = p.at
+            p.at += 1
+            while p.at < s.len() && s[p.at] != 93 {
+                if s[p.at] == 92 {
+                    let len = escape_length(s, p.at)
+                    if len == 0 { fail .Unsupported }
+                    p.at += len
+                } else {
+                    p.at += 1
+                }
+            }
+            if p.at >= s.len() { fail invalid("unterminated character class") }
+            p.at += 1
+            pieces.push(Piece { text: s[from..p.at].to_vec(), plain: false })
+        } else if c == 124 {
+            pieces.push(Piece { text: [124], plain: false })
+            p.at += 1
+        } else if c == 42 || c == 43 || c == 63 {
+            let last = pieces.pop() catch { _ => fail invalid("nothing to repeat") }
+            let text = last.rule()
+            text.push(c)
+            pieces.push(Piece { text, plain: false })
+            p.at += 1
+        } else if c == 123 {
+            let from = p.at + 1
+            while p.at < s.len() && s[p.at] != 125 { p.at += 1 }
+            if p.at >= s.len() { fail .Unsupported }
+            let (least, most) = times(s[from..p.at])?
+            p.at += 1
+            let last = pieces.pop() catch { _ => fail invalid("nothing to repeat") }
+            let item = last.rule()
+            if !last.plain {
+                if p.parts.lookup(last.text) is .Some(name) {
+                    item = std.bytes.of_str(name)
+                } else {
+                    let name = w.add_bytes("${p.name}-${p.parts.len() + 1}", last.text) catch { why => fail .Schema { why } }
+                    item = std.bytes.of_str(name)
+                    p.parts.insert(last.text.clone(), name)
+                }
+            }
+            pieces.push(Piece { text: repeated(item, least, most), plain: false })
+        } else {
+            let text: Vec<u8> = []
+            while p.at < s.len() {
+                let b = s[p.at]
+                let last = p.at == s.len() - 1
+                if b == 92 {
+                    if last { fail invalid("trailing backslash") }
+                    if is_special(s[p.at + 1]) {
+                        text.push(s[p.at + 1])
+                        p.at += 2
+                    } else {
+                        let len = escape_length(s, p.at)
+                        if len == 0 { fail .Unsupported }
+                        text.push_bytes(s[p.at..p.at + len])
+                        p.at += len
+                    }
+                } else if b == 34 {
+                    text.push(92)
+                    text.push(34)
+                    p.at += 1
+                } else if !is_special(b) && (last || text.is_empty() || s[p.at + 1] == 46 || !is_special(s[p.at + 1])) {
+                    text.push(b)
+                    p.at += 1
+                } else {
+                    break
+                }
+            }
+            if text.is_empty() { fail .Unsupported }
+            pieces.push(Piece { text, plain: true })
+        }
+    }
+
+    // Texts next to each other become one.
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < pieces.len() {
+        if i > 0 { out.push(32) }
+        if !pieces[i].plain {
+            out.push_bytes(pieces[i].text)
+            i += 1
+            continue
+        }
+        out.push(34)
+        while i < pieces.len() && pieces[i].plain {
+            out.push_bytes(pieces[i].text)
+            i += 1
+        }
+        out.push(34)
+    }
+    out
+}
+
+/// The numbers in `{n}`, `{n,}`, `{,m}` or `{n,m}`.
+fn times(s: [u8]) -> (i64, i64) fails { PatternError } {
+    let comma: std.Option<u64> = .None
+    for i in 0..s.len() {
+        if s[i] == 44 {
+            if comma.is_some() { fail .Unsupported }
+            comma = .Some(i)
+        }
+    }
+    let .Some(comma) = comma else {
+        let n = signed(s)?
+        return (n, n)
+    }
+    let least = if comma == 0 { 0 } else { signed(s[0..comma])? }
+    let most = if comma + 1 == s.len() { UNLIMITED } else { signed(s[comma + 1..])? }
+    (least, most)
+}
+
+/// Like C's `stoi`: the 32-bit number at the start, whatever follows.
+fn signed(s: [u8]) -> i64 fails { PatternError } {
+    let at: u64 = 0
+    while at < s.len() && (s[at] == 32 || s[at] >= 9 && s[at] <= 13) { at += 1 }
+    let negative = at < s.len() && s[at] == 45
+    if negative || at < s.len() && s[at] == 43 { at += 1 }
+    let from = at
+    let n: i64 = 0
+    while at < s.len() && s[at] >= 48 && s[at] <= 57 {
+        n = n * 10 + (s[at] - 48).to_i64()
+        if n > UNLIMITED + 1 { fail .Unsupported }
+        at += 1
+    }
+    if at == from || !negative && n > UNLIMITED { fail .Unsupported }
+    if negative { -n } else { n }
+}

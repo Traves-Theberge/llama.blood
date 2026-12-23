@@ -51,11 +51,15 @@ bllama/
 │   ├── kv.blood            # Which token each KV cache cell holds; shift, truncate, clear
 │   ├── model.blood         # Llama transformer, prompts in batches
 │   ├── sampler.blood       # llama.cpp's sampler chain and Mirostat
+│   ├── grammar.blood       # GBNF grammars: which tokens may come next
+│   ├── schema.blood        # JSON schemas to grammars
+│   ├── json.blood          # JSON values that keep their order, printed like llama.cpp does
 │   └── mt19937.blood       # `std::mt19937`, so that seeds give the same tokens
 ├── tests/                  # Unit, golden, fuzz and proof tests
 └── tools/
     ├── parity/             # Runs saved token sequences for the harness
     ├── server/             # bllama-server's HTTP routes, queue and `main`
+    ├── text/               # Runs JSON, schema and grammar cases for the harness
     └── web/                # WebAssembly build, page and its checks
 ```
 
@@ -166,7 +170,7 @@ Canonical block definitions live in `ggml-org/ggml/include/ggml.h`, `src/ggml-co
 
 ### Phase 5 — Sampling, Streaming CLI & HTTP/SSE Server (Items 13–15, 18)
 
-1. **Sampler Chain (`src/sampler.blood`):** `llama.cpp`'s default order, ported from `src/llama-sampler.cpp`: penalties, DRY, top-n-sigma, top-k, typical, top-p, min-p, XTC, dynamic temperature, then a draw with `std::mt19937`. Mirostat 1 and 2 replace everything but the temperature. Grammars are not implemented.
+1. **Sampler Chain (`src/sampler.blood`):** `llama.cpp`'s default order, ported from `src/llama-sampler.cpp`: penalties, DRY, top-n-sigma, top-k, typical, top-p, min-p, XTC, dynamic temperature, then a draw with `std::mt19937`. Mirostat 1 and 2 replace everything but the temperature. A grammar (`src/grammar.blood`) is asked as in llama.cpp: first about the picked token alone, and only if it is refused about all of them.
 2. **CLI (`src/main.blood` — `bllama-cli`):** `@derive` CLI flag parsing (`-m/--model`, `-p/--prompt`, `-n/--max-tokens`, `-t/--temp`) + streaming UTF-8 piece output to stdout.
 3. **HTTP/SSE Server (`src/server.blood` — `bllama-server`):**
    - Expose `POST /v1/chat/completions` with OpenAI-compatible `chat.completion.chunk` SSE frames (`id`, `object`, `created`, `model`, `choices[0].delta`), terminating with `data: [DONE]\n\n`.

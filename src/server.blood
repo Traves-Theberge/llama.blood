@@ -11,6 +11,9 @@ pub const MAX_STOP_LEN: u64 = 1024
 /// Largest accepted context, in tokens.
 pub const MAX_CTX: u64 = 1048576
 
+/// Most likely tokens reported with each token. llama-server has no limit.
+const MAX_ODDS: i64 = 1000
+
 const MAX_I32: i64 = 2147483647
 const FINGERPRINT: str = "bllama"
 
@@ -54,13 +57,7 @@ fn unusable(why: bllama.sampler.SettingsError) -> ApiError {
 
 pub fn ApiError.json(e: ApiError) -> str {
     let sizes = if e.sizes is .Some((prompt, ctx)) { ",\"n_prompt_tokens\":$prompt,\"n_ctx\":$ctx" } else { "" }
-    "{\"error\":{\"code\":${e.status},\"message\":${quote(e.message)},\"type\":${quote(e.kind)}$sizes}}"
-}
-
-fn quote(s: str) -> str {
-    let out = std.bytes.Bytes.new()
-    std.json.push_str(mut out, s)
-    std.text.from_utf8_lossy(out)
+    "{\"error\":{\"code\":${e.status},\"message\":${bllama.json.quoted(e.message)},\"type\":${bllama.json.quoted(e.kind)}$sizes}}"
 }
 
 /// A checked chat request.
@@ -78,19 +75,33 @@ pub struct Request {
     /// For context shifts: how many tokens to keep, and to drop. See `bllama.kv.server_shift`.
     pub keep: i64,
     pub discard: i64,
+    /// How many likely tokens to report with each one of the reply; 0 reports nothing.
+    pub odds: u64,
+    /// Whether to report the odds in the final draw instead of the model's own.
+    pub odds_after: bool,
+    /// A grammar in GBNF that the reply must follow, or nothing.
+    pub grammar: Vec<u8>,
+    /// The values of `json_schema` and `response_format`, until they are turned into the grammar.
+    priv schema: std.Option<bllama.json.Json>,
+    priv format: std.Option<bllama.json.Json>,
     /// Which of the names for `max_tokens` was used; a lower one wins.
     priv limit_rank: u64,
     priv has_messages: bool,
+    /// Whether `logprobs` is set, and the value of `top_logprobs`.
+    priv logprobs: bool,
+    priv top_logprobs: std.Option<u64>,
+    priv n_probs: std.Option<u64>,
 }
 
 /// Reads a request body. `ctx` is the context size, and `seed` is used unless the request has its own.
 pub fn Request.parse(body: [u8], ctx: u64, seed: u32) -> Request fails { ApiError } {
-    let doc = std.json.Doc.parse_bytes(body) catch { _ => fail invalid("The body is not valid JSON") }
+    let doc = bllama.json.read(body) catch { _ => fail invalid("The body is not valid JSON") }
     let root = doc.root()
     if !root.is_object() { fail invalid("The body must be a JSON object") }
     let r = Request {
         messages: [], stream: false, include_usage: false, stops: [], max_tokens: .None,
         settings: bllama.sampler.Settings.standard(), reuse: true, keep: 0, discard: 0, limit_rank: std.u64.MAX, has_messages: false,
+        odds: 0, odds_after: false, grammar: [], schema: .None, format: .None, logprobs: false, top_logprobs: .None, n_probs: .None,
     }
     r.settings.seed = seed
     let it = root.fields()
@@ -103,6 +114,12 @@ pub fn Request.parse(body: [u8], ctx: u64, seed: u32) -> Request fails { ApiErro
     if n >= 2 && r.messages[n - 1].role == "assistant" && r.messages[n - 2].role == "assistant" {
         fail invalid("Cannot have 2 or more assistant messages at the end of the list.")
     }
+    if r.logprobs {
+        r.odds = r.top_logprobs ?? 20
+    } else if r.top_logprobs.is_some() {
+        fail invalid("top_logprobs requires logprobs to be set to true")
+    }
+    r.take_schema()?
     r.settings.check() catch { why => fail unusable(why) }
     r
 }
@@ -122,8 +139,9 @@ fn Request.read_field(mut r: Request, key: str, v: std.json.DocNode, ctx: u64) f
         "max_tokens" => r.limit(2, key, v)?,
 
         "seed" => {
-            let n = whole(key, v, -1, std.u32.MAX.to_i64())?
-            if n >= 0 { r.settings.seed = n.to_u32() }
+            // The largest seed, which -1 becomes too, asks for a random one.
+            let n = (integer(key, v)? & 0xffffffff).to_u32()
+            if n != std.u32.MAX { r.settings.seed = n }
         },
         "temperature" => r.settings.temp = std.num.max(number(key, v)?, 0.0),
         "top_k" => r.settings.top_k = std.num.max(whole(key, v, -MAX_I32, MAX_I32)?, 0),
@@ -150,6 +168,23 @@ fn Request.read_field(mut r: Request, key: str, v: std.json.DocNode, ctx: u64) f
         "mirostat_tau" => r.settings.mirostat_tau = number(key, v)?,
         "mirostat_eta" => r.settings.mirostat_eta = number(key, v)?,
 
+        "logprobs" => {
+            // A number means the same as `n_probs`.
+            if v.as_bool() is .Some(b) { r.logprobs = b } else if r.n_probs.is_none() { r.odds = odds(key, v)? }
+        },
+        "top_logprobs" => r.top_logprobs = .Some(if v.is_number() || v.is_bool() { odds(key, v)? } else { 20 }),
+        "n_probs" => {
+            r.odds = odds(key, v)?
+            r.n_probs = .Some(r.odds)
+        },
+        "post_sampling_probs" => r.odds_after = flag(key, v)?,
+        "grammar" => {
+            // Like llama-server, ignores anything but a text.
+            if v.as_str() is .Some(s) { r.grammar = std.bytes.of_str(s) }
+        },
+        "json_schema" => r.schema = .Some(json(v)?),
+        "response_format" => r.format = .Some(json(v)?),
+
         "cache_prompt" => r.reuse = flag(key, v)?,
         "n_keep" => r.keep = whole(key, v, -1, MAX_I32)?,
         "n_discard" => r.discard = whole(key, v, 0, MAX_I32)?,
@@ -163,9 +198,40 @@ fn Request.read_field(mut r: Request, key: str, v: std.json.DocNode, ctx: u64) f
         "n" | "n_cmpl" => only(key, v.as_f64() == .Some(1.0))?,
         "add_generation_prompt" => only(key, v.as_bool() == .Some(true))?,
         "tool_choice" => only(key, v.as_str() is .Some(s) && (s == "auto" || s == "none"))?,
-        "response_format" => only(key, v.get("type") is .Some(t) && t.as_str() is .Some(s) && s == "text")?,
         _ => only(key, is_off(v))?,
     }
+}
+
+/// Turns the schema that `json_schema` or `response_format` asks for into the request's grammar.
+fn Request.take_schema(mut r: Request) fails { ApiError } {
+    if r.schema.is_some() && !r.grammar.is_empty() { fail internal("Cannot use both json_schema and grammar") }
+    let schema = std.mem.replace(mut r.schema, .None)
+    if std.mem.replace(mut r.format, .None) is .Some(format) {
+        let given = value_of(format, "schema")
+        let kind = if value_of(format, "type") is .Some(t) && t is .Text(s) { s } else { "text" }
+        if kind == "json_object" {
+            // Without a schema of its own, it leaves the one of `json_schema`.
+            if format.has("schema") || !(schema is .Some(s) && !s.is_empty()) { schema = .Some(given ?? .Object([])) }
+        } else if kind == "json_schema" {
+            if format.get("json_schema") is .Some(wrapper) { given = value_of(wrapper, "schema") }
+            schema = .Some(given ?? .Object([]))
+        } else if kind != "text" && !kind.is_empty() {
+            fail invalid("response_format type must be one of \"text\", \"json_object\" or \"json_schema\", but got: $kind")
+        }
+    }
+    let .Some(schema) = schema else { return }
+    if schema is .Object(fields) && fields.is_empty() { schema = .Object([bllama.json.Field { key: "type", value: .Text("object") }]) }
+    r.grammar = bllama.schema.to_grammar(schema) catch { why => fail invalid(why.why) }
+}
+
+/// A field's value unless it is null.
+fn value_of(j: bllama.json.Json, key: str) -> std.Option<bllama.json.Json> {
+    if j.get(key) is .Some(v) { if !v.is_null() { return .Some(v.to_owned()) } }
+    .None
+}
+
+fn json(v: std.json.DocNode) -> bllama.json.Json fails { ApiError } {
+    bllama.json.Json.of(v) catch { _ => fail invalid("The body is not valid JSON") }
 }
 
 fn only(key: str, supported: bool) fails { ApiError } {
@@ -180,23 +246,48 @@ fn is_off(v: std.json.DocNode) -> bool {
     v.len() == 0
 }
 
+/// What nlohmann's library says about a value of the wrong type.
+fn mistyped(key: str, want: str, v: std.json.DocNode) -> ApiError {
+    let kind = if v.is_null() { "null" } else if v.is_object() { "object" } else if v.is_array() { "array" } else if v.is_str() { "string" } else if v.is_bool() { "boolean" } else { "number" }
+    invalid("Field '$key': [json.exception.type_error.302] type must be $want, but is $kind")
+}
+
 fn flag(key: str, v: std.json.DocNode) -> bool fails { ApiError } {
-    let .Some(b) = v.as_bool() else { fail invalid("Field '$key': Value must be a boolean") }
+    let .Some(b) = v.as_bool() else { fail mistyped(key, "boolean", v) }
     b
 }
 
+/// A number; like C, true is 1.
 fn number(key: str, v: std.json.DocNode) -> f32 fails { ApiError } {
-    let .Some(n) = v.as_f64() else { fail invalid("Field '$key': Value must be a number") }
+    if v.as_bool() is .Some(b) { return if b { 1.0 } else { 0.0 } }
+    let .Some(n) = v.as_f64() else { fail mistyped(key, "number", v) }
     n.to_f32()
 }
 
 fn fraction(key: str, v: std.json.DocNode) -> f32 fails { ApiError } { std.num.clamp(number(key, v)?, 0.0, 1.0) }
 
+/// A whole number of 32 bits; like C, drops a fraction and the bits above.
+fn integer(key: str, v: std.json.DocNode) -> i64 fails { ApiError } {
+    let n = if v.as_i64() is .Some(n) {
+        n
+    } else if v.as_u64() is .Some(n) {
+        std.u64.cast_signed(n)
+    } else {
+        let x: f64 = if v.as_bool() is .Some(b) { if b { 1.0 } else { 0.0 } } else { v.as_f64() ?? fail mistyped(key, "number", v) }
+        if x.abs() < 9000000000000000000.0 { x.to_i64() } else { std.i32.MIN.to_i64() }
+    }
+    let low = n & 0xffffffff
+    if low > MAX_I32 { low - 4294967296 } else { low }
+}
+
 fn whole(key: str, v: std.json.DocNode, low: i64, high: i64) -> i64 fails { ApiError } {
-    let .Some(n) = v.as_i64() else { fail invalid("Field '$key': Value must be a whole number") }
+    let n = integer(key, v)?
     if n < low || n > high { fail invalid("Field '$key': Value must be between $low <= value <= $high, but got $n") }
     n
 }
+
+/// How many odds to give; none if negative.
+fn odds(key: str, v: std.json.DocNode) -> u64 fails { ApiError } { std.num.max(whole(key, v, -MAX_I32 - 1, MAX_ODDS)?, 0).to_u64() }
 
 /// A number of recent tokens; -1 covers the whole context.
 fn window(key: str, v: std.json.DocNode, ctx: u64) -> u64 fails { ApiError } {
@@ -329,10 +420,10 @@ pub fn Engine.load(move file: Vec<u8>, name: str, ctx: u64, shift: bool) -> Engi
 
 /// The reply to `GET /v1/models`.
 pub fn Engine.models_json(e: Engine, created: u64) -> str {
-    let name = quote(e.name)
+    let name = bllama.json.quoted(e.name)
     let c: view bllama.model.Config = e.model.config
     let vocab_type: u64 = if (gguf.get_str(e.file, "tokenizer.ggml.model") ?? "") == "llama" { 1 } else { 2 }
-    let ftype = quote(file_type_name(gguf.get_u32(e.file, "general.file_type")))
+    let ftype = bllama.json.quoted(file_type_name(gguf.get_u32(e.file, "general.file_type")))
     let out = "{\"models\":[{\"name\":$name,\"model\":$name,\"modified_at\":\"\",\"size\":\"\",\"digest\":\"\",\"type\":\"model\","
     out.push("\"description\":\"\",\"tags\":[\"\"],\"capabilities\":[\"completion\"],\"parameters\":\"\",")
     out.push("\"details\":{\"parent_model\":\"\",\"format\":\"gguf\",\"family\":\"\",\"families\":[\"\"],")
@@ -409,13 +500,46 @@ pub fn Engine.prompt(e: Engine, r: Request) -> Vec<u32> fails { ApiError } {
     tokens
 }
 
+/// The grammar that a reply to `r` must follow.
+pub fn Engine.grammar(e: Engine, r: Request) -> std.Option<bllama.grammar.Grammar> fails { ApiError } {
+    if r.grammar.is_empty() { return .None }
+    .Some(bllama.grammar.Grammar.parse(r.grammar, e.tokenizer) catch {
+        _ => fail invalid("Failed to initialize samplers: failed to parse grammar"),
+    })
+}
+
+/// What llama-server reports about one token, whose text is `text`.
+fn Engine.odds_json(e: Engine, id: u32, text: str, odds: bllama.sampler.Odds, after: bool) -> str {
+    let top = ""
+    let piece = std.bytes.Bytes.new()
+    for (other, p) in odds.top {
+        piece.clear()
+        let _ = try { e.tokenizer.push_piece(other, mut piece)? }
+        if !top.is_empty() { top.push(",") }
+        top.push("{${token_json(other, bllama.tokenizer.finished_text(piece), piece, p, after)}}")
+    }
+    let name = if after { "top_probs" } else { "top_logprobs" }
+    "{${token_json(id, text, std.bytes.of_str(text), odds.p, after)},\"$name\":[$top]}"
+}
+
+fn token_json(id: u32, text: str, bytes: [u8], p: f32, after: bool) -> str {
+    let list = ""
+    for b in bytes {
+        if !list.is_empty() { list.push(",") }
+        list.push("$b")
+    }
+    // JSON has no infinity.
+    let value = if after { p } else if p == 0.0 { -std.f32.MAX } else { bllama.mathf.log(p) }
+    "\"id\":$id,\"token\":${bllama.json.quoted(text)},\"bytes\":[$list],\"${if after { "prob" } else { "logprob" }}\":${bllama.json.number(value.to_f64())}"
+}
+
 /// Passes text on until a stop string appears, holding back whatever may turn out to be the start of one.
-pub struct StopFilter { priv stops: Vec<str>, priv held: str, pub stopped: bool }
+pub struct StopFilter { priv stops: Vec<str>, priv held: str, pub stopped: bool, priv found: str }
 
 pub fn StopFilter.new(stops: [str]) -> StopFilter {
     let own: Vec<str> = []
     for s in stops { own.push(s.clone()) }
-    StopFilter { stops: own, held: "", stopped: false }
+    StopFilter { stops: own, held: "", stopped: false, found: "" }
 }
 
 /// Adds text and returns the part that is safe to show. `last` means that no more text follows.
@@ -426,11 +550,13 @@ pub fn StopFilter.push(mut f: StopFilter, text: str, last: bool) -> str {
     for s in f.stops {
         if f.held.find_sub_in(0, f.held.len(), s) is .Some(at) {
             f.stopped = true
+            if at < end || f.found.is_empty() { f.found = s.clone() }
             end = std.num.min(end, at)
         }
     }
     if !f.stopped && !last {
-        for s in f.stops { end = std.num.min(end, f.held.len() - overlap(f.held, s)) }
+        // Like llama-server, holds back everything rather than just the possible stop string.
+        for s in f.stops { if overlap(f.held, s) > 0 { end = 0 } }
     }
     let out: str = f.held[0..end].clone()
     let rest: str = if f.stopped { "" } else { f.held[end..f.held.len()].clone() }
@@ -451,12 +577,27 @@ fn overlap(text: str, stop: str) -> u64 {
 @derive(Copy, Eq, Show)
 pub enum Halt { Cancelled, TimedOut }
 
+/// What one token adds to a reply.
+pub struct Piece {
+    pub text: str,
+    /// The token's odds as JSON, if the request asked for them.
+    pub odds: str,
+    /// Whether this is the reply's first token.
+    pub first: bool,
+    /// How the reply ended, if the token completed a stop string.
+    pub end: std.Option<Ending>,
+}
+
 /// Follows one generation from outside: it receives the text and can end the work early.
 pub trait Listener {
     /// Asked before every token. `now` is the time in nanoseconds.
     fn halt(l: Self, now: u64) -> std.Option<Halt>;
-    /// Takes the next piece of text, which is never empty.
-    fn text(mut l: Self, piece: str);
+    /// Takes the text that is ready after a token that ends a character. It is empty while it may be the
+    /// start of a stop string.
+    fn text(mut l: Self, piece: Piece);
+    /// Takes the text that was still held back when the reply reached a limit. As in llama-server, only a
+    /// reply that is sent whole has it.
+    fn rest(mut l: Self, piece: str);
 }
 
 /// How a generation ended. Times are in nanoseconds.
@@ -468,6 +609,8 @@ pub struct Ending {
     /// How many of the prompt's tokens were still in the session.
     pub cached: u64,
     pub generated: u64,
+    /// How many tokens the stop string that ended the reply has; a whole reply leaves out their odds.
+    pub stop_tokens: u64,
     pub prompt_time: u64,
     pub generation_time: u64,
 }
@@ -494,7 +637,7 @@ fn Slot.rewind(mut s: Slot, prompt: [u32], reuse: bool) -> u64 {
     n
 }
 
-/// Runs `prompt`, which must not be empty, and generates the reply. What `s` holds never changes the reply.
+/// Runs `prompt`, which must not be empty, and generates the reply, which has at least one token. What `s` holds never changes the reply.
 pub fn Engine.generate<L: Listener>(
     e: Engine, mut s: Slot, r: Request, prompt: [u32], mut listener: L,
 ) -> Ending needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
@@ -502,6 +645,8 @@ pub fn Engine.generate<L: Listener>(
     let sampler = bllama.sampler.Sampler.new(r.settings, e.tokenizer) catch {
         why => fail .Failed { why: unusable(why) }
     }
+    sampler.grammar = e.grammar(r) catch { why => fail .Failed { why } }
+    sampler.weigh = r.odds > 0
     let cached = s.rewind(prompt, r.reuse)
     for id in prompt { sampler.accept(id) }
     // In batches, to notice between them that the client has left.
@@ -520,21 +665,41 @@ pub fn Engine.generate<L: Listener>(
 
     let decoder = bllama.tokenizer.StreamDecoder.new()
     let filter = StopFilter.new(r.stops)
-    let generated: u64 = 0
-    let natural = false
-    let open = r.max_tokens != .Some(0)
+    // Text before a character that is not finished yet.
+    let waiting = ""
+    let told = false
+    let end = Ending {
+        natural: false, generated: 0, cached, prompt_tokens: prompt.len(), stop_tokens: 0,
+        prompt_time: prompt_end - start, generation_time: 0,
+    }
+    let open = true
     while open {
-        let id = sampler.pick(s.session.logits)
-        generated += 1
-        natural = e.tokenizer.is_end(id)
-        open = !natural && r.max_tokens != .Some(generated) && (e.shift || s.session.pos + 1 < e.ctx)
-        let text = decoder.push(e.tokenizer, id) catch { why => fail .Failed { why: internal("Cannot decode token $id: $why") } }
-        if !open { text.push(decoder.finish()) }
-        let ready = filter.push(text, !open)
-        if !ready.is_empty() { listener.text(ready) }
-        if filter.stopped {
-            natural = true
-            open = false
+        let id = sampler.pick_allowed(e.tokenizer, s.session.logits) catch {
+            bllama.grammar.GrammarError.Mismatch { piece, id } => {
+                fail .Failed { why: internal("got exception: Unexpected empty grammar stack after accepting piece: $piece ($id)") }
+            },
+            _ => fail .Failed { why: internal("The grammar is too complex") },
+        }
+        end.generated += 1
+        end.natural = e.tokenizer.is_end(id)
+        open = !end.natural && !(r.max_tokens is .Some(most) && end.generated >= most) && (e.shift || s.session.pos + 1 < e.ctx)
+        waiting.push(decoder.push(e.tokenizer, id) catch { why => fail .Failed { why: internal("Cannot decode token $id: $why") } })
+        if !decoder.is_waiting() {
+            let ready = filter.push(waiting, end.natural)
+            waiting = ""
+            let odds = ""
+            if r.odds > 0 {
+                let all = if r.odds_after { sampler.odds(id, r.odds) } else { bllama.sampler.plain_odds(s.session.logits, id, r.odds) }
+                odds = e.odds_json(id, ready, all, r.odds_after)
+            }
+            told = told || !ready.is_empty()
+            if filter.stopped {
+                end.natural = true
+                end.stop_tokens = e.tokenizer.encode_part(filter.found, false).len()
+                end.generation_time = std.sys.Clock.now() - prompt_end
+                open = false
+            }
+            listener.text(Piece { text: ready, odds, first: end.generated == 1, end: if filter.stopped { .Some(end) } else { .None } })
         }
         if !open { break }
         if bllama.kv.server_shift(s.session.pos, e.ctx, prompt.len(), r.keep, r.discard, e.tokenizer.add_bos) is .Some(shift) {
@@ -545,10 +710,14 @@ pub fn Engine.generate<L: Listener>(
         e.step(mut s, id, listener)?
         if shifted { s.tokens.truncate(s.tokens.len() - 1) }
     }
-    Ending {
-        natural, generated, cached, prompt_tokens: prompt.len(),
-        prompt_time: prompt_end - start, generation_time: std.sys.Clock.now() - prompt_end,
+    if !filter.stopped {
+        let rest: str = "${filter.held}$waiting"
+        // llama-server leaves out an unfinished character, unless it is all there is.
+        if !told && rest.is_empty() { rest = decoder.finish() }
+        listener.rest(rest)
     }
+    end.generation_time = std.sys.Clock.now() - prompt_end
+    end
 }
 
 fn Engine.step<L: Listener>(e: Engine, mut s: Slot, id: u32, listener: L)
@@ -590,31 +759,41 @@ fn pace(name: str, count: u64, time: u64) -> str {
     let n = count.to_f64()
     let per_token = if count == 0 { 0.0 } else { ms / n }
     let per_second = if time == 0 { 0.0 } else { n * 1000.0 / ms }
-    "\"${name}_n\":$count,\"${name}_ms\":${std.json.encode(ms)},\"${name}_per_token_ms\":${std.json.encode(per_token)},\"${name}_per_second\":${std.json.encode(per_second)}"
+    "\"${name}_n\":$count,\"${name}_ms\":${bllama.json.number(ms)},\"${name}_per_token_ms\":${bllama.json.number(per_token)},\"${name}_per_second\":${bllama.json.number(per_second)}"
 }
 
-/// The whole reply to a request that does not stream.
-pub fn Reply.completion_json(r: Reply, content: str, e: Ending) -> str {
+/// The whole reply to a request that does not stream. `odds` has one entry for each token, if any.
+pub fn Reply.completion_json(r: Reply, content: str, odds: [str], e: Ending) -> str {
     let out = "{\"choices\":[{\"finish_reason\":\"${finish_reason(e)}\",\"index\":0,"
-    out.push("\"message\":{\"role\":\"assistant\",\"content\":${quote(content)}}}],\"created\":${r.created},")
-    out.push("\"model\":${quote(r.model)},\"system_fingerprint\":\"$FINGERPRINT\",\"object\":\"chat.completion\",")
+    out.push("\"message\":{\"role\":\"assistant\",\"content\":${bllama.json.quoted(content)}}")
+    let count = odds.len() - std.num.min(odds.len(), e.stop_tokens)
+    if count > 0 { out.push(",\"logprobs\":{\"content\":[${std.text.join(odds[0..count].to_vec(), ",")}]}") }
+    out.push("}],\"created\":${r.created},")
+    out.push("\"model\":${bllama.json.quoted(r.model)},\"system_fingerprint\":\"$FINGERPRINT\",\"object\":\"chat.completion\",")
     out.push("\"usage\":${usage(e)},\"id\":\"${r.id}\",\"timings\":${timings(e)}}")
     out
 }
 
 /// One server-sent event. `extra` holds further fields, each with a comma before it.
 fn Reply.chunk(r: Reply, choices: str, extra: str) -> str {
-    let out = "data: {\"choices\":[$choices],\"created\":${r.created},\"id\":\"${r.id}\",\"model\":${quote(r.model)},"
+    let out = "data: {\"choices\":[$choices],\"created\":${r.created},\"id\":\"${r.id}\",\"model\":${bllama.json.quoted(r.model)},"
     out.push("\"system_fingerprint\":\"$FINGERPRINT\",\"object\":\"chat.completion.chunk\"$extra}\n\n")
     out
 }
 
-pub fn Reply.first_event(r: Reply) -> str {
-    r.chunk("{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}", "")
-}
-
-pub fn Reply.text_event(r: Reply, piece: str) -> str {
-    r.chunk("{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":${quote(piece)}}}", "")
+/// The events for one token: the first one also names the role. There may be none.
+pub fn Reply.text_events(r: Reply, p: Piece) -> str {
+    let more = if p.odds.is_empty() { "" } else { ",\"logprobs\":{\"content\":[${p.odds}]}" }
+    let times = if p.end is .Some(end) { ",\"timings\":${timings(end)}" } else { "" }
+    let out = ""
+    if p.first {
+        let only = p.text.is_empty()
+        out.push(r.chunk("{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}${if only { more } else { "" }}}", if only { times } else { "" }))
+    }
+    if !p.text.is_empty() {
+        out.push(r.chunk("{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":${bllama.json.quoted(p.text)}}$more}", times))
+    }
+    out
 }
 
 /// Everything after the last text of a stream.

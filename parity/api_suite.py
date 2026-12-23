@@ -1,0 +1,190 @@
+"""Sends the same chat requests to llama.cpp's `llama-server` and to `bllama-server`, and compares the replies whole.
+
+    python parity/api_suite.py --url http://127.0.0.1:8081 --dump parity/fixtures/golden/ref_api.json
+    python parity/api_suite.py --url http://127.0.0.1:8080 --ref parity/fixtures/golden/ref_api.json
+
+The reference must run as `llama-server -m models/SmolLM2-135M-Instruct-F16.gguf --no-jinja -c 1024 -np 1 -ctk f32 -ctv f32 -fa off
+-b 64 -ub 1 --cache-ram 0`: with larger batches its logits differ slightly from one token at a time, and its cache of earlier
+conversations changes `cached_tokens`. bllama-server runs with the same model and `-c 1024`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+
+def ask(text: str, **more: Any) -> dict[str, Any]:
+    # Some templates add a system message of their own if there is none, which --no-jinja does not.
+    return {"messages": [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": text}], "temperature": 0, "max_tokens": 24, **more}
+
+
+def shaped(schema: Any, text: str = "Describe a person.", **more: Any) -> dict[str, Any]:
+    return ask(text, response_format={"type": "json_schema", "json_schema": {"schema": schema}}, **{"max_tokens": 64, **more})
+
+
+PERSON = {"type": "object", "properties": {"name": {"type": "string", "maxLength": 12}, "age": {"type": "integer", "minimum": 0, "maximum": 130},
+                                           "likes": {"type": "array", "items": {"enum": ["tea", "coffee", "caf\u00e9"]}, "maxItems": 3}},
+          "required": ["name", "age"], "additionalProperties": False}
+LIST = 'root ::= item+\nitem ::= "- " [^\\n]{1,20} "\\n"'
+
+CASES: list[dict[str, Any]] = [
+    # Odds of tokens.
+    ask("What is the capital of France?", logprobs=True, top_logprobs=3),
+    ask("What is the capital of France?", logprobs=True, max_tokens=3),
+    ask("What is the capital of France?", logprobs=True, top_logprobs=0),
+    ask("What is the capital of France?", n_probs=2),
+    ask("What is the capital of France?", logprobs=4),
+    ask("What is the capital of France?", n_probs=5, post_sampling_probs=True),
+    ask("Name a color.", n_probs=5, temperature=0.8, seed=1),
+    ask("Name a color.", n_probs=5, temperature=0.8, seed=1, post_sampling_probs=True),
+    ask("Name a color.", n_probs=12, temperature=1.5, top_k=8, top_p=0.9, min_p=0.1, seed=2, post_sampling_probs=True),
+    ask("Name a color.", n_probs=3, mirostat=2, temperature=1.0, seed=3, post_sampling_probs=True),
+    ask("Name a color.", n_probs=3, mirostat=1, temperature=1.0, seed=3),
+    ask("Name a color.", n_probs=3, repeat_penalty=1.3, temperature=0.7, seed=4, typical_p=0.9),
+    ask("Repeat: \U0001f99c\U0001f600 caf\u00e9 \u4f60\u597d", n_probs=1, max_tokens=40),
+    ask("Tell me about the sea.", n_probs=1, stop=["the"]),
+    ask("Tell me about the sea.", n_probs=1, stop=[" ocean", "a", "The sea is a vast"]),
+    ask("Tell me about the sea.", stop=["sea is", "zzz"]),
+    ask("Hi", top_logprobs=3),
+    ask("Hi", logprobs=False, top_logprobs=3),
+    ask("Hi", logprobs=True, top_logprobs=-1),
+    ask("Hi", logprobs="yes"),
+    ask("Hi", n_probs=0),
+    ask("Hi", n_probs=5, logprobs=2, max_tokens=3),
+    ask("Hi", n_probs=5, logprobs=True, top_logprobs="x", max_tokens=1),
+    # Beginnings, endings and mistyped values.
+    ask("Hi", max_tokens=0),
+    ask("Hi", max_tokens=0, n_probs=1),
+    ask("Hi", max_tokens=1, stop=["Hel"]),
+    ask("Hi", max_tokens=1, stop=["Hello, "]),
+    ask("Hi", max_tokens=3, stop=["help me"]),
+    ask("Hi", max_tokens=5, n_probs=1, stop=["Hello! How can I hel"]),
+    ask("Repeat: \U0001f99c\U0001f600 caf\u00e9 \u4f60\u597d", max_tokens=39),
+    ask("Repeat: \U0001f99c\U0001f600 caf\u00e9 \u4f60\u597d", max_tokens=1),
+    ask("Repeat: \U0001f99c\U0001f600 caf\u00e9 \u4f60\u597d", max_tokens=1, n_probs=1),
+    ask("Hi", max_tokens=5.9),
+    ask("Hi", max_tokens=True),
+    ask("Hi", max_tokens=4294967298),
+    ask("Hi", max_tokens=2147483648),
+    ask("Hi", max_tokens=1e30),
+    ask("Hi", max_tokens=[5]),
+    ask("Hi", temperature="0"),
+    ask("Hi", temperature={}, stream=None),
+    ask("Hi", top_k=2.5, temperature=True, seed=4294967297, max_tokens=8),
+    ask("Hi", cache_prompt=1),
+    # Grammars.
+    ask("Are you well?", grammar='root ::= "yes" | "no"'),
+    ask("Are you well?", grammar='root ::= "yes" | "no"', n_probs=3),
+    ask("Are you well?", grammar='root ::= "yes" | "no"', n_probs=3, post_sampling_probs=True),
+    ask("Name three animals.", grammar=LIST, max_tokens=48),
+    ask("Name three animals.", grammar=LIST, max_tokens=48, temperature=1.0, seed=7),
+    ask("Name three animals.", grammar=LIST, max_tokens=48, temperature=1.0, seed=8, mirostat=2),
+    ask("Name three animals.", grammar=LIST, max_tokens=48, temperature=1.0, seed=9, repeat_penalty=1.2, xtc_probability=0.5, xtc_threshold=0.1),
+    ask("Say something.", grammar="root ::= [\u3042-\u3093]{3,8}", max_tokens=40),
+    ask("Say something.", grammar='root ::= "\U0001f600"+ [^a-z]*', max_tokens=20, temperature=1.0, seed=5),
+    ask("Say something.", grammar="root ::= ", max_tokens=5),
+    ask("Say something.", grammar=".", max_tokens=5),
+    ask("Say something.", grammar="root ::= x", max_tokens=5),
+    ask("Say something.", grammar='x ::= "a"', max_tokens=5),
+    ask("Say something.", grammar='root ::= "a', max_tokens=5),
+    ask("Say something.", grammar='root ::= root "a"', max_tokens=5),
+    ask("Say something.", grammar='root ::= "a"{3000}', max_tokens=5),
+    ask("Say something.", grammar='root ::= <|im_end|>', max_tokens=5),
+    ask("Say something.", grammar='root ::= "hello" <[2]>', max_tokens=8),
+    ask("Say something.", grammar='root ::= !<|im_end|>{4}', max_tokens=8),
+    ask("Say something.", grammar=5),
+    ask("Say something.", grammar=""),
+    # Schemas.
+    shaped(PERSON),
+    shaped(PERSON, temperature=1.0, seed=11),
+    shaped(PERSON, n_probs=1, max_tokens=12),
+    shaped({}, "Give me JSON.", temperature=0.8, seed=1),
+    shaped({"type": "string", "pattern": "^[0-9]{3}-[a-f]+$"}, "Give me a code."),
+    shaped({"type": "string", "format": "date-time"}, "What time is it?"),
+    shaped({"anyOf": [{"const": 5}, {"type": "null"}]}, "Five?"),
+    shaped({"$ref": "#/$defs/tree", "$defs": {"tree": {"type": "object", "properties": {"v": {"type": "integer"}, "next": {"$ref": "#/$defs/tree"}}, "required": ["v"]}}}, "Count."),
+    shaped({"type": "what"}),
+    shaped({"$ref": "http://x"}),
+    shaped({"type": "string", "pattern": "^(a$"}),
+    shaped({"allOf": [{"type": "integer", "maximum": 1}, {"type": "integer", "minimum": 2}]}),
+    shaped(5),
+    shaped(None),
+    ask("JSON please.", response_format={"type": "json_object"}, max_tokens=40),
+    ask("JSON please.", response_format={"type": "json_object", "schema": {"type": "boolean"}}),
+    ask("JSON please.", response_format={"type": "json_object"}, json_schema={"type": "boolean"}),
+    ask("JSON please.", response_format={"type": "json_schema", "schema": {"type": "boolean"}}),
+    ask("JSON please.", response_format={"type": "json_schema"}, max_tokens=30),
+    ask("JSON please.", response_format={"type": "text"}),
+    ask("JSON please.", response_format={"type": "xml"}),
+    ask("JSON please.", response_format={"type": 5}, max_tokens=4),
+    ask("JSON please.", response_format="json_object", max_tokens=4),
+    ask("JSON please.", json_schema={"type": "boolean"}),
+    ask("JSON please.", json_schema={}, max_tokens=20),
+    ask("JSON please.", json_schema={"type": "boolean"}, grammar='root ::= "a"'),
+    ask("JSON please.", response_format={"type": "json_object", "schema": {"type": "boolean"}}, grammar='root ::= "a"'),
+]
+
+# These differ from run to run or name the program.
+VOLATILE = ("id", "created", "model", "system_fingerprint")
+
+
+def clean(reply: Any) -> Any:
+    if isinstance(reply, dict):
+        for key in VOLATILE:
+            if key in reply and "choices" in reply:
+                reply[key] = type(reply[key]).__name__
+        if "timings" in reply:
+            reply["timings"] = list(reply["timings"])
+    return reply
+
+
+def send(url: str, body: dict[str, Any], timeout: float) -> dict[str, Any]:
+    req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status, raw = resp.status, resp.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read().decode("utf-8")
+    if raw.startswith("data: ") or raw.startswith("error: "):
+        lines = [line.split(": ", 1) for line in raw.split("\n") if line]
+        return {"status": status, "events": [[k, clean(json.loads(v)) if v != "[DONE]" else v] for k, v in lines]}
+    return {"status": status, "reply": clean(json.loads(raw))}
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--url", required=True)
+    p.add_argument("--dump", help="Write the replies here as the reference")
+    p.add_argument("--ref", help="Compare the replies with these")
+    p.add_argument("--timeout", type=float, default=120)
+    args = p.parse_args()
+    replies = []
+    for body in CASES:
+        for stream in (False, True):
+            request = {**body, "stream": True} if stream else body
+            # Numbers keep their digits as text, so that they are compared exactly.
+            replies.append({"request": json.dumps(request), "got": send(args.url, request, args.timeout)})
+    if args.dump:
+        Path(args.dump).write_text("{\"cases\": [\n" + ",\n".join(json.dumps(r, ensure_ascii=False) for r in replies) + "\n]}\n", encoding="utf-8", newline="\n")
+        print(f"Wrote {len(replies)} replies to {args.dump}")
+        return 0
+    ref = json.loads(Path(args.ref).read_text(encoding="utf-8"))["cases"]
+    failed = 0
+    for want, have in zip(ref, replies, strict=True):
+        if want["request"] != have["request"]:
+            sys.exit("The reference was made with other requests; make it again")
+        if json.dumps(want["got"]) != json.dumps(have["got"]):
+            failed += 1
+            print(json.dumps({"request": want["request"], "identical": False, "want": want["got"], "got": have["got"]}, ensure_ascii=False))
+    print(json.dumps({"cases": len(ref), "identical": len(ref) - failed}))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

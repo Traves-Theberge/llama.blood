@@ -20,12 +20,12 @@ fn with(fields: str) -> str { "{\"messages\":[{\"role\":\"user\",\"content\":\"T
 
 test "request fields are read" {
     let r = parse(with(r#""stream":true,"stream_options":{"include_usage":true},"stop":["a","","b"],"max_tokens":9,
-        "temperature":0,"top_k":-3,"top_p":7,"min_p":0.25,"seed":4294967295,"repeat_last_n":-1,"dry_base":0.5,"mirostat":9"#))?
+        "temperature":0,"top_k":-3,"top_p":7,"min_p":0.25,"seed":4294967294,"repeat_last_n":-1,"dry_base":0.5,"mirostat":9"#))?
     assert r.stream && r.include_usage
     assert r.stops == ["a", "b"]
     assert r.max_tokens == .Some(9)
     assert r.settings.temp == 0.0 && r.settings.top_k == 0 && r.settings.top_p == 1.0 && r.settings.min_p == 0.25
-    assert r.settings.seed == 4294967295 && r.settings.repeat_last_n == CTX && r.settings.dry_base == 1.75
+    assert r.settings.seed == 4294967294 && r.settings.repeat_last_n == CTX && r.settings.dry_base == 1.75
     assert r.settings.mirostat == 2
 }
 
@@ -68,12 +68,12 @@ test "bad requests are refused" {
         (r#"{"messages":[{"role":"assistant","content":"a"},{"role":"assistant","content":"b"}]}"#,
             "Cannot have 2 or more assistant messages at the end of the list."),
         (with(r#""max_tokens":-2"#), "Field 'max_tokens': Value must be between -1 <= value <= 2147483647, but got -2"),
-        (with(r#""max_tokens":"9""#), "Field 'max_tokens': Value must be a whole number"),
-        (with(r#""temperature":"hot""#), "Field 'temperature': Value must be a number"),
+        (with(r#""max_tokens":"9""#), "Field 'max_tokens': [json.exception.type_error.302] type must be number, but is string"),
+        (with(r#""temperature":"hot""#), "Field 'temperature': [json.exception.type_error.302] type must be number, but is string"),
         (with(r#""temperature":1e39"#), "Sampling settings must be finite 32-bit numbers"),
         (with(r#""repeat_penalty":0"#), "Field 'repeat_penalty': Value must be above 0"),
         (with(r#""stop":[1]"#), "Field 'stop': Value must be a string or an array of strings"),
-        (with(r#""stream":1"#), "Field 'stream': Value must be a boolean"),
+        (with(r#""stream":1"#), "Field 'stream': [json.exception.type_error.302] type must be boolean, but is number"),
     ] {
         assert refusal(body) == message
     }
@@ -95,8 +95,7 @@ test "limits hold" {
 
 test "options that would change the reply are refused unless they are off" {
     for field in [
-        "\"n\":2", "\"tools\":[{}]", "\"tool_choice\":\"required\"", "\"response_format\":{\"type\":\"json_object\"}",
-        "\"logprobs\":true", "\"grammar\":\"root ::= x\"", "\"logit_bias\":{\"5\":1}", "\"ignore_eos\":true",
+        "\"n\":2", "\"tools\":[{}]", "\"tool_choice\":\"required\"", "\"logit_bias\":{\"5\":1}", "\"ignore_eos\":true",
         "\"samplers\":[\"top_k\"]", "\"chat_template_kwargs\":{\"a\":1}", "\"never_heard_of\":1",
     ] {
         assert refusal(with(field)).contains("bllama does not support this value")
@@ -121,12 +120,12 @@ fn filtered(stops: [str], pieces: [str]) -> str {
 }
 
 test "stop strings never leak, even when split" {
-    assert filtered(["END"], ["one E", "N", "D two", "three"]) == "one |||"
-    assert filtered(["END"], ["one E", "N", "G two", "!"]) == "one ||ENG two|!"
-    assert filtered(["END"], ["one E", "N"]) == "one |EN"
+    assert filtered(["END"], ["one E", "N", "D two", "three"]) == "||one |"
+    assert filtered(["END"], ["one E", "N", "G two", "!"]) == "||one ENG two|!"
+    assert filtered(["END"], ["one E", "N"]) == "|one EN"
     assert filtered(["bcd", "ab"], ["xabcd"]) == "x"
-    assert filtered(["aab"], ["aa", "a", "b"]) == "|a|"
-    assert filtered(["\u{e9}!"], ["caf\u{e9}", "?"]) == "caf|\u{e9}?"
+    assert filtered(["aab"], ["aa", "a", "b"]) == "||a"
+    assert filtered(["\u{e9}!"], ["caf\u{e9}", "?"]) == "|caf\u{e9}?"
     assert filtered([], ["a", "b"]) == "a|b"
 }
 
@@ -137,14 +136,16 @@ test "errors have llama-server's shape" {
 }
 
 /// Collects a reply, and gives up after `patience` tokens.
-struct Collector { text: str, pieces: u64, patience: u64 }
+struct Collector { text: str, odds: Vec<str>, pieces: u64, patience: u64 }
 
 impl bllama.server.Listener for Collector {
     fn halt(l: Collector, _now: u64) -> std.Option<bllama.server.Halt> { if l.pieces >= l.patience { .Some(.Cancelled) } else { .None } }
-    fn text(mut l: Collector, piece: str) {
-        l.text.push(piece)
+    fn text(mut l: Collector, piece: bllama.server.Piece) {
+        l.text.push(piece.text)
+        if !piece.odds.is_empty() { l.odds.push(piece.odds.clone()) }
         l.pieces += 1
     }
+    fn rest(mut l: Collector, piece: str) { l.text.push(piece) }
 }
 
 const MODEL: str = "SmolLM2-135M-Instruct-Q4_K_M.gguf"
@@ -163,7 +164,7 @@ test "generation obeys stop strings, limits and the listener" {
         let s = bllama.server.Slot.new(e)
         let r = parse(with(r#""temperature":0,"max_tokens":12"#))?
         let prompt = e.prompt(r)?
-        let whole = Collector { text: "", pieces: 0, patience: 1000 }
+        let whole = Collector { text: "", odds: [], pieces: 0, patience: 1000 }
         let end = e.generate(mut s, r, prompt, mut whole)?
         assert !end.natural && end.generated == 12 && end.prompt_tokens == prompt.len()
 
@@ -171,7 +172,7 @@ test "generation obeys stop strings, limits and the listener" {
         let middle = whole.text.len() / 2
         let stop: str = whole.text[middle..middle + 4]
         r.stops.push(stop.clone())
-        let cut = Collector { text: "", pieces: 0, patience: 1000 }
+        let cut = Collector { text: "", odds: [], pieces: 0, patience: 1000 }
         let end = e.generate(mut s, r, prompt, mut cut)?
         assert end.natural
         let at = whole.text.find_sub_in(0, whole.text.len(), stop) ?? 0
@@ -179,18 +180,18 @@ test "generation obeys stop strings, limits and the listener" {
 
         // No limit: the context is the limit.
         let r = parse(with(r#""temperature":0,"stop":"\u0000""#))?
-        let full = Collector { text: "", pieces: 0, patience: 1000 }
+        let full = Collector { text: "", odds: [], pieces: 0, patience: 1000 }
         let end = e.generate(mut s, r, prompt, mut full)?
         assert end.natural || end.generated + prompt.len() == e.ctx
 
-        // Zero tokens still run the prompt.
+        // As in llama-server, a limit of 0 still gives one token.
         let r = parse(with(r#""max_tokens":0"#))?
-        let none = Collector { text: "", pieces: 0, patience: 1000 }
+        let none = Collector { text: "", odds: [], pieces: 0, patience: 1000 }
         let end = e.generate(mut s, r, prompt, mut none)?
-        assert end.generated == 0 && none.text == "" && s.session.pos == prompt.len()
+        assert end.generated == 1 && s.session.pos == prompt.len()
 
         let r = parse(with(r#""temperature":0"#))?
-        let brief = Collector { text: "", pieces: 0, patience: 2 }
+        let brief = Collector { text: "", odds: [], pieces: 0, patience: 2 }
         let halted = try {
             let _ = e.generate(mut s, r, prompt, mut brief)?
             false
@@ -221,7 +222,7 @@ test "a prompt that fills the context is refused, and a final assistant message 
 /// Runs `r` on `s` and returns the text, the tokens reused, and the final logits as bits.
 fn run(e: bllama.server.Engine, mut s: bllama.server.Slot, r: bllama.server.Request) -> (str, u64, Vec<u32>)
 needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.ApiError, bllama.server.GenerateError } {
-    let c = Collector { text: "", pieces: 0, patience: 1000 }
+    let c = Collector { text: "", odds: [], pieces: 0, patience: 1000 }
     let end = e.generate(mut s, r, e.prompt(r)?, mut c)?
     let bits: Vec<u32> = []
     for v in s.session.logits { bits.push(v.to_bits()) }
@@ -260,7 +261,7 @@ test "a full context ends the reply, or drops old tokens" {
             let e = engine(SMALL, 0, shift)?
             let s = bllama.server.Slot.new(e)
             let prompt = e.prompt(r)?
-            let c = Collector { text: "", pieces: 0, patience: 1000 }
+            let c = Collector { text: "", odds: [], pieces: 0, patience: 1000 }
             let end = e.generate(mut s, r, prompt, mut c)?
             assert !end.natural
             assert end.generated == (if shift { 300 } else { e.ctx - prompt.len() })

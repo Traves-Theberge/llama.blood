@@ -18,6 +18,7 @@ Subcommands:
   compare-logits   Compare bllama vs. reference logits (max diff, RMSE, cosine, KL, top-1)
   compare-tokens   Compare bllama vs. reference token-ID sequences
   parity-suite     Run many prompts through llama.cpp and bllama and compare every step
+  text-suite       Compare JSON, schemas and grammars with llama.cpp on random cases
   bench-suite      Compare speed with llama-bench, record it per commit and catch regressions
   verify-sse       Validate /v1/chat/completions SSE streaming schema on a running server
 """
@@ -25,11 +26,13 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import ctypes
 import hashlib
 import itertools
 import json
 import math
+import os
 import random
 import re
 import statistics
@@ -1753,6 +1756,61 @@ def cmd_server_suite(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def cmd_text_suite(args: argparse.Namespace) -> int:
+    """Compare how bllama and llama.cpp print JSON, turn schemas into grammars and follow grammars."""
+    import text_cases
+
+    jobs = max(1, (os.cpu_count() or 2) // 2)
+
+    def both(mode: str, cases: list[str], folder: str) -> list[tuple[str, str, str]]:
+        def part(k: int) -> list[tuple[str, str, str]]:
+            mine = cases[k::jobs]
+            if not mine:
+                return []
+            text = ("\n".join(mine) + "\n").encode()
+            source, target = Path(folder, f"{mode}{k}.in"), Path(folder, f"{mode}{k}.out")
+            source.write_bytes(text)
+            model = [args.model] if mode == "grammar" else []
+            want = subprocess.run([args.ref_text, mode, *model], input=text, capture_output=True, check=True).stdout.decode().splitlines()
+            subprocess.run([args.tool, mode, str(source), str(target), *model], check=True)
+            return list(zip(mine, want, target.read_text().splitlines(), strict=True))
+
+        with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+            return [row for rows in pool.map(part, range(jobs)) for row in rows]
+
+    def plain(line: str) -> str:
+        word, _, data = line.partition(" ")
+        return f"{word} {bytes.fromhex(data).decode('utf-8', errors='replace')}"
+
+    failed = 0
+    with tempfile.TemporaryDirectory() as folder:
+        schemas = both("schema", text_cases.schemas(args.seed, args.count * 10), folder)
+        made = [plain(want)[3:] for _, want, _ in schemas if want.startswith("ok ")]
+        shipped = [p.read_text(encoding="utf-8") for p in sorted(Path(args.grammars).glob("*.gbnf"))] if args.grammars else []
+        grammars = text_cases.grammars(args.seed, args.count, made[: args.count // 4] + shipped)
+        results = {"json": both("json", text_cases.values(args.seed, args.count * 10), folder), "schema": schemas,
+                   "grammar": both("grammar", grammars, folder)}
+    for mode, rows in results.items():
+        # llama.cpp does not finish some grammars, which bllama refuses.
+        endless = sum(want == "endless " for _, want, _ in rows)
+        wrong = sorted((r for r in rows if r[1] != r[2] and r[1] != "endless "), key=lambda r: len(r[0]))
+        failed += len(wrong)
+        for case, want, got in wrong[:3]:
+            print(json.dumps({"mode": mode, "case": case, "want": plain(want), "got": plain(got)}, ensure_ascii=False))
+        kinds = {"accepted": sum(w.startswith("ok ") and plain(w) != "ok refused" for _, w, _ in rows)}
+        print(json.dumps({"mode": mode, "cases": len(rows), "endless": endless, **kinds, "identical": len(rows) - len(wrong) - endless}))
+    if args.dump:
+        # Mostly accepted ones, each on a line of its own.
+        picked = {}
+        for mode, rows in results.items():
+            good = [r for r in rows if r[1].startswith("ok ") and plain(r[1]) != "ok refused"]
+            bad = [r for r in rows if r[1] != "endless " and r not in good[:100]]
+            picked[mode] = [{"input": case, "output": plain(want)} for case, want, _ in good[:100] + bad[:30]]
+        body = ",\n".join(f'"{m}": [\n' + ",\n".join(json.dumps(c, ensure_ascii=False) for c in rows) + "\n]" for m, rows in picked.items())
+        Path(args.dump).write_text("{" + body + "}\n", encoding="utf-8", newline="\n")
+    return 1 if failed else 0
+
+
 def cmd_dump_libm(args: argparse.Namespace) -> int:
     """Results of the C library's F32 functions, as bits."""
     libm = ctypes.CDLL("libm.so.6")
@@ -2191,6 +2249,16 @@ def main() -> int:
     sp.add_argument("--ref", default=str(FIXTURES_DIR / "golden" / "ref_server.json"))
     sp.add_argument("--timeout", type=float, default=60.0)
     sp.set_defaults(func=cmd_server_suite)
+
+    sp = sub.add_parser("text-suite", help="Compare JSON, schemas and grammars with llama.cpp on random cases")
+    sp.add_argument("-m", "--model", required=True, help="GGUF model whose vocabulary the grammars use")
+    sp.add_argument("--tool", required=True, help="Built from tools/text")
+    sp.add_argument("--ref-text", required=True, help="Built from parity/ref_text.cpp")
+    sp.add_argument("--grammars", help="Folder with more grammars, such as llama.cpp's grammars/")
+    sp.add_argument("--count", type=int, default=2000)
+    sp.add_argument("--seed", type=int, default=1)
+    sp.add_argument("--dump", help="Write some of llama.cpp's answers here for the unit tests")
+    sp.set_defaults(func=cmd_text_suite)
 
     sp = sub.add_parser("dump-libm", help="Dump the C library's expf, logf, log2f and powf")
     sp.add_argument("-o", "--output", default=str(FIXTURES_DIR / "golden" / "ref_libm.json"))

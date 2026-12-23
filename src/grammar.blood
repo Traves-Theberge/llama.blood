@@ -1,0 +1,841 @@
+/// GBNF grammars: which tokens may come next.
+///
+/// Reads and applies grammars like llama.cpp, whose format they follow. A grammar comes from a request, so
+/// its size and the work it can cause are limited; llama.cpp would use memory without end for some.
+namespace bllama.grammar
+
+/// Most elements in all rules together, and most in one set of alternatives being followed.
+const MAX_ELEMENTS: u64 = 1000000
+const MAX_STACKS: u64 = 4096
+const MAX_STACK_DEPTH: u64 = 4096
+/// Most steps, of a few nanoseconds each, that one token may take. Some grammars can be followed in
+/// exponentially many ways.
+const MAX_WORK: u64 = 400000000
+/// llama.cpp's own limits.
+const MAX_REPEATS: u64 = 2000
+const MAX_NESTING: u64 = 256
+
+@derive(Copy, Eq, Show)
+enum Kind { End, Alt, Rule, Char, CharNot, CharTo, CharOr, CharAny, Token, TokenNot, TokenTo, TokenOr }
+
+@derive(Copy, Eq)
+struct Element { kind: Kind, value: u32 }
+
+@derive(Eq, Show)
+pub enum GrammarError {
+    /// The text is not a grammar; `why` follows llama.cpp's wording.
+    Syntax { why: str },
+    TooComplex,
+    /// The grammar allows no token at all, not even `id`, whose text is `piece`.
+    Mismatch { piece: str, id: u32 },
+}
+
+fn syntax(why: str) -> GrammarError { .Syntax { why: why.clone() } }
+
+fn Element.ends(e: Element) -> bool { e.kind == .End || e.kind == .Alt }
+
+/// The start of a character whose other bytes come with a later token. `missing` is -1 after bad bytes.
+@derive(Copy, Eq)
+struct Partial { value: u32, missing: i64 }
+
+/// A grammar and how far a text has got in it.
+pub struct Grammar {
+    priv elements: Vec<Element>,
+    /// Where each rule starts in `elements`.
+    priv starts: Vec<u64>,
+    /// Every way to go on: elements still to match, the next one last. An empty one means the text may end.
+    priv stacks: Vec<Vec<u64>>,
+    priv partial: Partial,
+    /// Ranges of tokens named by the grammar, which never match as text.
+    priv named: Vec<(u32, u32)>,
+}
+
+struct Parser {
+    source: Vec<u8>,
+    at: u64,
+    tokenizer: view bllama.tokenizer.Tokenizer,
+    ids: Map<str, u32>,
+    rules: Vec<Vec<Element>>,
+    size: u64,
+}
+
+/// Parses a grammar, whose text must start with the rule `root`.
+pub fn Grammar.parse(source: [u8], tokenizer: bllama.tokenizer.Tokenizer) -> Grammar fails { GrammarError } {
+    let p = Parser { source: source.to_vec(), at: 0, tokenizer, ids: Map.new(), rules: [], size: 0 }
+    p.skip_space(true)
+    while p.peek(0) != 0 { p.rule()? }
+    for rule in p.rules {
+        if rule.is_empty() { fail syntax("Undefined rule") }
+        for e in rule {
+            if e.kind == .Rule && (e.value.to_u64() >= p.rules.len() || p.rules[e.value.to_u64()].is_empty()) {
+                fail syntax("Undefined rule identifier")
+            }
+        }
+    }
+    let .Some(root) = p.ids.lookup("root") else { fail syntax("grammar does not contain a 'root' symbol") }
+    let rules = std.mem.take(mut p.rules)
+    share_starts(mut rules)?
+    refuse_left_recursion(rules)?
+
+    let g = Grammar { elements: [], starts: [], stacks: [], partial: Partial { value: 0, missing: 0 }, named: [] }
+    for rule in rules {
+        g.starts.push(g.elements.len())
+        for e in rule { g.elements.push(e) }
+    }
+    g.named = named_tokens(rules)
+    let left = MAX_WORK
+    let stacks: Vec<Vec<u64>> = []
+    let at = g.starts[root.to_u64()]
+    loop {
+        g.follow(if g.elements[at].ends() { [] } else { [at] }, mut stacks, mut left)?
+        while !g.elements[at].ends() { at += 1 }
+        if g.elements[at].kind == .End { break }
+        at += 1
+    }
+    g.stacks = stacks
+    g
+}
+
+/// The byte `ahead` of the position, or 0 past the end. Like C, a zero byte ends the text.
+fn Parser.peek(p: Parser, ahead: u64) -> u8 { if p.at + ahead < p.source.len() { p.source[p.at + ahead] } else { 0 } }
+
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+fn is_word(b: u8) -> bool { b >= 97 && b <= 122 || b >= 65 && b <= 90 || b == 45 || is_digit(b) }
+
+fn Parser.skip_space(mut p: Parser, lines: bool) {
+    loop {
+        let b = p.peek(0)
+        if b == 35 {
+            while p.peek(0) != 0 && p.peek(0) != 13 && p.peek(0) != 10 { p.at += 1 }
+        } else if b == 32 || b == 9 || lines && (b == 13 || b == 10) {
+            p.at += 1
+        } else {
+            return
+        }
+    }
+}
+
+fn Parser.name(mut p: Parser) -> str fails { GrammarError } {
+    let from = p.at
+    while is_word(p.peek(0)) { p.at += 1 }
+    if p.at == from { fail syntax("expecting name") }
+    std.text.from_utf8_lossy(p.source[from..p.at])
+}
+
+/// A whole number of up to 64 bits.
+fn Parser.number(mut p: Parser) -> u64 fails { GrammarError } {
+    if !is_digit(p.peek(0)) { fail syntax("expecting integer") }
+    let n: u64 = 0
+    while is_digit(p.peek(0)) {
+        let digit = (p.peek(0) - 48).to_u64()
+        let more = std.u64.checked_mul(n, 10) catch { _ => fail syntax("number out of range") }
+        let sum = std.u64.checked_add(more, digit) catch { _ => fail syntax("number out of range") }
+        n = sum
+        p.at += 1
+    }
+    n
+}
+
+fn Parser.hex(mut p: Parser, digits: u64) -> u32 fails { GrammarError } {
+    p.at += 2
+    let value: u32 = 0
+    for _i in 0..digits {
+        let b = p.peek(0)
+        let digit = if is_digit(b) { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 { b - 55 } else { 16 }
+        if digit == 16 { fail syntax("expecting $digits hex chars") }
+        value = value << 4 | digit.to_u32()
+        p.at += 1
+    }
+    value
+}
+
+fn Parser.char(mut p: Parser) -> u32 fails { GrammarError } {
+    let b = p.peek(0)
+    if b == 0 { fail syntax("unexpected end of input") }
+    if b == 92 {
+        let c = p.peek(1)
+        if c == 120 { return p.hex(2)? }
+        if c == 117 { return p.hex(4)? }
+        if c == 85 { return p.hex(8)? }
+        let value: u32 = match c {
+            116 => 9,
+            114 => 13,
+            110 => 10,
+            92 | 34 | 91 | 93 | 45 => c.to_u32(),
+            _ => fail syntax("unknown escape"),
+        }
+        p.at += 2
+        return value
+    }
+    let len: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+    let value = if len == 1 { b.to_u32() } else { b.to_u32() & (0xFFu32 >> len.to_u32()) }
+    p.at += 1
+    for _i in 1..len {
+        if p.peek(0) == 0 { break }
+        value = value << 6 | (p.peek(0) & 63).to_u32()
+        p.at += 1
+    }
+    value
+}
+
+fn Parser.id(mut p: Parser, name: str) -> u32 {
+    if p.ids.lookup(name) is .Some(id) { return id }
+    let id = p.ids.len().to_u32()
+    p.ids.insert(name.clone(), id)
+    id
+}
+
+fn Parser.new_id(mut p: Parser, base: str) -> u32 {
+    let id = p.ids.len().to_u32()
+    p.ids.insert("${base}_$id", id)
+    id
+}
+
+fn Parser.set_rule(mut p: Parser, id: u32, rule: Vec<Element>) fails { GrammarError } {
+    while p.rules.len() <= id.to_u64() { p.rules.push([]) }
+    p.size += rule.len()
+    if p.size > MAX_ELEMENTS { fail .TooComplex }
+    p.rules[id.to_u64()] = rule.clone()
+}
+
+fn Parser.rule(mut p: Parser) fails { GrammarError } {
+    let name = p.name()?
+    p.skip_space(false)
+    let id = p.id(name)
+    if p.peek(0) != 58 || p.peek(1) != 58 || p.peek(2) != 61 { fail syntax("expecting ::=") }
+    p.at += 3
+    p.skip_space(true)
+    p.alternatives(name, id, 0)?
+    let b = p.peek(0)
+    if b == 13 {
+        p.at += if p.peek(1) == 10 { 2 } else { 1 }
+    } else if b == 10 {
+        p.at += 1
+    } else if b != 0 {
+        fail syntax("expecting newline or end")
+    }
+    p.skip_space(true)
+}
+
+fn Parser.alternatives(mut p: Parser, name: str, id: u32, depth: u64) fails { GrammarError } {
+    let rule: Vec<Element> = []
+    p.sequence(name, mut rule, depth)?
+    while p.peek(0) == 124 {
+        rule.push(Element { kind: .Alt, value: 0 })
+        p.at += 1
+        p.skip_space(true)
+        p.sequence(name, mut rule, depth)?
+    }
+    rule.push(Element { kind: .End, value: 0 })
+    p.set_rule(id, rule)?
+}
+
+fn Parser.sequence(mut p: Parser, name: str, mut rule: Vec<Element>, depth: u64) fails { GrammarError } {
+    let nested = depth > 0
+    // Where the last item starts, and how many rules it stands for.
+    let last = rule.len()
+    let weight: u64 = 1
+    loop {
+        let b = p.peek(0)
+        if b == 34 {
+            p.at += 1
+            last = rule.len()
+            weight = 1
+            while p.peek(0) != 34 { rule.push(Element { kind: .Char, value: p.char()? }) }
+            p.at += 1
+        } else if b == 91 {
+            p.at += 1
+            let start: Kind = .Char
+            if p.peek(0) == 94 {
+                p.at += 1
+                start = .CharNot
+            }
+            last = rule.len()
+            weight = 1
+            while p.peek(0) != 93 {
+                let value = p.char()?
+                rule.push(Element { kind: if last < rule.len() { .CharOr } else { start }, value })
+                if p.peek(0) == 45 && p.peek(1) != 93 {
+                    p.at += 1
+                    rule.push(Element { kind: .CharTo, value: p.char()? })
+                }
+            }
+            p.at += 1
+        } else if b == 60 || b == 33 {
+            let kind: Kind = .Token
+            if b == 33 {
+                kind = .TokenNot
+                p.at += 1
+            }
+            last = rule.len()
+            weight = 1
+            p.token(kind, mut rule)?
+        } else if is_word(b) {
+            let target = p.name()?
+            last = rule.len()
+            weight = 1
+            rule.push(Element { kind: .Rule, value: p.id(target) })
+        } else if b == 40 {
+            if depth >= MAX_NESTING { fail syntax("grammar recursion depth limit exceeded") }
+            p.at += 1
+            p.skip_space(true)
+            let before = p.ids.len()
+            let inner = p.new_id(name)
+            p.alternatives(name, inner, depth + 1)?
+            weight = std.num.max(1u64, p.ids.len() - before)
+            last = rule.len()
+            rule.push(Element { kind: .Rule, value: inner })
+            if p.peek(0) != 41 { fail syntax("expecting ')'") }
+            p.at += 1
+        } else if b == 46 {
+            last = rule.len()
+            weight = 1
+            rule.push(Element { kind: .CharAny, value: 0 })
+            p.at += 1
+        } else if b == 42 || b == 43 || b == 63 {
+            p.at += 1
+            let most: std.Option<u64> = if b == 63 { .Some(1) } else { .None }
+            p.repeat(name, mut rule, last, mut weight, if b == 43 { 1 } else { 0 }, most)?
+        } else if b == 123 {
+            p.at += 1
+            p.skip_space(nested)
+            let (least, most) = p.bounds(nested)?
+            p.repeat(name, mut rule, last, mut weight, least, most)?
+        } else {
+            return
+        }
+        if rule.len() > MAX_ELEMENTS { fail .TooComplex }
+        p.skip_space(nested)
+    }
+}
+
+/// The rest of `{m}`, `{m,}` or `{m,n}`.
+fn Parser.bounds(mut p: Parser, nested: bool) -> (u64, std.Option<u64>) fails { GrammarError } {
+    let least = p.number()?
+    p.skip_space(nested)
+    let most: std.Option<u64> = .Some(least)
+    if p.peek(0) == 44 {
+        p.at += 1
+        p.skip_space(nested)
+        most = if is_digit(p.peek(0)) { .Some(p.number()?) } else { .None }
+        p.skip_space(nested)
+        if p.peek(0) != 125 { fail syntax("expecting '}'") }
+    } else if p.peek(0) != 125 {
+        fail syntax("expecting ','")
+    }
+    p.at += 1
+    if least > MAX_REPEATS { fail syntax("number of repetitions exceeds sane defaults") }
+    if most is .Some(n) {
+        if n > MAX_REPEATS { most = .None } else if n < least { fail syntax("incorrect number of repetitions") }
+    }
+    (least, most)
+}
+
+/// Rewrites the item from `last` on: `x{2,4}` becomes `x x r1`, where `r1 ::= x r2 |` and `r2 ::= x |`,
+/// and without a limit the rule refers to itself.
+fn Parser.repeat(
+    mut p: Parser, name: str, mut rule: Vec<Element>, last: u64, mut weight: u64, least: u64, most: std.Option<u64>,
+) fails { GrammarError } {
+    if last == rule.len() { fail syntax("expecting preceding item to */+/?/{") }
+    let item: Vec<Element> = rule[last..rule.len()].to_vec()
+    let limit = most ?? 0
+    let total = if limit > 0 { limit } else if least > 0 { least } else { 1 }
+    if weight * total > MAX_REPEATS { fail syntax("too many repeated rules") }
+    if (least + 1) * item.len() + rule.len() > MAX_ELEMENTS { fail .TooComplex }
+    if least == 0 { rule.truncate(last) }
+    for _i in 1..std.num.max(1u64, least) { for e in item { rule.push(e) } }
+
+    let optional = if most is .Some(n) { n - least } else { 1 }
+    let previous: u32 = 0
+    for i in 0..optional {
+        let id = p.new_id(name)
+        let more = item.clone()
+        if most.is_none() { more.push(Element { kind: .Rule, value: id }) } else if i > 0 { more.push(Element { kind: .Rule, value: previous }) }
+        more.push(Element { kind: .Alt, value: 0 })
+        more.push(Element { kind: .End, value: 0 })
+        p.set_rule(id, more)?
+        previous = id
+    }
+    if optional > 0 { rule.push(Element { kind: .Rule, value: previous }) }
+    weight *= total
+}
+
+fn Parser.token_id(mut p: Parser) -> u32 fails { GrammarError } {
+    let n = p.number()?
+    if n > std.u32.MAX.to_u64() { fail syntax("parsed token id is too big") }
+    n.to_u32()
+}
+
+/// `<[1,5-9]>`, or the name of a token such as `<|end|>`.
+fn Parser.token(mut p: Parser, kind: Kind, mut rule: Vec<Element>) fails { GrammarError } {
+    if p.peek(0) != 60 { fail syntax("expecting '<'") }
+    if p.peek(1) == 91 {
+        p.at += 2
+        let first = true
+        loop {
+            let id = p.token_id()?
+            rule.push(Element { kind: if first { kind } else { .TokenOr }, value: id })
+            first = false
+            if p.peek(0) == 45 {
+                p.at += 1
+                let end = p.token_id()?
+                if end < id { fail syntax("invalid token range") }
+                rule.push(Element { kind: .TokenTo, value: end })
+            }
+            if p.peek(0) != 44 { break }
+            p.at += 1
+        }
+        if p.peek(0) != 93 { fail syntax("expecting ']'") }
+        if p.peek(1) != 62 { fail syntax("expecting '>'") }
+        p.at += 2
+        return
+    }
+    let from = p.at
+    while p.peek(0) != 0 && p.peek(0) != 62 { p.at += 1 }
+    if p.peek(0) != 62 { fail syntax("expecting '>'") }
+    p.at += 1
+    let name = std.text.from_utf8_lossy(p.source[from..p.at])
+    let ids = p.tokenizer.encode_part(name, true)
+    if ids.len() != 1 { fail syntax("invalid token '$name'") }
+    rule.push(Element { kind, value: ids[0] })
+}
+
+/// Where each alternative of a rule starts and ends.
+fn alternatives_of(rule: [Element]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    for i in 0..rule.len() {
+        if rule[i].ends() {
+            out.push((start, i))
+            start = i + 1
+        }
+    }
+    out
+}
+
+/// Where 4 or more alternatives start with the same elements, moves what follows into a new rule, so
+/// that they are followed once instead of side by side.
+fn share_starts(mut rules: Vec<Vec<Element>>) fails { GrammarError } {
+    let original = rules.len()
+    let size: u64 = 0
+    for rule in rules { size += rule.len() }
+    let changed = true
+    while changed {
+        changed = false
+        for r in 0..rules.len() {
+            let ranges = alternatives_of(rules[r])
+            if ranges.len() < 4 { continue }
+            // Alternatives that only name a rule stand for what it holds, if all of them do.
+            let parts: Vec<(u64, u64, u64)> = []
+            for (from, to) in ranges {
+                if r >= original || to - from != 1 || rules[r][from].kind != .Rule { break }
+                let target = rules[r][from].value.to_u64()
+                let inner = alternatives_of(rules[target])
+                if inner.len() != 1 { break }
+                parts.push((target, 0, inner[0].1))
+            }
+            if parts.len() < ranges.len() {
+                parts.clear()
+                for (from, to) in ranges { parts.push((r, from, to)) }
+            }
+            let shared = shared_start(rules, parts)
+            if shared == 0 { continue }
+
+            let rest: Vec<Element> = []
+            for i in 0..parts.len() {
+                if i > 0 { rest.push(Element { kind: .Alt, value: 0 }) }
+                let (rule, from, to) = parts[i]
+                for j in from + shared..to { rest.push(rules[rule][j]) }
+            }
+            rest.push(Element { kind: .End, value: 0 })
+            size += rest.len()
+            if size > MAX_ELEMENTS { fail .TooComplex }
+            let (rule, from, _to) = parts[0]
+            let start: Vec<Element> = rules[rule][from..from + shared].to_vec()
+            start.push(Element { kind: .Rule, value: rules.len().to_u32() })
+            start.push(Element { kind: .End, value: 0 })
+            rules.push(rest)
+            rules[r] = start
+            changed = true
+        }
+    }
+}
+
+/// How many elements all `parts` (rule, start and end) start with, without splitting a set of characters.
+fn shared_start(rules: [Vec<Element>], parts: [(u64, u64, u64)]) -> u64 {
+    let (rule, from, to) = parts[0]
+    let n = to - from
+    for (r, f, t) in parts {
+        n = std.num.min(n, t - f)
+        let same: u64 = 0
+        while same < n && rules[r][f + same] == rules[rule][from + same] { same += 1 }
+        n = same
+    }
+    for (r, f, _t) in parts {
+        while n > 0 && (rules[r][f + n].kind == .CharOr || rules[r][f + n].kind == .CharTo) { n -= 1 }
+    }
+    n
+}
+
+/// Left recursion would be followed for ever.
+struct Search { done: Vec<bool>, active: Vec<bool>, may_be_empty: Vec<bool> }
+
+fn refuse_left_recursion(rules: [Vec<Element>]) fails { GrammarError } {
+    let s = Search { done: [], active: [], may_be_empty: [] }
+    for _r in rules {
+        s.done.push(false)
+        s.active.push(false)
+        s.may_be_empty.push(false)
+    }
+    for r in 0..rules.len() { s.visit(rules, r, 0)? }
+}
+
+fn Search.visit(mut s: Search, rules: [Vec<Element>], r: u64, depth: u64) fails { GrammarError } {
+    if s.active[r] { fail syntax("unsupported grammar, left recursion detected") }
+    if s.done[r] { return }
+    if depth > MAX_NESTING { fail syntax("grammar rules are chained more than $MAX_NESTING levels deep") }
+    s.active[r] = true
+    let rule: [Element] = rules[r]
+    for (from, to) in alternatives_of(rule) {
+        if from == to { s.may_be_empty[r] = true }
+    }
+    let first = true
+    for e in rule {
+        if e.kind == .Rule && first {
+            s.visit(rules, e.value.to_u64(), depth + 1)?
+            first = s.may_be_empty[e.value.to_u64()]
+        } else {
+            first = e.ends()
+        }
+    }
+    s.active[r] = false
+    s.done[r] = true
+}
+
+/// Every token that a rule names, as sorted ranges that do not touch.
+fn named_tokens(rules: [Vec<Element>]) -> Vec<(u32, u32)> {
+    let all: Vec<(u32, u32)> = []
+    for rule in rules {
+        for i in 0..rule.len() {
+            let e = rule[i]
+            if e.kind == .Token || e.kind == .TokenNot || e.kind == .TokenOr {
+                all.push((e.value, if rule[i + 1].kind == .TokenTo { rule[i + 1].value } else { e.value }))
+            }
+        }
+    }
+    all.sort_by({ a, b => a.0.cmp(b.0) })
+    let out: Vec<(u32, u32)> = []
+    for (from, to) in all {
+        let n = out.len()
+        if n > 0 && from.to_u64() <= out[n - 1].1.to_u64() + 1 {
+            out[n - 1].1 = std.num.max(out[n - 1].1, to)
+        } else {
+            out.push((from, to))
+        }
+    }
+    out
+}
+
+fn Grammar.names(g: Grammar, id: u32) -> bool {
+    for (from, to) in g.named {
+        if from <= id && id <= to { return true }
+    }
+    false
+}
+
+fn spend(mut left: u64, steps: u64) fails { GrammarError } {
+    if steps > left { fail .TooComplex }
+    left -= steps
+}
+
+fn add_new(mut stacks: Vec<Vec<u64>>, move stack: Vec<u64>) {
+    for s in stacks { if s == stack { return } }
+    stacks.push(move stack)
+}
+
+/// Replaces rules at the end of `stack` by what they hold, until each way to go on ends at characters or
+/// tokens, and adds those to `out`.
+fn Grammar.follow(g: Grammar, move stack: Vec<u64>, mut out: Vec<Vec<u64>>, mut left: u64) fails { GrammarError } {
+    let todo: Vec<Vec<u64>> = []
+    todo.push(move stack)
+    let seen: Set<Vec<u64>> = Set.new()
+    while !todo.is_empty() {
+        let next = todo.pop() catch { _ => break }
+        spend(mut left, 40 + next.len())?
+        if seen.contains(next) { continue }
+        seen.insert(next.clone())
+        if seen.len() > MAX_STACKS || out.len() > MAX_STACKS || next.len() > MAX_STACK_DEPTH { fail .TooComplex }
+        if next.is_empty() || g.elements[next[next.len() - 1]].kind != .Rule {
+            spend(mut left, out.len())?
+            add_new(mut out, next)
+            continue
+        }
+        let at = next[next.len() - 1]
+        let sub = g.starts[g.elements[at].value.to_u64()]
+        next.truncate(next.len() - 1)
+        if !g.elements[at + 1].ends() { next.push(at + 1) }
+        loop {
+            let one = next.clone()
+            if !g.elements[sub].ends() { one.push(sub) }
+            todo.push(one)
+            while !g.elements[sub].ends() { sub += 1 }
+            if g.elements[sub].kind == .End { break }
+            sub += 1
+        }
+    }
+}
+
+/// Whether `c` matches the character set at `start`, and what follows the set.
+fn Grammar.match_char(g: Grammar, start: u64, c: u32) -> (bool, u64) {
+    let at = start
+    let found = false
+    loop {
+        let e = g.elements[at]
+        let next = g.elements[at + 1]
+        if next.kind == .CharTo {
+            found = found || e.value <= c && c <= next.value
+            at += 2
+        } else {
+            found = found || e.kind == .CharAny || e.value == c
+            at += 1
+        }
+        if g.elements[at].kind != .CharOr { break }
+    }
+    (found == (g.elements[start].kind != .CharNot), at)
+}
+
+/// Whether some character that starts like `partial` matches the set at `start`.
+fn Grammar.match_partial(g: Grammar, start: u64, partial: Partial) -> bool {
+    let wanted = g.elements[start].kind != .CharNot
+    let n = partial.missing
+    if n < 0 || n == 1 && partial.value < 2 { return false }
+    let bits = (n * 6).to_u32()
+    let low = (partial.value.to_u64() << bits) & 0xFFFFFFFF
+    let high = low | ((1u64 << bits) - 1)
+    if low == 0 { low = if n == 2 { 2048 } else if n == 3 { 65536 } else { 0 } }
+    let at = start
+    loop {
+        let e = g.elements[at]
+        let next = g.elements[at + 1]
+        if next.kind == .CharTo {
+            if e.value.to_u64() <= high && low <= next.value.to_u64() { return wanted }
+            at += 2
+        } else {
+            if e.kind == .CharAny { return true }
+            if low <= e.value.to_u64() && e.value.to_u64() <= high { return wanted }
+            at += 1
+        }
+        if g.elements[at].kind != .CharOr { break }
+    }
+    !wanted
+}
+
+fn Grammar.match_token(g: Grammar, start: u64, id: u32) -> (bool, u64) {
+    let at = start
+    let found = false
+    loop {
+        let e = g.elements[at]
+        let next = g.elements[at + 1]
+        if next.kind == .TokenTo {
+            found = found || e.value <= id && id <= next.value
+            at += 2
+        } else {
+            found = found || e.value == id
+            at += 1
+        }
+        if g.elements[at].kind != .TokenOr { break }
+    }
+    (found == (g.elements[start].kind == .Token), at)
+}
+
+fn Grammar.is_token_set(g: Grammar, at: u64) -> bool { g.elements[at].kind == .Token || g.elements[at].kind == .TokenNot }
+
+/// `stack` with its last element replaced by `next`, followed.
+fn Grammar.step(g: Grammar, stack: [u64], next: u64, mut out: Vec<Vec<u64>>, mut left: u64) fails { GrammarError } {
+    let after: Vec<u64> = stack[0..stack.len() - 1].to_vec()
+    if !g.elements[next].ends() { after.push(next) }
+    g.follow(after, mut out, mut left)?
+}
+
+/// Adds the characters in `bytes` to `out`, continuing `partial`, and returns the unfinished one at the
+/// end. Reads bad UTF-8 like llama.cpp, for which a zero byte also ends the text.
+fn decode(bytes: [u8], partial: Partial, mut out: Vec<u32>) -> Partial {
+    let bad = Partial { value: 0, missing: -1 }
+    let value = partial.value
+    let missing = partial.missing
+    let start = out.len()
+    let i: u64 = 0
+    let len: u64 = 0
+    while len < bytes.len() && bytes[len] != 0 { len += 1 }
+    while i < len && missing > 0 {
+        if bytes[i] >> 6 != 2 { return bad }
+        value = value << 6 | (bytes[i] & 63).to_u32()
+        i += 1
+        missing -= 1
+    }
+    if partial.missing > 0 && missing == 0 { out.push(value) }
+    while i < len {
+        let b = bytes[i]
+        if b >= 0x80 && b < 0xC0 {
+            out.truncate(start)
+            return bad
+        }
+        missing = if b >= 0xF0 { 3 } else if b >= 0xE0 { 2 } else if b >= 0xC0 { 1 } else { 0 }
+        value = b.to_u32() & (if missing == 3 { 15 } else if missing == 2 { 31 } else if missing == 1 { 63 } else { 127 })
+        i += 1
+        while i < len && missing > 0 {
+            value = value << 6 | (bytes[i] & 63).to_u32()
+            i += 1
+            missing -= 1
+        }
+        if missing == 0 { out.push(value) }
+    }
+    Partial { value, missing }
+}
+
+/// A token that might come next: its characters are `codes[from..to]`.
+@derive(Copy)
+struct Candidate { id: u32, from: u64, to: u64, partial: Partial, named: bool }
+
+/// One character further into the candidates: which are left, and the ways they could go on.
+struct Level { stacks: Vec<Vec<u64>>, next: u64, left: Vec<u64>, rejects: Vec<u64> }
+
+/// Which of `ids` may come next, in the same order.
+pub fn Grammar.allowed(g: Grammar, t: bllama.tokenizer.Tokenizer, ids: [u32]) -> Vec<bool> fails { GrammarError } {
+    let may_end = false
+    for s in g.stacks { may_end = may_end || s.is_empty() }
+    let out: Vec<bool> = Vec.with_capacity(ids.len())
+    let codes: Vec<u32> = []
+    let all: Vec<Candidate> = []
+    let places: Vec<u64> = []
+    let left: Vec<u64> = []
+    let piece = std.bytes.Bytes.new()
+    for id in ids {
+        if t.is_end(id) {
+            out.push(may_end)
+            continue
+        }
+        piece.clear()
+        t.push_named_piece(id, mut piece)
+        if piece.is_empty() || piece.view_of()[0] == 0 {
+            out.push(false)
+            continue
+        }
+        let from = codes.len()
+        let partial = decode(piece, g.partial, mut codes)
+        left.push(all.len())
+        all.push(Candidate { id, from, to: codes.len(), partial, named: g.names(id) })
+        places.push(out.len())
+        out.push(true)
+    }
+    for i in g.rejects(all, codes, left)? { out[places[i]] = false }
+    out
+}
+
+/// The candidates that no stack accepts. Each stack narrows down what the ones before it rejected.
+fn Grammar.rejects(g: Grammar, all: [Candidate], codes: [u32], move left: Vec<u64>) -> Vec<u64> fails { GrammarError } {
+    let work = MAX_WORK
+    let levels: Vec<Level> = []
+    levels.push(Level { stacks: g.stacks.clone(), next: 0, left: move left, rejects: [] })
+    loop {
+        let depth = levels.len() - 1
+        if levels[depth].next == levels[depth].stacks.len() || levels[depth].left.is_empty() {
+            let done = levels.pop() catch { _ => return [] }
+            if depth == 0 { return done.left }
+            // What is left was rejected by the stack of the level above that led here.
+            let rejects = std.mem.take(mut levels[depth - 1].rejects)
+            for i in done.left { rejects.push(i) }
+            levels[depth - 1].left = rejects
+            levels[depth - 1].next += 1
+            continue
+        }
+        let stack = levels[depth].stacks[levels[depth].next].clone()
+        let current = std.mem.take(mut levels[depth].left)
+        spend(mut work, 40 + stack.len() + 4 * current.len())?
+        let rejects: Vec<u64> = []
+        if stack.is_empty() || g.is_token_set(stack[stack.len() - 1]) {
+            for i in current {
+                let c = all[i]
+                let finished = c.from + depth == c.to && c.partial.missing == 0
+                let fits = if stack.is_empty() || depth > 0 {
+                    // Text that used up a rule must end there.
+                    finished
+                } else {
+                    c.partial.missing >= 0 && g.match_token(stack[stack.len() - 1], c.id).0
+                }
+                if !fits { rejects.push(i) }
+            }
+            levels[depth].left = rejects
+            levels[depth].next += 1
+            continue
+        }
+        let at = stack[stack.len() - 1]
+        let further: Vec<u64> = []
+        for i in current {
+            let c = all[i]
+            if c.named {
+                rejects.push(i)
+            } else if c.from + depth == c.to {
+                if c.partial.missing != 0 && !g.match_partial(at, c.partial) { rejects.push(i) }
+            } else if g.match_char(at, codes[c.from + depth]).0 {
+                further.push(i)
+            } else {
+                rejects.push(i)
+            }
+        }
+        levels[depth].rejects = rejects
+        let stacks: Vec<Vec<u64>> = []
+        if !further.is_empty() { g.step(stack, g.match_char(at, 0).1, mut stacks, mut work)? }
+        levels.push(Level { stacks, next: 0, left: further, rejects: [] })
+    }
+}
+
+/// Moves on past a token.
+pub fn Grammar.accept(mut g: Grammar, t: bllama.tokenizer.Tokenizer, id: u32) fails { GrammarError } {
+    if t.is_end(id) {
+        for s in g.stacks { if s.is_empty() { return } }
+        fail mismatch(t, id)
+    }
+    let piece = std.bytes.Bytes.new()
+    t.push_named_piece(id, mut piece)
+    let codes: Vec<u32> = []
+    let partial = decode(piece, g.partial, mut codes)
+    if partial.missing < 0 { fail mismatch(t, id) }
+    let named = g.names(id)
+    let left = MAX_WORK
+    let out: Vec<Vec<u64>> = []
+    for stack in g.stacks {
+        if stack.is_empty() { continue }
+        let at = stack[stack.len() - 1]
+        if g.is_token_set(at) {
+            let (fits, next) = g.match_token(at, id)
+            if fits { g.step(stack, next, mut out, mut left)? }
+            continue
+        }
+        if named { continue }
+        let current: Vec<Vec<u64>> = []
+        current.push(stack.clone())
+        for c in codes {
+            let after: Vec<Vec<u64>> = []
+            for s in current {
+                spend(mut left, 40 + s.len())?
+                if s.is_empty() || g.is_token_set(s[s.len() - 1]) { continue }
+                let (fits, next) = g.match_char(s[s.len() - 1], c)
+                if fits { g.step(s, next, mut after, mut left)? }
+            }
+            current = after
+        }
+        spend(mut left, current.len() * out.len())?
+        for s in current { add_new(mut out, s.clone()) }
+    }
+    if out.is_empty() { fail mismatch(t, id) }
+    g.stacks = out
+    g.partial = partial
+}
+
+fn mismatch(t: bllama.tokenizer.Tokenizer, id: u32) -> GrammarError {
+    let piece = std.bytes.Bytes.new()
+    t.push_named_piece(id, mut piece)
+    .Mismatch { piece: std.text.from_utf8_lossy(piece), id }
+}

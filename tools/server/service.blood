@@ -128,6 +128,7 @@ struct Caller {
     /// Set for a stream, whose text is sent at once. Otherwise `whole` collects it.
     stream: std.Option<view bllama.server.Reply>,
     whole: str,
+    odds: Vec<str>,
 }
 
 impl bllama.server.Listener for Caller {
@@ -135,13 +136,16 @@ impl bllama.server.Listener for Caller {
         if !c.desk.wanted(c.id) { return .Some(.Cancelled) }
         if now >= c.deadline { .Some(.TimedOut) } else { .None }
     }
-    fn text(mut c: Caller, piece: str) {
+    fn text(mut c: Caller, piece: bllama.server.Piece) {
         if c.stream is .Some(reply) {
-            c.desk.append(c.handle, c.id, reply.text_event(piece), false)
+            let events = reply.text_events(piece)
+            if !events.is_empty() { c.desk.append(c.handle, c.id, events, false) }
         } else {
-            c.whole.push(piece)
+            c.whole.push(piece.text)
+            if !piece.odds.is_empty() { c.odds.push(piece.odds.clone()) }
         }
     }
+    fn rest(mut c: Caller, piece: str) { c.whole.push(piece) }
 }
 
 /// Waits for a free slot and generates with it.
@@ -169,8 +173,7 @@ needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } {
 fn decode(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle)
 needs { std.sys.Clock, bllama.backend.ComputeBackend } {
     while (try d.jobs.recv()).ok() is .Some(job) {
-        let caller = Caller { desk: d, handle, id: job.id, deadline: job.deadline, stream: .Some(job.reply), whole: "" }
-        d.append(handle, job.id, job.reply.first_event(), false)
+        let caller = Caller { desk: d, handle, id: job.id, deadline: job.deadline, stream: .Some(job.reply), whole: "", odds: [] }
         let last = try {
             let ending = compute(e, job.request, job.prompt, mut caller)?
             job.reply.last_events(ending, job.request.include_usage)
@@ -209,15 +212,17 @@ needs { std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend } fails { b
     let seed = bits.u32_le() ?? 0
     let request = bllama.server.Request.parse(body, e.ctx, seed)?
     let prompt = e.prompt(request)?
+    // Checked before a stream starts, so that a mistake is reported with the right status.
+    let _ = e.grammar(request)?
     let reply = bllama.server.Reply.new(e.name, now(), random[0..32])
     if request.stream {
         let job = Job { id, request, prompt, reply, deadline }
         if d.jobs.try_send(move job) is .Err(_) { fail bllama.server.unavailable("Too many requests are waiting") }
         return .Pull { head: http.ResponseHead.sse() }
     }
-    let caller = Caller { desk: d, handle, id, deadline, stream: .None, whole: "" }
+    let caller = Caller { desk: d, handle, id, deadline, stream: .None, whole: "", odds: [] }
     let ending = compute(e, request, prompt, mut caller) catch { why => fail failure(why) }
-    .Reply(json(200, reply.completion_json(caller.whole, ending)))
+    .Reply(json(200, reply.completion_json(caller.whole, caller.odds, ending)))
 }
 
 /// Seconds since 1970.

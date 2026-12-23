@@ -1,9 +1,7 @@
 /// Choosing the next token: Checklist Item #13.
 ///
 /// Follows llama.cpp's default sampler chain, in its order and with its rounding, so the same seed
-/// and logits give the same token. Only equal logits may be ordered differently: llama.cpp leaves
-/// that to the C++ library, and here the lower ID comes first. Typical sampling also differs when some
-/// probabilities are 0: they turn llama.cpp's scores into NaN, and here they are passed over.
+/// and logits give the same token. That includes the order of equal logits, which `gnu_sort` decides.
 namespace bllama.sampler
 
 @derive(std.Json)
@@ -87,6 +85,10 @@ pub struct Sampler {
     pub candidates: Vec<Candidate>,
     /// Whether `candidates` is known to run from highest to lowest logit.
     priv sorted: bool,
+    /// What the tokens picked by `pick_allowed` must follow.
+    pub grammar: std.Option<bllama.grammar.Grammar>,
+    /// Whether to work out every probability, for `odds`, even when none is needed to pick a token.
+    pub weigh: bool,
 }
 
 pub fn Sampler.new(s: Settings, t: bllama.tokenizer.Tokenizer) -> Sampler fails { SettingsError } {
@@ -95,7 +97,7 @@ pub fn Sampler.new(s: Settings, t: bllama.tokenizer.Tokenizer) -> Sampler fails 
     Sampler {
         settings: s.clone(), history: [], breaks,
         xtc_random: bllama.mt19937.Random.new(s.seed), random: bllama.mt19937.Random.new(s.seed),
-        mu: 2.0 * s.mirostat_tau, candidates: [], sorted: false,
+        mu: 2.0 * s.mirostat_tau, candidates: [], sorted: false, grammar: .None, weigh: false,
     }
 }
 
@@ -104,27 +106,59 @@ pub fn Sampler.accept(mut s: Sampler, id: u32) { s.history.push(id) }
 
 /// Chooses the token to follow the ones accepted so far.
 pub fn Sampler.pick(mut s: Sampler, logits: [f32]) -> u32 {
-    s.filter(logits)
-    let mirostat = s.settings.mirostat
-    let at = if mirostat == 1 {
-        s.mirostat_v1(logits.len())
-    } else if mirostat == 2 {
-        s.mirostat_v2()
-    } else if s.settings.temp <= 0.0 {
-        s.likeliest()
-    } else {
-        s.draw()
-    }
-    let id = s.candidates[at].id
+    s.load(logits)
+    let id = s.choose()
     s.history.push(id)
     id
 }
 
-/// Everything before the final draw. Afterwards `candidates` holds the tokens left and their logits.
-fn Sampler.filter(mut s: Sampler, logits: [f32]) {
+/// `pick`, but only among the tokens that `grammar` allows. Like llama.cpp, this first tries a token
+/// without looking at the grammar, and picks again if it does not fit.
+pub fn Sampler.pick_allowed(mut s: Sampler, t: bllama.tokenizer.Tokenizer, logits: [f32]) -> u32
+fails { bllama.grammar.GrammarError } {
+    let grammar = std.mem.replace(mut s.grammar, .None)
+    let .Some(g) = move grammar else { return s.pick(logits) }
+    s.load(logits)
+    let id = s.choose()
+    if !g.allowed(t, [id])?[0] {
+        s.load(logits)
+        let ids: Vec<u32> = Vec.with_capacity(logits.len())
+        for i in 0..logits.len() { ids.push(i.to_u32()) }
+        let may = g.allowed(t, ids)?
+        for i in 0..logits.len() { if !may[i] { s.candidates[i].logit = std.f32.NEG_INFINITY } }
+        id = s.choose()
+    }
+    g.accept(t, id)?
+    s.history.push(id)
+    s.grammar = .Some(move g)
+    id
+}
+
+fn Sampler.load(mut s: Sampler, logits: [f32]) {
     s.candidates.clear()
     for id in 0..logits.len() { s.candidates.push(Candidate { id: id.to_u32(), logit: logits[id], p: 0.0 }) }
     s.sorted = false
+}
+
+/// Picks one of `candidates`, which must hold every token in order.
+fn Sampler.choose(mut s: Sampler) -> u32 {
+    let vocab = s.candidates.len()
+    s.filter()
+    let mirostat = s.settings.mirostat
+    let at = if mirostat == 1 {
+        s.mirostat_v1(vocab)
+    } else if mirostat == 2 {
+        s.mirostat_v2()
+    } else if s.settings.temp <= 0.0 && !s.weigh {
+        s.likeliest()
+    } else {
+        s.draw()
+    }
+    s.candidates[at].id
+}
+
+/// Everything before the final draw. Afterwards `candidates` holds the tokens left and their logits.
+fn Sampler.filter(mut s: Sampler) {
     if s.settings.mirostat == 0 {
         s.penalize()
         s.penalize_sequences()
@@ -140,30 +174,50 @@ fn Sampler.filter(mut s: Sampler, logits: [f32]) {
     }
 }
 
-fn before(a: Candidate, b: Candidate) -> bool { a.logit > b.logit || (a.logit == b.logit && a.id < b.id) }
-
 /// The `n` highest candidates, highest first.
 fn highest(all: [Candidate], n: u64) -> Vec<Candidate> {
-    if n > 256 {
-        let out: Vec<Candidate> = Vec.with_capacity(all.len())
-        for c in all { out.push(c) }
-        out.sort_by({ a, b => if before(a, b) { std.Ordering.Less } else if before(b, a) { std.Ordering.Greater } else { std.Ordering.Equal } })
-        out.truncate(n)
-        return out
-    }
-    let out: Vec<Candidate> = Vec.with_capacity(n + 1)
-    for c in all {
-        if out.len() == n && !before(c, out[n - 1]) { continue }
-        let at = out.len()
-        out.push(c)
-        while at > 0 && before(c, out[at - 1]) {
-            out[at] = out[at - 1]
-            at -= 1
+    let keys: Vec<Keyed> = Vec.with_capacity(all.len())
+    let sorted: Vec<Keyed> = if n <= 128 {
+        for i in 0..all.len() { keys.push(Keyed { key: -all[i].logit, at: i }) }
+        partial_sort(mut keys, 0, n, all.len())
+        keys
+    } else {
+        // Sorts by rough value first, which decides where equal logits end up.
+        let sizes: [u64; 128] = [0; 128]
+        for c in all { sizes[bucket(c.logit)] += 1 }
+        let lowest: u64 = 127
+        let have = sizes[127]
+        while have < n && lowest > 0 {
+            lowest -= 1
+            have += sizes[lowest]
         }
-        out[at] = c
-        out.truncate(n)
+        let starts: [u64; 128] = [0; 128]
+        let at: u64 = 0
+        for back in 0..128 - lowest {
+            starts[127 - back] = at
+            at += sizes[127 - back]
+        }
+        for _i in 0..have { keys.push(Keyed { key: 0.0, at: 0 }) }
+        let next = starts
+        for i in 0..all.len() {
+            let j = bucket(all[i].logit)
+            if j < lowest { continue }
+            keys[next[j]] = Keyed { key: -all[i].logit, at: i }
+            next[j] += 1
+        }
+        for back in 0..127 - lowest { gnu_sort(mut keys, starts[127 - back], next[127 - back]) }
+        partial_sort(mut keys, starts[lowest], n - starts[lowest], have)
+        keys
     }
+    let out: Vec<Candidate> = Vec.with_capacity(n)
+    for i in 0..n { out.push(all[sorted[i].at]) }
     out
+}
+
+/// Which of 128 equal parts of -10 to 10 a logit is in. Numbers too large for C's `int` go to the first.
+fn bucket(logit: f32) -> u64 {
+    let x = 6.4 * logit + 64.0
+    if x > 0.0 && x < 2147483648.0 { std.num.min(x.to_u64(), 127) } else { 0 }
 }
 
 fn Sampler.sort(mut s: Sampler) {
@@ -314,20 +368,17 @@ fn Sampler.keep_typical(mut s: Sampler) {
     s.sort()
     s.softmax()
     let entropy: f32 = 0.0
-    for c in s.candidates {
-        if c.p > 0.0 { entropy += -c.p * bllama.mathf.log(c.p) }
-    }
-    let order: Vec<(f32, u64)> = []
+    // A probability of 0 makes this NaN, and then the scores as well.
+    for c in s.candidates { entropy += -c.p * bllama.mathf.log(c.p) }
+    let order: Vec<Keyed> = []
     for i in 0..s.candidates.len() {
-        order.push((std.f32.abs(-bllama.mathf.log(s.candidates[i].p) - entropy), i))
+        order.push(Keyed { key: std.f32.abs(-bllama.mathf.log(s.candidates[i].p) - entropy), at: i })
     }
-    order.sort_by({ a, b =>
-        if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { a.1.cmp(b.1) }
-    })
+    gnu_sort(mut order, 0, order.len())
     let kept: Vec<Candidate> = []
     let sum: f32 = 0.0
     for entry in order {
-        let c = s.candidates[entry.1]
+        let c = s.candidates[entry.at]
         kept.push(c)
         sum += c.p
         if sum > s.settings.typical_p { break }
@@ -432,11 +483,167 @@ fn Sampler.draw(mut s: Sampler) -> u64 {
     }
     let target = sum * s.random.next_f64()
     let running: f64 = 0.0
+    let at = s.candidates.len() - 1
     for i in 0..s.candidates.len() {
         running += s.candidates[i].p.to_f64()
-        if running >= target { return i }
+        if running >= target {
+            at = i
+            break
+        }
     }
-    s.candidates.len() - 1
+    if s.weigh { for c in mut s.candidates { c.p = (c.p.to_f64() / sum).to_f32() } }
+    at
+}
+
+/// The probability of one token, and the likeliest ones with theirs.
+pub struct Odds { pub p: f32, pub top: Vec<(u32, f32)> }
+
+/// The odds of `id`, just picked, and up to `n` other tokens in the final draw. Needs `weigh`.
+pub fn Sampler.odds(s: Sampler, id: u32, n: u64) -> Odds {
+    let keys: Vec<Keyed> = []
+    for i in 0..s.candidates.len() { keys.push(Keyed { key: -s.candidates[i].p, at: i }) }
+    if !s.sorted { gnu_sort(mut keys, 0, keys.len()) }
+    let order: Vec<Candidate> = []
+    for k in keys { order.push(s.candidates[k.at]) }
+    let out = Odds { p: 1.0, top: [] }
+    for c in order { if c.id == id { out.p = c.p } }
+    for c in order {
+        if out.top.len() == n || c.p == 0.0 { break }
+        out.top.push((c.id, c.p))
+    }
+    out
+}
+
+/// The odds of `id` and the `n` likeliest tokens before any sampling setting changes them.
+pub fn plain_odds(logits: [f32], id: u32, n: u64) -> Odds {
+    let all: Vec<Keyed> = Vec.with_capacity(logits.len())
+    let high = std.f32.NEG_INFINITY
+    for i in 0..logits.len() {
+        all.push(Keyed { key: -logits[i], at: i })
+        high = std.f32.max(high, logits[i])
+    }
+    let count = std.num.min(n, all.len())
+    partial_sort(mut all, 0, count, all.len())
+    // The order of the additions, and with it the rounding, comes from the sort.
+    let sum: f32 = 0.0
+    for k in mut all {
+        k.key = bllama.mathf.libm_exp(-k.key - high)
+        sum += k.key
+    }
+    let out = Odds { p: 1.0, top: [] }
+    for i in 0..all.len() {
+        let p = all[i].key / sum
+        if all[i].at == id.to_u64() { out.p = p }
+        if i < count { out.top.push((all[i].at.to_u32(), p)) }
+    }
+    out
+}
+
+/// An item to sort, from low to high keys.
+@derive(Copy)
+struct Keyed { key: f32, at: u64 }
+
+/// GNU's `std::sort` on `v[from..to]`. Which of two equal items comes first depends on every step of it.
+fn gnu_sort(mut v: Vec<Keyed>, from: u64, to: u64) {
+    if to - from < 2 { return }
+    let depth: u64 = 0
+    while (to - from) >> (depth.to_u32() + 1) > 0 { depth += 1 }
+    split(mut v, from, to, 2 * depth)
+    for i in from + 1..to {
+        let value = v[i]
+        let hole = i
+        // Only the first 16 are checked against the start of the list.
+        if i < from + 16 && value.key < v[from].key {
+            while hole > from {
+                v[hole] = v[hole - 1]
+                hole -= 1
+            }
+        } else {
+            while hole > from && value.key < v[hole - 1].key {
+                v[hole] = v[hole - 1]
+                hole -= 1
+            }
+        }
+        v[hole] = value
+    }
+}
+
+/// Quicksort down to parts of 16, which stay unsorted.
+fn split(mut v: Vec<Keyed>, from: u64, to: u64, depth: u64) {
+    let end = to
+    for used in 0..=depth {
+        if end - from <= 16 { return }
+        if used == depth {
+            partial_sort(mut v, from, end - from, end)
+            return
+        }
+        let (a, b, c) = (from + 1, from + (end - from) / 2, end - 1)
+        let median = if v[a].key < v[b].key {
+            if v[b].key < v[c].key { b } else if v[a].key < v[c].key { c } else { a }
+        } else {
+            if v[a].key < v[c].key { a } else if v[b].key < v[c].key { c } else { b }
+        }
+        v.swap(from, median)
+        let pivot = v[from].key
+        let (low, high) = (from + 1, end)
+        loop {
+            while v[low].key < pivot { low += 1 }
+            high -= 1
+            while pivot < v[high].key { high -= 1 }
+            if low >= high { break }
+            v.swap(low, high)
+            low += 1
+        }
+        split(mut v, low, end, depth - used - 1)
+        end = low
+    }
+}
+
+/// GNU's `std::partial_sort`: puts the `n` lowest of `v[from..to]` first, in order.
+fn partial_sort(mut v: Vec<Keyed>, from: u64, n: u64, to: u64) {
+    if n == 0 { return }
+    if n >= 2 {
+        for back in 0..=(n - 2) / 2 {
+            let parent = (n - 2) / 2 - back
+            let value = v[from + parent]
+            sift(mut v, from, parent, n, value)
+        }
+    }
+    for i in from + n..to {
+        if v[i].key < v[from].key {
+            let value = v[i]
+            v[i] = v[from]
+            sift(mut v, from, 0, n, value)
+        }
+    }
+    for back in 1..n {
+        let last = n - back
+        let value = v[from + last]
+        v[from + last] = v[from]
+        sift(mut v, from, 0, last, value)
+    }
+}
+
+/// Puts `value` into the heap `v[from..from + len]`, whose highest key comes first, from a hole at `at`.
+fn sift(mut v: Vec<Keyed>, from: u64, at: u64, len: u64, value: Keyed) {
+    let hole = at
+    let child = at
+    while child < (len - 1) / 2 {
+        child = 2 * (child + 1)
+        if v[from + child].key < v[from + child - 1].key { child -= 1 }
+        v[from + hole] = v[from + child]
+        hole = child
+    }
+    if len % 2 == 0 && child == (len - 2) / 2 {
+        child = 2 * (child + 1)
+        v[from + hole] = v[from + child - 1]
+        hole = child - 1
+    }
+    while hole > at && v[from + (hole - 1) / 2].key < value.key {
+        v[from + hole] = v[from + (hole - 1) / 2]
+        hole = (hole - 1) / 2
+    }
+    v[from + hole] = value
 }
 
 /// The C++ standard library's `discrete_distribution`, which Mirostat uses and which rounds

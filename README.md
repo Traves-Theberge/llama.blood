@@ -75,7 +75,9 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 
 - **Endpoints:** `/v1/chat/completions` (streamed or not), `/v1/models` and `/health`.
 - **Local only:** it listens on 127.0.0.1 without encryption or keys. To share it, put a proxy such as Caddy or nginx in front.
-- **Not supported:** tools, grammars, JSON schemas and log probabilities. Requests that need them get an error.
+- **Structured replies:** `grammar` takes a [GBNF grammar](https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md), and `response_format` a JSON schema.
+- **Log probabilities:** `logprobs` with `top_logprobs`.
+- **Not supported:** tools. Requests that need them get an error.
 
 ### In the browser
 
@@ -175,7 +177,7 @@ It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in
 | Quantized models | Done; 22 formats |
 | Chat templates | Done; all 55 of llama.cpp's built-in formats |
 | Sampling | Done; llama.cpp's whole default chain, and Mirostat |
-| OpenAI-compatible HTTP server | Done; chat completions, without tools or grammars |
+| OpenAI-compatible HTTP server | Done; chat completions with grammars, JSON schemas and log probabilities, without tools |
 | KV cache shift, truncate and clear | Done; bookkeeping proved correct for caches of up to 6 tokens |
 | Parser fuzzing | Done; 20 million generated files, no crashes |
 | WebAssembly build | Done; the optional GPU backend is not |

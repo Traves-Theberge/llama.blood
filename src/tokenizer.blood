@@ -196,6 +196,9 @@ fn is_spelled(kind: u32) -> bool {
     kind != KIND_CONTROL && kind != KIND_UNKNOWN && kind != KIND_UNUSED && kind != KIND_USER
 }
 
+/// How many tokens the vocabulary has.
+pub fn Tokenizer.count(t: Tokenizer) -> u64 { t.pieces.len() }
+
 /// Whether generation stops at `id`.
 pub fn Tokenizer.is_end(t: Tokenizer, id: u32) -> bool { t.ends.contains(id) }
 
@@ -267,6 +270,19 @@ struct Fragment { start: u64, len: u64, token: std.Option<u32> }
 pub fn Tokenizer.encode(t: Tokenizer, text: str, special: bool) -> Vec<u32> {
     let out: Vec<u32> = []
     if t.add_bos { out.push(t.bos) }
+    t.push_text(text, special, mut out)
+    if t.add_eos { out.push(t.eos) }
+    out
+}
+
+/// `encode` without the BOS and EOS that some vocabularies add.
+pub fn Tokenizer.encode_part(t: Tokenizer, text: str, special: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    t.push_text(text, special, mut out)
+    out
+}
+
+fn Tokenizer.push_text(t: Tokenizer, text: str, special: bool, mut out: Vec<u32>) {
     let after_special = true
     for f in t.fragments(text, special) {
         if f.token is .Some(id) {
@@ -290,8 +306,6 @@ pub fn Tokenizer.encode(t: Tokenizer, text: str, special: bool) -> Vec<u32> {
         }
         after_special = false
     }
-    if t.add_eos { out.push(t.eos) }
-    out
 }
 
 /// Cuts special tokens out of `text`, longest first.
@@ -398,6 +412,12 @@ pub fn Tokenizer.push_piece(t: Tokenizer, id: u32, mut out: std.bytes.Bytes) fai
     t.push_known(id, mut out)
 }
 
+/// `push_piece` for an `id` of the vocabulary, but control tokens add their names.
+pub fn Tokenizer.push_named_piece(t: Tokenizer, id: u32, mut out: std.bytes.Bytes) {
+    let kind = t.kinds[id.to_u64()]
+    if kind == KIND_CONTROL || kind == KIND_UNKNOWN { out.push_str(t.pieces[id.to_u64()]) } else { t.push_known(id, mut out) }
+}
+
 fn Tokenizer.push_known(t: Tokenizer, id: u32, mut out: std.bytes.Bytes) {
     let i = id.to_u64()
     let kind = t.kinds[i]
@@ -456,6 +476,12 @@ pub fn StreamDecoder.push(mut d: StreamDecoder, t: Tokenizer, id: u32) -> str fa
     d.pending.consume(ready)
     text
 }
+
+/// Whether part of a character is held back.
+pub fn StreamDecoder.is_waiting(d: StreamDecoder) -> bool { !d.pending.is_empty() }
+
+/// `bytes` as text, without an unfinished character at the end.
+pub fn finished_text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes[0..bytes.len() - incomplete_suffix(bytes)]) }
 
 /// Returns whatever is still held back, with U+FFFD in place of an unfinished character.
 pub fn StreamDecoder.finish(mut d: StreamDecoder) -> str {

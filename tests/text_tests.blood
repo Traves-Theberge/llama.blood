@@ -1,0 +1,87 @@
+/// JSON, schemas and grammars, compared with what llama.cpp made of the same random cases. More are
+/// compared by `parity/bllama_parity.py text-suite`.
+namespace bllama.text_tests
+
+@derive(std.Json)
+struct Case { input: str, output: str }
+
+@derive(std.Json)
+struct Cases { json: Vec<Case>, schema: Vec<Case>, grammar: Vec<Case> }
+
+@derive(std.Json)
+struct Walk { grammar: str, seed: u32 }
+
+fn cases() -> Cases needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    std.json.decode<Cases>(std.sys.Fs.read_text("parity/fixtures/golden/ref_text.json")?)?
+}
+
+test "JSON is read and printed like llama.cpp" {
+    provide { std.sys.Host } {
+        for c in cases()?.json {
+            let got = bllama.json.Json.parse(c.input) catch { _ => {
+                assert c.output == "bad "
+                continue
+            } }
+            assert "ok ${got.dump()}" == c.output
+        }
+    }
+}
+
+test "schemas become the same grammars as in llama.cpp" {
+    provide { std.sys.Host } {
+        for c in cases()?.schema {
+            let got = try { "ok ${std.text.from_utf8_lossy(bllama.schema.to_grammar(bllama.json.Json.parse(c.input) catch { _ => continue })?)}" } catch { why => "error ${why.why}" }
+            assert got == c.output
+        }
+    }
+}
+
+/// Which tokens a grammar allows along a text picked by the seed, as `parity/ref_text.cpp` tells it.
+fn walk(w: Walk, t: bllama.tokenizer.Tokenizer) -> str fails { bllama.grammar.GrammarError } {
+    let g = bllama.grammar.Grammar.parse(std.bytes.of_str(w.grammar), t) catch {
+        bllama.grammar.GrammarError.Syntax { .. } => return "refused",
+        why => fail why,
+    }
+    let ids: Vec<u32> = []
+    for i in 0..t.count() { ids.push(i.to_u32()) }
+    let told = ""
+    let seed = w.seed
+    for _step in 0..12 {
+        let fits = g.allowed(t, ids)?
+        let allowed: Vec<u32> = []
+        let hash: u32 = 2166136261
+        for i in 0..ids.len() {
+            if !fits[i] { continue }
+            allowed.push(ids[i])
+            hash = (hash ^ ids[i]).wrapping_mul(16777619)
+        }
+        told.push("${allowed.len()}:$hash")
+        if allowed.is_empty() { break }
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        let id = allowed[(seed >> 8).to_u64() % allowed.len()]
+        told.push(":$id ")
+        if t.is_end(id) { break }
+        g.accept(t, id)?
+    }
+    told
+}
+
+test "grammars allow the same tokens as in llama.cpp" {
+    provide { std.sys.Host } {
+        let t = bllama.tokenizer.Tokenizer.load(bllama.testing_tests.model("SmolLM2-135M-Instruct-Q4_K_M.gguf")?)?
+        for c in cases()?.grammar {
+            let got = walk(std.json.decode<Walk>(c.input)?, t)?
+            assert "ok $got" == c.output
+        }
+    }
+}
+
+test "a grammar that can be followed in too many ways is refused" {
+    provide { std.sys.Host } {
+        let t = bllama.tokenizer.Tokenizer.load(bllama.testing_tests.model("SmolLM2-135M-Instruct-Q4_K_M.gguf")?)?
+        // llama.cpp does not finish this one.
+        let source = "root ::= .{2} y{2}\ny ::= [^x] x \"n\"\nx ::= z* \"y\" [^o] z | z* [o-p] [e]\nz ::= y z\n"
+        let g = walk(Walk { grammar: source, seed: 3695346470 }, t) catch { bllama.grammar.GrammarError.TooComplex => "complex", _ => "other" }
+        assert g == "complex"
+    }
+}
