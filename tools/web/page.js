@@ -43,9 +43,9 @@ const handlers = {
     ready = true
     show(`Ready. Using ${Math.round(memory / 2 ** 20)} MiB of memory.`)
   },
-  text({ text, run, promptTokens }) {
+  text({ text, reading, promptTokens }) {
     output.append(text)
-    show(run < promptTokens ? `Reading the prompt: ${run} of ${promptTokens} tokens` : 'Writing…')
+    show(reading ? `Reading the prompt: ${promptTokens} tokens` : 'Writing…')
   },
   done({ count, seconds, stopped }) {
     running = false

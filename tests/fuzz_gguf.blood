@@ -185,7 +185,13 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
         if change == 6 { session.truncate(t.pick(3)) }
         if change == 7 { session.clear() }
         let id = if t.pick(8) == 7 { t.draw<u32>() } else { t.pick(model.config.vocab).to_u32() }
-        let result = try { model.forward(file, mut session, id)?; "ok" } catch { e => "$e" }
+        let prompt: Vec<u32> = []
+        for _k in 0..t.pick(3) { prompt.push(t.pick(model.config.vocab).to_u32()) }
+        let result = try {
+            model.feed(file, mut session, prompt)?
+            model.forward(file, mut session, id)?
+            "ok"
+        } catch { e => "$e" }
         seen.add("forward: $result")
         if result != "ok" { continue }
         for s in mut samplers {

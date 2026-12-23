@@ -31,11 +31,12 @@ function run(engine, reference, scores) {
   const { prompt, prompt_tokens, generated_tokens } = reference
   let same = 0, total = 0, worst = 0, text = '', memory = 0
   engine.start(prompt, generated_tokens.length)
-  for (let step = 1; ; step++) {
+  for (;;) {
     const result = engine.step()
     text += result.text
     if (result.done) break
-    const row = step - prompt_tokens.length
+    // Each step after the prompt's last token adds one.
+    const row = engine.tokens().length - prompt_tokens.length - 1
     if (row < 0) continue
     const logits = engine.logits(), bits = new Uint32Array(logits.buffer)
     if (row === 0) memory = engine.memoryBytes

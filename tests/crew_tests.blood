@@ -17,7 +17,7 @@ fn compare(crew: bllama.crew.Crew, file: [u8], rounds: u64) needs { std.tasks.Ta
             crew.stop()
             move helpers.join_ok()
         }
-        let scratch = bllama.quant.Activations.new()
+        let scratch: Vec<bllama.quant.Activations> = []
         for round in 0..rounds {
             // Bytes for 256 values of each type.
             for (kind, block) in [
@@ -34,7 +34,7 @@ fn compare(crew: bllama.crew.Crew, file: [u8], rounds: u64) needs { std.tasks.Ta
                         alone.push(0.0)
                         shared.push(1.0)
                     }
-                    bllama.backend.multiply(mut alone, mut scratch, file, m, x)
+                    bllama.backend.multiply(mut alone, mut scratch, file, m, x, 1)
                     crew.multiply(mut shared, mut scratch, file, m, x)
                     for r in 0..rows { assert alone[r].to_bits() == shared[r].to_bits() }
                 }
@@ -60,8 +60,11 @@ test "a crew gives the same bits as one thread" {
     }
 }
 
-test "the default is half of the CPUs, rounded up" {
+test "the default is half of the CPUs, and some always stay free" {
     assert bllama.crew.threads(0, 16) == 8
     assert bllama.crew.threads(0, 1) == 1
     assert bllama.crew.threads(3, 16) == 3
+    assert bllama.crew.threads(16, 16) == 14
+    assert bllama.crew.threads(4, 4) == 3
+    assert bllama.crew.threads(9, 1) == 1
 }

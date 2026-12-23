@@ -53,7 +53,7 @@ curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15
 | `-n, --max-tokens` | Most tokens to generate (default 32) |
 | `--context-shift`, `--keep` | When the context is full, drop older tokens instead of stopping |
 | `-c, --ctx` | Context size in tokens (default: the model's own) |
-| `-t, --threads` | Threads that do the maths (default: half of the CPUs) |
+| `-t, --threads` | Threads that do the maths (default: half of the CPUs, at most seven eighths) |
 | `-s, --seed` | Random seed (default: a new one each time) |
 | `--temp`, `--top-k`, `--top-p`, `--min-p` | Sampling, with llama.cpp's defaults: 0.8, 40, 0.95 and 0.05 |
 | `--repeat-penalty`, `--frequency-penalty`, `--presence-penalty` | Repetition penalties (default: off) |

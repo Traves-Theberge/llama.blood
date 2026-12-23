@@ -27,11 +27,10 @@ test "two runs through the exported functions match the golden run" {
             assert bllama_web.start(engine, golden.prompt, 32, 0, 0.0, 0, mut out) == 0
             let text = ""
             let r = std.bytes.Reader.new(expected)
-            let steps: u64 = 0
             while bllama_web.step(engine, file, mut out, mut len) == 0 {
                 text.push(message(out, len)?)
-                steps += 1
-                if steps < golden.prompt_tokens.len() { continue }
+                let ids: [u32; 0] = []
+                if bllama_web.tokens(engine, mut ids).to_u64() == golden.prompt_tokens.len() { continue }
                 let scores: [f32; 32000] = [0.0; 32000]
                 assert bllama_web.logits(engine, mut scores) == 32000
                 for v in scores { assert v.to_bits() == (r.u32_le() ?? 0) }

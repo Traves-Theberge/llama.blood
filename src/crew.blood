@@ -73,8 +73,13 @@ pub fn Crew.new(size: u64) -> Crew {
 }
 
 /// How many threads to use: `asked`, or if that is 0 half of the `cpus`, because the two halves of
-/// a core share the unit that multiplies.
-pub fn threads(asked: u64, cpus: u64) -> u64 { if asked == 0 { (cpus + 1) / 2 } else { asked } }
+/// a core share the unit that multiplies. An eighth of the CPUs, and at least one, stay free if there
+/// are several: every matrix waits for the slowest thread, so one that has to wait for a CPU itself
+/// makes everything many times slower.
+pub fn threads(asked: u64, cpus: u64) -> u64 {
+    let most = std.num.max(1, cpus - std.num.min(cpus, std.num.max(1, cpus / 8)))
+    if asked == 0 { std.num.min((cpus + 1) / 2, most) } else { std.num.min(asked, most) }
+}
 
 pub fn Crew.release(move c: Crew) {
     let Crew { bell, .. } = move c
@@ -165,16 +170,19 @@ fn cells(n: u64) -> Vec<Cell> {
     v
 }
 
-/// `bllama.backend.multiply` with the crew's help.
-pub fn Crew.multiply(c: Crew, mut out: [f32], mut scratch: bllama.quant.Activations, file: [u8], m: bllama.weights.Matrix, x: [f32]) {
+/// `bllama.backend.multiply` for one vector, with the crew's help.
+pub fn Crew.multiply(
+    c: Crew, mut out: [f32], mut scratch: Vec<bllama.quant.Activations>, file: [u8], m: bllama.weights.Matrix, x: [f32],
+) {
     let alone = c.size == 1 || x.len() > MAX_X || out.len() * x.len() < MIN_ELEMENTS
     // Another conversation may be using the crew.
     if alone || c.taken.swap(true, .Acquire) {
-        bllama.backend.multiply(mut out, mut scratch, file, m, x)
+        bllama.backend.multiply(mut out, mut scratch, file, m, x, 1)
         return
     }
     defer c.taken.store(false, .Release)
-    scratch.set(m.kind, x)
+    if scratch.is_empty() { scratch.push(bllama.quant.Activations.new()) }
+    scratch[0].set(m.kind, x)
     for i in 0..x.len() { c.x[i].set(x[i]) }
     c.x_len.store(x.len(), .Relaxed)
     c.kind.store(m.kind, .Relaxed)
@@ -184,7 +192,7 @@ pub fn Crew.multiply(c: Crew, mut out: [f32], mut scratch: bllama.quant.Activati
     let start: u64 = 0
     while start < out.len() {
         let rows = std.num.min(out.len() - start, MAX_ROWS)
-        c.run(file, mut scratch, m.span.offset + start * row_bytes, rows)
+        c.run(file, mut scratch[0], m.span.offset + start * row_bytes, rows)
         for r in 0..rows { out[start + r] = c.out[r].get() }
         start += rows
     }
@@ -207,16 +215,47 @@ fn Crew.run(c: Crew, file: [u8], mut scratch: bllama.quant.Activations, offset: 
     while c.finished.value.load(.Acquire) != used {}
 }
 
-/// The CPU kernels, with matrices shared among a crew.
-pub layer Shared(crew: Crew): bllama.backend.ComputeBackend {
-    fn matvec(mut out: [f32], mut scratch: bllama.quant.Activations, file: [u8], m: bllama.weights.Matrix, x: [f32]) -> () {
-        crew.multiply(mut out, mut scratch, file, m, x)
+/// The CPU kernels, with single vectors shared among a crew and batches among `std.tasks` threads.
+pub layer Shared(crew: Crew): bllama.backend.ComputeBackend needs { std.tasks.Tasks } {
+    fn matmul(
+        mut out: [f32], mut scratch: Vec<bllama.quant.Activations>, file: [u8], m: bllama.weights.Matrix, x: [f32], count: u64,
+    ) -> () {
+        if count == 1 {
+            crew.multiply(mut out, mut scratch, file, m, x)
+        } else {
+            bllama.backend.multiply(mut out, mut scratch, file, m, x, count)
+        }
     }
-    fn rmsnorm(mut out: [f32], x: [f32], w: [u8], eps: f32) -> () { bllama.backend.normalize(mut out, x, w, eps) }
     fn rope(mut x: [f32], pos: i64, head_dim: u64, theta: f32) -> () { bllama.backend.rotate(mut x, pos, head_dim, theta) }
-    fn softmax(mut x: [f32]) -> () { bllama.backend.softmax_in_place(mut x) }
-    fn silu_mul(mut gate: [f32], up: [f32]) -> () { bllama.backend.gate_silu(mut gate, up) }
-    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64, holes: [u64]) -> () {
-        bllama.backend.attend_cells(mut out, mut scores, q, keys, values, stride, holes)
+    fn project(
+        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config, start: u64,
+    ) -> () {
+        if groups.len() == 1 && groups[0].count == 1 {
+            groups[0].project(file, w, c, start) { mut out, mut scratch, m, x, _ => crew.multiply(mut out, mut scratch, file, m, x) }
+            return
+        }
+        // Each thread takes the next group when it is done with one, but only `size` work at a time.
+        let turns = std.sync.Semaphore.new(crew.size)
+        std.tasks.par_for_chunks_mut(mut groups, 1) { _, mut one =>
+            turns.acquire(1)
+            one[0].project(file, w, c, start) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+            turns.release(1)
+        }
+    }
+    fn finish(
+        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
+        keys: [f32], values: [f32], reach: [bllama.backend.Reach],
+    ) -> () {
+        if groups.len() == 1 && groups[0].count == 1 {
+            groups[0].finish(file, w, c, keys, values, reach) { mut out, mut scratch, m, x, _ => crew.multiply(mut out, mut scratch, file, m, x) }
+            return
+        }
+        // Each thread takes the next group when it is done with one, but only `size` work at a time.
+        let turns = std.sync.Semaphore.new(crew.size)
+        std.tasks.par_for_chunks_mut(mut groups, 1) { _, mut one =>
+            turns.acquire(1)
+            one[0].finish(file, w, c, keys, values, reach) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+            turns.release(1)
+        }
     }
 }

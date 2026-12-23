@@ -11,6 +11,12 @@ const MAX_SIZE: u64 = 1048576
 /// Finding a tensor scans the whole list, so without a limit loading could take hours.
 const MAX_TENSORS: u64 = 8192
 
+/// Most tokens that `Model.feed` runs through a layer before the next layer.
+pub const BATCH: u64 = 512
+/// Most tokens in a group. Each group reads every matrix once, so larger ones read less memory, but
+/// their vectors must stay in the CPU's cache.
+const GROUP: u64 = 32
+
 pub struct Config {
     pub dim: u64,
     pub hidden: u64,
@@ -134,15 +140,24 @@ pub struct Session {
     priv cells: bllama.kv.Cells,
     priv keys: Vec<f32>,
     priv values: Vec<f32>,
-    priv x: Vec<f32>,
-    priv normed: Vec<f32>,
-    priv q: Vec<f32>,
-    priv attn: Vec<f32>,
-    priv projected: Vec<f32>,
-    priv gate: Vec<f32>,
-    priv up: Vec<f32>,
-    priv scores: Vec<f32>,
-    priv rounded: bllama.quant.Activations,
+    priv groups: Vec<Group>,
+}
+
+/// Tokens of a batch that go through a layer together. Each field holds one vector per token.
+pub struct Group {
+    /// Where the group starts in the batch.
+    first: u64,
+    count: u64,
+    x: Vec<f32>,
+    normed: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn: Vec<f32>,
+    projected: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    scratch: Vec<bllama.quant.Activations>,
 }
 
 /// Bytes a KV cache of `ctx` tokens takes. Every size is at most 2^20 and each head adds to `dim`, so
@@ -158,15 +173,7 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
         cells: bllama.kv.Cells.new(ctx),
         keys: zeros(cache),
         values: zeros(cache),
-        x: zeros(c.dim),
-        normed: zeros(c.dim),
-        q: zeros(c.dim),
-        attn: zeros(c.dim),
-        projected: zeros(c.dim),
-        gate: zeros(c.hidden),
-        up: zeros(c.hidden),
-        scores: zeros(ctx),
-        rounded: bllama.quant.Activations.new(),
+        groups: [],
     }
 }
 
@@ -196,22 +203,74 @@ fn zeros(n: u64) -> Vec<f32> {
     v
 }
 
+/// Makes `v` hold `n` values, whatever they are.
+fn resize(mut v: Vec<f32>, n: u64) {
+    v.truncate(n)
+    v.reserve(n - v.len())
+    while v.len() < n { v.push(0.0) }
+}
+
+/// Gets the groups ready for a batch of `n` tokens.
+fn Session.divide(mut s: Session, c: Config, n: u64) {
+    let groups = (n + GROUP - 1) / GROUP
+    s.groups.truncate(groups)
+    s.groups.reserve(groups - s.groups.len())
+    while s.groups.len() < groups {
+        s.groups.push(Group {
+            first: 0, count: 0, x: [], normed: [], q: [], k: [], v: [], attn: [], projected: [], gate: [], up: [], scratch: [],
+        })
+    }
+    let kv_dim = c.kv_heads * c.head_dim
+    for i in 0..groups {
+        let first = i * GROUP
+        let count = std.num.min(GROUP, n - first)
+        s.groups[i].first = first
+        s.groups[i].count = count
+        resize(mut s.groups[i].x, count * c.dim)
+        resize(mut s.groups[i].normed, count * c.dim)
+        resize(mut s.groups[i].q, count * c.dim)
+        resize(mut s.groups[i].k, count * kv_dim)
+        resize(mut s.groups[i].v, count * kv_dim)
+        resize(mut s.groups[i].attn, count * c.dim)
+        resize(mut s.groups[i].projected, count * c.dim)
+        resize(mut s.groups[i].gate, count * c.hidden)
+        resize(mut s.groups[i].up, count * c.hidden)
+    }
+}
+
 /// Runs one token through the model and updates `s.logits`.
 pub fn Model.forward(m: Model, file: [u8], mut s: Session, token: u32) -> ()
 needs { bllama.backend.ComputeBackend } fails { ModelError } {
-    m.feed(file, mut s, token)?
-    bllama.backend.ComputeBackend.rmsnorm(mut s.normed, s.x, bllama.weights.bytes(file, m.output_norm), m.config.eps)
-    bllama.backend.ComputeBackend.matvec(mut s.logits, mut s.rounded, file, m.output, s.normed)
+    m.run(file, mut s, [token])?
+    s.groups[0].norm(bllama.weights.bytes(file, m.output_norm), m.config)
+    bllama.backend.ComputeBackend.matmul(mut s.logits, mut s.groups[0].scratch, file, m.output, s.groups[0].normed, 1)
 }
 
-/// `forward` without the logits, which only the last token of a prompt needs. It stores the token's
-/// keys and values and leaves `s.logits` as they were.
-pub fn Model.feed(m: Model, file: [u8], mut s: Session, token: u32) -> ()
+/// Like `forward` for each token in turn, but faster and without logits, which only the last token of
+/// a prompt needs. `s.logits` stays as it was. Fails before running anything if a token is unknown
+/// or if they don't all fit.
+pub fn Model.feed(m: Model, file: [u8], mut s: Session, tokens: [u32]) -> ()
 needs { bllama.backend.ComputeBackend } fails { ModelError } {
+    m.check(s, tokens)?
+    let start: u64 = 0
+    while start < tokens.len() {
+        let end = std.num.min(start + BATCH, tokens.len())
+        m.run(file, mut s, tokens[start..end])?
+        start = end
+    }
+}
+
+fn Model.check(m: Model, s: Session, tokens: [u32]) fails { ModelError } {
+    for id in tokens { if id.to_u64() >= m.config.vocab { fail .UnknownToken } }
+    if tokens.len() > s.ctx - s.cells.len() { fail .ContextFull }
+}
+
+/// Runs a batch through every layer, storing its keys and values and leaving its last states in the
+/// groups' `x`. Each token gets the same bits as it would alone.
+fn Model.run(m: Model, file: [u8], mut s: Session, tokens: [u32]) -> ()
+needs { bllama.backend.ComputeBackend } fails { ModelError } {
+    m.check(s, tokens)?
     let c: view Config = m.config
-    let id = token.to_u64()
-    if id >= c.vocab { fail .UnknownToken }
-    if s.cells.len() >= s.ctx { fail .ContextFull }
     let kv_dim = c.kv_heads * c.head_dim
     for turn in s.cells.settle() {
         for l in 0..c.layers {
@@ -220,50 +279,86 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
                 mut s.keys.slice_mut(base + turn.from * kv_dim, base + turn.to * kv_dim), -turn.by.to_i64(), c.head_dim, c.theta)
         }
     }
-    let pos = s.cells.len().to_i64()
-    let .Some(cell) = s.cells.place() else { fail .ContextFull }
-    let cells = s.cells.end()
-    let holes = s.cells.holes()
+    let start = s.cells.len()
+    let places: Vec<u64> = []
+    // What each token sees is noted before the next one takes its cell.
+    let reach: Vec<bllama.backend.Reach> = []
+    for _id in tokens {
+        let .Some(cell) = s.cells.place() else { fail .ContextFull }
+        places.push(cell)
+        reach.push(bllama.backend.Reach { cells: s.cells.end(), holes: s.cells.holes() })
+    }
+    s.divide(c, tokens.len())
 
     let row_bytes = m.embedding.span.len / c.vocab
-    let row = m.embedding.span.offset + id * row_bytes
-    bllama.quant.decode_row(m.embedding.kind, file[row..row + row_bytes], mut s.x)
+    for g in mut s.groups {
+        for i in 0..g.count {
+            let row = m.embedding.span.offset + tokens[g.first + i].to_u64() * row_bytes
+            bllama.quant.decode_row(m.embedding.kind, file[row..row + row_bytes], mut g.x.slice_mut(i * c.dim, (i + 1) * c.dim))
+        }
+    }
 
     for l in 0..c.layers {
         let w: view Layer = m.layers[l]
-        bllama.backend.ComputeBackend.rmsnorm(mut s.normed, s.x, bllama.weights.bytes(file, w.attn_norm), c.eps)
-
+        bllama.backend.ComputeBackend.project(mut s.groups, file, w, c, start)
         let base = l * s.ctx * kv_dim
-        let slot = base + cell * kv_dim
-        bllama.backend.ComputeBackend.matvec(mut s.q, mut s.rounded, file, w.q, s.normed)
-        bllama.backend.ComputeBackend.rope(mut s.q, pos, c.head_dim, c.theta)
-        bllama.backend.ComputeBackend.matvec(mut s.keys.slice_mut(slot, slot + kv_dim), mut s.rounded, file, w.k, s.normed)
-        bllama.backend.ComputeBackend.rope(mut s.keys.slice_mut(slot, slot + kv_dim), pos, c.head_dim, c.theta)
-        bllama.backend.ComputeBackend.matvec(mut s.values.slice_mut(slot, slot + kv_dim), mut s.rounded, file, w.v, s.normed)
-
-        for h in 0..c.heads {
-            let at = h * c.head_dim
-            let kv_at = base + h / (c.heads / c.kv_heads) * c.head_dim
-            let end = base + cells * kv_dim
-            bllama.backend.ComputeBackend.attend(
-                mut s.attn.slice_mut(at, at + c.head_dim),
-                mut s.scores.slice_mut(0, cells),
-                s.q[at..at + c.head_dim],
-                s.keys[kv_at..end],
-                s.values[kv_at..end],
-                kv_dim,
-                holes,
-            )
+        for g in s.groups {
+            for i in 0..g.count {
+                let slot = base + places[g.first + i] * kv_dim
+                for d in 0..kv_dim {
+                    s.keys[slot + d] = g.k[i * kv_dim + d]
+                    s.values[slot + d] = g.v[i * kv_dim + d]
+                }
+            }
         }
-        bllama.backend.ComputeBackend.matvec(mut s.projected, mut s.rounded, file, w.attn_out, s.attn)
-        for i in 0..c.dim { s.x[i] += s.projected[i] }
-
-        bllama.backend.ComputeBackend.rmsnorm(mut s.normed, s.x, bllama.weights.bytes(file, w.ffn_norm), c.eps)
-        bllama.backend.ComputeBackend.matvec(mut s.gate, mut s.rounded, file, w.gate, s.normed)
-        bllama.backend.ComputeBackend.matvec(mut s.up, mut s.rounded, file, w.up, s.normed)
-        bllama.backend.ComputeBackend.silu_mul(mut s.gate, s.up)
-        bllama.backend.ComputeBackend.matvec(mut s.projected, mut s.rounded, file, w.down, s.gate)
-        for i in 0..c.dim { s.x[i] += s.projected[i] }
+        let keys = s.keys[base..base + s.ctx * kv_dim]
+        let values = s.values[base..base + s.ctx * kv_dim]
+        bllama.backend.ComputeBackend.finish(mut s.groups, file, w, c, keys, values, reach)
     }
     s.pos = s.cells.len()
+}
+
+/// Normalizes each vector of `x` into `normed`.
+fn Group.norm(mut g: Group, weights: [u8], c: Config) {
+    for i in 0..g.count {
+        bllama.backend.normalize(
+            mut g.normed.slice_mut(i * c.dim, (i + 1) * c.dim), g.x[i * c.dim..(i + 1) * c.dim], weights, c.eps)
+    }
+}
+
+/// The first part of a layer: queries, keys and values. `start` is the position of the batch.
+pub fn Group.project(
+    mut g: Group, file: [u8], w: Layer, c: Config, start: u64,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let n = g.count
+    let kv_dim = c.kv_heads * c.head_dim
+    g.norm(bllama.weights.bytes(file, w.attn_norm), c)
+    multiply(mut g.q, mut g.scratch, w.q, g.normed, n)
+    multiply(mut g.k, mut g.scratch, w.k, g.normed, n)
+    multiply(mut g.v, mut g.scratch, w.v, g.normed, n)
+    for i in 0..n {
+        let pos = (start + g.first + i).to_i64()
+        bllama.backend.rotate(mut g.q.slice_mut(i * c.dim, (i + 1) * c.dim), pos, c.head_dim, c.theta)
+        bllama.backend.rotate(mut g.k.slice_mut(i * kv_dim, (i + 1) * kv_dim), pos, c.head_dim, c.theta)
+    }
+}
+
+/// The rest of a layer, once the cache holds the whole batch: attention and the feed-forward network.
+pub fn Group.finish(
+    mut g: Group, file: [u8], w: Layer, c: Config, keys: [f32], values: [f32], reach: [bllama.backend.Reach],
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let n = g.count
+    let heads = bllama.backend.Heads { count: c.heads, kv_count: c.kv_heads, dim: c.head_dim }
+    bllama.backend.attend(mut g.attn, g.q, keys, values, heads, reach[g.first..g.first + n])
+    multiply(mut g.projected, mut g.scratch, w.attn_out, g.attn, n)
+    for i in 0..n * c.dim { g.x[i] += g.projected[i] }
+
+    g.norm(bllama.weights.bytes(file, w.ffn_norm), c)
+    multiply(mut g.gate, mut g.scratch, w.gate, g.normed, n)
+    multiply(mut g.up, mut g.scratch, w.up, g.normed, n)
+    bllama.backend.gate_silu(mut g.gate, g.up)
+    multiply(mut g.projected, mut g.scratch, w.down, g.gate, n)
+    for i in 0..n * c.dim { g.x[i] += g.projected[i] }
 }

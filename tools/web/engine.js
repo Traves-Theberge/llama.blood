@@ -61,7 +61,7 @@ export class Engine {
     if (failed) throw new EngineError(this.#message(failed))
   }
 
-  /** Runs one token. `text` is empty until the whole prompt has been run. */
+  /** Runs one token, or some of the prompt. `text` is empty until the whole prompt has been run. */
   step() {
     const { at, size } = this.#file
     const status = this.#call('bllama_step', this.#handle, at, size, this.#text, TEXT_BYTES, this.#text + TEXT_BYTES)

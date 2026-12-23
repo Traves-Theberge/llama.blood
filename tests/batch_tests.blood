@@ -1,0 +1,87 @@
+/// Checklist Item #12: prompts run in batches, on any number of threads, give the same bits as one
+/// token at a time.
+namespace bllama.batch_tests
+
+/// How many tokens to run together. The next one runs alone, and its logits are compared.
+const PARTS: [u64; 8] = [1, 2, 31, 32, 33, 0, 64, 70]
+
+/// Runs `parts` with a context shift, a truncation and a clear between them, so that batches also
+/// fill holes in the cache. Returns the bits of the logits after each part.
+fn play(file: [u8], ctx: u64, parts: [u64], together: bool) -> Vec<u32>
+needs { bllama.backend.ComputeBackend } fails { bllama.loader.LoadError, bllama.model.ModelError } {
+    let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
+    let s = bllama.model.Session.new(model.config, ctx)
+    let random = bllama.mt19937.Random.new(7)
+    let bits: Vec<u32> = []
+    for i in 0..parts.len() {
+        if i == 3 { s.shift(3, 20) }
+        if i == 5 { s.shift(1, 9) }
+        if i == 6 { s.truncate(50) }
+        if i == 7 { s.clear() }
+        let ids: Vec<u32> = []
+        for _k in 0..parts[i] { ids.push(random.next() % model.config.vocab.to_u32()) }
+        if together { model.feed(file, mut s, ids)? } else { for id in ids { model.forward(file, mut s, id)? } }
+        model.forward(file, mut s, random.next() % model.config.vocab.to_u32())?
+        for v in s.logits { bits.push(v.to_bits()) }
+    }
+    bits
+}
+
+fn play_shared(crew: bllama.crew.Crew, file: [u8], ctx: u64, parts: [u64]) -> Vec<u32>
+needs { std.tasks.Tasks } fails { bllama.loader.LoadError, bllama.model.ModelError } {
+    scope {
+        let helpers = fork { crew.help(file) }
+        defer {
+            crew.stop()
+            move helpers.join_ok()
+        }
+        provide { bllama.crew.Shared(crew) } { play(file, ctx, parts, true)? }
+    }
+}
+
+/// Compares batches on five threads, and on one if `alone` is set, with one token at a time.
+fn compare(name: str, ctx: u64, parts: [u64], alone: bool)
+needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.test.Asserts }
+fails { std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError } {
+    let file = bllama.testing_tests.model(name)?
+    let expected = provide { bllama.backend.SingleThread } { play(file, ctx, parts, false)? }
+    if alone { assert provide { bllama.backend.SingleThread } { play(file, ctx, parts, true)? } == expected }
+    let crew = bllama.crew.Crew.new(5)
+    defer crew.release()
+    assert play_shared(crew, file, ctx, parts)? == expected
+}
+
+test "F32 batches" { provide { std.sys.Host, std.tasks.PoolTasks } { compare("stories15M.gguf", 180, PARTS, true)? } }
+
+test "Q8_0 batches" { provide { std.sys.Host, std.tasks.PoolTasks } { compare("stories15M-q8_0.gguf", 180, PARTS, true)? } }
+
+test "Q4_0 batches" { provide { std.sys.Host, std.tasks.PoolTasks } { compare("stories15M-q4_0.gguf", 180, PARTS, true)? } }
+
+// This model shares keys and values among heads and mixes tensor types. Both SmolLM2 tests are short
+// because test builds are not optimized.
+test "Q4_K_M batches" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { compare("SmolLM2-135M-Instruct-Q4_K_M.gguf", 40, [33], false)? }
+}
+
+test "F16 batches" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { compare("SmolLM2-135M-Instruct-F16.gguf", 40, [5], false)? }
+}
+
+test "a prompt longer than one batch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { compare("stories15M-q8_0.gguf", 700, [bllama.model.BATCH + 5], false)? }
+}
+
+test "a batch is refused as a whole" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        let file = bllama.testing_tests.model("stories15M-q8_0.gguf")?
+        let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
+        let s = bllama.model.Session.new(model.config, 4)
+        let refused = try { model.feed(file, mut s, [1u32, 2, 3, 4, 5])?; false } catch { why => why == .ContextFull }
+        assert refused && s.pos == 0
+        let unknown = try { model.feed(file, mut s, [1u32, 32000])?; false } catch { why => why == .UnknownToken }
+        assert unknown && s.pos == 0
+        model.feed(file, mut s, [])?
+        model.feed(file, mut s, [1u32, 2, 3, 4])?
+        assert s.pos == 4
+    }
+}

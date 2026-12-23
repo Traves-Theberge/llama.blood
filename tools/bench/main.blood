@@ -12,7 +12,7 @@ struct Args {
     n_gen: u64,
     @cli.Command(short: "d", help: "Tokens already in the context, which are not timed", default: "0")
     n_depth: u64,
-    @cli.Command(short: "t", help: "Threads; 0 uses half of the CPUs", default: "0")
+    @cli.Command(short: "t", help: "Threads; 0 uses half of the CPUs, and some CPUs always stay free", default: "0")
     threads: u64,
     @cli.Command(short: "r", help: "How many times to measure", default: "5")
     repetitions: u64,
@@ -74,12 +74,15 @@ fn measure(
     depth: u64, count: u64, every_logits: bool,
 ) -> f64 needs { bllama.backend.ComputeBackend } fails { bllama.model.ModelError } {
     s.clear()
-    let vocab = m.config.vocab.to_u32()
-    for _i in 0..depth { m.feed(file, mut s, random.next() % vocab)? }
+    let tokens: Vec<u32> = []
+    for _i in 0..depth + count { tokens.push(random.next() % m.config.vocab.to_u32()) }
+    m.feed(file, mut s, tokens[0..depth])?
     let start = std.perf.now_ns()
-    for i in 0..count {
-        let id = random.next() % vocab
-        if every_logits || i + 1 == count { m.forward(file, mut s, id)? } else { m.feed(file, mut s, id)? }
+    if every_logits {
+        for id in tokens[depth..depth + count] { m.forward(file, mut s, id)? }
+    } else {
+        m.feed(file, mut s, tokens[depth..depth + count - 1])?
+        m.forward(file, mut s, tokens[depth + count - 1])?
     }
     count.to_f64() * 1000000000.0 / (std.perf.now_ns() - start).to_f64()
 }

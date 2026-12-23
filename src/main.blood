@@ -16,7 +16,7 @@ struct Args {
     max_tokens: u64,
     @cli.Command(short: "c", help: "Context size in tokens, rounded up to a multiple of 256; 0 uses the model's own", default: "0")
     ctx: u64,
-    @cli.Command(short: "t", help: "Threads that do the maths; 0 uses half of the CPUs", default: "0")
+    @cli.Command(short: "t", help: "Threads that do the maths; 0 uses half of the CPUs, and some CPUs always stay free", default: "0")
     threads: u64,
     @cli.Command(help: "When the context is full, drop older tokens instead of stopping")
     context_shift: bool,
@@ -142,14 +142,13 @@ fails { std.sys.IoError, Failure } {
     }
     let session = bllama.model.Session.new(model.config, context_size(ctx, prompt_len, a.max_tokens))
     let logits = std.bytes.Bytes.new()
-    for i in 0..prompt_len {
-        let id = dump.prompt_tokens[i]
-        if i + 1 < prompt_len {
-            model.feed(file, mut session, id) catch { e => fail Failure { message: "cannot run the model: $e" } }
-        } else {
-            step(model, file, mut session, id)?
+    for id in dump.prompt_tokens { sampler.accept(id) }
+    if prompt_len > 0 {
+        let last = dump.prompt_tokens[prompt_len - 1]
+        model.feed(file, mut session, dump.prompt_tokens[0..prompt_len - 1]) catch {
+            e => fail Failure { message: "cannot run the model: $e" }
         }
-        sampler.accept(id)
+        step(model, file, mut session, last)?
     }
 
     let text = bllama.tokenizer.StreamDecoder.new()

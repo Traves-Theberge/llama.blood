@@ -6,6 +6,9 @@ namespace bllama_web
 /// Most memory the KV cache may take.
 const MAX_CACHE_BYTES: u64 = 536870912
 
+/// Most prompt tokens per step. The page can only be stopped between steps.
+const BATCH: u64 = 32
+
 /// Results of `step`, also known to `engine.js`.
 const MORE: i32 = 0
 const FINISHED: i32 = 1
@@ -85,15 +88,21 @@ fn Engine.start(mut e: Engine, prompt: [u8], r: Request) -> () fails { Failure }
     e.decoder = bllama.tokenizer.StreamDecoder.new()
 }
 
-/// Runs one token. After the prompt's last one, each call also picks a token and returns its text.
+/// Runs one token, or a batch of the prompt. From the prompt's last token on, each call also picks a
+/// token and returns its text.
 fn Engine.step(mut e: Engine, file: [u8]) -> (i32, str) needs { bllama.backend.ComputeBackend } fails { Failure } {
     let at = e.session.pos
     if at >= e.tokens.len() || e.tokens.len() >= e.limit || at >= e.session.ctx { return (FINISHED, e.decoder.finish()) }
-    let more = at + 1 < e.tokens.len()
+    let last = e.tokens.len() - 1
     try {
-        if more { e.model.feed(file, mut e.session, e.tokens[at])? } else { e.model.forward(file, mut e.session, e.tokens[at])? }
+        if at < last {
+            let end = std.num.min(at + BATCH, std.num.min(last, e.session.ctx))
+            e.model.feed(file, mut e.session, e.tokens[at..end])?
+        } else {
+            e.model.forward(file, mut e.session, e.tokens[at])?
+        }
     } catch { x => fail Failure { message: "Cannot run the model: $x" } }
-    if more { return (MORE, "") }
+    if at < last { return (MORE, "") }
     let id = e.sampler.pick(e.session.logits)
     e.tokens.push(id)
     if e.tokenizer.is_end(id) { return (FINISHED, e.decoder.finish()) }
@@ -133,7 +142,7 @@ pub fn start(engine: u64, prompt: [u8], max_tokens: u32, chat: u32, temp: f32, s
     len
 }
 
-/// Runs one token of the sequence and writes the new text, or an error, to `text`.
+/// Runs one token of the sequence, or some of its prompt, and writes the new text, or an error, to `text`.
 @export("bllama_step")
 pub fn step(engine: u64, file: [u8], mut text: [u8], mut text_len: u32) -> i32 {
     let e = std.hot.box_take<Engine>(engine)

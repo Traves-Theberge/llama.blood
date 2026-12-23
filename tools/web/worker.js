@@ -38,9 +38,9 @@ async function generate({ prompt, maxTokens, chat, temp }) {
   }
   const started = performance.now()
   const promptTokens = engine.tokens().length
-  for (let run = 0; !stopping; run++) {
+  while (!stopping) {
     const { done, text } = engine.step()
-    postMessage({ type: 'text', text, run: run + 1, promptTokens })
+    postMessage({ type: 'text', text, reading: engine.tokens().length === promptTokens, promptTokens })
     if (done) break
     await breathe()
   }

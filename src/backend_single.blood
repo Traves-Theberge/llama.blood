@@ -2,14 +2,25 @@
 namespace bllama.backend
 
 pub layer SingleThread: ComputeBackend {
-    fn matvec(mut out: [f32], mut scratch: bllama.quant.Activations, file: [u8], m: bllama.weights.Matrix, x: [f32]) -> () {
-        multiply(mut out, mut scratch, file, m, x)
+    fn matmul(
+        mut out: [f32], mut scratch: Vec<bllama.quant.Activations>, file: [u8], m: bllama.weights.Matrix, x: [f32], count: u64,
+    ) -> () {
+        multiply(mut out, mut scratch, file, m, x, count)
     }
-    fn rmsnorm(mut out: [f32], x: [f32], w: [u8], eps: f32) -> () { normalize(mut out, x, w, eps) }
     fn rope(mut x: [f32], pos: i64, head_dim: u64, theta: f32) -> () { rotate(mut x, pos, head_dim, theta) }
-    fn softmax(mut x: [f32]) -> () { softmax_in_place(mut x) }
-    fn silu_mul(mut gate: [f32], up: [f32]) -> () { gate_silu(mut gate, up) }
-    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64, holes: [u64]) -> () {
-        attend_cells(mut out, mut scores, q, keys, values, stride, holes)
+    fn project(
+        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config, start: u64,
+    ) -> () {
+        for g in mut groups {
+            g.project(file, w, c, start) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+        }
+    }
+    fn finish(
+        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
+        keys: [f32], values: [f32], reach: [bllama.backend.Reach],
+    ) -> () {
+        for g in mut groups {
+            g.finish(file, w, c, keys, values, reach) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+        }
     }
 }
