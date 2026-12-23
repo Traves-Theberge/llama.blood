@@ -1,0 +1,45 @@
+/// Gate G2: token IDs and decoded bytes match llama.cpp on every reference case.
+namespace bllama.tokenizer_tests
+
+@derive(std.Json)
+struct RefCase { text: str, tokens: Vec<u32>, decoded_hex: str }
+
+@derive(std.Json)
+struct RefFile { model_sha256: str, cases: Vec<RefCase> }
+
+test "encoding and decoding match llama.cpp" {
+    provide { std.sys.Host } {
+        let file = bllama.testing_tests.model("stories15M.gguf")?
+        let _info = bllama.loader.open(file)?
+        let t = bllama.tokenizer.Tokenizer.load(file)?
+        let golden = std.json.decode<RefFile>(std.sys.Fs.read_text("parity/fixtures/golden/ref_tokenizer.json")?)?
+        assert golden.cases.len() == 336
+        for case in golden.cases {
+            let ids = t.encode(case.text)
+            std.test.assert_eq(case.text, ids == case.tokens, true)
+
+            let bytes = std.bytes.Bytes.new()
+            let stream = bllama.tokenizer.StreamDecoder.new()
+            let streamed = ""
+            for id in ids {
+                t.push_piece(id, mut bytes)?
+                streamed.push(stream.push(t, id)?)
+            }
+            std.test.assert_eq(case.text, std.enc.hex_str(bytes), case.decoded_hex)
+            streamed.push(stream.finish())
+            std.test.assert_eq(case.text, streamed, bytes.to_str()?)
+        }
+    }
+}
+
+test "a split emoji is held back until it is complete" {
+    provide { std.sys.Host } {
+        let file = bllama.testing_tests.model("stories15M.gguf")?
+        let t = bllama.tokenizer.Tokenizer.load(file)?
+        let stream = bllama.tokenizer.StreamDecoder.new()
+        for id in [243u32, 162u32, 155u32] { assert stream.push(t, id)? == "" }
+        assert stream.push(t, 131)? == "\u{1F600}"
+        assert stream.push(t, 243)? == ""
+        assert stream.finish() == "\u{FFFD}"
+    }
+}

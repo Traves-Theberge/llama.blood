@@ -1,0 +1,16 @@
+/// Borrowed views of tensor data: Checklist Item #4.
+namespace bllama.weights
+
+/// Borrows `len` bytes of `file` starting at `offset`.
+pub fn slice(file: [u8], offset: u64, len: u64) -> [u8] fails { bllama.loader.LoadError } {
+    let end = std.u64.checked_add(offset, len) catch { std.Overflow => fail .OutOfBounds }
+    if end > file.len() { fail .OutOfBounds }
+    file[offset..end]
+}
+
+/// Borrows the raw bytes of the tensor called `name`.
+pub fn tensor(file: [u8], info: gguf.Info, name: str) -> [u8] fails { bllama.loader.LoadError } {
+    let .Some(t) = gguf.find_tensor(file, info, name) else { fail .MissingTensor }
+    let .Some(span) = gguf.tensor_data_span(info, t) else { fail .OutOfBounds }
+    slice(file, span.offset, span.len)?
+}

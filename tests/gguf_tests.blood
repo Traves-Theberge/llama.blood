@@ -1,0 +1,57 @@
+/// Gate G1: the loader accepts the valid fixture and rejects every malformed one.
+namespace bllama.gguf_tests
+
+test "valid fixture loads and its weights read back" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("parity/fixtures/synthetic_valid.gguf")?
+        let info = bllama.loader.open(file)?
+        assert info.tensor_count == 2
+        assert info.alignment == 32
+        assert (gguf.get_u32(file, "llama.block_count") ?? 0) == 1
+
+        let embd = bllama.weights.tensor(file, info, "token_embd.weight")?
+        assert embd.len() == 128
+        let r = std.bytes.Reader.new(embd)
+        for i in 0..32u64 {
+            let bits = r.u32_le() ?? 0
+            assert std.f32.from_bits(bits) == i.to_f32() * 0.25
+        }
+        assert bllama.weights.tensor(file, info, "blk.0.attn_q.weight")?.len() == 34
+    }
+}
+
+test "every malformed fixture is rejected" {
+    provide { std.sys.Host } {
+        let dir = "parity/fixtures/malformed"
+        let rejected: u64 = 0
+        for entry in std.sys.Fs.list(dir)? {
+            let file = std.sys.Fs.read("$dir/${entry.name}")?
+            let bad = try { let _info = bllama.loader.open(file)?; false } catch {
+                bllama.loader.LoadError.Invalid { .. } => true,
+                _ => ?,
+            }
+            std.test.assert_eq(entry.name, bad, true)
+            rejected += 1
+        }
+        assert rejected == 20
+    }
+}
+
+test "a missing tensor and out-of-range slices fail" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("parity/fixtures/synthetic_valid.gguf")?
+        let info = bllama.loader.open(file)?
+        let missing = try { let _t = bllama.weights.tensor(file, info, "nope")?; false } catch {
+            bllama.loader.LoadError.MissingTensor => true,
+            _ => ?,
+        }
+        assert missing
+        for offset in [file.len(), std.u64.MAX] {
+            let bad = try { let _s = bllama.weights.slice(file, offset, 1)?; false } catch {
+                bllama.loader.LoadError.OutOfBounds => true,
+                _ => ?,
+            }
+            assert bad
+        }
+    }
+}

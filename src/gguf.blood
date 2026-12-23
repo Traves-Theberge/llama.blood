@@ -1,0 +1,22 @@
+/// Opening GGUF model files: Checklist Items #2 and #3.
+namespace bllama.loader
+
+@derive(Copy, Eq, Show)
+pub enum LoadError {
+    Invalid { status: gguf.Status },
+    UnsupportedVersion { version: u32 },
+    UnsupportedArch,
+    MissingTensor,
+    OutOfBounds,
+}
+
+/// Validates `file` with ggml's strict layout rules and returns its header.
+/// Only GGUF v3 files with the `llama` architecture are accepted.
+pub fn open(file: [u8]) -> gguf.Info fails { LoadError } {
+    let info = gguf.inspect_strict(file, file.len())
+    if !info.is_ok() { fail .Invalid { status: info.status } }
+    if info.version != 3 { fail .UnsupportedVersion { version: info.version } }
+    let arch = gguf.get_str(file, "general.architecture") ?? ""
+    if arch != "llama" { fail .UnsupportedArch }
+    info
+}

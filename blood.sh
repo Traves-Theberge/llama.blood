@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Runs `blood` on a copy of this project on the Linux disk, for example: ./blood.sh test
+# Blood rejects its package cache on WSL's Windows mounts, which do not keep file permissions.
+set -euo pipefail
+export PATH="$HOME/.blood/bin:$PATH"
+
+project="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+mirror="$HOME/.cache/bllama-mirror"
+mkdir -p "$mirror"
+rsync -a --delete --exclude /.blood --exclude /.git --exclude /models "$project/" "$mirror/"
+# Models are large and Blood refuses symlinks, so tests read them from the original folder.
+export BLLAMA_MODELS="$project/models"
+cd "$mirror"
+status=0
+blood "$@" || status=$?
+# Keep the project's dependency files current after `blood pkg` commands.
+cp package.blood package.lock "$project/"
+exit "$status"

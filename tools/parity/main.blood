@@ -1,0 +1,57 @@
+/// Development tool: replays reference token sequences and writes the logits of every step, so
+/// `parity/bllama_parity.py parity-suite` can compare them with llama.cpp.
+namespace parity_tool
+
+@derive(cli.Command)
+struct Args {
+    @cli.Command(positional: true, help: "Path to a GGUF model")
+    model: str,
+    @cli.Command(positional: true, help: "JSON file of reference sequences")
+    jobs: str,
+    @cli.Command(positional: true, help: "Where to write the logits as little-endian F32")
+    logits_out: str,
+}
+
+/// The tokenizer disagrees with llama.cpp about `prompt`.
+@derive(Show)
+struct Mismatch { prompt: str }
+
+@derive(std.Json)
+struct Job { prompt: str, prompt_tokens: Vec<u32>, generated_tokens: Vec<u32> }
+
+@derive(std.Json)
+struct Jobs { jobs: Vec<Job> }
+
+pub fn main() -> ()
+fails {
+    cli.Usage, Mismatch, std.sys.IoError, std.Malformed, std.json.Bad,
+    bllama.loader.LoadError, bllama.tokenizer.TokenizerError, bllama.model.ModelError,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } { run(cli.parse<Args>(std.os.args())?)? }
+}
+
+fn run(a: Args) -> ()
+needs { std.sys.Fs, bllama.backend.ComputeBackend }
+fails {
+    Mismatch, std.sys.IoError, std.Malformed, std.json.Bad,
+    bllama.loader.LoadError, bllama.tokenizer.TokenizerError, bllama.model.ModelError,
+} {
+    let file = std.sys.Fs.read(a.model)?
+    let info = bllama.loader.open(file)?
+    let tokenizer = bllama.tokenizer.Tokenizer.load(file)?
+    let model = bllama.model.Model.load(file, info)?
+    let input = std.json.decode<Jobs>(std.sys.Fs.read_text(a.jobs)?)?
+    let out = std.bytes.Bytes.new()
+    for job in input.jobs {
+        if tokenizer.encode(job.prompt) != job.prompt_tokens {
+            fail Mismatch { prompt: job.prompt.clone() }
+        }
+        let s = bllama.model.Session.new(model.config, job.prompt_tokens.len() + job.generated_tokens.len())
+        for id in job.prompt_tokens { model.forward(file, mut s, id)? }
+        for id in job.generated_tokens {
+            for v in s.logits { out.push_u32_le(v.to_bits()) }
+            model.forward(file, mut s, id)?
+        }
+    }
+    std.sys.Fs.write(a.logits_out, out.into_vec())?
+}

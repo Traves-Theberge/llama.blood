@@ -1,0 +1,58 @@
+# Blood-Llama (`bllama`) End-to-End Build Checklist
+
+Canonical 17-item milestone checklist exported from the design session (`parity/checklist.json`).
+Check off items only after passing their corresponding parity gate in `docs/HANDOFF_AND_PARITY.md`.
+
+## 1. Setup & GGUF Parser
+
+- [x] **#1 — Initialize Blood project & download reference GGUF**
+  - Grab a small F32 Llama-architecture model (e.g. TinyStories-15M) and record reference outputs from llama.cpp at temp=0
+- [x] **#2 — Implement safe binary reader for GGUF v3 header**
+  - Validate magic bytes ('GGUF'), version, tensor count, and metadata KV count with strict bounds checks
+- [x] **#3 — Parse GGUF metadata & tensor info table**
+  - Extract model hyperparams (vocab size, layers, heads, RoPE freq) and byte offsets for every weight tensor
+- [x] **#4 — Wire up weight loading (mmap or buffered slice)**
+  - Map tensor offsets into read-only views; verify alignment padding (default 32 bytes)
+
+**G1 passed 2026-12-23** (Blood 0.0.19, Clang 21.1.8, WSL Ubuntu). `./blood.sh test`: `picked=6 executed=6 passed=6 failed=0`, covering `synthetic_valid.gguf`, `stories15M.gguf` (57 F32 tensors) and all 20 malformed files. `bash parity/run_parity.sh`: `Baseline parity checks PASSED.`
+
+## 2. Tokenizer & F32 Math
+
+- [ ] **#5 — Implement BPE / SentencePiece tokenizer**
+  - Read vocab and merge scores directly from GGUF metadata; verify encode/decode round-trips against llama.cpp
+- [ ] **#6 — Define a ComputeBackend effect interface**
+  - Use Blood's needs/provide so the forward pass is decoupled from CPU, Wasm, or FFI GPU implementations
+- [ ] **#7 — Implement core F32 tensor primitives**
+  - Matrix-vector multiply (GEMV), RMSNorm, Softmax, SiLU, and Rotary Positional Embeddings (RoPE)
+
+## 3. Transformer & KV Cache
+
+- [ ] **#8 — Build the Llama Transformer block**
+  - Attention (Q/K/V projections + Grouped-Query Attention) and SwiGLU feed-forward network
+- [ ] **#9 — Implement the KV Cache & Prefill/Decode loop**
+  - Store past K/V projections per layer so decode generates one token at a time without recomputing history
+- [ ] **#10 — Pass the Golden Parity Test**
+  - Confirm logits and greedy-decoded text match llama.cpp token-for-token on your reference F32 model
+
+## 4. Quantization & Speed
+
+- [ ] **#11 — Add Q8_0 and Q4_K_M dequantization kernels**
+  - Start with Q8_0 (simplest block format), then Q4_K_M; fuse dequantize + dot-product in the inner loop
+- [ ] **#12 — Parallelize matrix-vector multiplies**
+  - Split output rows across CPU threads and lean on Blood's compiler-proven bounds checks for SIMD vectorization
+
+## 5. Sampling, CLI & Server
+
+- [ ] **#13 — Implement token samplers**
+  - Temperature, Top-K, Top-P (nucleus), Min-P, and repetition penalty
+- [ ] **#14 — Build the streaming CLI (bllama-cli)**
+  - Use @derive for CLI flags and stream decoded tokens to stdout as they are generated
+- [ ] **#15 — Build OpenAI-compatible HTTP server (bllama-server)**
+  - Expose /v1/chat/completions with Server-Sent Events (SSE) using Blood's built-in HTTP and structured concurrency
+
+## 6. Verification & Backends
+
+- [ ] **#16 — Write property tests & model checks**
+  - Fuzz the GGUF parser with malformed byte streams and use verify on KV-cache eviction / context shifting invariants
+- [ ] **#17 — Compile to WebAssembly or attach GPU FFI**
+  - Provide a Wasm build for in-browser small models, or bind Metal/CUDA/Vulkan kernels behind your ComputeBackend effect

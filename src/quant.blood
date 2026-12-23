@@ -1,0 +1,320 @@
+/// Half-precision and quantized tensor formats: Checklist Item #11.
+///
+/// ggml multiplies a quantized row by activations that are themselves rounded to 8 bits. These
+/// kernels round the same way and add in the same order as ggml does on x86-64 with AVX2, so every
+/// result has the same bits.
+namespace bllama.quant
+
+// `ggml_type` values.
+pub const F32: u32 = 0
+pub const F16: u32 = 1
+pub const Q4_0: u32 = 2
+pub const Q8_0: u32 = 8
+pub const Q4_K: u32 = 12
+pub const Q6_K: u32 = 14
+
+pub fn is_supported(kind: u32) -> bool {
+    kind == F32 || kind == F16 || kind == Q4_0 || kind == Q8_0 || kind == Q4_K || kind == Q6_K
+}
+
+/// A vector rounded to the form its matrix's format is multiplied with. Reused between calls.
+pub struct Activations {
+    /// The values unrounded, for F32 and F16 rows.
+    priv exact: Vec<f32>,
+    priv q: Vec<i8>,
+    /// One scale per block of `q`.
+    priv scale: Vec<f32>,
+    /// Sums of 16 neighbouring values of `q`, for K-quants.
+    priv sums: Vec<i32>,
+}
+
+pub fn Activations.new() -> Activations { Activations { exact: [], q: [], scale: [], sums: [] } }
+
+/// Rounds `x` for multiplying with rows of type `kind`.
+pub fn Activations.set(mut a: Activations, kind: u32, x: [f32]) {
+    a.exact.clear()
+    a.q.clear()
+    a.scale.clear()
+    a.sums.clear()
+    if kind == F32 || kind == F16 {
+        for v in x { a.exact.push(v) }
+    } else if kind == Q4_0 || kind == Q8_0 {
+        a.set_q8_0(x)
+    } else {
+        a.set_q8_k(x)
+    }
+}
+
+fn Activations.set_q8_0(mut a: Activations, x: [f32]) {
+    for b in 0..x.len() / 32 {
+        let block = x[b * 32..b * 32 + 32]
+        let max: f32 = 0.0
+        for v in block { max = std.f32.max(max, std.f32.abs(v)) }
+        a.scale.push((max / 127.0f32).to_f16().to_f32())
+        let inverse = if max != 0.0 { 127.0f32 / max } else { 0.0 }
+        for v in block { a.q.push(std.f32.round_ties_even(v * inverse).to_i8()) }
+    }
+}
+
+fn Activations.set_q8_k(mut a: Activations, x: [f32]) {
+    for b in 0..x.len() / 256 {
+        let block = x[b * 256..b * 256 + 256]
+        // The value furthest from zero, with its sign.
+        let max: f32 = 0.0
+        for v in block { if std.f32.abs(v) > std.f32.abs(max) { max = v } }
+        let inverse = if max != 0.0 { -127.0f32 / max } else { 0.0 }
+        a.scale.push(if max != 0.0 { 1.0f32 / inverse } else { 0.0 })
+        for v in block { a.q.push(std.f32.min(127.0, std.f32.round_ties_even(v * inverse)).to_i8()) }
+        for group in 0..16u64 {
+            let sum: i32 = 0
+            for i in 0..16u64 { sum += a.q[b * 256 + group * 16 + i].to_i32() }
+            a.sums.push(sum)
+        }
+    }
+}
+
+/// Whether llama.cpp stores this matrix with 8 rows interleaved, which changes how it rounds sums.
+pub fn is_interleaved(kind: u32, rows: u64) -> bool { (kind == Q4_0 || kind == Q4_K) && rows % 8 == 0 }
+
+/// Dot product of one encoded row with the vector last given to `Activations.set` for `kind`.
+/// `interleaved` selects the rounding of ggml's 8-row kernels; see `is_interleaved`.
+pub fn Activations.dot(a: Activations, kind: u32, interleaved: bool, row: [u8]) -> f32 {
+    if kind == F32 { return dot_f32(row, a.exact) }
+    if kind == F16 { return dot_f16(row, a.exact) }
+    if kind == Q8_0 { return a.dot_q8_0(row) }
+    if kind == Q4_0 { return a.dot_q4_0(row, interleaved) }
+    if kind == Q4_K { return if interleaved { a.dot_q4_k_interleaved(row) } else { a.dot_q4_k(row) } }
+    a.dot_q6_k(row)
+}
+
+fn Activations.dot_q8_0(a: Activations, row: [u8]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    for b in 0..a.scale.len() {
+        let at = b * 34
+        let ints = std.simd.i8x32.sdot(
+            std.simd.i32x8.splat(0), std.simd.i8x32.load(row, at + 2), std.simd.i8x32.load_slice(a.q, b * 32))
+        let scale = std.simd.f32x8.splat(f16_le(row, at) * a.scale[b])
+        acc = std.simd.f32x8.fma(scale, ints.to_f32(), acc)
+    }
+    bllama.mathf.sum8(std.simd.f32x8.to_array(acc))
+}
+
+fn Activations.dot_q4_0(a: Activations, row: [u8], interleaved: bool) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let total: f32 = 0.0
+    let w: [i8; 32] = [0; 32]
+    for b in 0..a.scale.len() {
+        let at = b * 18
+        for i in 0..16u64 {
+            let byte = row[at + 2 + i].to_i32()
+            w[i] = ((byte & 15) - 8).to_i8()
+            w[i + 16] = ((byte >> 4) - 8).to_i8()
+        }
+        let ints = std.simd.i8x32.sdot(
+            std.simd.i32x8.splat(0), std.simd.i8x32.from_array(w), std.simd.i8x32.load_slice(a.q, b * 32))
+        let scale = f16_le(row, at) * a.scale[b]
+        if interleaved {
+            total = std.f32.fma(std.simd.i32x8.reduce_add(ints).to_f32(), scale, total)
+        } else {
+            acc = std.simd.f32x8.fma(std.simd.f32x8.splat(scale), ints.to_f32(), acc)
+        }
+    }
+    if interleaved { total } else { bllama.mathf.sum8(std.simd.f32x8.to_array(acc)) }
+}
+
+fn Activations.dot_q4_k_interleaved(a: Activations, row: [u8]) -> f32 {
+    let total: f32 = 0.0
+    let min_total: f32 = 0.0
+    let w: [i8; 32] = [0; 32]
+    for b in 0..a.scale.len() {
+        let block = row[b * 144..b * 144 + 144]
+        let ints: i32 = 0
+        let mins: i32 = 0
+        for j in 0..8u64 {
+            let (scale, min) = scale_min_k4(block[4..16], j)
+            unpack_q4_k(block, j, mut w)
+            ints += scale * std.simd.i32x8.reduce_add(dot_lanes(w, a.q, b * 256 + j * 32))
+            mins += min * (a.sums[b * 16 + j * 2] + a.sums[b * 16 + j * 2 + 1])
+        }
+        total = std.f32.fma(ints.to_f32(), f16_le(block, 0) * a.scale[b], total)
+        min_total = std.f32.fma(mins.to_f32(), f16_le(block, 2) * a.scale[b], min_total)
+    }
+    total - min_total
+}
+
+fn Activations.dot_q4_k(a: Activations, row: [u8]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let min_acc: [f32; 4] = [0.0; 4]
+    let w: [i8; 32] = [0; 32]
+    for b in 0..a.scale.len() {
+        let block = row[b * 144..b * 144 + 144]
+        let ints: [i32; 8] = [0; 8]
+        let mins: [i32; 4] = [0; 4]
+        for j in 0..8u64 {
+            let (scale, min) = scale_min_k4(block[4..16], j)
+            unpack_q4_k(block, j, mut w)
+            let lanes = std.simd.i32x8.to_array(dot_lanes(w, a.q, b * 256 + j * 32))
+            for k in 0..8u64 { ints[k] += scale * lanes[k] }
+            mins[j / 2] += min * (a.sums[b * 16 + j * 2] + a.sums[b * 16 + j * 2 + 1])
+        }
+        let scale = std.simd.f32x8.splat(f16_le(block, 0) * a.scale[b])
+        acc = std.simd.f32x8.fma(scale, std.simd.i32x8.from_array(ints).to_f32(), acc)
+        let min_scale = -(f16_le(block, 2) * a.scale[b])
+        for k in 0..4u64 { min_acc[k] = std.f32.fma(min_scale, mins[k].to_f32(), min_acc[k]) }
+    }
+    bllama.mathf.sum8(std.simd.f32x8.to_array(acc)) + ((min_acc[0] + min_acc[2]) + (min_acc[1] + min_acc[3]))
+}
+
+fn Activations.dot_q6_k(a: Activations, row: [u8]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let w: [i8; 32] = [0; 32]
+    for b in 0..a.scale.len() {
+        let block = row[b * 210..b * 210 + 210]
+        let ints: [i32; 8] = [0; 8]
+        for j in 0..8u64 {
+            unpack_q6_k(block, j, mut w)
+            let lanes = std.simd.i32x8.to_array(dot_lanes(w, a.q, b * 256 + j * 32))
+            // Each 32 values span two 16-value groups with their own scales.
+            let first = block[192 + j * 2].to_i8().to_i32()
+            let second = block[193 + j * 2].to_i8().to_i32()
+            for k in 0..4u64 {
+                ints[k] += first * lanes[k]
+                ints[k + 4] += second * lanes[k + 4]
+            }
+            // The offset of 32 on every weight, taken from the lane where ggml takes it.
+            ints[j] -= 32 * (first * a.sums[b * 16 + j * 2] + second * a.sums[b * 16 + j * 2 + 1])
+        }
+        let scale = std.simd.f32x8.splat(f16_le(block, 208) * a.scale[b])
+        acc = std.simd.f32x8.fma(scale, std.simd.i32x8.from_array(ints).to_f32(), acc)
+    }
+    bllama.mathf.sum8(std.simd.f32x8.to_array(acc))
+}
+
+/// Dot products of 8 groups of 4 neighbouring values.
+fn dot_lanes(w: [i8; 32], q: [i8], at: u64) -> simd<i32, 8> {
+    std.simd.i8x32.sdot(std.simd.i32x8.splat(0), std.simd.i8x32.from_array(w), std.simd.i8x32.load_slice(q, at))
+}
+
+/// Unpacks the 6-bit scale and minimum of sub-block `j` (0 to 7) from a Q4_K block's 12 packed bytes.
+fn scale_min_k4(packed: [u8], j: u64) -> (i32, i32) {
+    if j < 4 { return ((packed[j] & 63).to_i32(), (packed[j + 4] & 63).to_i32()) }
+    let low = packed[j + 4].to_i32()
+    (
+        (low & 15) | (packed[j - 4].to_i32() >> 6 << 4),
+        (low >> 4) | (packed[j].to_i32() >> 6 << 4),
+    )
+}
+
+/// Unpacks values `32 * j..32 * j + 32` of a Q4_K block.
+fn unpack_q4_k(block: [u8], j: u64, mut w: [i8; 32]) {
+    let from = 16 + j / 2 * 32
+    let shift = (j % 2 * 4).to_u32()
+    for i in 0..32u64 { w[i] = ((block[from + i].to_u32() >> shift) & 15).to_i8() }
+}
+
+/// Unpacks values `32 * j..32 * j + 32` of a Q6_K block: 4 low bits and 2 high bits, 32 too large.
+fn unpack_q6_k(block: [u8], j: u64, mut w: [i8; 32]) {
+    let low_at = j / 4 * 64 + j % 2 * 32
+    let high_at = 128 + j / 4 * 32
+    let low_shift = (j % 4 / 2 * 4).to_i32()
+    let high_shift = (j % 4 * 2).to_i32()
+    for i in 0..32u64 {
+        let low = (block[low_at + i].to_i32() >> low_shift) & 15
+        let high = (block[high_at + i].to_i32() >> high_shift) & 3
+        w[i] = (low | high << 4).to_i8()
+    }
+}
+
+/// Decodes a whole row to F32, matching ggml's `dequantize_row_*` functions.
+pub fn decode_row(kind: u32, row: [u8], mut out: [f32]) {
+    let n = out.len()
+    if kind == F32 {
+        for i in 0..n { out[i] = f32_le(row, i * 4) }
+    } else if kind == F16 {
+        for i in 0..n { out[i] = f16_le(row, i * 2) }
+    } else if kind == Q8_0 {
+        for i in 0..n {
+            let at = i / 32 * 34
+            out[i] = row[at + 2 + i % 32].to_i8().to_f32() * f16_le(row, at)
+        }
+    } else if kind == Q4_0 {
+        for i in 0..n {
+            let at = i / 32 * 18
+            let byte = row[at + 2 + i % 16].to_i32()
+            let q = if i % 32 < 16 { byte & 15 } else { byte >> 4 }
+            out[i] = (q - 8).to_f32() * f16_le(row, at)
+        }
+    } else if kind == Q4_K {
+        for i in 0..n {
+            let block = row[i / 256 * 144..i / 256 * 144 + 144]
+            let j = i % 256 / 32
+            let (scale, min) = scale_min_k4(block[4..16], j)
+            let q = (block[16 + j / 2 * 32 + i % 32].to_u32() >> (j % 2 * 4).to_u32()) & 15
+            out[i] = f16_le(block, 0) * scale.to_f32() * q.to_f32() - f16_le(block, 2) * min.to_f32()
+        }
+    } else {
+        let w: [i8; 32] = [0; 32]
+        for i in 0..n {
+            let block = row[i / 256 * 210..i / 256 * 210 + 210]
+            if i % 32 == 0 { unpack_q6_k(block, i % 256 / 32, mut w) }
+            let scale = block[192 + i % 256 / 16].to_i8().to_f32()
+            out[i] = f16_le(block, 208) * scale * (w[i % 32].to_i32() - 32).to_f32()
+        }
+    }
+}
+
+/// Reads the little-endian F32 at byte `at`.
+pub fn f32_le(d: [u8], at: u64) -> f32 {
+    let bits = d[at].to_u32() | d[at + 1].to_u32() << 8 | d[at + 2].to_u32() << 16 | d[at + 3].to_u32() << 24
+    std.f32.from_bits(bits)
+}
+
+/// Reads the little-endian F16 at byte `at`.
+pub fn f16_le(d: [u8], at: u64) -> f32 { std.f16.from_bits(d[at].to_u16() | d[at + 1].to_u16() << 8).to_f32() }
+
+/// Dot product of little-endian F32 bytes with `x`, summed in 32 lanes like ggml.
+fn dot_f32(w: [u8], x: [f32]) -> f32 {
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let whole = x.len() / 32 * 32
+    let i: u64 = 0
+    while i < whole {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4), std.simd.f32x8.load_slice(x, i), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 32), std.simd.f32x8.load_slice(x, i + 8), s1)
+        s2 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 64), std.simd.f32x8.load_slice(x, i + 16), s2)
+        s3 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 96), std.simd.f32x8.load_slice(x, i + 24), s3)
+        i += 32
+    }
+    let total = sum_vectors(s0, s1, s2, s3)
+    for j in whole..x.len() { total += f32_le(w, j * 4) * x[j] }
+    total
+}
+
+fn dot_f16(w: [u8], x: [f32]) -> f32 {
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let whole = x.len() / 32 * 32
+    let i: u64 = 0
+    while i < whole {
+        s0 = std.simd.f32x8.fma(std.simd.f16x8.load(w, i * 2).to_f32(), std.simd.f32x8.load_slice(x, i), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f16x8.load(w, i * 2 + 16).to_f32(), std.simd.f32x8.load_slice(x, i + 8), s1)
+        s2 = std.simd.f32x8.fma(std.simd.f16x8.load(w, i * 2 + 32).to_f32(), std.simd.f32x8.load_slice(x, i + 16), s2)
+        s3 = std.simd.f32x8.fma(std.simd.f16x8.load(w, i * 2 + 48).to_f32(), std.simd.f32x8.load_slice(x, i + 24), s3)
+        i += 32
+    }
+    // Unlike the F32 kernel, ggml's F16 kernel adds the tail in F64.
+    let total = sum_vectors(s0, s1, s2, s3).to_f64()
+    for j in whole..x.len() { total += (f16_le(w, j * 2) * x[j]).to_f64() }
+    total.to_f32()
+}
+
+/// Adds four running totals in the order of ggml's `GGML_F32_VEC_REDUCE`.
+pub fn sum_vectors(s0: simd<f32, 8>, s1: simd<f32, 8>, s2: simd<f32, 8>, s3: simd<f32, 8>) -> f32 {
+    let s = std.simd.f32x8.to_array(
+        std.simd.f32x8.add(std.simd.f32x8.add(s0, s2), std.simd.f32x8.add(s1, s3)))
+    ((s[0] + s[4]) + (s[1] + s[5])) + ((s[2] + s[6]) + (s[3] + s[7]))
+}

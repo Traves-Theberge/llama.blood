@@ -1,0 +1,80 @@
+/// The `bllama-cli` program: Checklist Items #1 and #14.
+namespace bllama
+
+/// Generates text from a GGUF model.
+@derive(cli.Command)
+struct Args {
+    @cli.Command(short: "m", help: "Path to a GGUF model")
+    model: str,
+    @cli.Command(short: "p", help: "Text to continue")
+    prompt: str,
+    @cli.Command(short: "n", help: "Most tokens to generate", default: "32")
+    max_tokens: u64,
+    @cli.Command(short: "c", help: "Context size in tokens; 0 uses the model's own", default: "0")
+    ctx: u64,
+    @cli.Command(help: "Write every step's logits here as little-endian F32", default: "")
+    logits_out: str,
+    @cli.Command(help: "Write prompt and generated token IDs here as JSON", default: "")
+    tokens_out: str,
+}
+
+@derive(std.Json)
+struct TokenDump { prompt_tokens: Vec<u32>, generated_tokens: Vec<u32> }
+
+/// A failure to show the user.
+struct Failure { message: str }
+
+fn run(a: Args) -> ()
+needs { std.sys.Fs, std.sys.Stdio, bllama.backend.ComputeBackend }
+fails { std.sys.IoError, Failure } {
+    let file = std.sys.Fs.read(a.model)?
+    let info = bllama.loader.open(file) catch { e => fail Failure { message: "cannot load the model: $e" } }
+    let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch { e => fail Failure { message: "cannot use the vocabulary: $e" } }
+    let model = bllama.model.Model.load(file, info) catch { e => fail Failure { message: "cannot use the weights: $e" } }
+    let session = bllama.model.Session.new(model.config, if a.ctx == 0 { model.config.train_ctx } else { a.ctx })
+
+    let dump = TokenDump { prompt_tokens: tokenizer.encode(a.prompt), generated_tokens: [] }
+    let logits = std.bytes.Bytes.new()
+    for id in dump.prompt_tokens { step(model, file, mut session, id)? }
+
+    let text = bllama.tokenizer.StreamDecoder.new()
+    while dump.generated_tokens.len() < a.max_tokens {
+        if !a.logits_out.is_empty() {
+            for v in session.logits { logits.push_u32_le(v.to_bits()) }
+        }
+        let id = bllama.sampler.argmax(session.logits)
+        dump.generated_tokens.push(id)
+        if id == tokenizer.eos { break }
+        std.sys.Stdio.write_out(text.push(tokenizer, id) catch { e => fail Failure { message: "cannot decode token $id: $e" } })?
+        if dump.generated_tokens.len() == a.max_tokens || session.pos == session.ctx { break }
+        step(model, file, mut session, id)?
+    }
+    std.sys.Stdio.write_out(text.finish())?
+    std.sys.Stdio.write_out("\n")?
+
+    if !a.logits_out.is_empty() { std.sys.Fs.write(a.logits_out, logits.into_vec())? }
+    if !a.tokens_out.is_empty() { std.sys.write_text(a.tokens_out, std.json.encode(dump))? }
+}
+
+fn step(m: bllama.model.Model, file: [u8], mut s: bllama.model.Session, id: u32) -> ()
+needs { bllama.backend.ComputeBackend } fails { Failure } {
+    m.forward(file, mut s, id) catch { e => fail Failure { message: "cannot run the model: $e" } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } {
+        try {
+            run(cli.parse<Args>(std.os.args())?)?
+            0
+        } catch {
+            std.sys.IoError { .. } => report("could not read or write a file"),
+            Failure { message } => report(message),
+            u => cli.report(u),
+        }
+    }
+}
+
+fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bllama-cli: $message")
+    1
+}

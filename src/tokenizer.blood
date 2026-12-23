@@ -1,0 +1,211 @@
+/// SentencePiece tokenizer read from GGUF metadata: Checklist Item #5.
+///
+/// Matches llama.cpp's `llama` vocabulary type: the text is split into characters, then the
+/// adjacent pair whose merged piece scores highest is joined until no pair forms a known piece.
+namespace bllama.tokenizer
+
+const SPACE: str = "\u{2581}"
+const NONE: u64 = std.u64.MAX
+
+// Values of `tokenizer.ggml.token_type`.
+const KIND_UNKNOWN: u32 = 2
+const KIND_CONTROL: u32 = 3
+const KIND_BYTE: u32 = 6
+
+@derive(Copy, Eq, Show)
+pub enum TokenizerError { Unsupported, BadVocab, UnknownToken }
+
+pub struct Tokenizer {
+    priv pieces: Vec<str>,
+    priv scores: Vec<f32>,
+    priv kinds: Vec<u32>,
+    priv ids: Map<str, u32>,
+    priv byte_ids: Vec<u32>,
+    pub bos: u32,
+    pub eos: u32,
+    priv add_bos: bool,
+    priv add_space_prefix: bool,
+}
+
+/// Reads the vocabulary of a file already accepted by `bllama.loader.open`.
+pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
+    if (gguf.get_str(file, "tokenizer.ggml.model") ?? "") != "llama" { fail .Unsupported }
+
+    let .Some(tokens) = gguf.get_array_info(file, "tokenizer.ggml.tokens") else { fail .BadVocab }
+    if tokens.elem_type != .String || tokens.count == 0 { fail .BadVocab }
+    let pieces: Vec<str> = []
+    let ids: Map<str, u32> = Map.new()
+    let pos = tokens.data_offset
+    for id in 0..tokens.count {
+        let .Some(read) = gguf.read_str_span(file, pos, gguf.MAX_STR_LEN) else { fail .BadVocab }
+        let .Some(piece) = read.span.to_str(file) else { fail .BadVocab }
+        ids.insert(piece.clone(), id.to_u32())
+        pieces.push(piece)
+        pos = read.next
+    }
+
+    let scores: Vec<f32> = []
+    for bits in words(file, "tokenizer.ggml.scores", .Float32, tokens.count)? {
+        let score = std.f32.from_bits(bits)
+        if !score.is_finite() { fail .BadVocab }
+        scores.push(score)
+    }
+    let kinds = words(file, "tokenizer.ggml.token_type", .Int32, tokens.count)?
+
+    let byte_ids: Vec<u32> = []
+    for b in 0..256u64 {
+        let name = "<0x"
+        name.push(std.enc.hex_str_in([b.to_u8()], .Upper))
+        name.push(">")
+        let .Some(id) = ids.lookup_str(name) else { fail .BadVocab }
+        byte_ids.push(id)
+    }
+
+    let bos = gguf.get_u32(file, "tokenizer.ggml.bos_token_id") ?? 1
+    let eos = gguf.get_u32(file, "tokenizer.ggml.eos_token_id") ?? 2
+    if bos.to_u64() >= tokens.count || eos.to_u64() >= tokens.count { fail .BadVocab }
+    Tokenizer {
+        pieces, scores, kinds, ids, byte_ids, bos, eos,
+        add_bos: gguf.get_bool(file, "tokenizer.ggml.add_bos_token") ?? true,
+        add_space_prefix: gguf.get_bool(file, "tokenizer.ggml.add_space_prefix") ?? true,
+    }
+}
+
+/// Reads a metadata array of `count` 32-bit values as raw bits.
+fn words(file: [u8], key: str, kind: gguf.ValueType, count: u64) -> Vec<u32> fails { TokenizerError } {
+    let .Some(info) = gguf.get_array_info(file, key) else { fail .BadVocab }
+    if info.elem_type != kind || info.count != count { fail .BadVocab }
+    let bytes = bllama.weights.slice(file, info.data_offset, count * 4) catch { _ => fail .BadVocab }
+    let r = std.bytes.Reader.new(bytes)
+    let out: Vec<u32> = []
+    for _i in 0..count {
+        let .Some(bits) = r.u32_le() else { fail .BadVocab }
+        out.push(bits)
+    }
+    out
+}
+
+/// A run of text that is one piece so far, linked to its neighbours. A merged-away symbol has `len` 0.
+@derive(Copy)
+struct Symbol { start: u64, len: u64, prev: u64, next: u64 }
+
+/// A candidate merge. `len` is the merged length, which shows whether either side has changed since.
+@derive(Copy, Eq)
+struct Merge { score: f32, left: u64, right: u64, len: u64 }
+
+impl std.Ord for Merge {
+    // Highest score first, then leftmost.
+    fn cmp(a: Merge, b: Merge) -> std.Ordering {
+        if a.score > b.score { return .Greater }
+        if a.score < b.score { return .Less }
+        b.left.cmp(a.left)
+    }
+    // `load` rejects non-finite scores, so any two merges can be compared.
+    fn unordered(_m: Merge) -> bool { false }
+}
+
+/// Converts `text` to token IDs. Special tokens written in `text` are treated as plain text.
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if t.add_bos { out.push(t.bos) }
+    if text.is_empty() { return out }
+
+    let escaped = if t.add_space_prefix { SPACE.clone() } else { "" }
+    escaped.push(text.replace(" ", SPACE))
+
+    let symbols: Vec<Symbol> = []
+    let at: u64 = 0
+    while at < escaped.len() {
+        let len = std.text.decode_char(escaped, at).len
+        let i = symbols.len()
+        let next = if at + len < escaped.len() { i + 1 } else { NONE }
+        symbols.push(Symbol { start: at, len, prev: if i == 0 { NONE } else { i - 1 }, next })
+        at += len
+    }
+
+    let queue: std.BinaryHeap<Merge> = std.BinaryHeap.new()
+    for i in 1..symbols.len() { t.propose(escaped, symbols, i - 1, i, mut queue) }
+    while queue.pop() is .Some(m) {
+        let left = symbols[m.left]
+        let right = symbols[m.right]
+        if left.len == 0 || right.len == 0 || left.len + right.len != m.len { continue }
+        symbols[m.left].len = m.len
+        symbols[m.left].next = right.next
+        symbols[m.right].len = 0
+        if right.next != NONE {
+            symbols[right.next].prev = m.left
+            t.propose(escaped, symbols, m.left, right.next, mut queue)
+        }
+        if left.prev != NONE { t.propose(escaped, symbols, left.prev, m.left, mut queue) }
+    }
+
+    for s in symbols {
+        if s.len == 0 { continue }
+        let piece: view str = escaped[s.start..s.start + s.len]
+        if t.ids.lookup_str(piece) is .Some(id) {
+            out.push(id)
+        } else {
+            for i in 0..piece.len() { out.push(t.byte_ids[piece.byte(i).to_u64()]) }
+        }
+    }
+    out
+}
+
+/// Queues the merge of two neighbouring symbols if it forms a known piece.
+fn Tokenizer.propose(
+    t: Tokenizer, text: str, symbols: [Symbol], left: u64, right: u64, mut queue: std.BinaryHeap<Merge>,
+) {
+    let start = symbols[left].start
+    let len = symbols[left].len + symbols[right].len
+    let piece: view str = text[start..start + len]
+    if t.ids.lookup_str(piece) is .Some(id) {
+        queue.push(Merge { score: t.scores[id.to_u64()], left, right, len })
+    }
+}
+
+/// Appends the bytes `id` stands for. Control tokens such as BOS add nothing.
+pub fn Tokenizer.push_piece(t: Tokenizer, id: u32, mut out: std.bytes.Bytes) fails { TokenizerError } {
+    let i = id.to_u64()
+    if i >= t.pieces.len() { fail .UnknownToken }
+    let kind = t.kinds[i]
+    if kind == KIND_CONTROL || kind == KIND_UNKNOWN { return }
+    if kind == KIND_BYTE {
+        for b in 0..256u64 {
+            if t.byte_ids[b] == id { out.push_byte(b.to_u8()) }
+        }
+        return
+    }
+    out.push_str(t.pieces[i].replace(SPACE, " "))
+}
+
+/// Turns a stream of tokens into text, holding back a character until all of its bytes arrive.
+pub struct StreamDecoder { priv pending: std.bytes.Bytes }
+
+pub fn StreamDecoder.new() -> StreamDecoder { StreamDecoder { pending: std.bytes.Bytes.new() } }
+
+/// Adds one token and returns the text that is now complete.
+pub fn StreamDecoder.push(mut d: StreamDecoder, t: Tokenizer, id: u32) -> str fails { TokenizerError } {
+    t.push_piece(id, mut d.pending)?
+    let ready = d.pending.len() - incomplete_suffix(d.pending)
+    let text = std.text.from_utf8_lossy(d.pending.view_range(0, ready))
+    d.pending.consume(ready)
+    text
+}
+
+/// Returns whatever is still held back, with U+FFFD in place of an unfinished character.
+pub fn StreamDecoder.finish(mut d: StreamDecoder) -> str {
+    let text = std.text.from_utf8_lossy(d.pending)
+    d.pending.clear()
+    text
+}
+
+/// Length of a UTF-8 character at the end of `d` that still needs more bytes.
+fn incomplete_suffix(d: [u8]) -> u64 {
+    for back in 1..=std.num.min(3u64, d.len()) {
+        let b = d[d.len() - back]
+        if b >= 0x80 && b < 0xC0 { continue }
+        let need: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+        return if need > back { back } else { 0 }
+    }
+    0
+}

@@ -1,0 +1,11 @@
+/// Choosing the next token: Checklist Item #13.
+namespace bllama.sampler
+
+/// Index of the highest score; the first one wins a tie, as in llama.cpp.
+pub fn argmax(logits: [f32]) -> u32 {
+    let best: u64 = 0
+    for i in 1..logits.len() {
+        if logits[i] > logits[best] { best = i }
+    }
+    best.to_u32()
+}

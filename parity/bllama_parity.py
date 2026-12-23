@@ -1,0 +1,1467 @@
+#!/usr/bin/env python3
+"""
+bllama_parity.py - Parity Verification & Reference Suite for bllama vs. llama.cpp
+
+Zero external dependencies for core checks (Python 3.10+ stdlib only).
+Optional: `llama-cpp-python` is only imported when running `dump-ref`.
+
+Subcommands:
+  self-test        Run built-in verification suite across all checks
+  inspect-gguf     Safely validate a GGUF v3 header, metadata, and tensor table
+  make-fixture     Write a tiny valid synthetic GGUF v3 fixture for smoke tests
+  make-malformed   Write every malformed GGUF case to disk for the Blood parser tests
+  check-fixtures   Verify checked-in fixtures match freshly generated ones exactly
+  quant-vectors    Generate deterministic FP16/Q4_0/Q8_0/Q4_K/Q6_K JSON test vectors
+  dump-ref         Capture golden prompt tokens, logits, and greedy outputs via llama-cpp-python
+  dump-tokenizer   Capture llama.cpp token IDs and decoded bytes for tricky strings
+  dump-kernels     Capture ggml's own row dot products for every supported tensor type
+  compare-logits   Compare bllama vs. reference logits (max diff, RMSE, cosine, KL, top-1)
+  compare-tokens   Compare bllama vs. reference token-ID sequences
+  parity-suite     Run many prompts through llama.cpp and bllama and compare every step
+  verify-sse       Validate /v1/chat/completions SSE streaming schema on a running server
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# Constants matching ggml-org/ggml docs/gguf.md, include/ggml.h, ggml-common.h
+# ---------------------------------------------------------------------------
+
+GGUF_MAGIC = b"GGUF"
+GGUF_VERSION_V3 = 3
+MAX_KEY_BYTES = 65535
+MAX_TENSOR_NAME_BYTES = 64
+MAX_TENSOR_DIMS = 4
+DEFAULT_ALIGNMENT = 32
+
+# Hard defensive caps against malformed/crafted GGUF files (CVE-2024-25666/25667 class)
+MAX_TENSOR_COUNT = 1_000_000
+MAX_KV_COUNT = 1_000_000
+MAX_ARRAY_LEN = 16_000_000
+MAX_STRING_BYTES = 64 * 1024 * 1024
+
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+
+# gguf_metadata_value_type
+GGUF_TYPE_UINT8 = 0
+GGUF_TYPE_INT8 = 1
+GGUF_TYPE_UINT16 = 2
+GGUF_TYPE_INT16 = 3
+GGUF_TYPE_UINT32 = 4
+GGUF_TYPE_INT32 = 5
+GGUF_TYPE_FLOAT32 = 6
+GGUF_TYPE_BOOL = 7
+GGUF_TYPE_STRING = 8
+GGUF_TYPE_ARRAY = 9
+GGUF_TYPE_UINT64 = 10
+GGUF_TYPE_INT64 = 11
+GGUF_TYPE_FLOAT64 = 12
+
+SCALAR_SIZES: dict[int, tuple[str, int]] = {
+    GGUF_TYPE_UINT8: ("B", 1),
+    GGUF_TYPE_INT8: ("b", 1),
+    GGUF_TYPE_UINT16: ("H", 2),
+    GGUF_TYPE_INT16: ("h", 2),
+    GGUF_TYPE_UINT32: ("I", 4),
+    GGUF_TYPE_INT32: ("i", 4),
+    GGUF_TYPE_FLOAT32: ("f", 4),
+    GGUF_TYPE_BOOL: ("B", 1),
+    GGUF_TYPE_UINT64: ("Q", 8),
+    GGUF_TYPE_INT64: ("q", 8),
+    GGUF_TYPE_FLOAT64: ("d", 8),
+}
+
+# Subset of enum ggml_type -> (name, block_elements, block_bytes)
+# Authoritative source: ggml-org/ggml/include/ggml.h & src/ggml-common.h
+GGML_TYPES: dict[int, tuple[str, int, int]] = {
+    0: ("F32", 1, 4),
+    1: ("F16", 1, 2),
+    2: ("Q4_0", 32, 18),
+    3: ("Q4_1", 32, 20),
+    6: ("Q5_0", 32, 22),
+    7: ("Q5_1", 32, 24),
+    8: ("Q8_0", 32, 34),
+    9: ("Q8_1", 32, 40),
+    10: ("Q2_K", 256, 84),
+    11: ("Q3_K", 256, 110),
+    12: ("Q4_K", 256, 144),
+    13: ("Q5_K", 256, 176),
+    14: ("Q6_K", 256, 210),
+    16: ("IQ2_XXS", 256, 66),
+    30: ("BF16", 1, 2),
+}
+
+PARITY_TIERS: dict[str, dict[str, float]] = {
+    "f32": {
+        "max_abs_diff": 1e-4,
+        "kl_divergence": 1e-7,
+        "top1_match_rate": 1.0,
+        "cosine_sim": 0.999999,
+    },
+    "q8_0": {
+        "max_abs_diff": 2e-2,
+        "kl_divergence": 1e-3,
+        "top1_match_rate": 0.98,
+        "cosine_sim": 0.9995,
+    },
+    "q4_k_m": {
+        "max_abs_diff": 5e-2,
+        "kl_divergence": 1e-2,
+        "top1_match_rate": 0.95,
+        "cosine_sim": 0.995,
+    },
+}
+
+
+class GgufParseError(ValueError):
+    """Raised when a GGUF file violates format or safety bounds."""
+
+
+def checked_align_up(offset: int, alignment: int) -> int:
+    if alignment <= 0 or alignment % 8 != 0:
+        raise GgufParseError(f"Invalid alignment {alignment}: must be positive multiple of 8")
+    rem = offset % alignment
+    return offset if rem == 0 else offset + (alignment - rem)
+
+
+class SafeByteReader:
+    def __init__(self, data: bytes, endian: str = "<") -> None:
+        self.data = data
+        self.len = len(data)
+        self.pos = 0
+        self.endian = endian
+
+    def remaining(self) -> int:
+        return self.len - self.pos
+
+    def read_bytes(self, n: int) -> bytes:
+        if n < 0 or n > self.remaining():
+            raise GgufParseError(
+                f"Unexpected EOF at pos={self.pos}: need {n} bytes, have {self.remaining()}"
+            )
+        out = self.data[self.pos : self.pos + n]
+        self.pos += n
+        return out
+
+    def unpack(self, fmt: str, size: int) -> tuple[Any, ...]:
+        raw = self.read_bytes(size)
+        return struct.unpack(self.endian + fmt, raw)
+
+    def read_u32(self) -> int:
+        return int(self.unpack("I", 4)[0])
+
+    def read_u64(self) -> int:
+        return int(self.unpack("Q", 8)[0])
+
+    def read_gguf_string(self, max_len: int = MAX_STRING_BYTES) -> str:
+        n = self.read_u64()
+        if n > max_len:
+            raise GgufParseError(f"String length {n} exceeds cap {max_len}")
+        raw = self.read_bytes(n)
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise GgufParseError(f"Invalid UTF-8 string at pos={self.pos - n}: {exc}") from exc
+
+    def read_metadata_value(self, vtype: int, allow_array: bool = True) -> Any:
+        if vtype in SCALAR_SIZES:
+            fmt, size = SCALAR_SIZES[vtype]
+            val = self.unpack(fmt, size)[0]
+            if vtype == GGUF_TYPE_BOOL:
+                if val not in (0, 1):
+                    raise GgufParseError(f"Invalid BOOL byte {val}")
+                return bool(val)
+            return val
+        if vtype == GGUF_TYPE_STRING:
+            return self.read_gguf_string(MAX_STRING_BYTES)
+        if vtype == GGUF_TYPE_ARRAY:
+            if not allow_array:
+                raise GgufParseError("Nested GGUF ARRAY values are forbidden")
+            elem_type = self.read_u32()
+            count = self.read_u64()
+            if elem_type == GGUF_TYPE_ARRAY:
+                raise GgufParseError("Nested GGUF ARRAY element type is forbidden")
+            if count > MAX_ARRAY_LEN:
+                raise GgufParseError(f"Array count {count} exceeds cap {MAX_ARRAY_LEN}")
+            if elem_type in SCALAR_SIZES:
+                _, elem_size = SCALAR_SIZES[elem_type]
+                if count * elem_size > self.remaining():
+                    raise GgufParseError(
+                        f"Array payload ({count} * {elem_size}) exceeds remaining bytes ({self.remaining()})"
+                    )
+            elif elem_type == GGUF_TYPE_STRING:
+                if count * 8 > self.remaining():
+                    raise GgufParseError("String array length prefixes exceed remaining bytes")
+            else:
+                raise GgufParseError(f"Unknown ARRAY element type {elem_type}")
+            return [self.read_metadata_value(elem_type, allow_array=False) for _ in range(count)]
+        raise GgufParseError(f"Unknown metadata value type {vtype}")
+
+
+@dataclass
+class TensorInfo:
+    name: str
+    dims: list[int]
+    ggml_type: int
+    type_name: str
+    offset: int
+    expected_bytes: int
+
+
+def tensor_byte_size(dims: list[int], ggml_type: int) -> int:
+    if ggml_type not in GGML_TYPES:
+        raise GgufParseError(f"Unsupported ggml_type id {ggml_type}")
+    _, block_elems, block_bytes = GGML_TYPES[ggml_type]
+    if not dims:
+        raise GgufParseError("Tensor has 0 dimensions")
+    for d in dims:
+        if d == 0:
+            raise GgufParseError("Tensor dimension cannot be 0")
+    ne0 = dims[0]
+    if ne0 % block_elems != 0:
+        raise GgufParseError(
+            f"Inner dimension ne0={ne0} is not divisible by block size {block_elems}"
+        )
+    row_bytes = (ne0 // block_elems) * block_bytes
+    other_elems = 1
+    for d in dims[1:]:
+        other_elems *= d
+        if other_elems > (1 << 50):
+            raise GgufParseError("Tensor element count overflow")
+    return row_bytes * other_elems
+
+
+def parse_gguf_bytes(data: bytes) -> dict[str, Any]:
+    """Safely parse and bounds-check an entire GGUF v3 byte buffer."""
+    if len(data) < 24:
+        raise GgufParseError(f"File too short ({len(data)} bytes) for GGUF header")
+    if data[:4] != GGUF_MAGIC:
+        raise GgufParseError(f"Bad magic bytes: {data[:4]!r}")
+
+    le_version = struct.unpack("<I", data[4:8])[0]
+    be_version = struct.unpack(">I", data[4:8])[0]
+    if le_version == GGUF_VERSION_V3:
+        endian = "<"
+    elif be_version == GGUF_VERSION_V3:
+        endian = ">"
+    else:
+        raise GgufParseError(
+            f"Unsupported GGUF version (le={le_version}, be={be_version}); expected {GGUF_VERSION_V3}"
+        )
+
+    r = SafeByteReader(data, endian=endian)
+    _magic = r.read_bytes(4)
+    version = r.read_u32()
+    tensor_count = r.read_u64()
+    kv_count = r.read_u64()
+
+    if tensor_count > MAX_TENSOR_COUNT:
+        raise GgufParseError(f"tensor_count {tensor_count} exceeds cap {MAX_TENSOR_COUNT}")
+    if kv_count > MAX_KV_COUNT:
+        raise GgufParseError(f"metadata_kv_count {kv_count} exceeds cap {MAX_KV_COUNT}")
+
+    metadata: dict[str, Any] = {}
+    for _ in range(kv_count):
+        key = r.read_gguf_string(MAX_KEY_BYTES)
+        if not key or not all(
+            ch.isascii() and (ch.islower() or ch.isdigit() or ch in "._") for ch in key
+        ):
+            raise GgufParseError(f"Invalid metadata key format: {key!r}")
+        if key in metadata:
+            raise GgufParseError(f"Duplicate metadata key: {key!r}")
+        vtype = r.read_u32()
+        metadata[key] = r.read_metadata_value(vtype)
+
+    alignment = metadata.get("general.alignment", DEFAULT_ALIGNMENT)
+    if not isinstance(alignment, int) or alignment <= 0 or alignment % 8 != 0:
+        raise GgufParseError(f"Invalid general.alignment={alignment!r}")
+
+    tensors: list[TensorInfo] = []
+    seen_names: set[str] = set()
+    for _ in range(tensor_count):
+        name = r.read_gguf_string(MAX_TENSOR_NAME_BYTES)
+        if name in seen_names:
+            raise GgufParseError(f"Duplicate tensor name: {name!r}")
+        seen_names.add(name)
+        n_dims = r.read_u32()
+        if n_dims == 0 or n_dims > MAX_TENSOR_DIMS:
+            raise GgufParseError(f"Tensor {name!r} has invalid n_dimensions={n_dims}")
+        dims = [r.read_u64() for _ in range(n_dims)]
+        ggml_type = r.read_u32()
+        offset = r.read_u64()
+        if offset % alignment != 0:
+            raise GgufParseError(
+                f"Tensor {name!r} offset {offset} is not aligned to {alignment}"
+            )
+        byte_sz = tensor_byte_size(dims, ggml_type)
+        tensors.append(
+            TensorInfo(
+                name=name,
+                dims=dims,
+                ggml_type=ggml_type,
+                type_name=GGML_TYPES[ggml_type][0],
+                offset=offset,
+                expected_bytes=byte_sz,
+            )
+        )
+
+    data_base = checked_align_up(r.pos, alignment)
+    if data_base > len(data):
+        raise GgufParseError(
+            f"Aligned tensor data start {data_base} exceeds file length {len(data)}"
+        )
+
+    for t in tensors:
+        end = data_base + t.offset + t.expected_bytes
+        if end > len(data):
+            raise GgufParseError(
+                f"Tensor {t.name!r} range [{data_base + t.offset}, {end}) exceeds file length {len(data)}"
+            )
+    # ggml counts the final tensor's alignment padding as part of the data section.
+    data_len = max((checked_align_up(t.offset + t.expected_bytes, alignment) for t in tensors), default=0)
+    if data_base + data_len > len(data):
+        raise GgufParseError(
+            f"Missing final tensor padding: need {data_base + data_len} bytes, have {len(data)}"
+        )
+    by_offset = sorted(tensors, key=lambda t: t.offset)
+    for prev, cur in zip(by_offset, by_offset[1:]):
+        if prev.offset + prev.expected_bytes > cur.offset:
+            raise GgufParseError(f"Tensors {prev.name!r} and {cur.name!r} overlap")
+
+    return {
+        "version": version,
+        "endian": "little" if endian == "<" else "big",
+        "alignment": alignment,
+        "data_base": data_base,
+        "kv_count": kv_count,
+        "tensor_count": tensor_count,
+        "metadata": metadata,
+        "tensors": [t.__dict__ for t in tensors],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Reference Quantization / Dequantization Math (matching ggml-quants.c)
+# ---------------------------------------------------------------------------
+
+def fp16_bits_to_f32(h: int) -> float:
+    """IEEE 754 binary16 bits (uint16) -> Python float rounded to binary32."""
+    val = struct.unpack("<e", struct.pack("<H", h & 0xFFFF))[0]
+    return struct.unpack("<f", struct.pack("<f", val))[0]
+
+
+def f32_to_fp16_bits(x: float) -> int:
+    return struct.unpack("<H", struct.pack("<e", x))[0]
+
+
+def f32_round(x: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def dequant_q4_0_block(block: bytes) -> list[float]:
+    assert len(block) == 18
+    d = fp16_bits_to_f32(struct.unpack_from("<H", block, 0)[0])
+    out = [0.0] * 32
+    for j in range(16):
+        b = block[2 + j]
+        out[j] = f32_round(((b & 0x0F) - 8) * d)
+        out[j + 16] = f32_round(((b >> 4) - 8) * d)
+    return out
+
+
+def dequant_q8_0_block(block: bytes) -> list[float]:
+    assert len(block) == 34
+    d = fp16_bits_to_f32(struct.unpack_from("<H", block, 0)[0])
+    qs = struct.unpack_from("<32b", block, 2)
+    return [f32_round(q * d) for q in qs]
+
+
+def get_scale_min_k4(j: int, scales: bytes) -> tuple[int, int]:
+    """Exact port of get_scale_min_k4() from ggml-org/ggml/src/ggml-quants.c."""
+    if j < 4:
+        return (scales[j] & 63, scales[j + 4] & 63)
+    d = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4)
+    m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4)
+    return (d, m)
+
+
+def dequant_q4_k_block(block: bytes) -> list[float]:
+    """Exact port of dequantize_row_q4_K() for one 256-element super-block (144 bytes)."""
+    assert len(block) == 144
+    d_raw, dmin_raw = struct.unpack_from("<HH", block, 0)
+    d = fp16_bits_to_f32(d_raw)
+    dmin = fp16_bits_to_f32(dmin_raw)
+    scales = block[4:16]
+    qs = block[16:144]
+
+    out: list[float] = []
+    q_off = 0
+    is_idx = 0
+    for _chunk in range(0, 256, 64):
+        sc1, mn1 = get_scale_min_k4(is_idx, scales)
+        d1 = f32_round(d * sc1)
+        m1 = f32_round(dmin * mn1)
+        sc2, mn2 = get_scale_min_k4(is_idx + 1, scales)
+        d2 = f32_round(d * sc2)
+        m2 = f32_round(dmin * mn2)
+
+        q = qs[q_off : q_off + 32]
+        for l in range(32):
+            out.append(f32_round(d1 * (q[l] & 0x0F) - m1))
+        for l in range(32):
+            out.append(f32_round(d2 * (q[l] >> 4) - m2))
+
+        q_off += 32
+        is_idx += 2
+    assert len(out) == 256
+    return out
+
+
+def dequant_q6_k_block(block: bytes) -> list[float]:
+    """Exact port of dequantize_row_q6_K() for one 256-element super-block (210 bytes)."""
+    assert len(block) == 210
+    ql_all = block[0:128]
+    qh_all = block[128:192]
+    sc_all = struct.unpack_from("<16b", block, 192)
+    d = fp16_bits_to_f32(struct.unpack_from("<H", block, 208)[0])
+
+    out = [0.0] * 256
+    for half in range(2):
+        ql = ql_all[half * 64 : (half + 1) * 64]
+        qh = qh_all[half * 32 : (half + 1) * 32]
+        sc = sc_all[half * 8 : (half + 1) * 8]
+        y_base = half * 128
+        for l in range(32):
+            is_idx = l // 16
+            q1 = ((ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32
+            q2 = ((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32
+            q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32
+            q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32
+            out[y_base + l] = f32_round(d * sc[is_idx + 0] * q1)
+            out[y_base + l + 32] = f32_round(d * sc[is_idx + 2] * q2)
+            out[y_base + l + 64] = f32_round(d * sc[is_idx + 4] * q3)
+            out[y_base + l + 96] = f32_round(d * sc[is_idx + 6] * q4)
+    return out
+
+
+def dot_f32(a: list[float], b: list[float]) -> float:
+    return sum(x * y for x, y in zip(a, b, strict=True))
+
+
+def build_quant_vectors(seed: int = 20261223) -> dict[str, Any]:
+    rng = random.Random(seed)
+    x_32 = [f32_round(rng.uniform(-1.5, 1.5)) for _ in range(32)]
+    x_256 = [f32_round(rng.uniform(-1.5, 1.5)) for _ in range(256)]
+
+    # Q4_0 (18 bytes)
+    q4_0_block = struct.pack("<H", f32_to_fp16_bits(0.125)) + bytes(rng.randrange(256) for _ in range(16))
+    q4_0_y = dequant_q4_0_block(q4_0_block)
+
+    # Q8_0 (34 bytes)
+    q8_0_qs = bytes(rng.randrange(256) for _ in range(32))
+    q8_0_block = struct.pack("<H", f32_to_fp16_bits(0.0625)) + q8_0_qs
+    q8_0_y = dequant_q8_0_block(q8_0_block)
+
+    # Q4_K (144 bytes) - exercises all 8 sub-blocks (j=0..7) including upper-bit scales/mins
+    q4_k_scales = bytes(rng.randrange(256) for _ in range(12))
+    q4_k_qs = bytes(rng.randrange(256) for _ in range(128))
+    q4_k_block = (
+        struct.pack("<HH", f32_to_fp16_bits(0.03125), f32_to_fp16_bits(0.015625))
+        + q4_k_scales
+        + q4_k_qs
+    )
+    q4_k_y = dequant_q4_k_block(q4_k_block)
+
+    # Q6_K (210 bytes)
+    q6_k_ql = bytes(rng.randrange(256) for _ in range(128))
+    q6_k_qh = bytes(rng.randrange(256) for _ in range(64))
+    q6_k_sc = struct.pack("<16b", *(rng.randint(-127, 127) for _ in range(16)))
+    q6_k_block = q6_k_ql + q6_k_qh + q6_k_sc + struct.pack("<H", f32_to_fp16_bits(0.0078125))
+    q6_k_y = dequant_q6_k_block(q6_k_block)
+
+    fp16_cases = [
+        ("zero", 0x0000),
+        ("neg_zero", 0x8000),
+        ("one", 0x3C00),
+        ("neg_two", 0xC000),
+        ("min_subnormal", 0x0001),
+        ("max_subnormal", 0x03FF),
+        ("min_normal", 0x0400),
+        ("max_finite", 0x7BFF),
+        ("pos_inf", 0x7C00),
+        ("neg_inf", 0xFC00),
+    ]
+    fp16_vectors = []
+    for label, bits in fp16_cases:
+        val = fp16_bits_to_f32(bits)
+        fp16_vectors.append({
+            "label": label,
+            "bits_hex": f"0x{bits:04x}",
+            "value": "inf" if math.isinf(val) and val > 0 else ("-inf" if math.isinf(val) else val),
+        })
+
+    return {
+        "schema": "bllama.quant_vectors.v1",
+        "seed": seed,
+        "reference": "ggml-org/ggml src/ggml-quants.c (Q4_0=18B, Q8_0=34B, Q4_K=144B, Q6_K=210B)",
+        "fp16_to_f32": fp16_vectors,
+        "q4_0": {
+            "block_elems": 32,
+            "block_bytes": 18,
+            "block_hex": q4_0_block.hex(),
+            "x_f32": x_32,
+            "expected_y_f32": q4_0_y,
+            "expected_dot_f32": dot_f32(q4_0_y, x_32),
+        },
+        "q8_0": {
+            "block_elems": 32,
+            "block_bytes": 34,
+            "block_hex": q8_0_block.hex(),
+            "x_f32": x_32,
+            "expected_y_f32": q8_0_y,
+            "expected_dot_f32": dot_f32(q8_0_y, x_32),
+        },
+        "q4_k": {
+            "block_elems": 256,
+            "block_bytes": 144,
+            "block_hex": q4_k_block.hex(),
+            "scales_mins_decoded": [list(get_scale_min_k4(j, q4_k_scales)) for j in range(8)],
+            "x_f32": x_256,
+            "expected_y_f32": q4_k_y,
+            "expected_dot_f32": dot_f32(q4_k_y, x_256),
+        },
+        "q6_k": {
+            "block_elems": 256,
+            "block_bytes": 210,
+            "block_hex": q6_k_block.hex(),
+            "x_f32": x_256,
+            "expected_y_f32": q6_k_y,
+            "expected_dot_f32": dot_f32(q6_k_y, x_256),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Logit, Probability & Token Parity Metrics
+# ---------------------------------------------------------------------------
+
+def log_softmax(xs: list[float]) -> list[float]:
+    m = max(xs)
+    exps = [math.exp(x - m) for x in xs]
+    log_z = math.log(sum(exps))
+    return [x - m - log_z for x in xs]
+
+
+def pearson_corr(a: list[float], b: list[float]) -> float:
+    n = len(a)
+    if n < 2:
+        return 1.0
+    ma = sum(a) / n
+    mb = sum(b) / n
+    num = sum((x - ma) * (y - mb) for x, y in zip(a, b, strict=True))
+    da = math.sqrt(sum((x - ma) ** 2 for x in a))
+    db = math.sqrt(sum((y - mb) ** 2 for y in b))
+    if da == 0.0 or db == 0.0:
+        return 1.0 if da == db else 0.0
+    return num / (da * db)
+
+
+def compare_logit_rows(ref_rows: list[list[float]], cand_rows: list[list[float]]) -> dict[str, Any]:
+    if len(ref_rows) != len(cand_rows) or not ref_rows:
+        raise ValueError(f"Row count mismatch: ref={len(ref_rows)}, cand={len(cand_rows)}")
+
+    max_abs = 0.0
+    sum_abs = 0.0
+    sum_sq = 0.0
+    total_elems = 0
+    kl_sum = 0.0
+    top1_matches = 0
+    cos_vals: list[float] = []
+    pearson_vals: list[float] = []
+    ref_nll = 0.0
+    cand_nll = 0.0
+
+    for ref, cand in zip(ref_rows, cand_rows, strict=True):
+        if len(ref) != len(cand) or not ref:
+            raise ValueError(f"Vocab size mismatch: ref={len(ref)}, cand={len(cand)}")
+        for label, row in (("ref", ref), ("cand", cand)):
+            if not all(map(math.isfinite, row)):
+                raise ValueError(f"Non-finite logits (NaN/Inf) in {label}")
+        n = len(ref)
+        total_elems += n
+        dot_rc = 0.0
+        nr = 0.0
+        nc = 0.0
+        for r, c in zip(ref, cand, strict=True):
+            d = abs(r - c)
+            if d > max_abs:
+                max_abs = d
+            sum_abs += d
+            sum_sq += d * d
+            dot_rc += r * c
+            nr += r * r
+            nc += c * c
+        denom = math.sqrt(nr) * math.sqrt(nc)
+        cos_vals.append(dot_rc / denom if denom > 0 else 0.0)
+
+        log_p = log_softmax(ref)
+        log_q = log_softmax(cand)
+        p = [math.exp(v) for v in log_p]
+        q = [math.exp(v) for v in log_q]
+        kl_sum += sum(pi * (lpi - lqi) for pi, lpi, lqi in zip(p, log_p, log_q, strict=True))
+        pearson_vals.append(pearson_corr(p, q))
+
+        arg_ref = max(range(n), key=ref.__getitem__)
+        arg_cand = max(range(n), key=cand.__getitem__)
+        if arg_ref == arg_cand:
+            top1_matches += 1
+        ref_nll -= log_p[arg_ref]
+        cand_nll -= log_q[arg_ref]
+
+    steps = len(ref_rows)
+    ppl_ref = math.exp(ref_nll / steps)
+    ppl_cand = math.exp(cand_nll / steps)
+    return {
+        "steps": steps,
+        "vocab_size": len(ref_rows[0]),
+        "max_abs_diff": max_abs,
+        "mae": sum_abs / total_elems,
+        "rmse": math.sqrt(sum_sq / total_elems),
+        "mean_cosine_sim": sum(cos_vals) / steps,
+        "mean_kl_divergence": kl_sum / steps,
+        "mean_pearson_prob_corr": sum(pearson_vals) / steps,
+        "ppl_ratio_at_ref_argmax": (ppl_cand / ppl_ref) if ppl_ref > 0 else float("inf"),
+        "top1_match_rate": top1_matches / steps,
+        "top1_matches": top1_matches,
+    }
+
+
+def evaluate_gates(metrics: dict[str, Any], tier: str) -> tuple[bool, list[str]]:
+    thresh = PARITY_TIERS[tier]
+    failures: list[str] = []
+    if metrics["max_abs_diff"] > thresh["max_abs_diff"]:
+        failures.append(f"max_abs_diff {metrics['max_abs_diff']:.6g} > {thresh['max_abs_diff']}")
+    if metrics["mean_kl_divergence"] > thresh["kl_divergence"]:
+        failures.append(
+            f"mean_kl_divergence {metrics['mean_kl_divergence']:.6g} > {thresh['kl_divergence']}"
+        )
+    if metrics["top1_match_rate"] < thresh["top1_match_rate"]:
+        failures.append(
+            f"top1_match_rate {metrics['top1_match_rate']:.4f} < {thresh['top1_match_rate']}"
+        )
+    if metrics["mean_cosine_sim"] < thresh["cosine_sim"]:
+        failures.append(
+            f"mean_cosine_sim {metrics['mean_cosine_sim']:.6f} < {thresh['cosine_sim']}"
+        )
+    return (len(failures) == 0, failures)
+
+
+def load_logits_file(path: Path, vocab_size: int | None = None) -> list[list[float]]:
+    if path.suffix.lower() == ".json":
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        rows = obj["logits"] if isinstance(obj, dict) else obj
+        if rows and isinstance(rows[0], (int, float)):
+            return [[float(v) for v in rows]]
+        return [[float(v) for v in row] for row in rows]
+    raw = path.read_bytes()
+    if len(raw) % 4 != 0:
+        raise ValueError(f"Binary .f32 file size {len(raw)} is not a multiple of 4")
+    total_floats = len(raw) // 4
+    vals = list(struct.unpack(f"<{total_floats}f", raw))
+    if vocab_size is None:
+        return [vals]
+    if total_floats % vocab_size != 0:
+        raise ValueError(f"{total_floats} floats not divisible by vocab_size={vocab_size}")
+    return [vals[i : i + vocab_size] for i in range(0, total_floats, vocab_size)]
+
+
+def compare_token_sequences(ref_ids: list[int], cand_ids: list[int]) -> dict[str, Any]:
+    min_len = min(len(ref_ids), len(cand_ids))
+    first_div = None
+    for i in range(min_len):
+        if ref_ids[i] != cand_ids[i]:
+            first_div = i
+            break
+    if first_div is None and len(ref_ids) != len(cand_ids):
+        first_div = min_len
+    exact = first_div is None
+    prefix_matches = min_len if exact else first_div
+    return {
+        "exact_match": exact,
+        "ref_len": len(ref_ids),
+        "cand_len": len(cand_ids),
+        "matching_prefix_tokens": prefix_matches,
+        "first_divergence_index": first_div,
+        "ref_window": ref_ids[max(0, (first_div or 0) - 2) : (first_div or 0) + 4] if first_div is not None else [],
+        "cand_window": cand_ids[max(0, (first_div or 0) - 2) : (first_div or 0) + 4] if first_div is not None else [],
+    }
+
+
+def validate_sse_stream_lines(lines: list[str]) -> dict[str, Any]:
+    """Validate OpenAI-compatible SSE events, including the blank line ending each one."""
+    chunks = 0
+    saw_done = False
+    collected_text: list[str] = []
+    errors: list[str] = []
+    pending = False  # a data line has been read but its event is not yet terminated
+
+    for idx, raw_line in enumerate(lines, start=1):
+        line = raw_line.rstrip("\r\n")
+        if not line:
+            pending = False
+            if saw_done:
+                break
+            continue
+        if line.startswith(":"):
+            continue
+        if not line.startswith("data:"):
+            errors.append(f"Line {idx}: expected 'data:' prefix, got {line[:40]!r}")
+            continue
+        if pending:
+            errors.append(f"Line {idx}: previous event not terminated by a blank line")
+        pending = True
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            saw_done = True
+            continue
+        if saw_done:
+            errors.append(f"Line {idx}: data received after [DONE]")
+        try:
+            obj = json.loads(payload)
+        except json.JSONDecodeError as exc:
+            errors.append(f"Line {idx}: invalid JSON payload: {exc}")
+            continue
+        if not isinstance(obj, dict):
+            errors.append(f"Line {idx}: payload must be a JSON object")
+            continue
+        for req in ("id", "object", "created", "model", "choices"):
+            if req not in obj:
+                errors.append(f"Line {idx}: missing required field {req!r}")
+        if obj.get("object") != "chat.completion.chunk":
+            errors.append(
+                f"Line {idx}: object={obj.get('object')!r}, expected 'chat.completion.chunk'"
+            )
+        choices = obj.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            errors.append(f"Line {idx}: choices must be a non-empty list of objects")
+        else:
+            delta = choices[0].get("delta")
+            if not isinstance(delta, dict):
+                errors.append(f"Line {idx}: choices[0].delta must be an object")
+            elif isinstance(delta.get("content"), str):
+                collected_text.append(delta["content"])
+        chunks += 1
+
+    if pending:
+        errors.append("Final event not terminated by a blank line")
+    if not saw_done:
+        errors.append("Stream did not terminate with 'data: [DONE]'")
+    if chunks == 0:
+        errors.append("No chat.completion.chunk events received")
+    elif not "".join(collected_text):
+        errors.append("Stream contained no delta.content text")
+
+    return {
+        "ok": len(errors) == 0,
+        "chunk_count": chunks,
+        "saw_done": saw_done,
+        "text_preview": "".join(collected_text)[:200],
+        "errors": errors,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Synthetic GGUF v3 Builder (used by self-test & smoke tests)
+# ---------------------------------------------------------------------------
+
+def _pack_gguf_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def build_synthetic_gguf(alignment: int = 32) -> bytes:
+    meta = bytearray()
+    meta += _pack_gguf_str("general.architecture") + struct.pack("<I", GGUF_TYPE_STRING) + _pack_gguf_str("llama")
+    meta += _pack_gguf_str("general.alignment") + struct.pack("<II", GGUF_TYPE_UINT32, alignment)
+    meta += _pack_gguf_str("llama.block_count") + struct.pack("<II", GGUF_TYPE_UINT32, 1)
+
+    tinfo = bytearray()
+    # Tensor 0: 32 F32 weights (128 bytes) at offset 0
+    tinfo += _pack_gguf_str("token_embd.weight") + struct.pack("<IQQIQ", 2, 32, 1, 0, 0)
+    # Tensor 1: 32 Q8_0 weights (34 bytes) at aligned offset 128
+    tinfo += _pack_gguf_str("blk.0.attn_q.weight") + struct.pack("<IQQIQ", 2, 32, 1, 8, 128)
+
+    header = GGUF_MAGIC + struct.pack("<IQQ", GGUF_VERSION_V3, 2, 3)
+    prefix = header + bytes(meta) + bytes(tinfo)
+    data_base = checked_align_up(len(prefix), alignment)
+    pad = b"\x00" * (data_base - len(prefix))
+
+    t0 = struct.pack("<32f", *[float(i) * 0.25 for i in range(32)])  # 128 bytes
+    t1 = struct.pack("<H", f32_to_fp16_bits(0.5)) + bytes(32)  # 34 bytes
+    body = t0 + t1
+    return prefix + pad + body + bytes(checked_align_up(len(body), alignment) - len(body))
+
+
+def build_malformed_cases() -> list[tuple[str, bytes, str]]:
+    """Return (label, blob, expected error fragment) for each malformed GGUF case.
+
+    The fragment pins the guard that must fire, so a case cannot pass by being
+    rejected for an unrelated reason.
+    """
+    valid = build_synthetic_gguf(alignment=32)
+
+    def patch(old: bytes, new: bytes) -> bytes:
+        assert valid.count(old) == 1 and len(old) == len(new)
+        return valid.replace(old, new)
+
+    def one_kv(vtype: int, value: bytes) -> bytes:
+        header = GGUF_MAGIC + struct.pack("<IQQ", GGUF_VERSION_V3, 0, 1)
+        return header + _pack_gguf_str("a.b") + struct.pack("<I", vtype) + value
+
+    def array(elem_type: int, count: int) -> bytes:
+        return one_kv(GGUF_TYPE_ARRAY, struct.pack("<IQ", elem_type, count))
+
+    t0 = struct.pack("<IQQIQ", 2, 32, 1, 0, 0)
+    t1 = struct.pack("<IQQIQ", 2, 32, 1, 8, 128)
+    kv = _pack_gguf_str("a.b") + struct.pack("<IB", GGUF_TYPE_UINT8, 1)
+    return [
+        ("bad_magic", b"NOPE" + valid[4:], "Bad magic"),
+        ("bad_version", GGUF_MAGIC + struct.pack("<IQQ", 99, 0, 0) + bytes(16), "Unsupported GGUF version"),
+        # CVE-2024-25666 / 25664
+        ("huge_tensor_count", GGUF_MAGIC + struct.pack("<IQQ", 3, 1 << 62, 0), "tensor_count"),
+        ("huge_kv_count", GGUF_MAGIC + struct.pack("<IQQ", 3, 0, 1 << 62), "metadata_kv_count"),
+        # The last 30 bytes are padding, so cut 31 to lose a byte of tensor data.
+        ("truncated_eof", valid[:-31], "exceeds file length"),
+        ("missing_final_padding", valid[:-1], "Missing final tensor padding"),
+        ("nested_array", array(GGUF_TYPE_ARRAY, 1), "Nested GGUF ARRAY"),
+        (
+            "bad_alignment",
+            patch(struct.pack("<II", GGUF_TYPE_UINT32, 32), struct.pack("<II", GGUF_TYPE_UINT32, 13)),
+            "Invalid general.alignment",
+        ),
+        # CVE-2024-25665: len + 1 wraps to 0; then a length under the cap but past EOF
+        (
+            "string_len_wrap",
+            GGUF_MAGIC + struct.pack("<IQQ", 3, 0, 1) + struct.pack("<Q", (1 << 64) - 1),
+            "String length",
+        ),
+        ("string_past_eof", one_kv(GGUF_TYPE_STRING, struct.pack("<Q", 1000)), "Unexpected EOF"),
+        # CVE-2024-25667: count * 4 wraps to 0; then a count under the cap but past EOF
+        ("array_count_wrap", array(GGUF_TYPE_UINT32, 1 << 62), "Array count"),
+        ("array_past_eof", array(GGUF_TYPE_UINT32, 1_000_000), "Array payload"),
+        # CVE-2024-25668: count * sizeof(gguf_str)=16 wraps to 0; then under the cap but past EOF
+        ("string_array_count_wrap", array(GGUF_TYPE_STRING, 1 << 60), "Array count"),
+        ("string_array_past_eof", array(GGUF_TYPE_STRING, 1_000_000), "String array length prefixes"),
+        ("bad_bool", one_kv(GGUF_TYPE_BOOL, b"\x02"), "Invalid BOOL"),
+        (
+            "duplicate_key",
+            GGUF_MAGIC + struct.pack("<IQQ", 3, 0, 2) + kv + kv,
+            "Duplicate metadata key",
+        ),
+        ("misaligned_offset", patch(t1, struct.pack("<IQQIQ", 2, 32, 1, 8, 129)), "is not aligned"),
+        # data_base (256) + offset wraps to 0
+        (
+            "tensor_offset_wrap",
+            patch(t1, struct.pack("<IQQIQ", 2, 32, 1, 8, (1 << 64) - 256)),
+            "exceeds file length",
+        ),
+        # 2^32 * 2^32 * 4 bytes wraps to 0
+        (
+            "tensor_size_wrap",
+            patch(t0, struct.pack("<IQQIQ", 2, 1 << 32, 1 << 32, 0, 0)),
+            "exceeds file length",
+        ),
+        ("overlapping_tensors", patch(t1, struct.pack("<IQQIQ", 2, 32, 1, 8, 0)), "overlap"),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+def cmd_self_test(_args: argparse.Namespace) -> int:
+    # 1. Valid synthetic GGUF v3
+    valid = build_synthetic_gguf(alignment=32)
+    parsed = parse_gguf_bytes(valid)
+    assert parsed["version"] == 3 and parsed["tensor_count"] == 2 and parsed["alignment"] == 32
+    assert parsed["metadata"]["general.architecture"] == "llama"
+
+    # 2. Malformed/CVE-class GGUF rejection checks
+    bad_cases = build_malformed_cases()
+    for label, blob, expected in bad_cases:
+        try:
+            parse_gguf_bytes(blob)
+        except GgufParseError as exc:
+            assert expected in str(exc), f"{label}: rejected for the wrong reason: {exc}"
+        else:
+            raise AssertionError(f"Expected GgufParseError for case {label}")
+
+    # 3. Quant vectors & FP16 conversions
+    vec = build_quant_vectors()
+    assert len(vec["q4_0"]["expected_y_f32"]) == 32
+    assert len(vec["q8_0"]["expected_y_f32"]) == 32
+    assert len(vec["q4_k"]["expected_y_f32"]) == 256
+    assert len(vec["q6_k"]["expected_y_f32"]) == 256
+    assert fp16_bits_to_f32(0x3C00) == 1.0
+    assert fp16_bits_to_f32(0xC000) == -2.0
+    assert math.isinf(fp16_bits_to_f32(0x7C00))
+    # Verify Q4_K subtracts dmin (d=0, dmin=1, mn=1 -> -1.0)
+    q4_k_min_only = (
+        struct.pack("<HH", f32_to_fp16_bits(0.0), f32_to_fp16_bits(1.0))
+        + bytes([0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])
+        + bytes(128)
+    )
+    assert dequant_q4_k_block(q4_k_min_only)[0] == -1.0
+
+    # Verify Q6_K offset sign (-32 when ql=0, qh=0, sc=1, d=1 -> -32.0)
+    q6_k_zero_q = bytes(128) + bytes(64) + struct.pack("<16b", *([1] * 16)) + struct.pack("<H", f32_to_fp16_bits(1.0))
+    assert dequant_q6_k_block(q6_k_zero_q)[0] == -32.0
+
+    # 4. Logits comparison (identical passes f32; shifted fails f32)
+    ref = [[1.0, 2.5, -0.5, 4.0], [0.2, -1.0, 3.0, 1.1]]
+    m_same = compare_logit_rows(ref, ref)
+    ok_same, _ = evaluate_gates(m_same, "f32")
+    assert ok_same and m_same["mean_kl_divergence"] == 0.0 and m_same["top1_match_rate"] == 1.0
+
+    perturbed = [[1.0, 2.5, -0.5, 3.9], [0.2, -1.0, 1.0, 3.5]]
+    m_diff = compare_logit_rows(ref, perturbed)
+    ok_diff, fails = evaluate_gates(m_diff, "f32")
+    assert not ok_diff and m_diff["top1_match_rate"] == 0.5 and len(fails) >= 1
+
+    for bad_value in (math.nan, math.inf):
+        try:
+            compare_logit_rows([[4.0, 1.0]], [[4.0, bad_value]])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for {bad_value} logits")
+
+    # 5. Token sequence comparison
+    assert compare_token_sequences([1, 2, 3], [1, 2, 3])["exact_match"] is True
+    tdiv = compare_token_sequences([1, 2, 3, 4], [1, 2, 9, 4])
+    assert not tdiv["exact_match"] and tdiv["first_divergence_index"] == 2
+
+    golden = {"prompt_tokens": [1, 2], "generated_tokens": [5]}
+    assert compare_token_files(golden, golden)["exact_match"]
+    assert compare_token_files(golden, [5])["exact_match"]
+    assert not compare_token_files(golden, {**golden, "prompt_tokens": [9, 9]})["exact_match"]
+    assert compare_token_files(golden, {"prompt_tokens": [1, 2]}, "prompt")["exact_match"]
+    try:
+        compare_token_files(golden, {"prompt_tokens": [1, 2]})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected ValueError for missing generated_tokens")
+
+    # 6. SSE validation
+    sample_sse = [
+        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1766470000,"model":"bllama","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"}}]}',
+        "",
+        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1766470000,"model":"bllama","choices":[{"index":0,"delta":{"content":"!"}}]}',
+        "",
+        "data: [DONE]",
+        "",
+    ]
+    sse_res = validate_sse_stream_lines(sample_sse)
+    assert sse_res["ok"] and sse_res["text_preview"] == "Hi!" and sse_res["chunk_count"] == 2
+    bad_sse = validate_sse_stream_lines(['data: {"id":"x"}'])
+    assert not bad_sse["ok"]
+    no_blank_lines = [line for line in sample_sse if line]
+    no_content = [sample_sse[0].replace('"Hi"', '""'), "", "data: [DONE]", ""]
+    for bad_stream in (no_blank_lines, no_content, sample_sse[:-1], ["data: 1", "", *sample_sse]):
+        assert not validate_sse_stream_lines(bad_stream)["ok"]
+
+    print(
+        f"ALL SELF-TESTS PASSED (6/6 suites: GGUF valid+{len(bad_cases)} bad cases, "
+        "quants, FP16, logits/KL, tokens, SSE)"
+    )
+    return 0
+
+
+def cmd_inspect_gguf(args: argparse.Namespace) -> int:
+    data = Path(args.model).read_bytes()
+    info = parse_gguf_bytes(data)
+    summary = {
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "file_bytes": len(data),
+        "version": info["version"],
+        "endian": info["endian"],
+        "alignment": info["alignment"],
+        "data_base": info["data_base"],
+        "kv_count": info["kv_count"],
+        "tensor_count": info["tensor_count"],
+        "architecture": info["metadata"].get("general.architecture"),
+        "sample_metadata_keys": sorted(info["metadata"].keys())[:25],
+        "tensors_preview": info["tensors"][:10],
+    }
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def cmd_make_fixture(args: argparse.Namespace) -> int:
+    out_path = Path(args.output)
+    out_path.write_bytes(build_synthetic_gguf(alignment=args.alignment))
+    print(f"Wrote synthetic GGUF v3 fixture to {out_path} ({out_path.stat().st_size} bytes)")
+    return 0
+
+
+def cmd_make_malformed(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cases = build_malformed_cases()
+    for label, blob, _expected in cases:
+        (out_dir / f"{label}.gguf").write_bytes(blob)
+    print(f"Wrote {len(cases)} malformed GGUF fixtures to {out_dir}")
+    return 0
+
+
+def cmd_check_fixtures(_args: argparse.Namespace) -> int:
+    expected = {"synthetic_valid.gguf": build_synthetic_gguf()}
+    for label, blob, _expected in build_malformed_cases():
+        expected[f"malformed/{label}.gguf"] = blob
+    problems: list[str] = []
+    for name, blob in expected.items():
+        path = FIXTURES_DIR / name
+        if not path.is_file():
+            problems.append(f"{name}: missing")
+        elif path.read_bytes() != blob:
+            problems.append(f"{name}: differs from generated bytes")
+
+    # Compare serialized JSON so line endings are ignored but -0.0 vs 0.0 is not.
+    try:
+        on_disk = json.loads((FIXTURES_DIR / "quant_vectors.json").read_text(encoding="utf-8"))
+        if json.dumps(on_disk) != json.dumps(build_quant_vectors()):
+            problems.append("quant_vectors.json: differs from generated vectors")
+    except (OSError, ValueError) as exc:
+        problems.append(f"quant_vectors.json: {exc}")
+
+    for problem in problems:
+        print(f"FIXTURE ERROR: {problem}", file=sys.stderr)
+    if not problems:
+        print(f"Fixtures OK ({len(expected)} GGUF files + quant_vectors.json match generated data)")
+    return 1 if problems else 0
+
+
+def cmd_quant_vectors(args: argparse.Namespace) -> int:
+    vec = build_quant_vectors(seed=args.seed)
+    out_path = Path(args.output)
+    out_path.write_text(json.dumps(vec, indent=2) + "\n", encoding="utf-8")
+    print(f"Wrote deterministic quantization test vectors to {out_path} ({out_path.stat().st_size} bytes)")
+    return 0
+
+
+def cmd_dump_ref(args: argparse.Namespace) -> int:
+    try:
+        from llama_cpp import Llama  # type: ignore
+    except ImportError:
+        print(
+            "ERROR: llama-cpp-python is not installed in this environment.\n"
+            "Install with: pip install llama-cpp-python\n"
+            "Or capture reference logits directly with llama.cpp:\n"
+            f"  llama-perplexity -m {args.model} -f wikitext-2-raw/wiki.test.raw --kl-divergence-base ref.kld",
+            file=sys.stderr,
+        )
+        return 2
+
+    # llama.cpp defaults to an F16 KV cache; bllama's is F32, so the reference must be too.
+    llm = Llama(
+        model_path=args.model,
+        n_ctx=args.n_ctx,
+        logits_all=True,
+        type_k=0,  # GGML_TYPE_F32
+        type_v=0,
+        verbose=False,
+    )
+    prompt_tokens = llm.tokenize(args.prompt.encode("utf-8"), add_bos=True)
+    llm.reset()
+    llm.eval(prompt_tokens)
+    step0_logits = [float(v) for v in llm._scores[len(prompt_tokens) - 1]]
+
+    # rows[i] holds the logits that selected gen_tokens[i].
+    rows = [step0_logits]
+    gen_tokens: list[int] = []
+    while len(gen_tokens) < args.max_tokens:
+        if gen_tokens:
+            llm.eval([gen_tokens[-1]])
+            rows.append([float(v) for v in llm._scores[llm.n_tokens - 1]])
+        cur = max(range(len(rows[-1])), key=rows[-1].__getitem__)
+        gen_tokens.append(cur)
+        if cur == llm.token_eos():
+            break
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "ref_step0_logits.f32").write_bytes(struct.pack(f"<{len(step0_logits)}f", *step0_logits))
+    (out_dir / "ref_logits.f32").write_bytes(
+        b"".join(struct.pack(f"<{len(row)}f", *row) for row in rows)
+    )
+    meta = {
+        "model": str(args.model),
+        "prompt": args.prompt,
+        "prompt_tokens": prompt_tokens,
+        "generated_tokens": gen_tokens,
+        "decoded_text": llm.detokenize(gen_tokens).decode("utf-8", errors="replace"),
+        "vocab_size": len(step0_logits),
+        "logit_steps": len(rows),
+        "kv_cache_type": "F32",
+    }
+    (out_dir / "ref_golden.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    print(f"Wrote ref_golden.json, ref_step0_logits.f32 and ref_logits.f32 ({len(rows)} steps) to {out_dir}")
+    return 0
+
+
+TOKENIZER_CASES = [
+    "", " ", "  ", "a", "Once upon a time", " leading space", "trailing space ", "two  spaces",
+    "    four spaces", "tab\there", "line\nbreak", "\n\n", "\r\n", "Hello, world!", "it's 3.14 + 2 = ???",
+    "ALLCAPS camelCase snake_case", "1234567890", "caf\u00e9", "cafe\u0301", "na\u00efve \u00dcber stra\u00dfe",
+    "\u4f60\u597d\uff0c\u4e16\u754c", "\u041f\u0440\u0438\u0432\u0435\u0442", "\u0645\u0631\u062d\u0628\u0627",
+    "\U0001f600", "\U0001f468\u200d\U0001f469\u200d\U0001f467 family", "\u2581", "\u2581a \u2581", "\ufffd", "\x01\x7f",
+    "<s>", "</s> not special", "<unk>", "<0x41>", "https://example.com/a?b=c&d=%20",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "The quick brown fox jumps over the lazy dog. " * 8,
+]
+
+
+def random_tokenizer_cases(count: int = 300, seed: int = 20261223) -> list[str]:
+    rng = random.Random(seed)
+    words = ["the", "ing", "Once", "ther", "token", "  ", " ", "\n", "\t", ".", ",", "'s", "12", "://", "\u2581"]
+    ranges = [(0x20, 0x7E), (0xA0, 0x24F), (0x400, 0x4FF), (0x4E00, 0x4FFF), (0x1F300, 0x1F6FF)]
+    cases = []
+    for _ in range(count):
+        parts = []
+        for _ in range(rng.randint(1, 24)):
+            parts.append(rng.choice(words) if rng.random() < 0.6 else chr(rng.randint(*rng.choice(ranges))))
+        cases.append("".join(parts))
+    return cases
+
+
+def cmd_dump_tokenizer(args: argparse.Namespace) -> int:
+    import ctypes
+
+    import llama_cpp  # type: ignore
+
+    llm = llama_cpp.Llama(model_path=args.model, vocab_only=True, verbose=False)
+    vocab = llama_cpp.llama_model_get_vocab(llm.model)
+
+    def piece(token: int) -> bytes:
+        buf = ctypes.create_string_buffer(256)
+        n = llama_cpp.llama_token_to_piece(vocab, token, buf, len(buf), 0, False)
+        if n < 0:
+            raise ValueError(f"Piece for token {token} needs {-n} bytes")
+        return buf.raw[:n]
+
+    cases = []
+    for text in TOKENIZER_CASES + random_tokenizer_cases():
+        ids = llm.tokenize(text.encode("utf-8"), add_bos=True, special=False)
+        cases.append({"text": text, "tokens": ids, "decoded_hex": b"".join(map(piece, ids)).hex()})
+    out = {"model_sha256": hashlib.sha256(Path(args.model).read_bytes()).hexdigest(), "cases": cases}
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(out, indent=1) + "\n", encoding="utf-8")
+    print(f"Wrote {len(cases)} tokenizer cases to {out_path}")
+    return 0
+
+
+def cmd_dump_kernels(args: argparse.Namespace) -> int:
+    """Call the ggml library inside llama-cpp-python on random rows of every supported type."""
+    import ctypes as ct
+
+    import llama_cpp  # type: ignore
+
+    class Traits(ct.Structure):
+        _fields_ = [
+            ("from_float", ct.c_void_p), ("vec_dot", ct.c_void_p),
+            ("vec_dot_type", ct.c_int), ("nrows", ct.c_int64),
+        ]
+
+    lib = Path(llama_cpp.__file__).parent / "lib"
+    base = ct.CDLL(str(lib / "libggml-base.so"), ct.RTLD_GLOBAL)
+    cpu = ct.CDLL(str(lib / "libggml-cpu.so"), ct.RTLD_GLOBAL)
+    cpu.ggml_cpu_init()
+    cpu.ggml_get_type_traits_cpu.restype = ct.POINTER(Traits)
+    base.ggml_row_size.restype = ct.c_size_t
+    base.ggml_row_size.argtypes = [ct.c_int, ct.c_int64]
+    base.ggml_quantize_chunk.restype = ct.c_size_t
+    base.ggml_quantize_chunk.argtypes = [
+        ct.c_int, ct.c_void_p, ct.c_void_p, ct.c_int64, ct.c_int64, ct.c_int64, ct.c_void_p,
+    ]
+    from_float_t = ct.CFUNCTYPE(None, ct.c_void_p, ct.c_void_p, ct.c_int64)
+    vec_dot_t = ct.CFUNCTYPE(
+        None, ct.c_int, ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_int
+    )
+
+    rng = random.Random(20261223)
+    cases = []
+    for kind in (0, 1, 2, 8, 12, 14):
+        traits = cpu.ggml_get_type_traits_cpu(kind)[0]
+        for n in (256, 768):
+            # The widely spread sizes give every block a different scale.
+            w = (ct.c_float * n)(*(rng.gauss(0, 1) * 4.0 ** rng.randint(-2, 1) for _ in range(n)))
+            x = (ct.c_float * n)(*(rng.gauss(0, 1) * 4.0 ** rng.randint(-2, 1) for _ in range(n)))
+            row = (ct.c_ubyte * base.ggml_row_size(kind, n))()
+            if kind == 0:
+                ct.memmove(row, w, len(row))
+            else:
+                base.ggml_quantize_chunk(kind, w, row, 0, 1, n, None)
+            y = x
+            if traits.vec_dot_type != 0:
+                y = (ct.c_ubyte * base.ggml_row_size(traits.vec_dot_type, n))()
+                from_float_t(cpu.ggml_get_type_traits_cpu(traits.vec_dot_type)[0].from_float)(x, y, n)
+            out = ct.c_float()
+            vec_dot_t(traits.vec_dot)(n, ct.addressof(out), 0, ct.addressof(row), 0, ct.addressof(y), 0, 1)
+            cases.append({
+                "kind": kind, "row_hex": bytes(row).hex(), "x_hex": bytes(x).hex(), "dot": out.value,
+            })
+    out_path = Path(args.output)
+    out_path.write_text(json.dumps({"cases": cases}, indent=1) + "\n", encoding="utf-8")
+    print(f"Wrote {len(cases)} kernel cases to {out_path}")
+    return 0
+
+
+SUITE_PROMPTS = [
+    "Once upon a time",
+    "",
+    "Lily and Tom",
+    "The dragon was very sad because",
+    "\"Hello!\" said the cat. \"What's your name?\"",
+    "One day, 3 birds & 12 fish went to the caf\u00e9.\n\nThey",
+    "\u4f60\u597d \U0001f600",
+    "Tim had a toy car. He liked to play with it every day. One day, his friend Sam came to visit. "
+    "Sam saw the car and wanted to play too. Tim did not want to share. Sam was sad and went home. "
+    "Tim's mom said,",
+]
+
+
+def cmd_parity_suite(args: argparse.Namespace) -> int:
+    """Teacher-force llama.cpp's greedy tokens through bllama and compare logits at every step."""
+    import numpy as np  # type: ignore
+    from llama_cpp import Llama  # type: ignore
+
+    llm = Llama(
+        model_path=args.model, n_ctx=args.n_ctx, logits_all=True, type_k=0, type_v=0, verbose=False
+    )
+    jobs, refs = [], []
+    for prompt in SUITE_PROMPTS:
+        tokens = llm.tokenize(prompt.encode("utf-8"), add_bos=True, special=False)
+        llm.reset()
+        # One token per call, as bllama does. llama.cpp uses other kernels for batches, and its own
+        # results then change: by up to 0.49 in a Q4_K_M logit.
+        for token in tokens:
+            llm.eval([token])
+        generated: list[int] = []
+        while len(generated) < args.max_tokens:
+            row = np.array(llm._scores[llm.n_tokens - 1], dtype=np.float32)
+            refs.append(row)
+            generated.append(int(row.argmax()))
+            if generated[-1] == llm.token_eos():
+                break
+            llm.eval([generated[-1]])
+        jobs.append({"prompt": prompt, "prompt_tokens": tokens, "generated_tokens": generated})
+
+    with tempfile.TemporaryDirectory() as tmp:
+        jobs_path, out_path = Path(tmp) / "jobs.json", Path(tmp) / "logits.f32"
+        jobs_path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+        subprocess.run([args.tool, args.model, str(jobs_path), str(out_path)], check=True)
+        cand = np.fromfile(out_path, dtype="<f4")
+    ref = np.stack(refs)
+    if cand.size != ref.size:
+        raise ValueError(f"Expected {ref.size} logits, got {cand.size}")
+    cand = cand.reshape(ref.shape)
+    if not (np.isfinite(ref).all() and np.isfinite(cand).all()):
+        raise ValueError("Non-finite logits (NaN/Inf)")
+
+    def log_softmax(x: Any) -> Any:
+        x = x.astype(np.float64)
+        x = x - x.max(axis=1, keepdims=True)
+        return x - np.log(np.exp(x).sum(axis=1, keepdims=True))
+
+    lp, lq = log_softmax(ref), log_softmax(cand)
+    r64, c64 = ref.astype(np.float64), cand.astype(np.float64)
+    cosine = (r64 * c64).sum(1) / np.sqrt((r64**2).sum(1) * (c64**2).sum(1))
+    metrics = {
+        "prompts": len(jobs),
+        "steps": len(refs),
+        "max_abs_diff": float(np.abs(r64 - c64).max()),
+        "mean_kl_divergence": float((np.exp(lp) * (lp - lq)).sum(1).mean()),
+        "top1_match_rate": float((ref.argmax(1) == cand.argmax(1)).mean()),
+        "mean_cosine_sim": float(cosine.mean()),
+        "identical_logits": float((ref == cand).mean()),
+    }
+    ok, failures = evaluate_gates(metrics, args.tier)
+    print(json.dumps({"model": args.model, "tier": args.tier, "passed": ok, "metrics": metrics, "failures": failures}))
+    return 0 if ok else 1
+
+
+def cmd_compare_logits(args: argparse.Namespace) -> int:
+    vocab_size = args.vocab_size
+    golden = Path(args.ref).parent / "ref_golden.json"
+    if vocab_size is None and golden.is_file():
+        vocab_size = json.loads(golden.read_text(encoding="utf-8"))["vocab_size"]
+    ref = load_logits_file(Path(args.ref), vocab_size)
+    cand = load_logits_file(Path(args.cand), vocab_size)
+    metrics = compare_logit_rows(ref, cand)
+    ok, failures = evaluate_gates(metrics, args.tier)
+    report = {"tier": args.tier, "passed": ok, "metrics": metrics, "failures": failures}
+    print(json.dumps(report, indent=2))
+    return 0 if ok else 1
+
+
+def compare_token_files(ref: Any, cand: Any, field: str = "generated") -> dict[str, Any]:
+    """Compare one token field, and also the prompts whenever both sides record them."""
+    def _ids(obj: Any, name: str) -> list[int]:
+        if isinstance(obj, dict):
+            keys = ("prompt_tokens",) if name == "prompt" else ("generated_tokens", "tokens")
+            obj = next((obj[k] for k in keys if k in obj), None)
+        if not isinstance(obj, list) or not obj:
+            raise ValueError(f"No {name} token IDs found")
+        return [int(x) for x in obj]
+
+    res = compare_token_sequences(_ids(ref, field), _ids(cand, field))
+    res["field"] = field
+    if field == "generated" and all(isinstance(o, dict) and "prompt_tokens" in o for o in (ref, cand)):
+        res["prompt_match"] = _ids(ref, "prompt") == _ids(cand, "prompt")
+        res["exact_match"] = res["exact_match"] and res["prompt_match"]
+    return res
+
+
+def cmd_compare_tokens(args: argparse.Namespace) -> int:
+    ref, cand = (json.loads(Path(p).read_text(encoding="utf-8")) for p in (args.ref, args.cand))
+    res = compare_token_files(ref, cand, args.field)
+    print(json.dumps(res, indent=2))
+    return 0 if res["exact_match"] else 1
+
+
+def cmd_verify_sse(args: argparse.Namespace) -> int:
+    payload = json.dumps({
+        "model": args.model,
+        "messages": [{"role": "user", "content": args.prompt}],
+        "temperature": 0.0,
+        "max_tokens": args.max_tokens,
+        "stream": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        args.url,
+        data=payload,
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=args.timeout) as resp:
+        ctype = resp.headers.get("Content-Type", "")
+        status = resp.status
+        body = resp.read()
+    # Split on "\n" only: str.splitlines() would also split on U+2028 inside JSON text.
+    res = validate_sse_stream_lines(body.decode("utf-8", errors="replace").split("\n")[:-1])
+    try:
+        body.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        res["ok"] = False
+        res["errors"].append(f"Stream is not valid UTF-8: {exc}")
+    if status != 200:
+        res["ok"] = False
+        res["errors"].append(f"Unexpected HTTP status {status}")
+    res["http_status"] = status
+    res["content_type"] = ctype
+    if "text/event-stream" not in ctype.lower():
+        res["ok"] = False
+        res["errors"].append(f"Unexpected Content-Type: {ctype!r}")
+    print(json.dumps(res, indent=2))
+    return 0 if res["ok"] else 1
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="bllama vs. llama.cpp parity verification harness")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("self-test", help="Run built-in verification suite")
+    sp.set_defaults(func=cmd_self_test)
+
+    sp = sub.add_parser("inspect-gguf", help="Validate GGUF v3 header, metadata, and tensors")
+    sp.add_argument("model")
+    sp.set_defaults(func=cmd_inspect_gguf)
+
+    sp = sub.add_parser("make-fixture", help="Write synthetic GGUF v3 smoke-test fixture")
+    sp.add_argument("-o", "--output", default="synthetic_valid.gguf")
+    sp.add_argument("--alignment", type=int, default=32)
+    sp.set_defaults(func=cmd_make_fixture)
+
+    sp = sub.add_parser("make-malformed", help="Write malformed GGUF cases to disk")
+    sp.add_argument("-o", "--out-dir", default=str(FIXTURES_DIR / "malformed"))
+    sp.set_defaults(func=cmd_make_malformed)
+
+    sp = sub.add_parser("check-fixtures", help="Verify checked-in fixtures match generated data")
+    sp.set_defaults(func=cmd_check_fixtures)
+
+    sp = sub.add_parser("quant-vectors", help="Emit deterministic quant/FP16 JSON test vectors")
+    sp.add_argument("-o", "--output", default="quant_vectors.json")
+    sp.add_argument("--seed", type=int, default=20261223)
+    sp.set_defaults(func=cmd_quant_vectors)
+
+    sp = sub.add_parser("dump-ref", help="Dump golden tokens & per-step logits via llama-cpp-python")
+    sp.add_argument("-m", "--model", required=True)
+    sp.add_argument("-p", "--prompt", default="Once upon a time")
+    sp.add_argument("-n", "--max-tokens", type=int, default=32)
+    sp.add_argument("--n-ctx", type=int, default=512)
+    sp.add_argument("-o", "--out-dir", default=str(FIXTURES_DIR / "golden"))
+    sp.set_defaults(func=cmd_dump_ref)
+
+    sp = sub.add_parser("dump-tokenizer", help="Dump tokenizer cases via llama-cpp-python")
+    sp.add_argument("-m", "--model", required=True)
+    sp.add_argument("-o", "--output", default=str(FIXTURES_DIR / "golden" / "ref_tokenizer.json"))
+    sp.set_defaults(func=cmd_dump_tokenizer)
+
+    sp = sub.add_parser("dump-kernels", help="Dump ggml row dot products via llama-cpp-python")
+    sp.add_argument("-o", "--output", default=str(FIXTURES_DIR / "golden" / "ref_kernels.json"))
+    sp.set_defaults(func=cmd_dump_kernels)
+
+    sp = sub.add_parser("parity-suite", help="Compare bllama with llama.cpp on many prompts")
+    sp.add_argument("-m", "--model", required=True)
+    sp.add_argument("--tool", required=True, help="Built bllama.parity.main binary")
+    sp.add_argument("-n", "--max-tokens", type=int, default=48)
+    sp.add_argument("--n-ctx", type=int, default=256)
+    sp.add_argument("--tier", choices=sorted(PARITY_TIERS.keys()), default="f32")
+    sp.set_defaults(func=cmd_parity_suite)
+
+    sp = sub.add_parser("compare-logits", help="Compare logit dumps against parity tier gates")
+    sp.add_argument("--ref", required=True)
+    sp.add_argument("--cand", required=True)
+    sp.add_argument("--vocab-size", type=int, default=None)
+    sp.add_argument("--tier", choices=sorted(PARITY_TIERS.keys()), default="f32")
+    sp.set_defaults(func=cmd_compare_logits)
+
+    sp = sub.add_parser("compare-tokens", help="Compare token ID sequences")
+    sp.add_argument("--ref", required=True)
+    sp.add_argument("--cand", required=True)
+    sp.add_argument("--field", choices=("generated", "prompt"), default="generated")
+    sp.set_defaults(func=cmd_compare_tokens)
+
+    sp = sub.add_parser("verify-sse", help="Validate /v1/chat/completions SSE streaming response")
+    sp.add_argument("--url", default="http://127.0.0.1:8080/v1/chat/completions")
+    sp.add_argument("--model", default="bllama")
+    sp.add_argument("--prompt", default="Say hello in one sentence.")
+    sp.add_argument("--max-tokens", type=int, default=32)
+    sp.add_argument("--timeout", type=float, default=30.0)
+    sp.set_defaults(func=cmd_verify_sse)
+
+    args = p.parse_args()
+    try:
+        return args.func(args)
+    except (ValueError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

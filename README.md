@@ -1,0 +1,124 @@
+# bllama
+
+<div align="center">
+
+**LLM inference in [Blood](https://github.com/anomalyco/blood), bit for bit the same as llama.cpp**
+
+[Quick start](#quick-start) / [Parity](#parity-with-llamacpp) / [Status](#status) / [Checklist](docs/CHECKLIST.md) / [Design](docs/HANDOFF_AND_PARITY.md)
+
+</div>
+
+## Description
+
+`bllama` runs [GGUF](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) language models on the CPU, like [llama.cpp](https://github.com/ggml-org/llama.cpp), but is written in Blood, a memory-safe language.
+
+- **Same answers:** the goal is identical logits, not similar ones. A test harness compares every step with llama.cpp.
+- **Untrusted files stay harmless:** the GGUF loader checks every length and offset before use, and is tested against 20 malformed files, including cases modelled on CVE-2024-25664 to CVE-2024-25668.
+- **No C or C++ in the engine:** parsing, tokenization, maths and threading are all Blood.
+- **Swappable backend:** the model only sees a `ComputeBackend` service, so other backends can be added without touching it.
+
+> [!WARNING]
+> This is an early project in a pre-alpha language. Expect breaking changes, and don't use it in production.
+
+## Quick start
+
+You need Linux or WSL, Clang and lld, and [Blood](https://github.com/anomalyco/blood) 0.0.19 in `~/.blood/bin`.
+
+```sh
+git clone https://github.com/Traves-Theberge/bllama
+cd bllama
+
+# Get a small model (98 MB)
+mkdir -p models
+curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15M/resolve/main/stories15M.gguf
+
+# Build and run
+./blood.sh build bllama.main -o "$HOME/bllama-cli"
+~/bllama-cli -m models/stories15M.gguf -p "Once upon a time" -n 40
+```
+
+```text
+, there was a little girl named Lily. She loved to play outside in the sunshine. One day, she saw a big, red ball in the sky. It was the sun!
+```
+
+`blood.sh` runs `blood` on a copy of the project in `~/.cache`, because Blood can't build from WSL's Windows drives.
+
+| Option | Meaning |
+| :--- | :--- |
+| `-m, --model` | Path to a GGUF model |
+| `-p, --prompt` | Text to continue |
+| `-n, --max-tokens` | Most tokens to generate (default 32) |
+| `-c, --ctx` | Context size in tokens (default: the model's own) |
+| `--logits-out` | Write every step's logits as little-endian F32 |
+| `--tokens-out` | Write prompt and generated token IDs as JSON |
+
+## Supported models
+
+- **Architecture:** `llama`, including grouped-query attention and tied output weights. RoPE scaling is refused, not ignored.
+- **Tensor types:** `F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_K` and `Q6_K`, mixed freely within a file.
+- **Tokenizer:** SentencePiece. GPT-2 BPE is in progress.
+
+## Parity with llama.cpp
+
+Each model gets 8 prompts and 48 greedy steps per prompt. Both engines are fed the same tokens, and all 32,000 logits are compared at each of the 384 steps.
+
+| Model | Type | Largest difference | Identical logits |
+| :--- | :--- | ---: | ---: |
+| stories15M | F32 | 0.0 | 100% |
+| stories15M | Q8_0 | 0.0 | 100% |
+| stories15M | Q4_0 | 0.0 | 100% |
+
+The 110M models in `F16`, `Q8_0`, `Q6_K` and `Q4_K_M` haven't been re-measured since the kernels became bit-exact.
+
+What "the same as llama.cpp" means here:
+
+- The reference is llama.cpp's CPU backend on x86-64 with AVX2, as built by `llama-cpp-python` 0.3.38, with an `F32` KV cache.
+- The reference evaluates one token at a time, as `bllama` does. llama.cpp uses different kernels for batched prompts, so its own results change with batching: by up to 0.49 for one `Q4_K_M` logit.
+
+To run the comparison yourself, in a Python environment with `llama-cpp-python` and `numpy`:
+
+```sh
+./blood.sh build parity_tool.main -o "$HOME/bllama-parity"
+python3 parity/bllama_parity.py parity-suite -m models/stories15M.gguf --tool "$HOME/bllama-parity"
+```
+
+## Status
+
+| Part | State |
+| :--- | :--- |
+| GGUF v3 loader | Done |
+| SentencePiece tokenizer | Done; matches llama.cpp on all 336 test cases |
+| Llama transformer, KV cache, multithreaded CPU backend | Done |
+| Greedy streaming CLI | Done |
+| Quantized models | Working; checks on the larger models are under way |
+| GPT-2 BPE tokenizer, chat templates | Not started |
+| Sampling (temperature, top-k, top-p, min-p, repetition penalty) | Not started |
+| OpenAI-compatible HTTP server | Not started |
+| Parser fuzzing, KV cache proofs | Not started |
+| WebAssembly build | Not started |
+
+## Development
+
+```sh
+./blood.sh check               # types and ownership
+./blood.sh test                # unit and golden tests; needs models/stories15M.gguf
+./blood.sh lint
+bash parity/run_parity.sh      # checks the harness and its fixtures; Python 3.10+ only
+```
+
+| Path | Contents |
+| :--- | :--- |
+| `src/` | The engine: loader, tokenizer, kernels, model, CLI |
+| `tests/` | Blood tests |
+| `tools/parity/` | Runs saved token sequences through `bllama` for the harness |
+| `parity/` | Python harness, reference data and malformed files |
+| `docs/` | [Design and parity plan](docs/HANDOFF_AND_PARITY.md), [checklist](docs/CHECKLIST.md), [references](docs/UPSTREAM_REFERENCES.md) |
+| `AGENTS.md` | Rules for coding agents working here |
+
+## Acknowledgements
+
+- [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp): the reference, and the source of the kernel algorithms. MIT License.
+- [Arm Optimized Routines](https://github.com/ARM-software/optimized-routines): the `sinf` and `cosf` algorithm also used by glibc. MIT License.
+- [llama2.c](https://github.com/karpathy/llama2.c): the TinyStories models. MIT License.
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

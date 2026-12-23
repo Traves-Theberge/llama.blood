@@ -1,0 +1,11 @@
+namespace bllama.model_file_tests
+
+test "stories15M opens" {
+    provide { std.sys.Host } {
+        let file = bllama.testing_tests.model("stories15M.gguf")?
+        let info = bllama.loader.open(file)?
+        assert info.tensor_count == 57
+        assert bllama.weights.tensor(file, info, "token_embd.weight")?.len() == 36864000
+        assert bllama.weights.tensor(file, info, "blk.5.ffn_down.weight")?.len() == 884736
+    }
+}

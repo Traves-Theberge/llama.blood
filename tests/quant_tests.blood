@@ -1,0 +1,26 @@
+/// Checklist Item #11: decoding matches the generated vectors, and row dot products match ggml.
+namespace bllama.quant_tests
+
+@derive(std.Json)
+struct KernelCase { kind: u32, row_hex: str, x_hex: str, dot: f64 }
+
+@derive(std.Json)
+struct KernelFile { cases: Vec<KernelCase> }
+
+test "row dot products match ggml" {
+    provide { std.sys.Host } {
+        let golden = std.json.decode<KernelFile>(std.sys.Fs.read_text("parity/fixtures/golden/ref_kernels.json")?)?
+        assert golden.cases.len() == 12
+        let a = bllama.quant.Activations.new()
+        for case in golden.cases {
+            let row = std.enc.hex_decode_vec(case.row_hex)?
+            let x_bytes = std.enc.hex_decode_vec(case.x_hex)?
+            let x: Vec<f32> = []
+            for i in 0..x_bytes.len() / 4 { x.push(bllama.quant.f32_le(x_bytes, i * 4)) }
+            a.set(case.kind, x)
+            let got = a.dot(case.kind, false, row).to_f64()
+            let close = std.f64.abs(got - case.dot) <= 1e-5 * std.f64.max(1.0, std.f64.abs(case.dot))
+            std.test.assert_eq("kind ${case.kind}, ${x.len()} values: $got against ${case.dot}", close, true)
+        }
+    }
+}

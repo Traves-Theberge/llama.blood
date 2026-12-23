@@ -1,0 +1,8 @@
+/// Helpers shared by the tests.
+namespace bllama.testing_tests
+
+/// Reads a model from `$BLLAMA_MODELS`, or from `models` when that is not set.
+pub fn model(name: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.sys.Env.var("BLLAMA_MODELS") ?? "models"
+    std.sys.Fs.read("$dir/$name")?
+}

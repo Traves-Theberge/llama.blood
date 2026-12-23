@@ -1,0 +1,85 @@
+/// Elementary functions with exactly the rounding llama.cpp gets on x86-64.
+///
+/// 8-bit activation rounding turns a last-bit difference into a visible one, so parity needs the
+/// same bits, not just a close answer.
+namespace bllama.mathf
+
+const SIN: [f64; 3] = [-0.16666654943701084, 0.008332178146138854, -0.00019517298981385725]
+const COS: [f64; 5] = [1.0, -0.49999999725108224, 0.041666623324344516, -0.001388676379437604, 2.4390450703564542e-05]
+
+/// 4/pi in overlapping 32-bit pieces.
+const FOUR_OVER_PI: [u32; 24] = [
+    0xa2, 0xa2f9, 0xa2f983, 0xa2f9836e, 0xf9836e4e, 0x836e4e44, 0x6e4e4415, 0x4e441529,
+    0x441529fc, 0x1529fc27, 0x29fc2757, 0xfc2757d1, 0x2757d1f5, 0x57d1f534, 0xd1f534dd, 0xf534ddc0,
+    0x34ddc0db, 0xddc0db62, 0xc0db6295, 0xdb629599, 0x6295993c, 0x95993c43, 0x993c4390, 0x3c439041,
+]
+
+/// `(sin(x), cos(x))` for finite `x >= 0`, bit for bit what glibc's `sinf` and `cosf` return.
+pub fn sin_cos(x: f32) -> (f32, f32) {
+    let bits = x.to_bits()
+    if bits < 0x39800000 { return (x, 1.0) }
+    // glibc compares only the exponent and top three fraction bits with those of pi/4 and 120.
+    if bits < 0x3f400000 {
+        let y = x.to_f64()
+        return (sin_poly(y, y * y).to_f32(), cos_poly(y * y).to_f32())
+    }
+    let (y, quadrant) = if bits < 0x42f00000 { reduce_fast(x.to_f64()) } else { reduce_large(bits) }
+    let s = sin_poly(y, y * y)
+    let c = cos_poly(y * y)
+    if quadrant == 0 { return (s.to_f32(), c.to_f32()) }
+    if quadrant == 1 { return (c.to_f32(), (-s).to_f32()) }
+    if quadrant == 2 { return ((-s).to_f32(), (-c).to_f32()) }
+    ((-c).to_f32(), s.to_f32())
+}
+
+fn sin_poly(x: f64, x2: f64) -> f64 {
+    let x3 = x * x2
+    x + x3 * SIN[0] + x3 * x2 * (SIN[1] + x2 * SIN[2])
+}
+
+fn cos_poly(x2: f64) -> f64 {
+    let x4 = x2 * x2
+    COS[0] + x2 * COS[1] + x4 * COS[2] + x4 * x2 * (COS[3] + x2 * COS[4])
+}
+
+/// Distance from the nearest multiple of pi/2, and that multiple modulo 4.
+fn reduce_fast(x: f64) -> (f64, u64) {
+    let n = ((x * 10680707.430881744).to_i64() + 0x800000) >> 24
+    (x - n.to_f64() * 1.5707963267948966, n.to_u64() & 3)
+}
+
+fn reduce_large(bits: u32) -> (f64, u64) {
+    let at = (bits >> 26 & 15).to_u64()
+    let m = ((bits & 0xffffff | 0x800000).to_u64() << (bits >> 23 & 7).to_u64()) & 0xffffffff
+    let high = m * FOUR_OVER_PI[at].to_u64() & 0xffffffff
+    let low = m * FOUR_OVER_PI[at + 8].to_u64() >> 32
+    let turns = std.u64.wrapping_add(high << 32 | low, m * FOUR_OVER_PI[at + 4].to_u64())
+    let n = std.u64.wrapping_add(turns, 1u64 << 61) >> 62
+    let rest = std.u64.cast_signed(std.u64.wrapping_sub(turns, n << 62))
+    (rest.to_f64() * 3.4061215800865545e-19, n)
+}
+
+/// ggml's vectorized `exp` (`ggml_v_expf`), one lane at a time.
+pub fn exp(x: f32) -> f32 {
+    let shifter = 12582912.0f32
+    let z = std.f32.fma(x, 1.44269502f32, shifter)
+    let n = z - shifter
+    let b = std.f32.fma(-n, 1.42860677e-06f32, std.f32.fma(-n, 0.693145752f32, x))
+    let exponent = (z.to_bits() & 0x1ff) << 23
+    let k = std.f32.from_bits(std.u32.wrapping_add(exponent, 0x3f800000))
+    let u = b * b
+    let high = std.f32.fma(0.00824739039f32, b, 0.0418997668f32)
+    let low = std.f32.fma(0.166683957f32, b, 0.499991268f32)
+    let j = std.f32.fma(std.f32.fma(high, u, low), u, 0.999999404f32 * b)
+    let size = std.f32.abs(n)
+    if !(size > 126.0) { return std.f32.fma(k, j, k) }
+    // Near or past the ends of the F32 range: scale in two steps.
+    let g: u32 = if n <= 0.0 { 0x82000000 } else { 0 }
+    let s1 = std.f32.from_bits(std.u32.wrapping_add(g, 0x7f000000))
+    if size > 192.0 { return s1 * s1 }
+    let s2 = std.f32.from_bits(std.u32.wrapping_sub(exponent, g))
+    std.f32.fma(s2, j, s2) * s1
+}
+
+/// Sums 8 lanes in the order of ggml's `hsum_float_8`.
+pub fn sum8(v: [f32; 8]) -> f32 { ((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7])) }

@@ -1,0 +1,157 @@
+/// Math kernels behind a replaceable service: Checklist Items #6 and #7.
+///
+/// Every kernel rounds exactly as ggml's CPU backend does on x86-64 with AVX2, one token at a time.
+namespace bllama.backend
+
+pub service ComputeBackend {
+    /// `out[r] = dot(row r of w, x)` for a matrix stored as `out.len()` rows of ggml type `kind`.
+    /// `scratch` holds the rounded copy of `x` and can be reused for any call.
+    fn matvec(mut out: [f32], mut scratch: bllama.quant.Activations, kind: u32, w: [u8], x: [f32]) -> ()
+    /// `out[i] = w[i] * x[i] / sqrt(mean(x * x) + eps)` for a little-endian F32 vector `w`.
+    fn rmsnorm(mut out: [f32], x: [f32], w: [u8], eps: f32) -> ()
+    /// Rotates adjacent pairs in every `head_dim`-long run of `x` for sequence position `pos`.
+    fn rope(mut x: [f32], pos: u64, head_dim: u64, theta: f32) -> ()
+    fn softmax(mut x: [f32]) -> ()
+    /// `gate[i] = silu(gate[i]) * up[i]`.
+    fn silu_mul(mut gate: [f32], up: [f32]) -> ()
+    /// Scaled dot-product attention for one head over `scores.len()` cached positions, whose keys
+    /// and values start `stride` floats apart.
+    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64) -> ()
+}
+
+/// Matrices with fewer elements than this are multiplied on one thread.
+const PARALLEL_ELEMENTS: u64 = 65536
+
+pub layer Cpu: ComputeBackend needs { std.tasks.Tasks } {
+    fn matvec(mut out: [f32], mut scratch: bllama.quant.Activations, kind: u32, w: [u8], x: [f32]) -> () {
+        scratch.set(kind, x)
+        let rows = out.len()
+        let row_bytes = w.len() / rows
+        let interleaved = bllama.quant.is_interleaved(kind, rows)
+        let width = if rows * x.len() < PARALLEL_ELEMENTS { 1 } else { std.tasks.Tasks.width() }
+        if width <= 1 {
+            for r in 0..rows { out[r] = scratch.dot(kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes]) }
+            return
+        }
+        let chunk = (rows + width - 1) / width
+        std.tasks.par_for_chunks_mut(mut out, chunk) { index, mut part =>
+            for i in 0..part.len() {
+                let r = index * chunk + i
+                part[i] = scratch.dot(kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes])
+            }
+        }
+    }
+
+    fn rmsnorm(mut out: [f32], x: [f32], w: [u8], eps: f32) -> () {
+        let sum: f64 = 0.0
+        for v in x { sum += (v * v).to_f64() }
+        let mean = (sum / x.len().to_f64()).to_f32()
+        let scale = 1.0f32 / std.f32.sqrt(mean + eps)
+        for i in 0..x.len() { out[i] = x[i] * scale * bllama.quant.f32_le(w, i * 4) }
+    }
+
+    fn rope(mut x: [f32], pos: u64, head_dim: u64, theta: f32) -> () {
+        let step = std.f64.pow(theta.to_f64(), (-2.0f32 / head_dim.to_f32()).to_f64()).to_f32()
+        let angle = pos.to_f32()
+        for pair in 0..head_dim / 2 {
+            let (sin, cos) = bllama.mathf.sin_cos(angle)
+            for head in 0..x.len() / head_dim {
+                let i = head * head_dim + pair * 2
+                let a = x[i]
+                let b = x[i + 1]
+                x[i] = std.f32.fma(a, cos, -(b * sin))
+                x[i + 1] = std.f32.fma(a, sin, b * cos)
+            }
+            angle *= step
+        }
+    }
+
+    fn softmax(mut x: [f32]) -> () { softmax_in_place(mut x) }
+
+    fn silu_mul(mut gate: [f32], up: [f32]) -> () {
+        for i in 0..gate.len() {
+            let g = gate[i]
+            gate[i] = g / (1.0f32 + bllama.mathf.exp(0.0f32 - g)) * up[i]
+        }
+    }
+
+    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64) -> () {
+        let n = q.len()
+        let scale = 1.0f32 / std.f32.sqrt(n.to_f32())
+        for t in 0..scores.len() { scores[t] = dot(q, keys[t * stride..t * stride + n]) * scale }
+        softmax_in_place(mut scores)
+        mix(mut out, scores, values, stride)
+    }
+}
+
+/// `out[i] = sum over t of scores[t] * values[t * stride + i]`, kept as 32 running totals by `t`
+/// because ggml stores each value dimension as a row and multiplies it like any other.
+fn mix(mut out: [f32], scores: [f32], values: [f32], stride: u64) {
+    let whole = out.len() / 8 * 8
+    let i: u64 = 0
+    while i < whole {
+        let zero = std.simd.f32x8.splat(0.0)
+        let acc: [simd<f32, 8>; 32] = [zero; 32]
+        for t in 0..scores.len() {
+            acc[t % 32] = std.simd.f32x8.fma(
+                std.simd.f32x8.splat(scores[t]), std.simd.f32x8.load_slice(values, t * stride + i), acc[t % 32])
+        }
+        std.simd.f32x8.store_slice(sum_totals(acc), mut out, i)
+        i += 8
+    }
+    for d in whole..out.len() {
+        let acc: [simd<f32, 8>; 32] = [std.simd.f32x8.splat(0.0); 32]
+        for t in 0..scores.len() {
+            acc[t % 32] = std.simd.f32x8.fma(
+                std.simd.f32x8.splat(scores[t]), std.simd.f32x8.splat(values[t * stride + d]), acc[t % 32])
+        }
+        out[d] = std.simd.f32x8.lane(sum_totals(acc), 0)
+    }
+}
+
+/// Adds 32 running totals, each holding 8 independent sums, in the order of `GGML_F32_VEC_REDUCE`.
+fn sum_totals(v: [simd<f32, 8>; 32]) -> simd<f32, 8> {
+    let s: [simd<f32, 8>; 8] = [v[0]; 8]
+    for k in 0..8u64 {
+        s[k] = std.simd.f32x8.add(std.simd.f32x8.add(v[k], v[k + 16]), std.simd.f32x8.add(v[k + 8], v[k + 24]))
+    }
+    let left = std.simd.f32x8.add(std.simd.f32x8.add(s[0], s[4]), std.simd.f32x8.add(s[1], s[5]))
+    let right = std.simd.f32x8.add(std.simd.f32x8.add(s[2], s[6]), std.simd.f32x8.add(s[3], s[7]))
+    std.simd.f32x8.add(left, right)
+}
+
+fn softmax_in_place(mut x: [f32]) {
+    let max = std.f32.NEG_INFINITY
+    for v in x { max = std.f32.max(max, v) }
+    let sum: f64 = 0.0
+    let start: u64 = 0
+    while start < x.len() {
+        // Sums run 8 values at a time; ggml's cache is padded, so a short last group ends in zeros.
+        let group: [f32; 8] = [0.0; 8]
+        for k in 0..std.num.min(8u64, x.len() - start) {
+            group[k] = bllama.mathf.exp(x[start + k] - max)
+            x[start + k] = group[k]
+        }
+        sum += bllama.mathf.sum8(group).to_f64()
+        start += 8
+    }
+    let scale = (1.0f64 / sum).to_f32()
+    for v in mut x { v *= scale }
+}
+
+/// Dot product of two equally long slices.
+fn dot(a: [f32], b: [f32]) -> f32 {
+    let s: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    let whole = a.len() / 32 * 32
+    let i: u64 = 0
+    while i < whole {
+        for k in 0..4u64 {
+            let at = i + k * 8
+            s[k] = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, at), std.simd.f32x8.load_slice(b, at), s[k])
+        }
+        i += 32
+    }
+    let total = bllama.quant.sum_vectors(s[0], s[1], s[2], s[3])
+    for j in whole..a.len() { total += a[j] * b[j] }
+    total
+}

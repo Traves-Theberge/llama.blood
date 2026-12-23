@@ -1,0 +1,166 @@
+{
+  "title": "Blood-Llama (llama.cpp Rewrite) End-to-End Checklist",
+  "categories": [
+    "1. Setup & GGUF Parser",
+    "2. Tokenizer & F32 Math",
+    "3. Transformer & KV Cache",
+    "4. Quantization & Speed",
+    "5. Sampling, CLI & Server",
+    "6. Verification & Backends"
+  ],
+  "items": [
+    {
+      "id": "1",
+      "label": "Initialize Blood project & download reference GGUF",
+      "sublines": [
+        "Grab a small F32 Llama-architecture model (e.g. TinyStories-15M) and record reference outputs from llama.cpp at temp=0"
+      ],
+      "category": "1. Setup & GGUF Parser",
+      "checked": true
+    },
+    {
+      "id": "2",
+      "label": "Implement safe binary reader for GGUF v3 header",
+      "sublines": [
+        "Validate magic bytes ('GGUF'), version, tensor count, and metadata KV count with strict bounds checks"
+      ],
+      "category": "1. Setup & GGUF Parser",
+      "checked": true
+    },
+    {
+      "id": "3",
+      "label": "Parse GGUF metadata & tensor info table",
+      "sublines": [
+        "Extract model hyperparams (vocab size, layers, heads, RoPE freq) and byte offsets for every weight tensor"
+      ],
+      "category": "1. Setup & GGUF Parser",
+      "checked": true
+    },
+    {
+      "id": "4",
+      "label": "Wire up weight loading (mmap or buffered slice)",
+      "sublines": [
+        "Map tensor offsets into read-only views; verify alignment padding (default 32 bytes)"
+      ],
+      "category": "1. Setup & GGUF Parser",
+      "checked": true
+    },
+    {
+      "id": "5",
+      "label": "Implement BPE / SentencePiece tokenizer",
+      "sublines": [
+        "Read vocab and merge scores directly from GGUF metadata; verify encode/decode round-trips against llama.cpp"
+      ],
+      "category": "2. Tokenizer & F32 Math",
+      "checked": false
+    },
+    {
+      "id": "6",
+      "label": "Define a ComputeBackend effect interface",
+      "sublines": [
+        "Use Blood's needs/provide so the forward pass is decoupled from CPU, Wasm, or FFI GPU implementations"
+      ],
+      "category": "2. Tokenizer & F32 Math",
+      "checked": false
+    },
+    {
+      "id": "7",
+      "label": "Implement core F32 tensor primitives",
+      "sublines": [
+        "Matrix-vector multiply (GEMV), RMSNorm, Softmax, SiLU, and Rotary Positional Embeddings (RoPE)"
+      ],
+      "category": "2. Tokenizer & F32 Math",
+      "checked": false
+    },
+    {
+      "id": "8",
+      "label": "Build the Llama Transformer block",
+      "sublines": [
+        "Attention (Q/K/V projections + Grouped-Query Attention) and SwiGLU feed-forward network"
+      ],
+      "category": "3. Transformer & KV Cache",
+      "checked": false
+    },
+    {
+      "id": "9",
+      "label": "Implement the KV Cache & Prefill/Decode loop",
+      "sublines": [
+        "Store past K/V projections per layer so decode generates one token at a time without recomputing history"
+      ],
+      "category": "3. Transformer & KV Cache",
+      "checked": false
+    },
+    {
+      "id": "10",
+      "label": "Pass the Golden Parity Test",
+      "sublines": [
+        "Confirm logits and greedy-decoded text match llama.cpp token-for-token on your reference F32 model"
+      ],
+      "category": "3. Transformer & KV Cache",
+      "checked": false
+    },
+    {
+      "id": "11",
+      "label": "Add Q8_0 and Q4_K_M dequantization kernels",
+      "sublines": [
+        "Start with Q8_0 (simplest block format), then Q4_K_M; fuse dequantize + dot-product in the inner loop"
+      ],
+      "category": "4. Quantization & Speed",
+      "checked": false
+    },
+    {
+      "id": "12",
+      "label": "Parallelize matrix-vector multiplies",
+      "sublines": [
+        "Split output rows across CPU threads and lean on Blood's compiler-proven bounds checks for SIMD vectorization"
+      ],
+      "category": "4. Quantization & Speed",
+      "checked": false
+    },
+    {
+      "id": "13",
+      "label": "Implement token samplers",
+      "sublines": [
+        "Temperature, Top-K, Top-P (nucleus), Min-P, and repetition penalty"
+      ],
+      "category": "5. Sampling, CLI & Server",
+      "checked": false
+    },
+    {
+      "id": "14",
+      "label": "Build the streaming CLI (bllama-cli)",
+      "sublines": [
+        "Use @derive for CLI flags and stream decoded tokens to stdout as they are generated"
+      ],
+      "category": "5. Sampling, CLI & Server",
+      "checked": false
+    },
+    {
+      "id": "15",
+      "label": "Build OpenAI-compatible HTTP server (bllama-server)",
+      "sublines": [
+        "Expose /v1/chat/completions with Server-Sent Events (SSE) using Blood's built-in HTTP and structured concurrency"
+      ],
+      "category": "5. Sampling, CLI & Server",
+      "checked": false
+    },
+    {
+      "id": "16",
+      "label": "Write property tests & model checks",
+      "sublines": [
+        "Fuzz the GGUF parser with malformed byte streams and use verify on KV-cache eviction / context shifting invariants"
+      ],
+      "category": "6. Verification & Backends",
+      "checked": false
+    },
+    {
+      "id": "17",
+      "label": "Compile to WebAssembly or attach GPU FFI",
+      "sublines": [
+        "Provide a Wasm build for in-browser small models, or bind Metal/CUDA/Vulkan kernels behind your ComputeBackend effect"
+      ],
+      "category": "6. Verification & Backends",
+      "checked": false
+    }
+  ]
+}
