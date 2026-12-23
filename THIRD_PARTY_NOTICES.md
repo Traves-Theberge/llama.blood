@@ -26,10 +26,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-`sin_cos` in `src/mathf.blood` ports `sinf` and `cosf` from Arm Optimized Routines, used here under the MIT License:
+`sin_cos`, `libm_exp`, `log`, `log2` and `pow` in `src/mathf.blood` port `sinf`, `cosf`, `expf`, `logf`, `log2f` and `powf` from Arm Optimized Routines, used here under the MIT License:
 
 ```text
-Copyright (c) 2018, Arm Limited.
+Copyright (c) 2017-2019, Arm Limited.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
