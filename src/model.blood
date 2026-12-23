@@ -196,8 +196,17 @@ fn zeros(n: u64) -> Vec<f32> {
     v
 }
 
-/// Runs one token through the model, storing its keys and values and updating `s.logits`.
+/// Runs one token through the model and updates `s.logits`.
 pub fn Model.forward(m: Model, file: [u8], mut s: Session, token: u32) -> ()
+needs { bllama.backend.ComputeBackend } fails { ModelError } {
+    m.feed(file, mut s, token)?
+    bllama.backend.ComputeBackend.rmsnorm(mut s.normed, s.x, bllama.weights.bytes(file, m.output_norm), m.config.eps)
+    bllama.backend.ComputeBackend.matvec(mut s.logits, mut s.rounded, file, m.output, s.normed)
+}
+
+/// `forward` without the logits, which only the last token of a prompt needs. It stores the token's
+/// keys and values and leaves `s.logits` as they were.
+pub fn Model.feed(m: Model, file: [u8], mut s: Session, token: u32) -> ()
 needs { bllama.backend.ComputeBackend } fails { ModelError } {
     let c: view Config = m.config
     let id = token.to_u64()
@@ -256,8 +265,5 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         bllama.backend.ComputeBackend.matvec(mut s.projected, mut s.rounded, file, w.down, s.gate)
         for i in 0..c.dim { s.x[i] += s.projected[i] }
     }
-
-    bllama.backend.ComputeBackend.rmsnorm(mut s.normed, s.x, bllama.weights.bytes(file, m.output_norm), c.eps)
-    bllama.backend.ComputeBackend.matvec(mut s.logits, mut s.rounded, file, m.output, s.normed)
     s.pos = s.cells.len()
 }

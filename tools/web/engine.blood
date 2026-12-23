@@ -89,8 +89,11 @@ fn Engine.start(mut e: Engine, prompt: [u8], r: Request) -> () fails { Failure }
 fn Engine.step(mut e: Engine, file: [u8]) -> (i32, str) needs { bllama.backend.ComputeBackend } fails { Failure } {
     let at = e.session.pos
     if at >= e.tokens.len() || e.tokens.len() >= e.limit || at >= e.session.ctx { return (FINISHED, e.decoder.finish()) }
-    e.model.forward(file, mut e.session, e.tokens[at]) catch { x => fail Failure { message: "Cannot run the model: $x" } }
-    if e.session.pos < e.tokens.len() { return (MORE, "") }
+    let more = at + 1 < e.tokens.len()
+    try {
+        if more { e.model.feed(file, mut e.session, e.tokens[at])? } else { e.model.forward(file, mut e.session, e.tokens[at])? }
+    } catch { x => fail Failure { message: "Cannot run the model: $x" } }
+    if more { return (MORE, "") }
     let id = e.sampler.pick(e.session.logits)
     e.tokens.push(id)
     if e.tokenizer.is_end(id) { return (FINISHED, e.decoder.finish()) }

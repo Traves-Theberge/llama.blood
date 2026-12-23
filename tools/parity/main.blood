@@ -69,7 +69,11 @@ fails {
             fail Mismatch { prompt: job.prompt.clone() }
         }
         let s = bllama.model.Session.new(model.config, job.prompt_tokens.len() + job.generated_tokens.len())
-        for id in job.prompt_tokens { model.forward(file, mut s, id)? }
+        let n = job.prompt_tokens.len()
+        for i in 0..n {
+            let id = job.prompt_tokens[i]
+            if i + 1 < n { model.feed(file, mut s, id)? } else { model.forward(file, mut s, id)? }
+        }
         for id in job.generated_tokens {
             for v in s.logits { out.push_u32_le(v.to_bits()) }
             model.forward(file, mut s, id)?

@@ -478,7 +478,7 @@ pub fn Engine.generate<L: Listener>(
     }
     let cached = s.rewind(prompt, r.reuse)
     for i in 0..prompt.len() {
-        if i >= cached { e.step(mut s, prompt[i], listener)? }
+        if i >= cached { e.step(mut s, prompt[i], i + 1 == prompt.len(), listener)? }
         sampler.accept(prompt[i])
     }
     // Shifted tokens were computed at other positions, so they are never shared with a later prompt.
@@ -509,7 +509,7 @@ pub fn Engine.generate<L: Listener>(
             s.tokens.truncate(shift.keep)
             shifted = true
         }
-        e.step(mut s, id, listener)?
+        e.step(mut s, id, true, listener)?
         if shifted { s.tokens.truncate(s.tokens.len() - 1) }
     }
     Ending {
@@ -518,10 +518,13 @@ pub fn Engine.generate<L: Listener>(
     }
 }
 
-fn Engine.step<L: Listener>(e: Engine, mut s: Slot, id: u32, listener: L)
+/// Runs one token, and works out what follows it if `logits` is set.
+fn Engine.step<L: Listener>(e: Engine, mut s: Slot, id: u32, logits: bool, listener: L)
 needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
     if listener.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
-    e.model.forward(e.file, mut s.session, id) catch { why => fail .Failed { why: internal("Cannot run the model: $why") } }
+    try {
+        if logits { e.model.forward(e.file, mut s.session, id)? } else { e.model.feed(e.file, mut s.session, id)? }
+    } catch { why => fail .Failed { why: internal("Cannot run the model: $why") } }
     s.tokens.push(id)
 }
 

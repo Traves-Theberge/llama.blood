@@ -142,8 +142,13 @@ fails { std.sys.IoError, Failure } {
     }
     let session = bllama.model.Session.new(model.config, context_size(ctx, prompt_len, a.max_tokens))
     let logits = std.bytes.Bytes.new()
-    for id in dump.prompt_tokens {
-        step(model, file, mut session, id)?
+    for i in 0..prompt_len {
+        let id = dump.prompt_tokens[i]
+        if i + 1 < prompt_len {
+            model.feed(file, mut session, id) catch { e => fail Failure { message: "cannot run the model: $e" } }
+        } else {
+            step(model, file, mut session, id)?
+        }
         sampler.accept(id)
     }
 
