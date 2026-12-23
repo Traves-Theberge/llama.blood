@@ -2,7 +2,7 @@
 
 <div align="center">
 
-**LLM inference in [Blood](https://github.com/anomalyco/blood),
+**LLM inference in [Blood](https://github.com/anomalyco/blood)**
 
 [Quick start](#quick-start) / [Parity](#parity-with-llamacpp) / [Status](#status) / [Checklist](docs/CHECKLIST.md) / [Design](docs/HANDOFF_AND_PARITY.md)
 
