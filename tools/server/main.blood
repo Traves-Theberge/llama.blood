@@ -111,6 +111,7 @@ fn chat_options(a: Args) -> bllama.server.ChatOptions needs { std.sys.Fs } fails
     o.budget = a.reasoning_budget
     o.budget_message = a.reasoning_budget_message.clone()
     o.prefill = !a.no_prefill_assistant
+    o.replies = a.parallel
     if !a.chat_template_kwargs.is_empty() {
         let given = bllama.json.Json.parse(a.chat_template_kwargs) catch { _ => fail Failure { message: "--chat-template-kwargs is not valid JSON" } }
         let .Object(fields) = given else { fail Failure { message: "--chat-template-kwargs must be a JSON object" } }

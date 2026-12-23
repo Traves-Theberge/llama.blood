@@ -7,8 +7,11 @@ The reference must run as `llama-server -m models/SmolLM2-135M-Instruct-F16.gguf
 -b 64 -ub 1 --cache-ram 0`: with larger batches its logits differ slightly from one token at a time, and its cache of earlier
 conversations changes `cached_tokens`. bllama-server runs with the same model, `--no-jinja` and `-c 1024`.
 
-With `--chat`, other requests are sent: for tools, thoughts and continued replies. Both servers then run without `--no-jinja` and with
-`-c 2048`, and any model with a chat template will do.
+Other sets need other options on both servers:
+  --set chat      no `--no-jinja`, and `-c 2048`; any model with a chat template will do
+  --set samplers  as above, but only needed for replies that don't stream
+  --set replies   3 slots of 4096 tokens: `-c 12288 -np 3 --no-kv-unified -b 2048`, and `-c 4096 --parallel 3` for bllama-server
+  --set progress  `-c 8192 -b 2048`, as the batch decides when progress is told
 """
 
 from __future__ import annotations
@@ -293,6 +296,36 @@ SAMPLER_CASES = [
     ask("Hi", backend_sampling=True, max_tokens=3), ask("Hi", return_tokens=True, max_tokens=3),
 ]
 
+STORY = "Once upon a time there was a girl named Lily. "
+
+# Need a server with 3 slots. Which slot has part of a prompt cached is up to the server, so none is reused.
+REPLY_CASES = [{**body, "cache_prompt": False} for body in [
+    ask("Tell me a story.", n=3, seed=1, max_tokens=20),
+    ask("Tell me a story.", n=2, seed=1, max_tokens=20, stream_options={"include_usage": True}),
+    ask("Tell me a story.", n_cmpl=2, n=3, seed=1, max_tokens=5),
+    ask("Tell me a story.", n=3, temperature=0, max_tokens=12),
+    ask("Tell me a story.", n=3, seed=5, temperature=1.5, max_tokens=60, stop=[" the", "."]),
+    ask("Tell me a story.", n=3, seed=9, temperature=1.5, max_tokens=60, stop=["\n", ","], logprobs=True, top_logprobs=2),
+    ask("Tell me a story.", n=2, seed=4294967293, max_tokens=8, timings_per_token=True),
+    ask("Tell me a story.", n=3, seed=3, xtc_probability=0.5, xtc_threshold=0.05, max_tokens=20),
+    ask("Tell me a story.", n=2, seed=3, mirostat=2, max_tokens=20),
+    ask("Pick a letter.", n=3, seed=2, temperature=2.0, grammar='root ::= "a" "b"* | "c" [d-z]+', max_tokens=12),
+    ask("Tell me a story.", n=3, seed=1, max_tokens=4, return_progress=True, timings_per_token=True),
+    ask(STORY * 210, n=2, seed=1, max_tokens=3, return_progress=True),
+    ask("Hi", n=1, max_tokens=3, temperature=0), ask("Hi", n=4), ask("Hi", n=0), ask("Hi", n="2"), ask("Hi", n=2.9, seed=1, max_tokens=2),
+    say("What is 17 + 25, and the weather in Rome?", n=2, seed=1, tools=TOOLS, tool_choice="required", max_tokens=80),
+]]
+
+PROGRESS_CASES = [
+    ask(text, return_progress=True, temperature=0, max_tokens=2, **more)
+    for text, more in [
+        ("Hi", {}), ("Hi", {}), (STORY * 10, {}), (STORY * 20, {"timings_per_token": True}), (STORY * 20, {"cache_prompt": False}),
+        (STORY * 190, {}), (STORY * 380, {"timings_per_token": True, "logprobs": True, "top_logprobs": 1}), (STORY * 381, {}), (STORY * 2000, {}),
+    ]
+] + [ask("Hi", return_progress=1), ask("Hi", return_progress=None, max_tokens=2), ask("Hi", return_progress=False, max_tokens=2)]
+
+SETS = {"plain": CASES, "chat": CHAT_CASES, "samplers": SAMPLER_CASES, "replies": REPLY_CASES, "progress": PROGRESS_CASES}
+
 # These differ from run to run or name the program.
 VOLATILE = ("id", "created", "model", "system_fingerprint")
 
@@ -304,12 +337,31 @@ def clean(reply: Any) -> Any:
                 reply[key] = type(reply[key]).__name__
         if "timings" in reply:
             reply["timings"] = list(reply["timings"])
+        if "prompt_progress" in reply:
+            reply["prompt_progress"]["time_ms"] = type(reply["prompt_progress"]["time_ms"]).__name__
         # IDs of tool calls are random, unless the model gives one.
         for choice in reply.get("choices", []):
             for call in (choice.get("message") or choice.get("delta") or {}).get("tool_calls", []):
                 if len(call.get("id", "")) == 32:
                     call["id"] = "random"
     return reply
+
+
+def several(body: dict[str, Any]) -> bool:
+    n = body.get("n_cmpl", body.get("n", 1))
+    return isinstance(n, int) and n > 1
+
+
+def coarse(value: Any) -> Any:
+    """Rounds the odds. llama.cpp computes the next tokens of several replies as one batch, which changes their last digits."""
+    if isinstance(value, dict):
+        return {k: round(v, 2) if k == "logprob" else coarse(v) for k, v in value.items()}
+    return [coarse(v) for v in value] if isinstance(value, list) else value
+
+
+def by_reply(events: list[Any]) -> list[Any]:
+    """Sorts the events of several replies. In which order they take turns is up to llama-server's choice of slots."""
+    return sorted(events, key=lambda e: e[1]["choices"][0]["index"] if isinstance(e[1], dict) and e[1].get("choices") else 99)
 
 
 def send(url: str, body: dict[str, Any], timeout: float) -> dict[str, Any]:
@@ -321,8 +373,10 @@ def send(url: str, body: dict[str, Any], timeout: float) -> dict[str, Any]:
         status, raw = e.code, e.read().decode("utf-8")
     if raw.startswith("data: ") or raw.startswith("error: "):
         lines = [line.split(": ", 1) for line in raw.split("\n") if line]
-        return {"status": status, "events": [[k, clean(json.loads(v)) if v != "[DONE]" else v] for k, v in lines]}
-    return {"status": status, "reply": clean(json.loads(raw))}
+        events = [[k, clean(json.loads(v)) if v != "[DONE]" else v] for k, v in lines]
+        return {"status": status, "events": coarse(by_reply(events)) if several(body) else events}
+    reply = clean(json.loads(raw))
+    return {"status": status, "reply": coarse(reply) if several(body) else reply}
 
 
 def main() -> int:
@@ -330,13 +384,12 @@ def main() -> int:
     p.add_argument("--url", required=True)
     p.add_argument("--dump", help="Write the replies here as the reference")
     p.add_argument("--ref", help="Compare the replies with these")
-    p.add_argument("--chat", action="store_true", help="Send the requests for tools, thoughts and continued replies")
-    p.add_argument("--samplers", action="store_true", help="Send requests with random sampling settings, not streamed")
+    p.add_argument("--set", choices=SETS, default="plain", help="The requests to send: formats and settings, chats with tools and thoughts, random samplers, several replies at once (needs 3 slots), or prompt progress")
     p.add_argument("--timeout", type=float, default=120)
     args = p.parse_args()
     replies = []
-    for body in SAMPLER_CASES if args.samplers else CHAT_CASES if args.chat else CASES:
-        for stream in (False,) if args.samplers else (False, True):
+    for body in SETS[args.set]:
+        for stream in (False,) if args.set == "samplers" else (False, True):
             request = {**body, "stream": True} if stream else body
             # Numbers keep their digits as text, so that they are compared exactly.
             replies.append({"request": json.dumps(request), "got": send(args.url, request, args.timeout)})

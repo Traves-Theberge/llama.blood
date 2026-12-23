@@ -24,12 +24,14 @@ pub struct ChatOptions {
     pub kwargs: bllama.json.Json,
     /// Used instead of the template in the model file, unless it's empty.
     pub template: str,
+    /// Most replies that one request can ask for.
+    pub replies: u64,
 }
 
 pub fn ChatOptions.standard() -> ChatOptions {
     ChatOptions {
         jinja: true, reasoning: true, thinking: .None, budget: -1, budget_message: "", prefill: true,
-        kwargs: .Object([bllama.json.Field { key: "preserve_reasoning", value: .Bool(true) }]), template: "",
+        kwargs: .Object([bllama.json.Field { key: "preserve_reasoning", value: .Bool(true) }]), template: "", replies: 1,
     }
 }
 
@@ -40,6 +42,10 @@ pub struct Request {
     pub include_usage: bool,
     /// Whether every part of a stream tells the speed.
     pub timings: bool,
+    /// Whether a stream tells how much of the prompt has run.
+    pub progress: bool,
+    /// How many replies to generate.
+    pub replies: u64,
     pub stops: Vec<Vec<u8>>,
     /// Most tokens to generate; `None` fills the context.
     pub max_tokens: std.Option<u64>,
@@ -347,13 +353,13 @@ fn string(values: bllama.json.Json, key: str) -> str fails { ApiError } {
 }
 
 /// Fields that would change the reply in ways that bllama can't, unless they are off.
-const MISSING: [str; 2] = ["verbose", "return_progress"]
+const MISSING: [str; 1] = ["verbose"]
 
-/// Reads the parameters. `seed` is used unless they have one.
-pub fn Request.read(values: bllama.json.Json, seed: u32) -> Request fails { ApiError } {
+/// Reads the parameters. `seed` is used unless they have one, and `most` is how many replies they can ask for.
+pub fn Request.read(values: bllama.json.Json, seed: u32, most: u64) -> Request fails { ApiError } {
     for key in MISSING { if value_of(values, key) is .Some(v) { if !is_off(v) { fail bad_field(key, "bllama does not support this value") } } }
     let r = Request {
-        stream: false, include_usage: false, timings: false, stops: [], max_tokens: .None, indent: 0, time: -1, reuse: true, keep: 0, discard: 0,
+        stream: false, include_usage: false, timings: false, progress: false, replies: 1, stops: [], max_tokens: .None, indent: 0, time: -1, reuse: true, keep: 0, discard: 0,
         odds: 0, odds_after: false, settings: bllama.sampler.Settings.standard(), chain: bllama.sampler.Chain.standard(), biases: [], grammar: [],
     }
     r.timings = flag(values, "timings_per_token", false)?
@@ -362,13 +368,14 @@ pub fn Request.read(values: bllama.json.Json, seed: u32) -> Request fails { ApiE
     r.include_usage = flag(more, "include_usage", false)?
     r.reuse = flag(values, "cache_prompt", true)?
     let _tokens = flag(values, "return_tokens", false)?
+    r.progress = flag(values, "return_progress", false)? && r.stream
     let _ping = whole(values, ["sse_ping_interval"], -1, MAX_I32, 30)?
-    let most = whole(values, ["n_predict", "max_completion_tokens", "max_tokens"], -1, MAX_I32, -1)?
-    if most >= 0 { r.max_tokens = .Some(most.to_u64()) }
+    let limit = whole(values, ["n_predict", "max_completion_tokens", "max_tokens"], -1, MAX_I32, -1)?
+    if limit >= 0 { r.max_tokens = .Some(limit.to_u64()) }
     r.indent = whole(values, ["n_indent"], 0, MAX_I32, 0)?.to_u64()
     r.keep = whole(values, ["n_keep"], -1, MAX_I32, 0)?
     r.discard = whole(values, ["n_discard"], 0, MAX_I32, 0)?
-    let _count = whole(values, ["n_cmpl", "n"], 1, 1, 1)?
+    r.replies = whole(values, ["n_cmpl", "n"], 1, most.to_i64(), 1)?.to_u64()
     let _chunk = whole(values, ["n_cache_reuse"], 0, MAX_I32, 0)?
     if value_of(values, "t_max_predict_ms") is .Some(v) { r.time = milliseconds(v)? }
 
@@ -580,7 +587,7 @@ pub fn Engine.read(e: Engine, body: [u8], seed: u32, key: [u8], now: bllama.strf
 
     let written: Vec<u8> = bllama.template.whole(c.format.prompt)
     let prompt = t.encode(std.text.from_utf8_lossy(written), true)
-    let r = Request.read(c.values, seed)?
+    let r = Request.read(c.values, seed, e.chat.replies)?
     let (grammar, prefill) = grammar_of(c.values, c.format.grammar)?
     r.grammar = grammar
     r.biases = read_biases(c.values, t)?

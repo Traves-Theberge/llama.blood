@@ -287,13 +287,31 @@ pub struct Piece {
     pub timings: std.Option<Ending>,
 }
 
+/// How far the prompt is.
+@derive(Copy)
+pub struct Progress {
+    pub total: u64,
+    pub cached: u64,
+    /// Counts the cached tokens too.
+    pub processed: u64,
+    /// In nanoseconds.
+    pub time: u64,
+}
+
+/// A complete reply, with all of its text.
+pub struct Finished { pub ending: Ending, pub written: bllama.turn.Written }
+
 /// Follows one generation from outside: it receives the text and can end the work early.
 pub trait Listener {
     /// Asked before every token. `now` is the time in nanoseconds.
     fn halt(l: Self, now: u64) -> std.Option<Halt>;
-    /// Takes the text that is ready after a token that ends a character. It is empty while it may be the
-    /// start of a stop string.
-    fn text(mut l: Self, piece: Piece) fails { ApiError };
+    /// Told how much of the prompt has run, if the request asked for that. `so_far` is set if it also asked for the speed.
+    fn progress(mut l: Self, reply: u64, p: Progress, so_far: std.Option<Ending>);
+    /// Takes the text of one of the replies that is ready after a token that ends a character. It is empty while it may
+    /// be the start of a stop string.
+    fn text(mut l: Self, reply: u64, piece: Piece) fails { ApiError };
+    /// Told that one of the replies is complete.
+    fn done(mut l: Self, reply: u64, e: Ending) fails { ApiError };
 }
 
 /// How a generation ended. Times are in nanoseconds.
@@ -333,19 +351,82 @@ fn Slot.rewind(mut s: Slot, prompt: [u32], reuse: bool) -> u64 {
     n
 }
 
-/// Runs the prompt of `job` and generates the reply, which has at least one token. What `s` holds never changes the
-/// reply. Returns all of its text too.
-pub fn Engine.generate<L: Listener>(e: Engine, mut s: Slot, job: Job, mut listener: L) -> (Ending, bllama.turn.Written)
+/// A reply in the making.
+struct Voice {
+    sampler: bllama.sampler.Sampler,
+    out: Output,
+    end: Ending,
+    has_line_break: bool,
+    /// Whether old tokens were dropped. The others were computed at other positions, so later prompts can't share them.
+    shifted: bool,
+    open: bool,
+}
+
+/// llama-server tells about the progress after this many tokens, its usual batch.
+const PROGRESS_STEP: u64 = 2048
+
+/// Runs the prompt of `job` and generates its replies, each of which has at least one token. Needs one slot for each
+/// reply; only the first one keeps its tokens for later prompts. What the slots hold never changes a reply.
+pub fn Engine.generate<L: Listener>(e: Engine, mut slots: Vec<Slot>, job: Job, mut listener: L) -> Vec<Finished>
 needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
-    let start = std.sys.Clock.now()
     let r: view Request = job.request
-    let prompt: [u32] = job.prompt
+    let start = std.sys.Clock.now()
+    let cached = e.run_prompt(mut slots[0], job, start, mut listener)?
+    let prompt_end = std.sys.Clock.now()
+
     let sampler = job.sampler.clone()
+    for id in job.prompt { sampler.accept(id) }
+    let end = Ending {
+        natural: false, generated: 0, cached, prompt_tokens: job.prompt.len(), stop_tokens: 0, prompt_time: prompt_end - start, generation_time: 0,
+    }
+    let voices: Vec<Voice> = []
+    for i in 0..r.replies {
+        if i > 0 {
+            let session = slots[0].session.clone()
+            slots[i].session = session
+            sampler.reseed(std.u32.wrapping_add(r.settings.seed, i.to_u32()))
+        }
+        voices.push(Voice { sampler: sampler.clone(), out: Output.new(r.stops), end, has_line_break: false, shifted: false, open: true })
+    }
+    let left = r.replies
+    while left > 0 {
+        for i in 0..voices.len() {
+            if !voices[i].open { continue }
+            if r.progress && voices[i].end.generated == 0 {
+                let now = std.sys.Clock.now()
+                let p = Progress { total: end.prompt_tokens, cached, processed: end.prompt_tokens, time: now - start }
+                listener.progress(i, p, if r.timings { .Some(end) } else { .None })
+            }
+            e.speak(mut slots[i], job, i, mut voices[i], prompt_end, mut listener)?
+            if !voices[i].open {
+                listener.done(i, voices[i].end) catch { why => fail .Failed { why } }
+                left -= 1
+            }
+        }
+    }
+    // llama-server doesn't keep these either.
+    for i in 1..r.replies { let _ = slots[i].rewind([0], false) }
+    let out: Vec<Finished> = []
+    for v in voices { out.push(Finished { ending: v.end, written: v.out.all.clone() }) }
+    out
+}
+
+/// Runs the prompt, in batches, to notice between them that the client has left. Returns how many tokens were cached.
+fn Engine.run_prompt<L: Listener>(e: Engine, mut s: Slot, job: Job, start: u64, mut listener: L) -> u64
+needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
+    let prompt: [u32] = job.prompt
+    let r: view Request = job.request
     let cached = s.rewind(prompt, r.reuse)
-    for id in prompt { sampler.accept(id) }
-    // In batches, to notice between them that the client has left.
     let at = cached
-    while at + 1 < prompt.len() {
+    loop {
+        if r.progress && (at - cached) % PROGRESS_STEP == 0 {
+            let time = std.sys.Clock.now() - start
+            let so_far = Ending {
+                natural: false, generated: 0, cached, prompt_tokens: at, stop_tokens: 0, prompt_time: if at == cached { 0 } else { time }, generation_time: 0,
+            }
+            listener.progress(0, Progress { total: prompt.len(), cached, processed: at, time }, if r.timings { .Some(so_far) } else { .None })
+        }
+        if at + 1 >= prompt.len() { break }
         if listener.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
         let end = std.num.min(at + bllama.model.BATCH, prompt.len() - 1)
         e.model.feed(e.file, mut s.session, prompt[at..end]) catch { why => fail unrunnable(why) }
@@ -353,74 +434,67 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
         at = end
     }
     e.step(mut s, prompt[at], listener)?
-    // Shifted tokens were computed at other positions, so they are never shared with a later prompt.
-    let shifted = false
-    let prompt_end = std.sys.Clock.now()
+    cached
+}
 
-    let out = Output.new(r.stops)
-    let has_line_break = false
-    let end = Ending {
-        natural: false, generated: 0, cached, prompt_tokens: prompt.len(), stop_tokens: 0,
-        prompt_time: prompt_end - start, generation_time: 0,
+/// Adds one token to a reply, and runs it unless it's the last.
+fn Engine.speak<L: Listener>(e: Engine, mut s: Slot, job: Job, reply: u64, mut v: Voice, prompt_end: u64, mut listener: L)
+needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
+    let r: view Request = job.request
+    let id = v.sampler.pick_allowed(e.tokenizer, s.session.logits) catch { why => fail .Failed { why: broken(why) } }
+    v.end.generated += 1
+    v.end.generation_time = std.sys.Clock.now() - prompt_end
+    let last = e.tokenizer.is_end(id)
+    let piece = std.bytes.Bytes.new()
+    if job.shown.contains(id) {
+        e.tokenizer.push_named_piece(id, mut piece)
+    } else {
+        e.tokenizer.push_piece(id, mut piece) catch { why => fail .Failed { why: internal("Cannot decode token $id: $why") } }
     }
-    loop {
-        let id = sampler.pick_allowed(e.tokenizer, s.session.logits) catch { why => fail .Failed { why: broken(why) } }
-        end.generated += 1
-        end.generation_time = std.sys.Clock.now() - prompt_end
-        let last = e.tokenizer.is_end(id)
-        let piece = std.bytes.Bytes.new()
-        if job.shown.contains(id) {
-            e.tokenizer.push_named_piece(id, mut piece)
-        } else {
-            e.tokenizer.push_piece(id, mut piece) catch { why => fail .Failed { why: internal("Cannot decode token $id: $why") } }
+    let breaks_line = false
+    if v.out.push(piece, id, last) is .Some(written) {
+        for b in written.text { if b == 10 { breaks_line = true } }
+        let odds = ""
+        if r.odds > 0 {
+            let all = if r.odds_after { v.sampler.odds(id, r.odds) } else { bllama.sampler.plain_odds(s.session.logits, id, r.odds) }
+            odds = e.odds_json(id, written.text, all, r.odds_after)
         }
-        let open = true
-        let breaks_line = false
-        if out.push(piece, id, last) is .Some(written) {
-            for b in written.text { if b == 10 { breaks_line = true } }
-            let odds = ""
-            if r.odds > 0 {
-                let all = if r.odds_after { sampler.odds(id, r.odds) } else { bllama.sampler.plain_odds(s.session.logits, id, r.odds) }
-                odds = e.odds_json(id, written.text, all, r.odds_after)
-            }
-            if out.found is .Some(stop) {
-                open = false
-                end.natural = true
-                end.stop_tokens = e.tokenizer.encode_part(std.text.from_utf8_lossy(stop), false).len()
-            }
-            let timings: std.Option<Ending> = if r.timings || !open { .Some(end) } else { .None }
-            listener.text(Piece { written, odds, first: end.generated == 1, timings }) catch { why => fail .Failed { why } }
+        if v.out.found is .Some(stop) {
+            v.open = false
+            v.end.natural = true
+            v.end.stop_tokens = e.tokenizer.encode_part(std.text.from_utf8_lossy(stop), false).len()
         }
-        if !e.shift && s.session.pos + 1 >= e.ctx {
-            open = false
-            end.natural = false
-        }
-        if open && r.max_tokens is .Some(most) && end.generated >= most { open = false }
-        if has_line_break && r.indent > 0 && out.breaks_indent(r.indent) {
-            open = false
-            end.natural = false
-        }
-        if breaks_line {
-            has_line_break = true
-            if r.time > 0 && end.generation_time.to_f64() / 1000000.0 > r.time.to_f64() {
-                open = false
-                end.natural = false
-            }
-        }
-        if last {
-            open = false
-            end.natural = true
-        }
-        if !open { break }
-        if bllama.kv.server_shift(s.session.pos, e.ctx, prompt.len(), r.keep, r.discard, e.tokenizer.add_bos) is .Some(shift) {
-            s.session.shift(shift.keep, shift.discard)
-            s.tokens.truncate(shift.keep)
-            shifted = true
-        }
-        e.step(mut s, id, listener)?
-        if shifted { s.tokens.truncate(s.tokens.len() - 1) }
+        let timings: std.Option<Ending> = if r.timings || !v.open { .Some(v.end) } else { .None }
+        listener.text(reply, Piece { written, odds, first: v.end.generated == 1, timings }) catch { why => fail .Failed { why } }
     }
-    (end, bllama.turn.Written { text: out.all.text.clone(), tokens: out.all.tokens.clone() })
+    if !e.shift && s.session.pos + 1 >= e.ctx {
+        v.open = false
+        v.end.natural = false
+    }
+    if v.open && r.max_tokens is .Some(most) && v.end.generated >= most { v.open = false }
+    if v.has_line_break && r.indent > 0 && v.out.breaks_indent(r.indent) {
+        v.open = false
+        v.end.natural = false
+    }
+    if breaks_line {
+        v.has_line_break = true
+        if r.time > 0 && v.end.generation_time.to_f64() / 1000000.0 > r.time.to_f64() {
+            v.open = false
+            v.end.natural = false
+        }
+    }
+    if last {
+        v.open = false
+        v.end.natural = true
+    }
+    if !v.open { return }
+    if bllama.kv.server_shift(s.session.pos, e.ctx, job.prompt.len(), r.keep, r.discard, e.tokenizer.add_bos) is .Some(shift) {
+        s.session.shift(shift.keep, shift.discard)
+        s.tokens.truncate(shift.keep)
+        v.shifted = true
+    }
+    e.step(mut s, id, listener)?
+    if v.shifted { s.tokens.truncate(s.tokens.len() - 1) }
 }
 
 /// What llama-server says when a token doesn't fit the grammar.
@@ -456,28 +530,39 @@ fn usage(e: Ending) -> str {
 }
 
 fn timings(e: Ending) -> str {
-    "{\"cache_n\":${e.cached},${pace("prompt", e.prompt_tokens - e.cached, e.prompt_time)},${pace("predicted", e.generated, e.generation_time)}}"
+    "{\"cache_n\":${e.cached},${pace("prompt", e.prompt_tokens - e.cached, 0, e.prompt_time)},${pace("predicted", e.generated, 1, e.generation_time)}}"
 }
 
-fn pace(name: str, count: u64, time: u64) -> str {
+/// The first `free` tokens took no time of their own: the first token of a reply comes from the logits of the prompt.
+fn pace(name: str, count: u64, free: u64, time: u64) -> str {
     let ms = time.to_f64() / 1000000.0
-    let n = count.to_f64()
-    let per_token = if count == 0 { 0.0 } else { ms / n }
+    let steps = count - std.num.min(count, free)
+    let n = steps.to_f64()
+    let per_token = if steps == 0 { 0.0 } else { ms / n }
     let per_second = if time == 0 { 0.0 } else { n * 1000.0 / ms }
     "\"${name}_n\":$count,\"${name}_ms\":${bllama.json.number(ms)},\"${name}_per_token_ms\":${bllama.json.number(per_token)},\"${name}_per_second\":${bllama.json.number(per_second)}"
 }
 
-/// The whole reply to a request that does not stream. `text` is what the model wrote, and `odds` has one entry for
-/// each token, if any.
-pub fn Reply.completion_json(r: Reply, mut t: bllama.turn.Turn, text: bllama.turn.Written, odds: [str], e: Ending) -> str fails { ApiError } {
-    let _ = t.add(text, true) catch { why => fail told(why) }
-    let out = "{\"choices\":[{\"finish_reason\":\"${finish_reason(e, t)}\",\"index\":0,"
-    out.push("\"message\":${t.message(text.text)}")
-    let count = odds.len() - std.num.min(odds.len(), e.stop_tokens)
-    if count > 0 { out.push(",\"logprobs\":{\"content\":[${std.text.join(odds[0..count].to_vec(), ",")}]}") }
-    out.push("}],\"created\":${r.created},")
+/// The answer to a request that does not stream. `turns` are as new, and `odds` has one entry for each token of a reply, if
+/// any.
+pub fn Reply.completion_json(r: Reply, mut turns: Vec<bllama.turn.Turn>, all: [Finished], odds: [Vec<str>]) -> str fails { ApiError } {
+    let choices = ""
+    let end = all[0].ending
+    end.generated = 0
+    for i in 0..all.len() {
+        let e = all[i].ending
+        let _ = turns[i].add(all[i].written, true) catch { why => fail told(why) }
+        if i > 0 { choices.push(",") }
+        choices.push("{\"finish_reason\":\"${finish_reason(e, turns[i])}\",\"index\":$i,")
+        choices.push("\"message\":${turns[i].message(all[i].written.text)}")
+        let count = odds[i].len() - std.num.min(odds[i].len(), e.stop_tokens)
+        if count > 0 { choices.push(",\"logprobs\":{\"content\":[${std.text.join(odds[i][0..count].to_vec(), ",")}]}") }
+        choices.push("}")
+        end.generated += e.generated
+    }
+    let out = "{\"choices\":[$choices],\"created\":${r.created},"
     out.push("\"model\":${bllama.json.quoted(r.model)},\"system_fingerprint\":\"$FINGERPRINT\",\"object\":\"chat.completion\",")
-    out.push("\"usage\":${usage(e)},\"id\":\"${r.id}\",\"timings\":${timings(e)}}")
+    out.push("\"usage\":${usage(end)},\"id\":\"${r.id}\",\"timings\":${timings(all[0].ending)}}")
     out
 }
 
@@ -488,8 +573,15 @@ fn Reply.chunk(r: Reply, choices: str, extra: str) -> str {
     out
 }
 
-/// The events for one token, whose text is added to `turn`. The first one also names the role. There may be none.
-pub fn Reply.events(r: Reply, p: Piece, mut turn: bllama.turn.Turn) -> str fails { ApiError } {
+/// The event that tells how far the prompt is.
+pub fn Reply.progress_event(r: Reply, index: u64, p: Progress, so_far: std.Option<Ending>) -> str {
+    let times = if so_far is .Some(e) { ",\"timings\":${timings(e)}" } else { "" }
+    let progress = "{\"total\":${p.total},\"cache\":${p.cached},\"processed\":${p.processed},\"time_ms\":${p.time / 1000000}}"
+    r.chunk("{\"finish_reason\":null,\"index\":$index,\"delta\":{\"role\":\"assistant\",\"content\":null}}", "$times,\"prompt_progress\":$progress")
+}
+
+/// The events for one token of the reply at `index`, whose text is added to `turn`. The first one also names the role. There may be none.
+pub fn Reply.events(r: Reply, index: u64, p: Piece, mut turn: bllama.turn.Turn) -> str fails { ApiError } {
     let changes = turn.add(p.written, false) catch { why => fail told(why) }
     let deltas: Vec<str> = []
     if p.first { deltas.push("{\"role\":\"assistant\",\"content\":null}") }
@@ -499,26 +591,28 @@ pub fn Reply.events(r: Reply, p: Piece, mut turn: bllama.turn.Turn) -> str fails
         let last = i + 1 == deltas.len()
         let odds = if last && !p.odds.is_empty() { ",\"logprobs\":{\"content\":[${p.odds}]}" } else { "" }
         let times = if last && p.timings is .Some(at) { ",\"timings\":${timings(at)}" } else { "" }
-        out.push(r.chunk("{\"finish_reason\":null,\"index\":0,\"delta\":${deltas[i]}$odds}", times))
+        out.push(r.chunk("{\"finish_reason\":null,\"index\":$index,\"delta\":${deltas[i]}$odds}", times))
     }
     out
 }
 
-/// Everything after the last token of a stream.
-pub fn Reply.last_events(r: Reply, e: Ending, mut t: bllama.turn.Turn, include_usage: bool) -> str fails { ApiError } {
+/// Everything after the last token of the reply at `index`.
+pub fn Reply.last_events(r: Reply, index: u64, e: Ending, mut t: bllama.turn.Turn, include_usage: bool) -> str fails { ApiError } {
     let changes = t.add(bllama.turn.Written.new(), true) catch { why => fail told(why) }
-    let done = "{\"finish_reason\":\"${finish_reason(e, t)}\",\"index\":0,\"delta\":{}}"
+    let done = "{\"finish_reason\":\"${finish_reason(e, t)}\",\"index\":$index,\"delta\":{}}"
     let times = ",\"timings\":${timings(e)}"
     let out = ""
-    for c in changes { out.push(r.chunk("{\"finish_reason\":null,\"index\":0,\"delta\":${c.json()}}", "")) }
+    for c in changes { out.push(r.chunk("{\"finish_reason\":null,\"index\":$index,\"delta\":${c.json()}}", "")) }
     out.push(if include_usage {
         "${r.chunk(done, "")}${r.chunk("", ",\"usage\":${usage(e)}$times")}"
     } else {
         r.chunk(done, times)
     })
-    out.push("data: [DONE]\n\n")
     out
 }
+
+/// Ends a stream.
+pub const DONE: str = "data: [DONE]\n\n"
 
 /// Ends a stream that failed.
 pub fn ApiError.event(e: ApiError) -> str { "data: ${e.json()}\n\n" }

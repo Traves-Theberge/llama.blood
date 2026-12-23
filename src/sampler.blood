@@ -190,6 +190,11 @@ pub fn Sampler.with(s: Settings, chain: Chain, t: bllama.tokenizer.Tokenizer) ->
 }
 
 /// Records a token of the prompt, for the penalties. `pick` records its own choice.
+pub fn Sampler.reseed(mut s: Sampler, seed: u32) {
+    for r in mut s.xtc_random { r = bllama.mt19937.Random.new(seed) }
+    s.random = bllama.mt19937.Random.new(seed)
+}
+
 pub fn Sampler.accept(mut s: Sampler, id: u32) { s.history.push(id) }
 
 /// Chooses the token to follow the ones accepted so far.

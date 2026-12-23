@@ -3,7 +3,7 @@ namespace bllama.server_tests
 
 /// The parameters of `body` without its messages.
 fn parse(body: str) -> bllama.server.Request fails { bllama.server.ApiError } {
-    bllama.server.Request.read(bllama.server.read_body(std.bytes.of_str(body))?, 7)?
+    bllama.server.Request.read(bllama.server.read_body(std.bytes.of_str(body))?, 7, 2)?
 }
 
 /// The message of the error for `body`, or nothing if it is accepted.
@@ -12,7 +12,7 @@ fn refusal(body: str) -> str {
         let j = bllama.server.read_body(std.bytes.of_str(body))?
         let _ = bllama.server.schema_of(j)?
         let _ = bllama.server.messages_of(j)?
-        let _ = bllama.server.Request.read(j, 7)?
+        let _ = bllama.server.Request.read(j, 7, 2)?
         ""
     } catch { bllama.server.ApiError { message, .. } => message }
 }
@@ -80,9 +80,18 @@ test "a request can change the order of the samplers" {
     assert refusal(with(r#""adaptive_decay":1.2345678"#)).ends_with("but got 1.234568")
 }
 
+test "a request can ask for as many replies as there are slots" {
+    assert parse(with(r#""n":2"#))?.replies == 2
+    assert parse(with(r#""n":2,"n_cmpl":1"#))?.replies == 1
+    assert refusal(with(r#""n":3"#)) == "Field 'n': Value must be between 1 <= value <= 2, but got 3"
+    // Only a stream can tell about progress.
+    assert !parse(with(r#""return_progress":true"#))?.progress
+    assert parse(with(r#""return_progress":true,"stream":true"#))?.progress
+}
+
 test "options that would change the reply are refused unless they are off" {
     assert refusal(with("\"verbose\":true")).contains("bllama does not support this value")
-    for field in ["\"n\":1", "\"verbose\":false", "\"lora\":[{\"id\":0}]", "\"user\":\"u\"", "\"never_heard_of\":1"] {
+    for field in ["\"n\":2", "\"return_progress\":true", "\"verbose\":false", "\"lora\":[{\"id\":0}]", "\"user\":\"u\"", "\"never_heard_of\":1"] {
         assert refusal(with(field)) == ""
     }
 }
@@ -118,11 +127,15 @@ test "errors have llama-server's shape" {
 }
 
 /// Collects a reply, and gives up after `patience` tokens.
-struct Collector { text: str, odds: Vec<str>, pieces: u64, patience: u64 }
+struct Collector { text: str, odds: Vec<str>, progress: Vec<u64>, pieces: u64, patience: u64 }
+
+fn collector(patience: u64) -> Collector { Collector { text: "", odds: [], progress: [], pieces: 0, patience } }
 
 impl bllama.server.Listener for Collector {
     fn halt(l: Collector, _now: u64) -> std.Option<bllama.server.Halt> { if l.pieces >= l.patience { .Some(.Cancelled) } else { .None } }
-    fn text(mut l: Collector, piece: bllama.server.Piece) fails { bllama.server.ApiError } {
+    fn progress(mut l: Collector, _reply: u64, p: bllama.server.Progress, _so_far: std.Option<bllama.server.Ending>) { l.progress.push(p.processed) }
+    fn done(mut l: Collector, _reply: u64, _e: bllama.server.Ending) fails { bllama.server.ApiError } {}
+    fn text(mut l: Collector, _reply: u64, piece: bllama.server.Piece) fails { bllama.server.ApiError } {
         l.text.push(std.text.from_utf8_lossy(piece.written.text))
         if !piece.odds.is_empty() { l.odds.push(piece.odds.clone()) }
         l.pieces += 1
@@ -146,42 +159,42 @@ fn read(e: bllama.server.Engine, body: str) -> bllama.server.Job needs { std.sys
 test "generation obeys stop strings, limits and the listener" {
     provide { std.sys.Host, bllama.backend.SingleThread } {
         let e = engine(SMALL, 0, false)?
-        let s = bllama.server.Slot.new(e)
+        let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e)]
         let r = read(e, with(r#""temperature":0,"max_tokens":12"#))?
         let prompt = r.prompt.clone()
-        let whole = Collector { text: "", odds: [], pieces: 0, patience: 1000 }
-        let (end, _) = e.generate(mut s, r, mut whole)?
+        let whole = collector(1000)
+        let end = e.generate(mut s, r, mut whole)?[0].ending
         assert !end.natural && end.generated == 12 && end.prompt_tokens == prompt.len()
 
         // A stop string from the middle of that reply cuts it there.
         let middle = whole.text.len() / 2
         let stop: str = whole.text[middle..middle + 4]
         r.request.stops.push(std.bytes.of_str(stop))
-        let cut = Collector { text: "", odds: [], pieces: 0, patience: 1000 }
-        let (end, _) = e.generate(mut s, r, mut cut)?
+        let cut = collector(1000)
+        let end = e.generate(mut s, r, mut cut)?[0].ending
         assert end.natural
         let at = whole.text.find_sub_in(0, whole.text.len(), stop) ?? 0
         assert cut.text == whole.text[0..at]
 
         // No limit: the context is the limit.
         let r = read(e, with(r#""temperature":0,"stop":"\u0000""#))?
-        let full = Collector { text: "", odds: [], pieces: 0, patience: 1000 }
-        let (end, _) = e.generate(mut s, r, mut full)?
+        let full = collector(1000)
+        let end = e.generate(mut s, r, mut full)?[0].ending
         assert end.natural || end.generated + prompt.len() == e.ctx
 
         // As in llama-server, a limit of 0 still gives one token.
         let r = read(e, with(r#""max_tokens":0"#))?
-        let none = Collector { text: "", odds: [], pieces: 0, patience: 1000 }
-        let (end, _) = e.generate(mut s, r, mut none)?
-        assert end.generated == 1 && s.session.pos == prompt.len()
+        let none = collector(1000)
+        let end = e.generate(mut s, r, mut none)?[0].ending
+        assert end.generated == 1 && s[0].session.pos == prompt.len()
 
         let r = read(e, with(r#""temperature":0"#))?
-        let brief = Collector { text: "", odds: [], pieces: 0, patience: 2 }
+        let brief = collector(2)
         let halted = try {
             let _ = e.generate(mut s, r, mut brief)?
             false
         } catch { bllama.server.GenerateError.Halted { why } => why == .Cancelled, e => fail e }
-        assert halted && s.session.pos < prompt.len() + 4
+        assert halted && s[0].session.pos < prompt.len() + 4
     }
 }
 
@@ -204,20 +217,57 @@ test "a prompt that fills the context is refused, and a final assistant message 
     }
 }
 
+/// Collects several replies with their odds.
+struct Choir { texts: Vec<str>, progress: Vec<(u64, u64)>, done: Vec<u64> }
+
+impl bllama.server.Listener for Choir {
+    fn halt(_l: Choir, _now: u64) -> std.Option<bllama.server.Halt> { .None }
+    fn progress(mut l: Choir, reply: u64, p: bllama.server.Progress, _so_far: std.Option<bllama.server.Ending>) { l.progress.push((reply, p.processed)) }
+    fn done(mut l: Choir, reply: u64, _e: bllama.server.Ending) fails { bllama.server.ApiError } { l.done.push(reply) }
+    fn text(mut l: Choir, reply: u64, piece: bllama.server.Piece) fails { bllama.server.ApiError } {
+        l.texts[reply].push("${std.text.from_utf8_lossy(piece.written.text)} ${piece.odds} ")
+    }
+}
+
+fn choir() -> Choir { Choir { texts: ["", "", ""], progress: [], done: [] } }
+
+test "several replies to one request are those of the next seeds" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        let e = engine(SMALL, 0, false)?
+        e.chat.replies = 3
+        let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e), bllama.server.Slot.new(e), bllama.server.Slot.new(e)]
+        let fields = r#""temperature":1.5,"max_tokens":10,"stop":["."],"logprobs":true,"top_logprobs":2"#
+        let all = choir()
+        let r = read(e, with("\"n\":3,\"seed\":9,\"stream\":true,\"return_progress\":true,$fields"))?
+        let ends = e.generate(mut s, r, mut all)?
+        let n = r.prompt.len()
+        assert all.progress == [(0u64, 0u64), (0, n), (1, n), (2, n)]
+        assert ends.len() == 3 && all.done.len() == 3
+        assert all.texts[0] != all.texts[1]
+        for i in 0..3u64 {
+            let alone = choir()
+            let single = e.generate(mut s, read(e, with("\"seed\":${9 + i},$fields"))?, mut alone)?
+            assert alone.texts[0] == all.texts[i] && single[0].written.text == ends[i].written.text
+            assert single[0].ending.generated == ends[i].ending.generated && single[0].ending.cached == n - 1
+            assert alone.progress.is_empty()
+        }
+    }
+}
+
 /// Runs `r` on `s` and returns the text, the tokens reused, and the final logits as bits.
-fn run(e: bllama.server.Engine, mut s: bllama.server.Slot, r: bllama.server.Job) -> (str, u64, Vec<u32>)
+fn run(e: bllama.server.Engine, mut s: Vec<bllama.server.Slot>, r: bllama.server.Job) -> (str, u64, Vec<u32>)
 needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.ApiError, bllama.server.GenerateError } {
-    let c = Collector { text: "", odds: [], pieces: 0, patience: 1000 }
-    let (end, _) = e.generate(mut s, r, mut c)?
+    let c = collector(1000)
+    let end = e.generate(mut s, r, mut c)?[0].ending
     let bits: Vec<u32> = []
-    for v in s.session.logits { bits.push(v.to_bits()) }
+    for v in s[0].session.logits { bits.push(v.to_bits()) }
     (c.text.clone(), end.cached, bits)
 }
 
 test "a slot that is used again replies like a new one" {
     provide { std.sys.Host, bllama.backend.SingleThread } {
         let e = engine(SMALL, 0, true)?
-        let s = bllama.server.Slot.new(e)
+        let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e)]
         // The second request continues the first, the third shares only its start, the fourth
         // overflows the context, and the last two repeat the first with and without reuse.
         let first = r#"{"role":"user","content":"Tell me a story."}"#
@@ -230,7 +280,7 @@ test "a slot that is used again replies like a new one" {
             (first.clone(), r#""temperature":0,"max_tokens":8,"cache_prompt":false"#, false),
         ] {
             let r = read(e, "{\"messages\":[$messages],$fields}")?
-            let fresh = bllama.server.Slot.new(e)
+            let fresh: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e)]
             let (want, none, want_bits) = run(e, mut fresh, r)?
             let (got, cached, bits) = run(e, mut s, r)?
             assert got == want && bits == want_bits
@@ -244,10 +294,10 @@ test "a full context ends the reply, or drops old tokens" {
         for shift in [false, true] {
             let e = engine(SMALL, 0, shift)?
             let r = read(e, with(r#""seed":5,"temperature":1.5,"max_tokens":300"#))?
-            let s = bllama.server.Slot.new(e)
+            let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e)]
             let prompt = r.prompt.clone()
-            let c = Collector { text: "", odds: [], pieces: 0, patience: 1000 }
-            let (end, _) = e.generate(mut s, r, mut c)?
+            let c = collector(1000)
+            let end = e.generate(mut s, r, mut c)?[0].ending
             assert !end.natural
             assert end.generated == (if shift { 300 } else { e.ctx - prompt.len() })
         }

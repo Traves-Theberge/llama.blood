@@ -56,7 +56,7 @@ Check off items only after passing their corresponding parity gate in `docs/HAND
 - [x] **#13 — Implement token samplers**
   - Temperature, Top-K, Top-P (nucleus), Min-P, and repetition penalty
   - Passed 2026-12-23: `./blood.sh test` compares 38 settings x 32 steps with llama.cpp's own sampler chain (candidates, logit bits and picks), and `sampler-suite` reports `identical: true` for all 4 seeded runs of up to 200 tokens on both stories15M Q4_0 and SmolLM2 Q4_K_M
-  - Extended 2026-12-23 to every step in any order, with `min_keep`, adaptive-p, infill and custom DRY breakers: `api_suite.py --samplers` gives the same replies as `llama-server` for all 172 requests, 150 of them with random settings
+  - Extended 2026-12-23 to every step in any order, with `min_keep`, adaptive-p, infill and custom DRY breakers: `api_suite.py --set samplers` gives the same replies as `llama-server` for all 172 requests, 150 of them with random settings
 - [x] **#18 — Implement chat templates**
   - Format messages exactly as llama.cpp does for the template named in the model's metadata; refuse templates that aren't recognized
   - Passed 2026-12-23: `./blood.sh test` compares 55 formats x 15 conversations and 1,648 template sources with llama.cpp. `bllama-cli --chat` gives the same prompt and reply tokens as llama.cpp for 3 SmolLM2 conversations rendered with its real Jinja template
@@ -94,5 +94,8 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
 - [x] **Jinja templates:** the engine, and finding out what a template supports
   - Passed 2026-12-23: `text-suite` finds 216,893 of 216,900 renders identical to llama.cpp's, errors included: random templates and the ones in its `models/templates/`. llama.cpp didn't finish the other 7 (endless or out of memory), which bllama stops with an error. All 6,082 capability checks are the same
 - [x] **Server and CLI:** use the Jinja templates; tool calls and reasoning
-  - Passed 2026-12-23: `parity/api_suite.py --chat` finds all 172 replies of `bllama-server` identical to those of `llama-server` for SmolLM2-135M F16, Qwen2.5-0.5B Q4_K_M, Llama-3.2-1B Q4_K_M and Qwen3-0.6B Q8_0, streamed and not: tool calls, thoughts and their limits, continued replies, and errors. For Gemma-3-270m Q8_0, 123 are identical and the other 49 differ only in `cached_tokens`, because bllama can reuse up to 12 tokens more of an earlier prompt
+  - Passed 2026-12-23: `parity/api_suite.py --set chat` finds all 172 replies of `bllama-server` identical to those of `llama-server` for SmolLM2-135M F16, Qwen2.5-0.5B Q4_K_M, Llama-3.2-1B Q4_K_M and Qwen3-0.6B Q8_0, streamed and not: tool calls, thoughts and their limits, continued replies, and errors. For Gemma-3-270m Q8_0, 123 are identical and the other 49 differ only in `cached_tokens`, because bllama can reuse up to 12 tokens more of an earlier prompt
   - Passed 2026-12-23: with `--no-jinja`, all 180 replies of `parity/api_suite.py` are still identical
+- [x] **Server:** several replies at once and prompt progress
+  - Passed 2026-12-23: all 36 replies of `api_suite.py --set replies` and all 24 of `--set progress` are identical to those of `llama-server` (SmolLM2-135M F16). With several replies, llama.cpp computes the next token of each as one batch, which changes the last digits of the odds, so those are compared to 2 decimals. bllama's odds are exactly the ones that `llama-server` gives for the same seeds one at a time
+  - For models with a sliding window (Gemma 3), `llama-server` splits prompts at other places and so tells about progress more often

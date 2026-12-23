@@ -24,7 +24,7 @@ const WHOLE: str = r#"{"messages":[{"role":"user","content":"hi"}],"temperature"
 const SHORT: str = r#"{"messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":2}"#
 
 @derive(Copy)
-enum Script { Golden, Answers, Limits, Leaving, Slowness, Queue }
+enum Script { Golden, Answers, Limits, Leaving, Slowness, Queue, Several }
 
 fn options() -> bllama_server.Options {
     bllama_server.Options { port: 0, slots: 1, queue: 4, timeout_ns: 60 * bllama_server.SECOND, max_body: 100000 }
@@ -204,6 +204,24 @@ fn queue(port: u16, count: std.sync.Atomic<u64>) -> bool needs { std.sys.Net, st
         && ask(port, "GET /health", "")?.contains("{\"status\":\"ok\"}")
 }
 
+/// Two requests that each need two of the three slots don't block each other.
+fn several(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let body = "{\"n\":2,\"stream\":true,\"stream_options\":{\"include_usage\":true},${SHORT[1..SHORT.len()]}"
+    let first = connect(port)?
+    defer std.sys.Net.close_quiet(move first)
+    let second = connect(port)?
+    defer std.sys.Net.close_quiet(move second)
+    send(first, CHAT, body)?
+    send(second, CHAT, body)?
+    for events in [read_until(first, "\u{0}")?, read_until(second, "\u{0}")?] {
+        if !events.contains("\"index\":1,\"delta\":{}") || !events.ends_with("}\n\ndata: [DONE]\n\n") { return false }
+        if events.split("[DONE]").len() != 2 || events.split("\"usage\":").len() != 3 { return false }
+    }
+    let whole = ask(port, CHAT, "{\"n\":3,${SHORT[1..SHORT.len()]}")?
+    whole.contains("},{\"finish_reason\":\"length\",\"index\":2,") && whole.contains("\"usage\":{\"completion_tokens\":6,")
+        && ask(port, CHAT, "{\"n\":4,${SHORT[1..SHORT.len()]}")?.contains(" 400 ")
+}
+
 fn client(script: Script, port: u16, count: std.sync.Atomic<u64>) -> bool
 needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
     try {
@@ -214,6 +232,7 @@ needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
             .Leaving => leaving(port, count)?,
             .Slowness => slowness(port, count)?,
             .Queue => return queue(port, count)?,
+            .Several => return several(port)?,
         }
         true
     } catch {
@@ -261,6 +280,16 @@ test "every path answers like llama-server" {
 test "oversized and broken requests are refused" {
     provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
         assert play(engine(SMALL, 0)?, options(), .Limits, std.sync.Atomic.new(0))?
+    }
+}
+
+test "requests for several replies share the slots" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
+        let o = options()
+        o.slots = 3
+        let e = engine(SMALL, 0)?
+        e.chat.replies = 3
+        assert play(e, o, .Several, std.sync.Atomic.new(0))?
     }
 }
 

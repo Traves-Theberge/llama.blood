@@ -70,6 +70,9 @@ pub fn Turn.new(move format: bllama.template.Format, t: bllama.tokenizer.Tokeniz
     turn
 }
 
+/// Gives the calls other IDs than those of a clone with another `i`.
+pub fn Turn.vary(mut t: Turn, i: u64) { t.key.push_str("$i,") }
+
 /// Adds to the reply. `last` means that no more follows.
 pub fn Turn.add(mut t: Turn, more: Written, last: bool) -> Vec<Change> fails { bllama.template.ChatError } {
     t.written.text.push_bytes(more.text)
