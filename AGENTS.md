@@ -8,6 +8,8 @@ Build **`bllama`**, a memory-safe `llama.cpp`-compatible LLM inference engine wr
 
 That passed on 2026-12-23, and the later gates build on it. Every change must keep the logits **bit-identical** to `llama.cpp`: run `./blood.sh test`, and `parity-suite --tier exact` after touching `src/backend.blood`, `src/crew.blood`, `src/quant.blood`, `src/mathf.blood`, `src/kv.blood` or `src/model.blood`.
 
+After a commit that touches those files, also run `bench-suite --record` for it and commit the lines it adds to `parity/bench_history.jsonl`. It fails if a speed, relative to llama.cpp's `llama-bench`, fell by more than 15% since the last record on the same CPU.
+
 ## 2. Mandatory Preflight (Run Before Writing Any `.blood` Code)
 Blood is early pre-alpha and changes often. Verify syntax and stdlib signatures against the installed `blood` binary first:
 
@@ -63,11 +65,11 @@ Work sequentially through `parity/checklist.json` (Items 1–18; #18 belongs to 
 
 | Gate | Checklist Items | Mandatory Exit Check |
 | :--- | :--- | :--- |
-| **G0 — Preflight** | Prep | `bash parity/run_parity.sh` exits `0` (6/6 self-test suites + fixture inspect) |
+| **G0 — Preflight** | Prep | `bash parity/run_parity.sh` exits `0` (7/7 self-test suites + fixture inspect) |
 | **G1 — GGUF & Store** | 1–4 | Parses `parity/fixtures/synthetic_valid.gguf` + target F32 GGUF; rejects every file in `parity/fixtures/malformed/` without panic/overflow |
 | **G2 — Tokenizer & Ops** | 5–7 | `compare-tokens --field prompt` matches `ref_golden.json`, decode round-trips; F32 ops unit-tested |
 | **G3 — Golden F32 Parity** | 8–10 | `compare-logits --tier f32` (`max_abs_diff <= 1e-4`, `kl <= 1e-7`, `top1 == 1.0`, `cos >= 0.999999`) AND `compare-tokens` exact match across 32 tokens |
-| **G4 — Quants & Perf** | 11–12 | Passes `quant_vectors.json` (FP16, `Q4_0`, `Q8_0`, `Q4_K`, `Q6_K`) + `parity-suite --tier exact` on every quantized model + `blood bench` / `llama-bench` logged |
+| **G4 — Quants & Perf** | 11–12 | Passes `quant_vectors.json` (FP16, `Q4_0`, `Q8_0`, `Q4_K`, `Q6_K`) + `parity-suite --tier exact` on every quantized model + `blood bench` logged + `bench-suite` exits `0` against `llama-bench` |
 | **G5 — CLI & Server** | 13–15, 18 | Sampler and chat template output matches the llama.cpp references; `bllama-cli` streams clean UTF-8; `verify-sse` exits `0` against `bllama-server` loopback |
 | **G6 — Verify & Targets** | 16–17 | `std.Tape` parser fuzz tests + `verify.spec` KV invariants proved + optional Wasm/GPU backend |
 
@@ -81,6 +83,7 @@ python3 parity/bllama_parity.py dump-tokenizer -m models/stories15M.gguf
 python3 parity/bllama_parity.py compare-logits --ref parity/fixtures/golden/ref_step0_logits.f32 --cand out/bllama_step0.f32 --tier f32
 python3 parity/bllama_parity.py compare-tokens --ref parity/fixtures/golden/ref_golden.json --cand out/bllama_tokens.json
 python3 parity/bllama_parity.py compare-tokens --field prompt --ref parity/fixtures/golden/ref_golden.json --cand out/bllama_tokens.json
+python3 parity/bllama_parity.py bench-suite -m models/stories15M.gguf --tool ~/bllama-bench --llama-bench /path/to/llama-bench --commit $(git rev-parse --short HEAD) --record
 python3 parity/bllama_parity.py verify-sse --url http://127.0.0.1:8080/v1/chat/completions --model bllama
 ```
 Update `parity/checklist.json` (`"checked": true`) and `docs/CHECKLIST.md` only as each gate passes with recorded command output.

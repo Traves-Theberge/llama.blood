@@ -18,6 +18,7 @@ Subcommands:
   compare-logits   Compare bllama vs. reference logits (max diff, RMSE, cosine, KL, top-1)
   compare-tokens   Compare bllama vs. reference token-ID sequences
   parity-suite     Run many prompts through llama.cpp and bllama and compare every step
+  bench-suite      Compare speed with llama-bench, record it per commit and catch regressions
   verify-sse       Validate /v1/chat/completions SSE streaming schema on a running server
 """
 
@@ -26,14 +27,17 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hashlib
+import itertools
 import json
 import math
 import random
 import re
+import statistics
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -989,9 +993,17 @@ def cmd_self_test(_args: argparse.Namespace) -> int:
     for bad_stream in (no_blank_lines, no_content, sample_sse[:-1], ["data: 1", "", *sample_sse]):
         assert not validate_sse_stream_lines(bad_stream)["ok"]
 
+    # 7. Speed regressions
+    fast = {"commit": "a", "cpu": "c", "model": "m", "threads": 1, "depth": 0, "test": "pp512", "ratio": 1.0}
+    slow = {**fast, "commit": "b", "ratio": 0.5}
+    assert find_regressions([fast], [{**fast, "ratio": 0.9}], 0.15) == []
+    assert len(find_regressions([fast], [slow], 0.15)) == 1
+    assert find_regressions([fast, slow], [slow], 0.15) == []  # only the latest record counts
+    assert find_regressions([fast], [{**slow, "cpu": "d"}, {**slow, "threads": 8}], 0.15) == []
+
     print(
-        f"ALL SELF-TESTS PASSED (6/6 suites: GGUF valid+{len(bad_cases)} bad cases, "
-        "quants, FP16, logits/KL, tokens, SSE)"
+        f"ALL SELF-TESTS PASSED (7/7 suites: GGUF valid+{len(bad_cases)} bad cases, "
+        "quants, FP16, logits/KL, tokens, SSE, speed)"
     )
     return 0
 
@@ -1942,6 +1954,77 @@ def cmd_parity_suite(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+BENCH_KEY = ("cpu", "model", "threads", "depth", "test")
+
+
+def find_regressions(history: list[dict[str, Any]], new: list[dict[str, Any]], tolerance: float) -> list[str]:
+    """Compare each new record with the latest one for the same work on the same CPU.
+
+    The compared number is bllama's speed divided by llama-bench's, measured in turns, so that a hot or
+    busy computer slows both down.
+    """
+    last = {tuple(r[k] for k in BENCH_KEY): r for r in history}
+    problems = []
+    for r in new:
+        before = last.get(tuple(r[k] for k in BENCH_KEY))
+        if before and r["ratio"] < before["ratio"] * (1 - tolerance):
+            problems.append(
+                f"{r['model']} {r['test']} depth={r['depth']} threads={r['threads']}: "
+                f"{r['ratio']:.3f} of llama.cpp's speed, was {before['ratio']:.3f} at {before['commit']}"
+            )
+    return problems
+
+
+def cpu_name() -> str:
+    for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
+        if line.startswith("model name"):
+            return line.split(":", 1)[1].strip()
+    raise ValueError("No CPU name in /proc/cpuinfo")
+
+
+def cmd_bench_suite(args: argparse.Namespace) -> int:
+    """Time prompts (pp) and generation (tg) as llama-bench does, in turns with llama-bench itself."""
+    history_path = Path(args.history)
+    history = []
+    if history_path.exists():
+        history = [json.loads(line) for line in history_path.read_text(encoding="utf-8").splitlines()]
+    cpu, date = cpu_name(), time.strftime("%Y-%m-%d")
+    new = []
+    for model, threads, depth in itertools.product(args.model, args.threads or [1, 8], args.depth or [0, 512]):
+        common = ["-m", model, "-t", str(threads), "-d", str(depth), "-p", str(args.n_prompt), "-n", str(args.n_gen)]
+        ours: dict[str, list[float]] = {"pp": [], "tg": []}
+        theirs: dict[str, list[float]] = {"pp": [], "tg": []}
+        for _ in range(args.rounds):
+            run = subprocess.run([args.tool, *common, "-r", "2"], check=True, capture_output=True, text=True)
+            report = json.loads(run.stdout)
+            if report["threads"] != threads:
+                raise ValueError(f"{args.tool} used {report['threads']} threads instead of {threads}")
+            for test in ours:
+                ours[test] += report[test]
+            run = subprocess.run(
+                [args.llama_bench, *common, "-r", "2", "-fa", "off", "-o", "json"],
+                check=True, capture_output=True, text=True,
+            )
+            for entry in json.loads(run.stdout):
+                theirs["pp" if entry["n_prompt"] else "tg"] += entry["samples_ts"]
+        for test, count in (("pp", args.n_prompt), ("tg", args.n_gen)):
+            mine, reference = statistics.median(ours[test]), statistics.median(theirs[test])
+            new.append({
+                "commit": args.commit, "date": date, "cpu": cpu, "model": Path(model).name, "threads": threads,
+                "depth": depth, "test": f"{test}{count}", "bllama": round(mine, 1), "llama_bench": round(reference, 1),
+                "ratio": round(mine / reference, 3),
+            })
+            print(json.dumps(new[-1]), flush=True)
+    problems = find_regressions(history, new, args.tolerance)
+    for problem in problems:
+        print(f"SLOWER: {problem}")
+    if not problems and args.record:
+        with history_path.open("a", encoding="utf-8", newline="\n") as f:
+            f.writelines(json.dumps(r) + "\n" for r in new)
+    print(json.dumps({"passed": not problems, "measured": len(new), "recorded": bool(args.record and not problems)}))
+    return 1 if problems else 0
+
+
 def cmd_compare_logits(args: argparse.Namespace) -> int:
     vocab_size = args.vocab_size
     golden = Path(args.ref).parent / "ref_golden.json"
@@ -2114,6 +2197,21 @@ def main() -> int:
     sp.add_argument("--n-ctx", type=int, default=256)
     sp.add_argument("--tier", choices=sorted(PARITY_TIERS.keys()), default="f32")
     sp.set_defaults(func=cmd_parity_suite)
+
+    sp = sub.add_parser("bench-suite", help="Compare speed with llama-bench and with earlier commits (Linux)")
+    sp.add_argument("-m", "--model", required=True, action="append", help="Repeat for more models")
+    sp.add_argument("--tool", required=True, help="Built bllama_bench.main binary")
+    sp.add_argument("--llama-bench", required=True, help="llama.cpp's llama-bench, built for the CPU")
+    sp.add_argument("--commit", required=True, help="The bllama commit that --tool was built from")
+    sp.add_argument("-t", "--threads", type=int, action="append", help="Repeatable (default: 1 and 8)")
+    sp.add_argument("-d", "--depth", type=int, action="append", help="Tokens already in the context; repeatable (default: 0 and 512)")
+    sp.add_argument("-p", "--n-prompt", type=int, default=512)
+    sp.add_argument("-n", "--n-gen", type=int, default=128)
+    sp.add_argument("--rounds", type=int, default=3, help="Turns each program gets; each measures twice")
+    sp.add_argument("--history", default=str(FIXTURES_DIR.parent / "bench_history.jsonl"))
+    sp.add_argument("--record", action="store_true", help="Add the results to the history, unless something got slower")
+    sp.add_argument("--tolerance", type=float, default=0.15, help="How much slower counts as a regression")
+    sp.set_defaults(func=cmd_bench_suite)
 
     sp = sub.add_parser("compare-logits", help="Compare logit dumps against parity tier gates")
     sp.add_argument("--ref", required=True)

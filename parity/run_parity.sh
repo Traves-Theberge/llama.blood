@@ -16,7 +16,7 @@ if [[ -z "${PYTHON}" ]]; then
   exit 1
 fi
 
-echo "==> [1/3] Running bllama_parity.py self-test (6 suites)..."
+echo "==> [1/3] Running bllama_parity.py self-test (7 suites)..."
 "${PYTHON}" parity/bllama_parity.py self-test
 
 echo "==> [2/3] Inspecting synthetic GGUF v3 fixture..."
