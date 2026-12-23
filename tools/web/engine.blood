@@ -1,0 +1,131 @@
+/// WebAssembly entry points, called from `engine.js`: Checklist Item #17.
+///
+/// JavaScript owns the model file's buffer and passes it to every call, so it is never copied.
+namespace bllama_web
+
+/// Most memory the KV cache may take.
+const MAX_CACHE_BYTES: u64 = 536870912
+
+/// Results of `step`, also known to `engine.js`.
+const MORE: i32 = 0
+const FINISHED: i32 = 1
+const FAILED: i32 = -1
+
+/// A failure to show the user.
+struct Failure { message: str }
+
+/// A loaded model with room for one sequence.
+struct Engine {
+    tokenizer: bllama.tokenizer.Tokenizer,
+    model: bllama.model.Model,
+    session: bllama.model.Session,
+    /// The prompt followed by everything generated. The first `session.pos` tokens have been run.
+    tokens: Vec<u32>,
+    /// Stop once `tokens` is this long.
+    limit: u64,
+    decoder: bllama.tokenizer.StreamDecoder,
+}
+
+/// Checks the model in `file` and makes room for `ctx` tokens, or fewer if the model allows fewer.
+fn Engine.load(file: [u8], ctx: u64) -> Engine fails { Failure } {
+    let info = bllama.loader.open(file) catch { e => fail Failure { message: "Cannot load the model: $e" } }
+    let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch { e => fail Failure { message: "Cannot use the vocabulary: $e" } }
+    let model = bllama.model.Model.load(file, info) catch { e => fail Failure { message: "Cannot use the weights: $e" } }
+    let room = std.num.min(ctx, model.config.train_ctx)
+    if room == 0 { fail Failure { message: "The context size must be at least 1" } }
+    let c: view bllama.model.Config = model.config
+    // Every factor is at most 2^20 and each head adds to `dim`, so this cannot overflow.
+    if c.layers * room * (c.kv_heads * c.head_dim) > MAX_CACHE_BYTES / 8 {
+        fail Failure { message: "The model needs too much memory at this context size" }
+    }
+    let session = bllama.model.Session.new(model.config, room)
+    Engine { tokenizer, model, session, tokens: [], limit: 0, decoder: bllama.tokenizer.StreamDecoder.new() }
+}
+
+/// Starts a new sequence that continues `prompt` by at most `max_tokens` tokens.
+fn Engine.start(mut e: Engine, prompt: [u8], max_tokens: u64) -> () fails { Failure } {
+    let text = std.text.from_utf8_slice(prompt) catch { _ => fail Failure { message: "The prompt is not valid UTF-8" } }
+    let tokens = e.tokenizer.encode(text, false)
+    if tokens.is_empty() { fail Failure { message: "Enter a prompt first" } }
+    if tokens.len() > e.session.ctx {
+        fail Failure { message: "The prompt has ${tokens.len()} tokens, but there is only room for ${e.session.ctx}" }
+    }
+    e.limit = tokens.len() + max_tokens
+    e.tokens = move tokens
+    e.session.pos = 0
+    e.decoder = bllama.tokenizer.StreamDecoder.new()
+}
+
+/// Runs one token. After the prompt's last one, each call also picks a token and returns its text.
+fn Engine.step(mut e: Engine, file: [u8]) -> (i32, str) needs { bllama.backend.ComputeBackend } fails { Failure } {
+    let at = e.session.pos
+    if at >= e.tokens.len() || e.tokens.len() >= e.limit || at >= e.session.ctx { return (FINISHED, e.decoder.finish()) }
+    e.model.forward(file, mut e.session, e.tokens[at]) catch { x => fail Failure { message: "Cannot run the model: $x" } }
+    if e.session.pos < e.tokens.len() { return (MORE, "") }
+    let id = bllama.sampler.argmax(e.session.logits)
+    e.tokens.push(id)
+    if e.tokenizer.is_end(id) { return (FINISHED, e.decoder.finish()) }
+    let text = e.decoder.push(e.tokenizer, id) catch { x => fail Failure { message: "Cannot decode token $id: $x" } }
+    (MORE, text)
+}
+
+/// Copies as much of `text` as fits into `out` and returns its full length.
+fn put(text: str, mut out: [u8]) -> u32 {
+    let bytes: [u8] = text
+    for i in 0..std.num.min(bytes.len(), out.len()) { out[i] = bytes[i] }
+    bytes.len().to_u32()
+}
+
+/// Loads a model and returns its handle, or 0 with the reason in `message`.
+@export("bllama_load")
+pub fn load(file: [u8], ctx: u32, mut message: [u8], mut message_len: u32) -> u64 {
+    message_len = 0
+    try { std.hot.box_new<Engine>(Engine.load(file, ctx.to_u64())?) } catch {
+        Failure { message: m } => {
+            message_len = put(m, mut message)
+            0
+        }
+    }
+}
+
+@export("bllama_free")
+pub fn free(engine: u64) -> () { let _ = std.hot.try_box_drop<Engine>(engine) }
+
+/// Starts a new sequence. Returns the length of an error written to `message`, or 0.
+@export("bllama_start")
+pub fn start(engine: u64, prompt: [u8], max_tokens: u32, mut message: [u8]) -> u32 {
+    let e = std.hot.box_take<Engine>(engine)
+    let len = try { e.start(prompt, max_tokens.to_u64())?; 0u32 } catch { Failure { message: m } => put(m, mut message) }
+    std.hot.box_put<Engine>(engine, move e)
+    len
+}
+
+/// Runs one token of the sequence and writes the new text, or an error, to `text`.
+@export("bllama_step")
+pub fn step(engine: u64, file: [u8], mut text: [u8], mut text_len: u32) -> i32 {
+    let e = std.hot.box_take<Engine>(engine)
+    let (status, new) = provide { bllama.backend.SingleThread } {
+        try { e.step(file)? } catch { Failure { message } => (FAILED, message) }
+    }
+    std.hot.box_put<Engine>(engine, move e)
+    text_len = put(new, mut text)
+    status
+}
+
+/// Copies the sequence so far, prompt included, into `out` and returns its length.
+@export("bllama_tokens")
+pub fn tokens(engine: u64, mut out: [u32]) -> u32 {
+    std.hot.with_box<Engine, u32>(engine) { e =>
+        for i in 0..std.num.min(e.tokens.len(), out.len()) { out[i] = e.tokens[i] }
+        e.tokens.len().to_u32()
+    }
+}
+
+/// Copies the scores that chose the last token into `out` and returns how many there are.
+@export("bllama_logits")
+pub fn logits(engine: u64, mut out: [f32]) -> u32 {
+    std.hot.with_box<Engine, u32>(engine) { e =>
+        for i in 0..std.num.min(e.session.logits.len(), out.len()) { out[i] = e.session.logits[i] }
+        e.session.logits.len().to_u32()
+    }
+}

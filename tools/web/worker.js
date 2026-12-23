@@ -1,0 +1,59 @@
+// Owns the engine, so that the page stays responsive while it runs.
+import { Engine } from './engine.js'
+
+let engine
+let stopping = false
+const wake = new MessageChannel()
+
+/** Lets waiting messages, such as `stop`, be handled. */
+const breathe = () => new Promise(resolve => {
+  wake.port1.onmessage = resolve
+  wake.port2.postMessage(null)
+})
+
+async function load({ file, ctx }) {
+  const response = await fetch('bllama.wasm')
+  if (!response.ok) throw new Error(`Cannot fetch bllama.wasm (${response.status})`)
+  engine = await Engine.create(await response.arrayBuffer())
+  engine.reserve(file.size)
+  let read = 0
+  for (const reader = file.stream().getReader(); ;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    engine.write(value)
+    read += value.length
+    postMessage({ type: 'loading', read, size: file.size })
+  }
+  engine.load(ctx)
+  postMessage({ type: 'loaded', memory: engine.memoryBytes })
+}
+
+async function generate({ prompt, maxTokens }) {
+  stopping = false
+  try {
+    engine.start(prompt, maxTokens)
+  } catch (error) {
+    if (error.cause) throw error
+    return postMessage({ type: 'refused', message: error.message })
+  }
+  const started = performance.now()
+  const promptTokens = engine.tokens().length
+  for (let run = 0; !stopping; run++) {
+    const { done, text } = engine.step()
+    postMessage({ type: 'text', text, run: run + 1, promptTokens })
+    if (done) break
+    await breathe()
+  }
+  const count = engine.tokens().length - promptTokens
+  postMessage({ type: 'done', count, seconds: (performance.now() - started) / 1000, stopped: stopping })
+}
+
+const handlers = { load, generate, stop() { stopping = true } }
+
+onmessage = async ({ data }) => {
+  try {
+    await handlers[data.type](data)
+  } catch (error) {
+    postMessage({ type: 'error', message: error.message })
+  }
+}

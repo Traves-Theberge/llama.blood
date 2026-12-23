@@ -1,0 +1,23 @@
+/// Math kernels on one thread, for WebAssembly: Checklist Item #17.
+namespace bllama.backend
+
+/// The `Cpu` layer without `std.tasks`, whose parallel loops do not link for WebAssembly.
+pub layer SingleThread: ComputeBackend {
+    fn matvec(mut out: [f32], mut scratch: bllama.quant.Activations, kind: u32, w: [u8], x: [f32]) -> () {
+        scratch.set(kind, x)
+        let row_bytes = w.len() / out.len()
+        let interleaved = bllama.quant.is_interleaved(kind, out.len())
+        for r in 0..out.len() { out[r] = scratch.dot(kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes]) }
+    }
+    fn rmsnorm(mut out: [f32], x: [f32], w: [u8], eps: f32) -> () { normalize(mut out, x, w, eps) }
+    fn rope(mut x: [f32], pos: u64, head_dim: u64, theta: f32) -> () { rotate(mut x, pos, head_dim, theta) }
+    fn softmax(mut x: [f32]) -> () { softmax_in_place(mut x) }
+    fn silu_mul(mut gate: [f32], up: [f32]) -> () { gate_silu(mut gate, up) }
+    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64) -> () {
+        let n = q.len()
+        let scale = 1.0f32 / std.f32.sqrt(n.to_f32())
+        for t in 0..scores.len() { scores[t] = dot(q, keys[t * stride..t * stride + n]) * scale }
+        softmax_in_place(mut scores)
+        mix(mut out, scores, values, stride)
+    }
+}
