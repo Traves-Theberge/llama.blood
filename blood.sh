@@ -5,11 +5,12 @@ set -euo pipefail
 export PATH="$HOME/.blood/bin:$PATH"
 
 project="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-mirror="$HOME/.cache/bllama-mirror"
+# Set BLLAMA_MIRROR to build several checkouts at once.
+mirror="${BLLAMA_MIRROR:-$HOME/.cache/bllama-mirror}"
 mkdir -p "$mirror"
-rsync -a --delete --exclude /.blood --exclude /.git --exclude /models "$project/" "$mirror/"
+rsync -a --delete --exclude /.blood --exclude /.git --exclude /models --exclude /.claude "$project/" "$mirror/"
 # Models are large and Blood refuses symlinks, so tests read them from the original folder.
-export BLLAMA_MODELS="$project/models"
+export BLLAMA_MODELS="${BLLAMA_MODELS:-$project/models}"
 cd "$mirror"
 status=0
 blood "$@" || status=$?
