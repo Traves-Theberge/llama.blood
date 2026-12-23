@@ -1632,6 +1632,9 @@ SERVER_CASES: list[dict[str, Any]] = [
     {"messages": [_user("Write a short story.")], "seed": 1, "max_tokens": 48},
     {"messages": [_user("Write a poem.")], "seed": 4294967295 - 1, "temperature": 1.3, "top_k": 0, "repeat_penalty": 1.2, "max_tokens": 48},
     {"messages": [_user("Write a letter.")], "seed": 3, "mirostat": 2, "max_tokens": 48},
+    # Short ones, for the loopback test.
+    {"messages": [{"role": "system", "content": "Copy."}, _user("\U0001f99c\U0001f600")], "temperature": 0, "max_tokens": 12},
+    {"messages": [{"role": "system", "content": "Copy."}, _user("The sea")], "temperature": 0, "max_tokens": 10, "split_stop": True},
 ]
 
 

@@ -85,24 +85,23 @@ fn streamed(reply: str) -> str fails { std.json.Bad } {
     out
 }
 
-/// Every reply equals llama.cpp's, streamed or not.
+/// Replies equal llama.cpp's. These two are short; `server-suite` in `parity/bllama_parity.py` sends all.
 fn golden(port: u16) needs { std.sys.Net, std.sys.Fs, std.sys.Clock }
 fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let golden = std.json.decode<Cases>(std.sys.Fs.read_text("parity/fixtures/golden/ref_server.json")?)?
-    assert golden.cases.len() == 9
-    // Text, characters split over tokens, and a stop string split over tokens.
-    for i in [1u64, 2, 3] {
+    assert golden.cases.len() == 11
+    // Characters split over tokens, and a stop string split over tokens.
+    for i in [9u64, 10] {
         let c: view Case = golden.cases[i]
-        let reply = ask(port, CHAT, c.request)?
-        assert reply.contains("\"message\":{\"role\":\"assistant\",\"content\":${std.json.encode(c.content.clone())}}")
-        assert reply.contains("\"finish_reason\":\"${c.finish_reason}\"")
-        assert reply.contains("\"usage\":{\"completion_tokens\":${c.completion_tokens},\"prompt_tokens\":${c.prompt_tokens},")
-
         let events = ask(port, CHAT, "{\"stream\":true,${c.request[1..c.request.len()]}")?
         assert streamed(events)? == c.content
-        assert !events.contains("\u{FFFD}")
         assert events.contains("\"finish_reason\":\"${c.finish_reason}\"") && events.ends_with("\n\ndata: [DONE]\n\n")
     }
+    let c: view Case = golden.cases[10]
+    let reply = ask(port, CHAT, c.request)?
+    assert reply.contains("\"message\":{\"role\":\"assistant\",\"content\":${std.json.encode(c.content.clone())}}")
+    assert reply.contains("\"finish_reason\":\"${c.finish_reason}\"")
+    assert reply.contains("\"usage\":{\"completion_tokens\":${c.completion_tokens},\"prompt_tokens\":${c.prompt_tokens},")
 }
 
 fn answers(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
