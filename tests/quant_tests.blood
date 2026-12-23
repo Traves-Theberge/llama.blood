@@ -23,3 +23,56 @@ test "row dot products match ggml" {
         }
     }
 }
+
+@derive(std.Json)
+struct Block { block_elems: u64, block_bytes: u64, block_hex: str, x_f32: Vec<f64>, expected_y_f32: Vec<f64>, expected_dot_f32: f64 }
+
+@derive(std.Json)
+struct Vectors { q4_0: Block, q8_0: Block, q4_k: Block, q6_k: Block }
+
+test "blocks decode to the generated vectors" {
+    provide { std.sys.Host } {
+        let v = std.json.decode<Vectors>(std.sys.Fs.read_text("parity/fixtures/quant_vectors.json")?)?
+        check_block(bllama.quant.Q4_0, v.q4_0)?
+        check_block(bllama.quant.Q8_0, v.q8_0)?
+        check_block(bllama.quant.Q4_K, v.q4_k)?
+        check_block(bllama.quant.Q6_K, v.q6_k)?
+    }
+}
+
+fn check_block(kind: u32, b: Block) -> () needs { std.test.Asserts } fails { std.Malformed } {
+    let row = std.enc.hex_decode_vec(b.block_hex)?
+    assert row.len() == b.block_bytes
+    let out: Vec<f32> = []
+    for _i in 0..b.block_elems { out.push(0.0) }
+    bllama.quant.decode_row(kind, row, mut out)
+    let dot: f64 = 0.0
+    let x: Vec<f32> = []
+    for i in 0..b.block_elems {
+        std.test.assert_eq("kind $kind, value $i", out[i].to_f64(), b.expected_y_f32[i])
+        dot += out[i].to_f64() * b.x_f32[i]
+        x.push(b.x_f32[i].to_f32())
+    }
+    assert std.f64.abs(dot - b.expected_dot_f32) <= 1e-9 * std.f64.abs(b.expected_dot_f32)
+
+    // The kernels also round `x` to 8 bits, so they only come close to the exact product.
+    let a = bllama.quant.Activations.new()
+    a.set(kind, x)
+    for interleaved in [false, true] {
+        let got = a.dot(kind, interleaved, row).to_f64()
+        std.test.assert_eq("kind $kind dot $got", std.f64.abs(got - b.expected_dot_f32) <= 0.02 * std.f64.abs(b.expected_dot_f32), true)
+    }
+}
+
+test "every special half-precision value decodes" {
+    // Zeros, one, the smallest and largest subnormals, the smallest normal, the largest value, infinities.
+    let bits: [u16; 9] = [0x0000, 0x8000, 0x3c00, 0x0001, 0x03ff, 0x0400, 0x7bff, 0x7c00, 0xfc00]
+    let want: [f32; 9] = [
+        0.0, -0.0, 1.0, 5.9604645e-8, 6.097555e-5, 6.1035156e-5, 65504.0, std.f32.INFINITY, std.f32.NEG_INFINITY,
+    ]
+    for i in 0..9u64 {
+        let b = bits[i].to_u32()
+        let got = bllama.quant.f16_le([(b & 255).to_u8(), (b >> 8).to_u8()], 0)
+        std.test.assert_eq("half ${bits[i]}", got.to_bits(), want[i].to_bits())
+    }
+}
