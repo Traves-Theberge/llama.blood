@@ -1,0 +1,73 @@
+/// Every sampler keeps the same candidates, with the same logits, and picks the same tokens as llama.cpp.
+namespace bllama.sampler_tests
+
+@derive(std.Json)
+struct Case { settings: bllama.sampler.Settings, picks: Vec<u32>, kept: Vec<u64>, checksums: Vec<u64> }
+
+@derive(std.Json)
+struct Cases { history: Vec<u32>, cases: Vec<Case> }
+
+test "samplers match llama.cpp" {
+    provide { std.sys.Host } {
+        let tokenizer = bllama.tokenizer.Tokenizer.load(bllama.testing_tests.model("stories15M.gguf")?)?
+        let golden = std.json.decode<Cases>(std.sys.Fs.read_text("parity/fixtures/golden/ref_sampler.json")?)?
+        assert golden.cases.len() >= 30
+        let rows: Vec<Vec<f32>> = []
+        let r = std.bytes.Reader.new(std.sys.Fs.read("parity/fixtures/golden/ref_logits.f32")?)
+        for _step in 0..32 {
+            let row: Vec<f32> = Vec.with_capacity(32000)
+            for _i in 0..32000 { row.push(std.f32.from_bits(r.u32_le() ?? 0)) }
+            rows.push(row)
+        }
+        for n in 0..golden.cases.len() {
+            let c: view Case = golden.cases[n]
+            let sampler = bllama.sampler.Sampler.new(c.settings, tokenizer)?
+            for id in golden.history { sampler.accept(id) }
+            assert c.picks.len() == rows.len()
+            for step in 0..rows.len() {
+                let id = sampler.pick(rows[step])
+                let (kept, checksum) = summarize(sampler.candidates)
+                std.test.assert_eq("candidates left in case $n, step $step", kept, c.kept[step])
+                std.test.assert_eq("candidates in case $n, step $step", checksum, c.checksums[step])
+                std.test.assert_eq("pick in case $n, step $step", id, c.picks[step])
+            }
+        }
+    }
+}
+
+/// The `kept` and `checksum` of `dump-sampler`.
+@overflow(wrap)
+fn summarize(candidates: [bllama.sampler.Candidate]) -> (u64, u64) {
+    let finite: Vec<bllama.sampler.Candidate> = []
+    for c in candidates {
+        if c.logit == std.f32.NEG_INFINITY { continue }
+        // List equal logits by ID, as the reference does.
+        let at = finite.len()
+        finite.push(c)
+        while at > 0 && finite[at - 1].logit == c.logit && finite[at - 1].id > c.id {
+            finite[at] = finite[at - 1]
+            at -= 1
+        }
+        finite[at] = c
+    }
+    let kept: u64 = 0
+    let sum: u64 = 0
+    for c in finite {
+        sum += (c.id.to_u64() << 32 | c.logit.to_bits().to_u64()) * (2 * kept + 1)
+        kept += 1
+    }
+    (kept, sum)
+}
+
+test "unusable settings are refused" {
+    let s = bllama.sampler.Settings.standard()
+    s.check()?
+    s.repeat_penalty = 0.0
+    assert (try s.check()).is_err()
+    s = bllama.sampler.Settings.standard()
+    s.temp = std.f32.NAN
+    assert (try s.check()).is_err()
+    s = bllama.sampler.Settings.standard()
+    s.mirostat = 3
+    assert (try s.check()).is_err()
+}

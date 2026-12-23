@@ -1,11 +1,498 @@
 /// Choosing the next token: Checklist Item #13.
+///
+/// Follows llama.cpp's default sampler chain, in its order and with its rounding, so the same seed
+/// and logits give the same token. Only equal logits may be ordered differently: llama.cpp leaves
+/// that to the C++ library, and here the lower ID comes first. Typical sampling also differs when some
+/// probabilities are 0: they turn llama.cpp's scores into NaN, and here they are passed over.
 namespace bllama.sampler
 
-/// Index of the highest score; the first one wins a tie, as in llama.cpp.
-pub fn argmax(logits: [f32]) -> u32 {
-    let best: u64 = 0
-    for i in 1..logits.len() {
-        if logits[i] > logits[best] { best = i }
+@derive(std.Json)
+pub struct Settings {
+    pub seed: u32,
+    /// Most tokens to choose from; 0 or less keeps all.
+    pub top_k: i64,
+    /// Keep the likeliest tokens that together reach this probability; 1 or more keeps all.
+    pub top_p: f32,
+    /// Drop tokens less likely than this fraction of the likeliest one's probability.
+    pub min_p: f32,
+    /// Keep the most typical tokens that together reach this probability; 1 or more keeps all.
+    pub typical_p: f32,
+    /// Drop logits this many standard deviations below the highest; 0 or less keeps all.
+    pub top_n_sigma: f32,
+    /// 0 or less always takes the likeliest token.
+    pub temp: f32,
+    /// Vary the temperature by up to this much, by how evenly spread the probabilities are.
+    pub dynatemp_range: f32,
+    pub dynatemp_exponent: f32,
+    /// Chance of dropping every token above `xtc_threshold` except the least likely of them.
+    pub xtc_probability: f32,
+    pub xtc_threshold: f32,
+    /// How many recent tokens the three penalties below look at.
+    pub repeat_last_n: u64,
+    pub repeat_penalty: f32,
+    pub frequency_penalty: f32,
+    pub presence_penalty: f32,
+    /// Penalize tokens that would extend a repeated sequence; 0 turns this off.
+    pub dry_multiplier: f32,
+    pub dry_base: f32,
+    pub dry_allowed_length: u64,
+    pub dry_last_n: u64,
+    /// 1 or 2 replaces everything but the temperature with that version of Mirostat.
+    pub mirostat: u64,
+    pub mirostat_tau: f32,
+    pub mirostat_eta: f32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsError { NotFinite, BadRepeatPenalty, BadMirostat }
+
+/// llama.cpp's defaults, apart from the seed, which it picks at random.
+pub fn Settings.standard() -> Settings {
+    Settings {
+        seed: 0, top_k: 40, top_p: 0.95, min_p: 0.05, typical_p: 1.0, top_n_sigma: -1.0,
+        temp: 0.8, dynatemp_range: 0.0, dynatemp_exponent: 1.0, xtc_probability: 0.0, xtc_threshold: 0.1,
+        repeat_last_n: 64, repeat_penalty: 1.0, frequency_penalty: 0.0, presence_penalty: 0.0,
+        dry_multiplier: 0.0, dry_base: 1.75, dry_allowed_length: 2, dry_last_n: 64,
+        mirostat: 0, mirostat_tau: 5.0, mirostat_eta: 0.1,
     }
-    best.to_u32()
+}
+
+/// Rejects settings that would make every probability meaningless.
+pub fn Settings.check(s: Settings) fails { SettingsError } {
+    for v in [
+        s.top_p, s.min_p, s.typical_p, s.top_n_sigma, s.temp, s.dynatemp_range, s.dynatemp_exponent,
+        s.xtc_probability, s.xtc_threshold, s.repeat_penalty, s.frequency_penalty, s.presence_penalty,
+        s.dry_multiplier, s.dry_base, s.mirostat_tau, s.mirostat_eta,
+    ] {
+        if !v.is_finite() { fail .NotFinite }
+    }
+    if s.repeat_penalty <= 0.0 || !(1.0 / s.repeat_penalty).is_finite() { fail .BadRepeatPenalty }
+    if s.mirostat > 2 { fail .BadMirostat }
+}
+
+/// A token still in the running. `p` is its probability once `softmax` has run.
+@derive(Copy)
+pub struct Candidate { pub id: u32, pub logit: f32, pub p: f32 }
+
+pub struct Sampler {
+    priv settings: Settings,
+    priv history: Vec<u32>,
+    /// Whether each token ends a sequence for the DRY penalty; empty when that is off.
+    priv breaks: Vec<bool>,
+    priv xtc_random: bllama.mt19937.Random,
+    priv random: bllama.mt19937.Random,
+    /// Mirostat's running limit on surprise.
+    priv mu: f32,
+    /// The tokens still in the running at the last draw.
+    pub candidates: Vec<Candidate>,
+    /// Whether `candidates` is known to run from highest to lowest logit.
+    priv sorted: bool,
+}
+
+pub fn Sampler.new(s: Settings, t: bllama.tokenizer.Tokenizer) -> Sampler fails { SettingsError } {
+    s.check()?
+    let breaks: Vec<bool> = if s.dry_multiplier != 0.0 { t.sequence_breaks() } else { [] }
+    Sampler {
+        settings: s.clone(), history: [], breaks,
+        xtc_random: bllama.mt19937.Random.new(s.seed), random: bllama.mt19937.Random.new(s.seed),
+        mu: 2.0 * s.mirostat_tau, candidates: [], sorted: false,
+    }
+}
+
+/// Records a token of the prompt, for the penalties. `pick` records its own choice.
+pub fn Sampler.accept(mut s: Sampler, id: u32) { s.history.push(id) }
+
+/// Chooses the token to follow the ones accepted so far.
+pub fn Sampler.pick(mut s: Sampler, logits: [f32]) -> u32 {
+    s.filter(logits)
+    let mirostat = s.settings.mirostat
+    let at = if mirostat == 1 {
+        s.mirostat_v1(logits.len())
+    } else if mirostat == 2 {
+        s.mirostat_v2()
+    } else if s.settings.temp <= 0.0 {
+        s.likeliest()
+    } else {
+        s.draw()
+    }
+    let id = s.candidates[at].id
+    s.history.push(id)
+    id
+}
+
+/// Everything before the final draw. Afterwards `candidates` holds the tokens left and their logits.
+fn Sampler.filter(mut s: Sampler, logits: [f32]) {
+    s.candidates.clear()
+    for id in 0..logits.len() { s.candidates.push(Candidate { id: id.to_u32(), logit: logits[id], p: 0.0 }) }
+    s.sorted = false
+    if s.settings.mirostat == 0 {
+        s.penalize()
+        s.penalize_sequences()
+        s.keep_near_best()
+        s.keep_top_k()
+        s.keep_typical()
+        s.keep_top_p()
+        s.keep_min_p()
+        s.drop_likeliest()
+        s.vary_temperature()
+    } else {
+        s.apply_temperature(s.settings.temp)
+    }
+}
+
+fn before(a: Candidate, b: Candidate) -> bool { a.logit > b.logit || (a.logit == b.logit && a.id < b.id) }
+
+/// The `n` highest candidates, highest first.
+fn highest(all: [Candidate], n: u64) -> Vec<Candidate> {
+    if n > 256 {
+        let out: Vec<Candidate> = Vec.with_capacity(all.len())
+        for c in all { out.push(c) }
+        out.sort_by({ a, b => if before(a, b) { std.Ordering.Less } else if before(b, a) { std.Ordering.Greater } else { std.Ordering.Equal } })
+        out.truncate(n)
+        return out
+    }
+    let out: Vec<Candidate> = Vec.with_capacity(n + 1)
+    for c in all {
+        if out.len() == n && !before(c, out[n - 1]) { continue }
+        let at = out.len()
+        out.push(c)
+        while at > 0 && before(c, out[at - 1]) {
+            out[at] = out[at - 1]
+            at -= 1
+        }
+        out[at] = c
+        out.truncate(n)
+    }
+    out
+}
+
+fn Sampler.sort(mut s: Sampler) {
+    if s.sorted { return }
+    s.candidates = highest(s.candidates, s.candidates.len())
+    s.sorted = true
+}
+
+/// Sets every `p`. The sum is taken in the candidates' order, which affects its rounding.
+fn Sampler.softmax(mut s: Sampler) {
+    let high = s.candidates[s.likeliest()].logit
+    let sum: f32 = 0.0
+    for c in mut s.candidates {
+        c.p = bllama.mathf.libm_exp(c.logit - high)
+        sum += c.p
+    }
+    for c in mut s.candidates { c.p /= sum }
+}
+
+/// Position of the highest logit; the first one wins a tie.
+fn Sampler.likeliest(s: Sampler) -> u64 {
+    if s.sorted { return 0 }
+    let best: u64 = 0
+    for i in 1..s.candidates.len() {
+        if s.candidates[i].logit > s.candidates[best].logit { best = i }
+    }
+    best
+}
+
+/// Repetition, frequency and presence penalties. Runs first, while candidate `i` is still token `i`.
+fn Sampler.penalize(mut s: Sampler) {
+    let repeat = s.settings.repeat_penalty
+    let frequency = s.settings.frequency_penalty
+    let presence = s.settings.presence_penalty
+    if repeat == 1.0 && frequency == 0.0 && presence == 0.0 { return }
+    let recent = s.history.len() - std.num.min(s.history.len(), s.settings.repeat_last_n)
+    let counts: Map<u32, u64> = Map.new()
+    for i in recent..s.history.len() {
+        let id = s.history[i]
+        counts.insert(id, (counts.lookup(id) ?? 0) + 1)
+    }
+    for i in recent..s.history.len() {
+        let .Some(count) = counts.remove(s.history[i]) else { continue }
+        let at = s.history[i].to_u64()
+        let logit = s.candidates[at].logit
+        // Dividing a negative logit would make the token more likely.
+        logit = if logit <= 0.0 { logit * repeat } else { logit / repeat }
+        s.candidates[at].logit = logit - (count.to_f32() * frequency + presence)
+    }
+}
+
+/// The DRY penalty: find tokens that would continue an earlier sequence, and penalize them more the
+/// longer that sequence already is. Also needs candidate `i` to be token `i`.
+fn Sampler.penalize_sequences(mut s: Sampler) {
+    let allowed = s.settings.dry_allowed_length
+    let count = std.num.min(s.history.len(), s.settings.dry_last_n)
+    if s.settings.dry_multiplier == 0.0 || s.settings.dry_base < 1.0 || count <= allowed { return }
+    let end = s.history.len()
+
+    // Repeats do not reach back past a line break or similar.
+    let limit = count
+    for i in 0..count {
+        if s.breaks[s.history[end - 1 - i].to_u64()] {
+            limit = i
+            break
+        }
+    }
+    if limit < allowed { return }
+
+    // The Z-algorithm on the reversed history: `repeats[k]` is how many of the last tokens also
+    // appear just before the `k` most recent ones.
+    let repeats: Vec<u64> = []
+    for _i in 0..count { repeats.push(0) }
+    let left: u64 = 0
+    let right: u64 = 0
+    for k in 1..count {
+        if k <= right && repeats[k - left] < right + 1 - k {
+            repeats[k] = repeats[k - left]
+            continue
+        }
+        let at = if k > right { k } else { right + 1 }
+        while at < count && s.history[end - 1 - at] == s.history[end - 1 - (at - k)] { at += 1 }
+        repeats[k] = std.num.min(at - k, limit)
+        if at > k {
+            left = k
+            right = at - 1
+        }
+    }
+
+    // The token that followed each earlier copy would extend the repeat.
+    let longest: Map<u32, u64> = Map.new()
+    for k in 1..count {
+        let id = s.history[end - k]
+        if repeats[k] < allowed { continue }
+        longest.insert(id, std.num.max(repeats[k], longest.lookup(id) ?? 0))
+    }
+    let base = s.settings.dry_base
+    // Keeps the power below the largest F32.
+    let most = if base > 1.000001 { (88.72284 / bllama.mathf.log(base)).to_u64() } else { 0 }
+    for k in 1..count {
+        let id = s.history[end - k]
+        let .Some(length) = longest.remove(id) else { continue }
+        if s.breaks[id.to_u64()] { continue }
+        let exponent = length - allowed
+        if most > 0 { exponent = std.num.min(exponent, most) }
+        let power = 1.0f64
+        for _i in 0..exponent { power *= base.to_f64() }
+        s.candidates[id.to_u64()].logit -= (s.settings.dry_multiplier.to_f64() * power).to_f32()
+    }
+}
+
+/// Top-n-sigma.
+fn Sampler.keep_near_best(mut s: Sampler) {
+    let n = s.settings.top_n_sigma
+    if n <= 0.0 || s.candidates.len() <= 1 { return }
+    let high = s.candidates[s.likeliest()].logit
+    let sum: f32 = 0.0
+    let count: f32 = 0.0
+    for c in s.candidates {
+        if c.logit == std.f32.NEG_INFINITY { continue }
+        sum += c.logit
+        count += 1.0
+    }
+    if count == 0.0 { return }
+    let mean = sum / count
+    let squares: f32 = 0.0
+    for c in s.candidates {
+        if c.logit == std.f32.NEG_INFINITY { continue }
+        let d = (c.logit - mean).to_f64()
+        squares = (squares.to_f64() + d * d).to_f32()
+    }
+    let lowest = high - n * std.f32.sqrt(squares / count)
+    for i in 0..s.candidates.len() {
+        if s.candidates[i].logit < lowest { s.candidates[i].logit = std.f32.NEG_INFINITY }
+    }
+}
+
+fn Sampler.keep_top_k(mut s: Sampler) {
+    if s.settings.top_k <= 0 { return }
+    let k = std.num.min(s.settings.top_k.to_u64(), s.candidates.len())
+    s.candidates = highest(s.candidates, k)
+    s.sorted = true
+}
+
+/// Locally typical sampling: prefer tokens whose surprise is close to the average.
+fn Sampler.keep_typical(mut s: Sampler) {
+    if s.settings.typical_p >= 1.0 { return }
+    s.sort()
+    s.softmax()
+    let entropy: f32 = 0.0
+    for c in s.candidates {
+        if c.p > 0.0 { entropy += -c.p * bllama.mathf.log(c.p) }
+    }
+    let order: Vec<(f32, u64)> = []
+    for i in 0..s.candidates.len() {
+        order.push((std.f32.abs(-bllama.mathf.log(s.candidates[i].p) - entropy), i))
+    }
+    order.sort_by({ a, b =>
+        if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { a.1.cmp(b.1) }
+    })
+    let kept: Vec<Candidate> = []
+    let sum: f32 = 0.0
+    for entry in order {
+        let c = s.candidates[entry.1]
+        kept.push(c)
+        sum += c.p
+        if sum > s.settings.typical_p { break }
+    }
+    s.candidates = kept
+    s.sorted = false
+}
+
+fn Sampler.keep_top_p(mut s: Sampler) {
+    let top_p = s.settings.top_p
+    if top_p >= 1.0 { return }
+    s.softmax()
+    // The answer is usually among the first few, so avoid sorting the whole vocabulary.
+    if !s.sorted && s.candidates.len() > 1024 {
+        let few = highest(s.candidates, 256)
+        if reach(few, top_p) is .Some(n) {
+            few.truncate(n)
+            s.candidates = few
+            s.sorted = true
+            return
+        }
+    }
+    s.sort()
+    if reach(s.candidates, top_p) is .Some(n) { s.candidates.truncate(n) }
+}
+
+/// How many candidates it takes for their probabilities to add up to `p`.
+fn reach(all: [Candidate], p: f32) -> std.Option<u64> {
+    let sum: f32 = 0.0
+    for i in 0..all.len() {
+        sum += all[i].p
+        if sum >= p { return .Some(i + 1) }
+    }
+    .None
+}
+
+fn Sampler.keep_min_p(mut s: Sampler) {
+    if s.settings.min_p <= 0.0 { return }
+    let best = s.candidates[s.likeliest()]
+    let lowest = best.logit + bllama.mathf.log(s.settings.min_p)
+    let kept: Vec<Candidate> = []
+    for c in s.candidates {
+        if c.logit >= lowest { kept.push(c) }
+    }
+    // Only possible when `min_p` is above 1.
+    if kept.is_empty() { kept.push(best) }
+    s.candidates = kept
+}
+
+/// XTC: now and then, drop the likeliest tokens to force a less usual choice.
+fn Sampler.drop_likeliest(mut s: Sampler) {
+    let threshold = s.settings.xtc_threshold
+    if s.settings.xtc_probability <= 0.0 || threshold > 0.5 || s.candidates.len() < 2 { return }
+    if s.xtc_random.next_f32() > s.settings.xtc_probability { return }
+    s.sort()
+    s.softmax()
+    let above: u64 = 0
+    while above < s.candidates.len() && s.candidates[above].p >= threshold { above += 1 }
+    if above < 2 { return }
+    let kept: Vec<Candidate> = []
+    for i in above - 1..s.candidates.len() { kept.push(s.candidates[i]) }
+    s.candidates = kept
+}
+
+fn Sampler.vary_temperature(mut s: Sampler) {
+    let range = s.settings.dynatemp_range
+    if range <= 0.0 {
+        s.apply_temperature(s.settings.temp)
+        return
+    }
+    if s.candidates.len() <= 1 { return }
+    let low = std.f32.max(0.0, s.settings.temp - range)
+    let high = s.settings.temp + range
+    let most = -bllama.mathf.log(1.0 / s.candidates.len().to_f32())
+    s.sort()
+    s.softmax()
+    let entropy: f32 = 0.0
+    for c in s.candidates {
+        if c.p > 0.0 { entropy -= c.p * bllama.mathf.log(c.p) }
+    }
+    s.apply_temperature(low + (high - low) * bllama.mathf.pow(entropy / most, s.settings.dynatemp_exponent))
+}
+
+fn Sampler.apply_temperature(mut s: Sampler, temp: f32) {
+    let best = s.likeliest()
+    for i in 0..s.candidates.len() {
+        if temp > 0.0 {
+            s.candidates[i].logit /= temp
+        } else if i != best {
+            s.candidates[i].logit = std.f32.NEG_INFINITY
+        }
+    }
+}
+
+/// Picks a candidate at random, by probability.
+fn Sampler.draw(mut s: Sampler) -> u64 {
+    let high = s.candidates[s.likeliest()].logit
+    let sum: f64 = 0.0
+    for c in mut s.candidates {
+        c.p = bllama.mathf.libm_exp(c.logit - high)
+        sum += c.p.to_f64()
+    }
+    let target = sum * s.random.next_f64()
+    let running: f64 = 0.0
+    for i in 0..s.candidates.len() {
+        running += s.candidates[i].p.to_f64()
+        if running >= target { return i }
+    }
+    s.candidates.len() - 1
+}
+
+/// The C++ standard library's `discrete_distribution`, which Mirostat uses and which rounds
+/// differently from `draw`.
+fn Sampler.draw_discrete(mut s: Sampler) -> u64 {
+    let last = s.candidates.len() - 1
+    if last == 0 { return 0 }
+    let sum: f64 = 0.0
+    for c in s.candidates { sum += c.p.to_f64() }
+    let target = s.random.next_f64()
+    let running: f64 = 0.0
+    for i in 0..last {
+        running += s.candidates[i].p.to_f64() / sum
+        if running >= target { return i }
+    }
+    last
+}
+
+fn Sampler.mirostat_v1(mut s: Sampler, vocab: u64) -> u64 {
+    s.sort()
+    s.softmax()
+    // Estimate how fast probabilities fall with rank from the 100 likeliest tokens.
+    let products: f32 = 0.0
+    let squares: f32 = 0.0
+    for i in 0..std.num.min(99u64, s.candidates.len() - 1) {
+        let t = bllama.mathf.log((i + 2).to_f32() / (i + 1).to_f32())
+        let b = bllama.mathf.log(s.candidates[i].p / s.candidates[i + 1].p)
+        products += t * b
+        squares += t * t
+    }
+    let slope = products / squares
+    let epsilon = slope - 1.0
+    let top = epsilon * bllama.mathf.pow(2.0, s.mu)
+    let bottom = 1.0 - bllama.mathf.pow(vocab.to_f32(), -epsilon)
+    let k = bllama.mathf.pow(top / bottom, 1.0 / slope)
+    // Out of range counts as 1, as it does for llama.cpp on x86.
+    let keep: u64 = if k >= 1.0 && k < 2147483648.0 { k.to_u64() } else { 1 }
+    s.candidates.truncate(keep)
+    s.softmax()
+    s.learn()
+}
+
+fn Sampler.mirostat_v2(mut s: Sampler) -> u64 {
+    s.sort()
+    s.softmax()
+    let keep: u64 = 0
+    while keep < s.candidates.len() && !(-bllama.mathf.log2(s.candidates[keep].p) > s.mu) { keep += 1 }
+    s.candidates.truncate(std.num.max(1u64, keep))
+    s.softmax()
+    s.learn()
+}
+
+/// Mirostat's draw. Moves the limit toward the wanted average surprise.
+fn Sampler.learn(mut s: Sampler) -> u64 {
+    let at = s.draw_discrete()
+    let surprise = -bllama.mathf.log2(s.candidates[at].p)
+    s.mu -= s.settings.mirostat_eta * (surprise - s.settings.mirostat_tau)
+    at
 }

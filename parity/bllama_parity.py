@@ -24,6 +24,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import math
@@ -1251,6 +1252,221 @@ def cmd_dump_kernels(args: argparse.Namespace) -> int:
     return 0
 
 
+SAMPLER_DEFAULTS: dict[str, Any] = {
+    "seed": 0, "top_k": 40, "top_p": 0.95, "min_p": 0.05, "typical_p": 1.0, "top_n_sigma": -1.0,
+    "temp": 0.8, "dynatemp_range": 0.0, "dynatemp_exponent": 1.0, "xtc_probability": 0.0, "xtc_threshold": 0.1,
+    "repeat_last_n": 64, "repeat_penalty": 1.0, "frequency_penalty": 0.0, "presence_penalty": 0.0,
+    "dry_multiplier": 0.0, "dry_base": 1.75, "dry_allowed_length": 2, "dry_last_n": 64,
+    "mirostat": 0, "mirostat_tau": 5.0, "mirostat_eta": 0.1,
+}
+NO_FILTERS = {"top_k": 0, "top_p": 1.0, "min_p": 0.0}
+PENALTIES = {"repeat_penalty": 1.3, "frequency_penalty": 0.4, "presence_penalty": 0.2}
+SAMPLER_CASES: list[dict[str, Any]] = [
+    {}, {"seed": 1}, {"seed": 4294967294, "temp": 1.5}, {"temp": 0.0}, {"temp": 0.0, **PENALTIES},
+    {**NO_FILTERS, "temp": 1.0}, {**NO_FILTERS, "temp": 3.0, "seed": 7},
+    {**NO_FILTERS, "top_k": 1}, {**NO_FILTERS, "top_k": 5, "temp": 2.0}, {**NO_FILTERS, "top_k": 500, "temp": 2.0},
+    {**NO_FILTERS, "top_p": 0.5, "temp": 1.0}, {**NO_FILTERS, "top_p": 0.9999, "temp": 1.0}, {**NO_FILTERS, "top_p": 0.0},
+    {**NO_FILTERS, "min_p": 0.001, "temp": 2.0}, {**NO_FILTERS, "min_p": 0.3, "temp": 1.0},
+    {**NO_FILTERS, "typical_p": 0.5, "temp": 1.0, "top_k": 100}, {"typical_p": 0.9, "seed": 3},
+    {**NO_FILTERS, "top_n_sigma": 3.0, "temp": 2.0}, {"top_n_sigma": 1.0, "temp": 1.2},
+    {**NO_FILTERS, "xtc_probability": 1.0, "xtc_threshold": 0.02, "temp": 1.0},
+    {"xtc_probability": 0.5, "xtc_threshold": 0.05, "seed": 11}, {"xtc_probability": 0.5, "xtc_threshold": 0.6},
+    {"dynatemp_range": 0.5}, {**NO_FILTERS, "temp": 1.0, "dynatemp_range": 1.5, "dynatemp_exponent": 2.5},
+    {**PENALTIES}, {**PENALTIES, "repeat_last_n": 5, "seed": 2}, {**PENALTIES, "repeat_last_n": 0},
+    {"repeat_penalty": 0.7, "presence_penalty": -0.5, "repeat_last_n": 1000},
+    {"dry_multiplier": 0.8}, {"dry_multiplier": 2.0, "dry_base": 1.2, "dry_allowed_length": 0, "dry_last_n": 1000},
+    {"dry_multiplier": 1.1, "dry_base": 1.0, "dry_allowed_length": 1, "dry_last_n": 12, "temp": 0.0},
+    {"dry_multiplier": 0.5, "dry_base": 9.0, "dry_allowed_length": 1, "dry_last_n": 1000, "temp": 1.3},
+    {"mirostat": 1, "temp": 1.0, "seed": 11}, {"mirostat": 1, "mirostat_tau": 2.0, "mirostat_eta": 0.3, "seed": 5},
+    {"mirostat": 2, "temp": 1.0}, {"mirostat": 2, "mirostat_tau": 1.0, "mirostat_eta": 0.5, "seed": 6},
+    # Not top_n_sigma with typical_p: the masked tokens give llama.cpp NaN scores, and so an arbitrary order.
+    {**PENALTIES, "dry_multiplier": 0.6, "typical_p": 0.95, "xtc_probability": 0.3, "dynatemp_range": 0.4, "seed": 20261223},
+    {**PENALTIES, "dry_multiplier": 0.6, "top_n_sigma": 4.0, "xtc_probability": 0.3, "dynatemp_range": 0.4, "seed": 20261224},
+]
+# Repeats itself, so that the repetition penalties have something to find.
+SAMPLER_HISTORY = (
+    "Once upon a time, there was a little girl named Lily. She loved to play outside. "
+    "Once upon a time, there was a little girl named Lily. She loved to play outside. Once upon a time, there was"
+)
+
+
+def reference_sampler(vocab: Any, n_vocab: int, s: dict[str, Any]) -> Any:
+    """The chain llama.cpp's `common_sampler_init` builds from these settings."""
+    import llama_cpp as lc  # type: ignore
+
+    chain = lc.llama_sampler_chain_init(lc.llama_sampler_chain_default_params())
+    if s["mirostat"]:
+        parts = [lc.llama_sampler_init_temp(s["temp"])]
+        if s["mirostat"] == 1:
+            parts.append(lc.llama_sampler_init_mirostat(n_vocab, s["seed"], s["mirostat_tau"], s["mirostat_eta"], 100))
+        else:
+            parts.append(lc.llama_sampler_init_mirostat_v2(s["seed"], s["mirostat_tau"], s["mirostat_eta"]))
+    else:
+        breakers = (ctypes.c_char_p * 4)(b"\n", b":", b"\"", b"*")
+        parts = [
+            _init_penalties(n_vocab, s),
+            lc.llama_sampler_init_dry(
+                vocab, s["dry_multiplier"], s["dry_base"], s["dry_allowed_length"], s["dry_last_n"], breakers, 4
+            ),
+            lc.llama_sampler_init_top_n_sigma(s["top_n_sigma"]),
+            lc.llama_sampler_init_top_k(s["top_k"]),
+            lc.llama_sampler_init_typical(s["typical_p"], 0),
+            lc.llama_sampler_init_top_p(s["top_p"], 0),
+            lc.llama_sampler_init_min_p(s["min_p"], 0),
+            lc.llama_sampler_init_xtc(s["xtc_probability"], s["xtc_threshold"], 0, s["seed"]),
+            lc.llama_sampler_init_temp_ext(s["temp"], s["dynatemp_range"], s["dynatemp_exponent"]),
+            lc.llama_sampler_init_greedy()
+            if s["temp"] == 0 and s["dynatemp_range"] == 0
+            else lc.llama_sampler_init_dist(s["seed"]),
+        ]
+    for part in parts:
+        lc.llama_sampler_chain_add(chain, part)
+    return chain
+
+
+def _init_penalties(n_vocab: int, s: dict[str, Any]) -> Any:
+    import llama_cpp as lc  # type: ignore
+
+    init = lc.llama_cpp._lib.llama_sampler_init_penalties
+    init.restype = ctypes.POINTER(lc.llama_sampler)
+    init.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_float, ctypes.c_float]
+    return init(n_vocab, s["repeat_last_n"], s["repeat_penalty"], s["frequency_penalty"], s["presence_penalty"])
+
+
+def cmd_dump_sampler(args: argparse.Namespace) -> int:
+    """Run llama.cpp's samplers over the golden run's logits.
+
+    `kept` and `checksum` describe the candidates left before the draw: how many have a finite logit,
+    and a sum over their IDs and logit bits that depends on their order, with equal logits listed by ID.
+    """
+    import llama_cpp as lc  # type: ignore
+    import numpy as np
+
+    llm = lc.Llama(model_path=args.model, vocab_only=True, verbose=False)
+    vocab = lc.llama_model_get_vocab(llm.model)
+    golden = json.loads((FIXTURES_DIR / "golden" / "ref_golden.json").read_text(encoding="utf-8"))
+    n = golden["vocab_size"]
+    rows = np.fromfile(FIXTURES_DIR / "golden" / "ref_logits.f32", dtype="<f4").reshape(-1, n)
+    dtype = np.dtype([("id", "<i4"), ("logit", "<f4"), ("p", "<f4")])
+    history = llm.tokenize(SAMPLER_HISTORY.encode("utf-8"), add_bos=True)
+    cases = []
+    for changes in SAMPLER_CASES:
+        settings = {**SAMPLER_DEFAULTS, **changes}
+        chain = reference_sampler(vocab, n, settings)
+        for token in history:
+            lc.llama_sampler_accept(chain, token)
+        picks, kept, checksums = [], [], []
+        for row in rows:
+            data = np.zeros(n, dtype)
+            data["id"] = np.arange(n)
+            data["logit"] = row
+            cur = lc.llama_token_data_array(
+                data=data.ctypes.data_as(lc.llama_token_data_p), size=n, selected=-1, sorted=False
+            )
+            lc.llama_sampler_apply(chain, ctypes.byref(cur))
+            left = np.frombuffer(ctypes.string_at(cur.data, cur.size * dtype.itemsize), dtype)
+            picks.append(int(left["id"][cur.selected]))
+            lc.llama_sampler_accept(chain, picks[-1])
+            left = left[left["logit"] != -np.inf]
+            if settings["mirostat"] and 0 < len(left) < n:
+                scaled = np.sort(row / np.float32(settings["temp"]))[::-1]
+                if scaled[len(left) - 1] == scaled[len(left)]:
+                    raise SystemExit(f"{changes}: C++ doesn't define which of two equal logits is kept; try another seed")
+            # C++ sorts don't define the order of equal logits; list those by ID.
+            runs = np.concatenate([[0], np.cumsum(left["logit"][1:] != left["logit"][:-1])])[: len(left)]
+            left = left[np.lexsort((left["id"], runs))]
+            words = left["id"].astype(np.uint64) << np.uint64(32) | left["logit"].copy().view("<u4")
+            kept.append(len(left))
+            checksums.append(int((words * (2 * np.arange(len(left), dtype=np.uint64) + np.uint64(1))).sum(dtype=np.uint64)))
+        lc.llama_sampler_free(chain)
+        cases.append({"settings": settings, "picks": picks, "kept": kept, "checksums": checksums})
+    out_path = Path(args.output)
+    lines = ",\n".join(json.dumps(case) for case in cases)
+    out_path.write_text(f'{{"history": {json.dumps(history)}, "cases": [\n{lines}\n]}}\n', encoding="utf-8")
+    print(f"Wrote {len(cases)} sampler cases of {len(rows)} steps to {out_path}")
+    return 0
+
+
+SAMPLER_SUITE: list[tuple[int, dict[str, Any]]] = [
+    (1, {}),
+    (2, {"temp": 1.3, "top_k": 0, "repeat_penalty": 1.2}),
+    (3, {"mirostat": 2}),
+    (4, {"dry_multiplier": 0.8, "xtc_probability": 0.5}),
+]
+
+
+def cmd_sampler_suite(args: argparse.Namespace) -> int:
+    """Generate text with bllama-cli and with llama.cpp from the same seeds, and compare the tokens."""
+    import llama_cpp as lc  # type: ignore
+    import numpy as np
+
+    llm = lc.Llama(model_path=args.model, n_ctx=512, type_k=0, type_v=0, verbose=False)
+    vocab, n = lc.llama_model_get_vocab(llm.model), llm.n_vocab()
+    dtype = np.dtype([("id", "<i4"), ("logit", "<f4"), ("p", "<f4")])
+    prompt = llm.tokenize(args.prompt.encode("utf-8"), add_bos=True, special=False)
+    failed = 0
+    for seed, changes in SAMPLER_SUITE:
+        chain = reference_sampler(vocab, n, {**SAMPLER_DEFAULTS, **changes, "seed": seed})
+        llm.reset()
+        for token in prompt:
+            llm.eval([token])
+            lc.llama_sampler_accept(chain, token)
+        want: list[int] = []
+        while len(want) < args.max_tokens and not (want and lc.llama_vocab_is_eog(vocab, want[-1])):
+            if want:
+                llm.eval([want[-1]])
+            data = np.zeros(n, dtype)
+            data["id"] = np.arange(n)
+            data["logit"] = np.ctypeslib.as_array(lc.llama_get_logits_ith(llm.ctx, -1), (n,))
+            cur = lc.llama_token_data_array(
+                data=data.ctypes.data_as(lc.llama_token_data_p), size=n, selected=-1, sorted=False
+            )
+            lc.llama_sampler_apply(chain, ctypes.byref(cur))
+            want.append(int(cur.data[cur.selected].id))
+            lc.llama_sampler_accept(chain, want[-1])
+        lc.llama_sampler_free(chain)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "tokens.json"
+            flags = [x for key, value in changes.items() for x in ("--" + key.replace("_", "-"), str(value))]
+            subprocess.run(
+                [args.cli, "-m", args.model, "-p", args.prompt, "-n", str(args.max_tokens), "-c", "512",
+                 "--seed", str(seed), "--tokens-out", str(out), *flags],
+                check=True, stdout=subprocess.DEVNULL,
+            )
+            got = json.loads(out.read_text(encoding="utf-8"))
+        same = got["prompt_tokens"] == list(prompt) and got["generated_tokens"] == want
+        failed += not same
+        print(json.dumps({"model": args.model, "seed": seed, **changes, "tokens": len(want), "identical": same}))
+    return 1 if failed else 0
+
+
+def cmd_dump_libm(args: argparse.Namespace) -> int:
+    """Results of the C library's F32 functions, as bits."""
+    libm = ctypes.CDLL("libm.so.6")
+    rng = random.Random(20261223)
+    bits = lambda v: struct.unpack("<I", struct.pack("<f", v))[0]  # noqa: E731
+    f32 = lambda v: struct.unpack("<f", struct.pack("<f", v))[0]  # noqa: E731
+    out: dict[str, list[list[int]]] = {}
+    for name in ("expf", "logf", "log2f", "powf"):
+        fn = getattr(libm, name)
+        fn.restype = ctypes.c_float
+        fn.argtypes = [ctypes.c_float] * (2 if name == "powf" else 1)
+        fixed = [0.0, 1.0, float("inf"), 1e-45, 1e-40, 3.4e38, 0.6391771]
+        if name == "expf":
+            fixed += [-0.0, float("-inf"), 88.72283, 88.7229, -103.28, -103.97207, -103.98, -87.5, -1.420973, -1.1990571]
+        xs = [f32(x) for x in fixed]
+        while len(xs) < 400:
+            xs.append(f32(-rng.expovariate(1 / 12) if name == "expf" else 2.0 ** rng.gauss(0, 12)))
+        rows = []
+        for x in xs:
+            pair = [x] if name != "powf" else [x, f32(rng.choice([0.0, 1.0, -1.0, rng.gauss(0, 3)]))]
+            rows.append([bits(v) for v in pair] + [bits(fn(*pair))])
+        out[name] = rows
+    Path(args.output).write_text(json.dumps(out) + "\n", encoding="utf-8")
+    print(f"Wrote {sum(map(len, out.values()))} libm cases to {args.output}")
+    return 0
+
+
 SUITE_PROMPTS = [
     "Once upon a time",
     "",
@@ -1447,6 +1663,22 @@ def main() -> int:
     sp = sub.add_parser("dump-kernels", help="Dump ggml row dot products via llama-cpp-python")
     sp.add_argument("-o", "--output", default=str(FIXTURES_DIR / "golden" / "ref_kernels.json"))
     sp.set_defaults(func=cmd_dump_kernels)
+
+    sp = sub.add_parser("dump-sampler", help="Dump sampler choices via llama-cpp-python")
+    sp.add_argument("-m", "--model", required=True)
+    sp.add_argument("-o", "--output", default=str(FIXTURES_DIR / "golden" / "ref_sampler.json"))
+    sp.set_defaults(func=cmd_dump_sampler)
+
+    sp = sub.add_parser("sampler-suite", help="Compare seeded bllama-cli output with llama.cpp")
+    sp.add_argument("-m", "--model", required=True)
+    sp.add_argument("--cli", required=True, help="Path to the built bllama-cli")
+    sp.add_argument("-p", "--prompt", default="Once upon a time, there was")
+    sp.add_argument("-n", "--max-tokens", type=int, default=200)
+    sp.set_defaults(func=cmd_sampler_suite)
+
+    sp = sub.add_parser("dump-libm", help="Dump the C library's expf, logf, log2f and powf")
+    sp.add_argument("-o", "--output", default=str(FIXTURES_DIR / "golden" / "ref_libm.json"))
+    sp.set_defaults(func=cmd_dump_libm)
 
     sp = sub.add_parser("parity-suite", help="Compare bllama with llama.cpp on many prompts")
     sp.add_argument("-m", "--model", required=True)

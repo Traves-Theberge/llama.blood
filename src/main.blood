@@ -12,6 +12,50 @@ struct Args {
     max_tokens: u64,
     @cli.Command(short: "c", help: "Context size in tokens; 0 uses the model's own", default: "0")
     ctx: u64,
+    @cli.Command(short: "s", help: "Random seed; -1 picks one", default: "-1")
+    seed: i64,
+    @cli.Command(help: "Temperature; 0 always takes the likeliest token", default: "0.8")
+    temp: f32,
+    @cli.Command(help: "Choose among this many tokens; 0 means all", default: "40")
+    top_k: i64,
+    @cli.Command(help: "Choose among the likeliest tokens that reach this probability; 1 means all", default: "0.95")
+    top_p: f32,
+    @cli.Command(help: "Drop tokens below this fraction of the best probability; 0 keeps all", default: "0.05")
+    min_p: f32,
+    @cli.Command(help: "Locally typical sampling; 1 turns it off", default: "1")
+    typical: f32,
+    @cli.Command(help: "Drop logits this many deviations below the best; -1 turns it off", default: "-1")
+    top_nsigma: f32,
+    @cli.Command(help: "Chance of dropping the likeliest tokens (XTC)", default: "0")
+    xtc_probability: f32,
+    @cli.Command(help: "Probability that makes a token likely for XTC", default: "0.1")
+    xtc_threshold: f32,
+    @cli.Command(help: "How many recent tokens the penalties look at; -1 means the whole context", default: "64")
+    repeat_last_n: i64,
+    @cli.Command(help: "Penalty for repeated tokens; 1 turns it off", default: "1")
+    repeat_penalty: f32,
+    @cli.Command(help: "Penalty for each time a token was used", default: "0")
+    frequency_penalty: f32,
+    @cli.Command(help: "Penalty for tokens already used", default: "0")
+    presence_penalty: f32,
+    @cli.Command(help: "Penalty for repeated sequences (DRY); 0 turns it off", default: "0")
+    dry_multiplier: f32,
+    @cli.Command(help: "How fast the DRY penalty grows with length", default: "1.75")
+    dry_base: f32,
+    @cli.Command(help: "Longest repeat DRY allows", default: "2")
+    dry_allowed_length: u64,
+    @cli.Command(help: "How many recent tokens DRY looks at; -1 means the whole context", default: "64")
+    dry_penalty_last_n: i64,
+    @cli.Command(help: "Range of the dynamic temperature; 0 turns it off", default: "0")
+    dynatemp_range: f32,
+    @cli.Command(help: "Exponent of the dynamic temperature", default: "1")
+    dynatemp_exp: f32,
+    @cli.Command(help: "Mirostat version, 1 or 2, instead of the filters above; 0 turns it off", default: "0")
+    mirostat: u64,
+    @cli.Command(help: "Mirostat's target surprise", default: "5")
+    mirostat_ent: f32,
+    @cli.Command(help: "Mirostat's learning rate", default: "0.1")
+    mirostat_lr: f32,
     @cli.Command(help: "Write every step's logits here as little-endian F32", default: "")
     logits_out: str,
     @cli.Command(help: "Write prompt and generated token IDs here as JSON", default: "")
@@ -24,8 +68,33 @@ struct TokenDump { prompt_tokens: Vec<u32>, generated_tokens: Vec<u32> }
 /// A failure to show the user.
 struct Failure { message: str }
 
+/// A window of recent tokens; a negative one covers the whole context.
+fn window(n: i64, ctx: u64) -> u64 { if n < 0 { ctx } else { n.to_u64() } }
+
+fn settings(a: Args, ctx: u64) -> bllama.sampler.Settings needs { std.sys.Random, std.sys.Stdio } fails { Failure } {
+    if a.seed < -1 || a.seed > std.u32.MAX.to_i64() { fail Failure { message: "the seed must fit in 32 bits" } }
+    let seed: u32 = if a.seed >= 0 {
+        a.seed.to_u32()
+    } else {
+        let r = std.bytes.Reader.new(std.sys.Random.bytes(4) catch { _ => fail Failure { message: "no random numbers" } })
+        r.u32_le() ?? 0
+    }
+    if a.seed < 0 && a.temp > 0.0 { std.sys.Stdio.eprintln("seed: $seed") }
+    bllama.sampler.Settings {
+        seed,
+        top_k: a.top_k, top_p: a.top_p, min_p: a.min_p, typical_p: a.typical, top_n_sigma: a.top_nsigma,
+        temp: a.temp, dynatemp_range: a.dynatemp_range, dynatemp_exponent: a.dynatemp_exp,
+        xtc_probability: a.xtc_probability, xtc_threshold: a.xtc_threshold,
+        repeat_last_n: window(a.repeat_last_n, ctx), repeat_penalty: a.repeat_penalty,
+        frequency_penalty: a.frequency_penalty, presence_penalty: a.presence_penalty,
+        dry_multiplier: a.dry_multiplier, dry_base: a.dry_base, dry_allowed_length: a.dry_allowed_length,
+        dry_last_n: window(a.dry_penalty_last_n, ctx),
+        mirostat: a.mirostat, mirostat_tau: a.mirostat_ent, mirostat_eta: a.mirostat_lr,
+    }
+}
+
 fn run(a: Args) -> ()
-needs { std.sys.Fs, std.sys.Stdio, bllama.backend.ComputeBackend }
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, bllama.backend.ComputeBackend }
 fails { std.sys.IoError, Failure } {
     let file = std.sys.Fs.read(a.model)?
     let info = bllama.loader.open(file) catch { e => fail Failure { message: "cannot load the model: $e" } }
@@ -33,16 +102,24 @@ fails { std.sys.IoError, Failure } {
     let model = bllama.model.Model.load(file, info) catch { e => fail Failure { message: "cannot use the weights: $e" } }
     let session = bllama.model.Session.new(model.config, if a.ctx == 0 { model.config.train_ctx } else { a.ctx })
 
+    let choices = settings(a, session.ctx)?
+    let sampler = bllama.sampler.Sampler.new(choices, tokenizer) catch {
+        e => fail Failure { message: "cannot use these sampling settings: $e" }
+    }
+
     let dump = TokenDump { prompt_tokens: tokenizer.encode(a.prompt, false), generated_tokens: [] }
     let logits = std.bytes.Bytes.new()
-    for id in dump.prompt_tokens { step(model, file, mut session, id)? }
+    for id in dump.prompt_tokens {
+        step(model, file, mut session, id)?
+        sampler.accept(id)
+    }
 
     let text = bllama.tokenizer.StreamDecoder.new()
     while dump.generated_tokens.len() < a.max_tokens {
         if !a.logits_out.is_empty() {
             for v in session.logits { logits.push_u32_le(v.to_bits()) }
         }
-        let id = bllama.sampler.argmax(session.logits)
+        let id = sampler.pick(session.logits)
         dump.generated_tokens.push(id)
         if tokenizer.is_end(id) { break }
         std.sys.Stdio.write_out(text.push(tokenizer, id) catch { e => fail Failure { message: "cannot decode token $id: $e" } })?

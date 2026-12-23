@@ -351,8 +351,12 @@ fn Tokenizer.propose(
 
 /// Appends the bytes `id` stands for. Control tokens such as BOS add nothing.
 pub fn Tokenizer.push_piece(t: Tokenizer, id: u32, mut out: std.bytes.Bytes) fails { TokenizerError } {
+    if id.to_u64() >= t.pieces.len() { fail .UnknownToken }
+    t.push_known(id, mut out)
+}
+
+fn Tokenizer.push_known(t: Tokenizer, id: u32, mut out: std.bytes.Bytes) {
     let i = id.to_u64()
-    if i >= t.pieces.len() { fail .UnknownToken }
     let kind = t.kinds[i]
     if kind == KIND_CONTROL || kind == KIND_UNKNOWN || kind == KIND_UNUSED { return }
     if kind == KIND_USER {
@@ -377,6 +381,23 @@ pub fn Tokenizer.push_piece(t: Tokenizer, id: u32, mut out: std.bytes.Bytes) fai
         return
     }
     out.push_str(t.pieces[i].replace(SPACE, " "))
+}
+
+/// For each token, whether its text has a character that ends a sequence for the DRY penalty.
+/// The characters are llama.cpp's defaults.
+pub fn Tokenizer.sequence_breaks(t: Tokenizer) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(t.pieces.len())
+    let text = std.bytes.Bytes.new()
+    for id in 0..t.pieces.len() {
+        text.clear()
+        t.push_known(id.to_u32(), mut text)
+        // Control tokens print nothing, but llama.cpp searches their names.
+        if text.is_empty() { text.push_str(t.pieces[id]) }
+        let found = false
+        for b in text.view_of() { found = found || b == 10 || b == 34 || b == 42 || b == 58 }
+        out.push(found)
+    }
+    out
 }
 
 /// Turns a stream of tokens into text, holding back a character until all of its bytes arrive.
