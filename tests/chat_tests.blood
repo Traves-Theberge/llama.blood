@@ -1,0 +1,162 @@
+/// Item #18: detected templates, prompts and prompt tokens match llama.cpp.
+namespace bllama.chat_tests
+
+@derive(std.Json)
+struct Turn { role: str, content: str }
+
+@derive(std.Json)
+struct RefTemplate { source: str, prompts: Vec<str> }
+
+/// `probe` is the index of llama.cpp's output for the first conversation, or null if it refuses.
+@derive(std.Json)
+struct RefDetection { source: str, probe: std.Option<u64> }
+
+@derive(std.Json)
+struct RefPrompt { prompt: str, tokens: Vec<u32>, sent_tokens: Vec<u32> }
+
+/// `format` is null for the template inside the model file, rendered with real Jinja.
+@derive(std.Json)
+struct RefModel { model: str, add_eos: bool, format: std.Option<str>, cases: Vec<RefPrompt> }
+
+@derive(std.Json)
+struct RefFile {
+    conversations: Vec<Vec<Turn>>,
+    templates: Vec<RefTemplate>,
+    probes: Vec<str>,
+    detections: Vec<RefDetection>,
+    models: Vec<RefModel>,
+}
+
+fn reference() -> RefFile
+needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    std.json.decode<RefFile>(std.sys.Fs.read_text("parity/fixtures/golden/ref_chat.json")?)?
+}
+
+fn messages(turns: [Turn]) -> Vec<bllama.chat.Message> {
+    let out: Vec<bllama.chat.Message> = []
+    for t in turns { out.push(bllama.chat.Message { role: t.role.clone(), content: t.content.clone() }) }
+    out
+}
+
+test "every template formats like llama.cpp" {
+    provide { std.sys.Host } {
+        let golden = reference()?
+        assert golden.templates.len() == 55
+        for want in golden.templates {
+            let .Some(t) = bllama.chat.detect(want.source) else {
+                std.test.fail_msg(want.source)
+                continue
+            }
+            assert want.prompts.len() == golden.conversations.len() * 2
+            for i in 0..want.prompts.len() {
+                let got = bllama.chat.build(t, messages(golden.conversations[i / 2]), i % 2 == 1).text
+                std.test.assert_eq("${want.source} $i", got, want.prompts[i])
+            }
+        }
+    }
+}
+
+test "templates are recognized like llama.cpp" {
+    provide { std.sys.Host } {
+        let golden = reference()?
+        let probe = messages(golden.conversations[0])
+        assert golden.detections.len() == 1648
+        for want in golden.detections {
+            let got = bllama.chat.detect(want.source)
+            std.test.assert_eq(want.source, got.is_some(), want.probe.is_some())
+            if got is .Some(t) {
+                if want.probe is .Some(i) {
+                    std.test.assert_eq(want.source, bllama.chat.build(t, probe, true).text, golden.probes[i])
+                }
+            }
+        }
+        // These two write the same prompts, so only the names tell them apart.
+        assert bllama.chat.detect("<|start_of_role|><tools>g4_default_system_message") == .Some(.Granite40)
+        assert bllama.chat.detect("<|start_of_role|><tools>") == .Some(.Granite41)
+    }
+}
+
+test "prompts for real vocabularies tokenize like llama.cpp" {
+    provide { std.sys.Host } {
+        let golden = reference()?
+        assert golden.models.len() == 16
+        for want in golden.models {
+            let file = bllama.testing_tests.model(want.model)?
+            if want.add_eos {
+                let .Some(entry) = gguf.find_kv(file, "tokenizer.ggml.add_eos_token") else {
+                    std.test.fail_msg(want.model)
+                    continue
+                }
+                file[entry.value_offset] = 1
+            }
+            let tokenizer = bllama.tokenizer.Tokenizer.load(file)?
+            let found = if want.format is .Some(name) { bllama.chat.detect(name) } else { bllama.chat.from_file(file) }
+            let .Some(t) = found else {
+                std.test.fail_msg(want.model)
+                continue
+            }
+            assert want.cases.len() == golden.conversations.len() * 2
+            for i in 0..want.cases.len() {
+                let case = want.cases[i].clone()
+                let chat = messages(golden.conversations[i / 2])
+                let label = "${want.model} $t $i"
+                std.test.assert_eq(label, bllama.chat.build(t, chat, i % 2 == 1).text, case.prompt)
+                std.test.assert_eq(label, tokenizer.encode(case.prompt, true), case.tokens)
+                std.test.assert_eq(label, bllama.chat.encode(tokenizer, t, chat, i % 2 == 1), case.sent_tokens)
+            }
+        }
+    }
+}
+
+test "only an exact match follows Jinja's default system prompt" {
+    provide { std.sys.Host } {
+        let .Some(source) = gguf.get_str(bllama.testing_tests.model("SmolLM2-135M-Instruct-Q4_K_M.gguf")?, "tokenizer.chat_template") else {
+            std.test.fail_msg("no template")
+            return
+        }
+        let system = "You are a helpful AI assistant named SmolLM, trained by Hugging Face"
+        assert bllama.chat.from_source(source) == .Some(.ChatmlSystem { system: system.clone() })
+        assert bllama.chat.detect(source) == .Some(.Chatml)
+        assert bllama.chat.from_source(source.replace(system, "It's")) == .Some(.Chatml)
+        assert bllama.chat.from_source("$source ") == .Some(.Chatml)
+        assert bllama.chat.from_source("{{ messages }}") == .None
+    }
+}
+
+/// The template chosen for a GGUF file with only these string values and `llama.block_count`.
+fn choose(values: [[str; 2]], blocks: u32) -> std.Option<bllama.chat.Template> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(0)
+    b.push_u64_le(values.len() + 1)
+    for v in values {
+        push_text(mut b, v[0])
+        b.push_u32_le(8)
+        push_text(mut b, v[1])
+    }
+    push_text(mut b, "llama.block_count")
+    b.push_u32_le(4)
+    b.push_u32_le(blocks)
+    bllama.chat.from_file(b)
+}
+
+fn push_text(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+test "a file chooses its template like llama.cpp" {
+    assert choose([], 40) == .Some(.Chatml)
+    assert choose([["tokenizer.chat_template", ""]], 1) == .Some(.Chatml)
+    assert choose([["tokenizer.chat_template", "<start_of_turn>"]], 1) == .Some(.Gemma)
+    assert choose([["tokenizer.chat_template", "unknown"]], 1) == .None
+    assert choose([["tokenizer.chat_template.tool_use", "<start_of_turn>"]], 1) == .Some(.Gemma)
+    assert choose([["tokenizer.chat_template", "[INST]"], ["tokenizer.chat_template.tool_use", "<start_of_turn>"]], 1) == .Some(.Llama2)
+}
+
+test "Mistral Small without a template is recognized" {
+    assert choose([["general.architecture", "llama"], ["tokenizer.ggml.pre", "tekken"]], 40) == .Some(.MistralV7Tekken)
+    assert choose([["general.architecture", "llama"], ["tokenizer.ggml.pre", "tekken"]], 32) == .Some(.Chatml)
+    assert choose([["general.architecture", "llama"], ["tokenizer.ggml.pre", "llama-bpe"]], 40) == .Some(.Chatml)
+}

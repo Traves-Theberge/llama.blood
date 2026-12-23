@@ -54,10 +54,12 @@ Check off items only after passing their corresponding parity gate in `docs/HAND
 - [x] **#13 — Implement token samplers**
   - Temperature, Top-K, Top-P (nucleus), Min-P, and repetition penalty
   - Passed 2026-12-23: `./blood.sh test` compares 38 settings x 32 steps with llama.cpp's own sampler chain (candidates, logit bits and picks), and `sampler-suite` reports `identical: true` for all 4 seeded runs of up to 200 tokens on both stories15M Q4_0 and SmolLM2 Q4_K_M
-- [ ] **#18 — Implement chat templates**
+- [x] **#18 — Implement chat templates**
   - Format messages exactly as llama.cpp does for the template named in the model's metadata; refuse templates that aren't recognized
-- [ ] **#14 — Build the streaming CLI (bllama-cli)**
+  - Passed 2026-12-23: `./blood.sh test` compares 55 formats x 15 conversations and 1,648 template sources with llama.cpp. `bllama-cli --chat` gives the same prompt and reply tokens as llama.cpp for 3 SmolLM2 conversations rendered with its real Jinja template
+- [x] **#14 — Build the streaming CLI (bllama-cli)**
   - Use @derive for CLI flags and stream decoded tokens to stdout as they are generated
+  - Passed 2026-12-23: reading stdout unbuffered over three runs (emoji, Chinese, English) gave 61, 30 and 201 separate chunks, every one valid UTF-8
 - [ ] **#15 — Build OpenAI-compatible HTTP server (bllama-server)**
   - Expose /v1/chat/completions with Server-Sent Events (SSE) using Blood's built-in HTTP and structured concurrency
 

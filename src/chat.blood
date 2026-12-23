@@ -1,0 +1,635 @@
+/// Chat templates: Checklist Item #18.
+///
+/// GGUF files store their chat template as Jinja source. llama.cpp can handle it in two ways:
+/// - `llama_chat_apply_template` (`--no-jinja`) recognizes well-known templates by the markers in
+///   their source, and formats messages with built-in code. `detect` and `build` match it exactly.
+/// - llama-server runs the Jinja by default. The output can differ in spacing, in where the system
+///   message goes, and in default system prompts.
+///
+/// bllama has no Jinja interpreter. `from_source` and `from_file` follow Jinja for one family: ChatML
+/// with a default system prompt, which SmolLM2 and Qwen2 use. The whole source must match, so the
+/// output is exact. Every other template gets llama.cpp's built-in formatting, and sources that
+/// neither way recognizes are refused.
+namespace bllama.chat
+
+pub struct Message { pub role: str, pub content: str }
+
+@derive(Eq, Show)
+pub enum Template {
+    Chatml,
+    /// ChatML that starts with this system message if the conversation has none.
+    ChatmlSystem { system: str },
+    Llama2, Llama2Sys, Llama2SysBos, Llama2SysStrip,
+    MistralV1, MistralV3, MistralV3Tekken, MistralV7, MistralV7Tekken,
+    Phi3, Phi4, Falcon3, Zephyr, Monarch, Gemma, Orion, Openchat, Vicuna, VicunaOrca,
+    Deepseek, Deepseek2, Deepseek3, DeepseekOcr, CommandR, Llama3, Llama4,
+    Chatglm3, Chatglm4, Glmedge, Minicpm, Exaone3, Exaone4, ExaoneMoe, RwkvWorld,
+    Granite3, Granite40, Granite41, Gigachat, Megrez, Yandex, Bailing, BailingThink, Bailing2,
+    Smolvlm, Dots1, HunyuanMoe, HunyuanDense, HunyuanVl, GptOss, KimiK2, SeedOss, Grok2, Pangu, SolarOpen,
+}
+
+/// Chooses the template for a file already accepted by `bllama.loader.open`, like llama.cpp's
+/// `common_chat_templates_init`. A file without a template gets ChatML.
+pub fn from_file(file: [u8]) -> std.Option<Template> {
+    let source = ""
+    if gguf.find_kv(file, "tokenizer.chat_template") is .Some(entry) {
+        let .Some(text) = entry.to_str(file) else { return .None }
+        source = text
+    } else if is_mistral_small(file) {
+        source = "mistral-v7-tekken"
+    }
+    if source.is_empty() || source == "chatml" {
+        if gguf.find_kv(file, "tokenizer.chat_template.tool_use") is .Some(entry) {
+            let .Some(text) = entry.to_str(file) else { return .None }
+            source = text
+        }
+    }
+    if source.is_empty() { return .Some(.Chatml) }
+    from_source(source)
+}
+
+/// Mistral Small 2503 has no template of its own, so llama.cpp recognizes it by its shape.
+fn is_mistral_small(file: [u8]) -> bool {
+    let pre = gguf.get_str(file, "tokenizer.ggml.pre") ?? ""
+    let arch = gguf.get_str(file, "general.architecture") ?? ""
+    (pre == "tekken" || pre == "pixtral") && (gguf.get_u32(file, "$arch.block_count") ?? 0) == 40
+}
+
+/// Like `detect`, but also keeps the default system prompt of ChatML templates that have one.
+pub fn from_source(source: str) -> std.Option<Template> {
+    let head = "{% for message in messages %}{% if loop.first and messages[0]['role'] != 'system' %}{{ '<|im_start|>system\n"
+    let tail = "<|im_end|>\n' }}{% endif %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
+    if source.starts_with(head) && source.ends_with(tail) && source.len() >= head.len() + tail.len() {
+        let system: view str = source[head.len()..source.len() - tail.len()]
+        // These would end the Jinja string or be rewritten by Jinja.
+        if !system.contains("'") && !system.contains("\\") && !system.contains("\r") {
+            return .Some(.ChatmlSystem { system: system.to_owned() })
+        }
+    }
+    detect(source)
+}
+
+/// Recognizes a template by llama.cpp's short name for it, or by markers in its source.
+/// The order matters, because many templates contain each other's markers.
+pub fn detect(source: str) -> std.Option<Template> {
+    if by_name(source) is .Some(t) { return .Some(t) }
+    if source.contains("<|im_start|>") {
+        if source.contains("<|im_sep|>") { return .Some(.Phi4) }
+        return .Some(if source.contains("<end_of_utterance>") { .Smolvlm } else { .Chatml })
+    }
+    if source.starts_with("mistral") || source.contains("[INST]") { return .Some(detect_inst(source)) }
+    if has(source, ["<|assistant|>", "<|end|>"]) { return .Some(.Phi3) }
+    if source.contains("[gMASK]<sop>") { return .Some(.Chatglm4) }
+    if has(source, ["<|assistant|>", "<|user|>"]) {
+        if source.contains("<|tool_declare|>") { return .Some(.ExaoneMoe) }
+        return .Some(if source.contains("</s>") { .Falcon3 } else { .Glmedge })
+    }
+    if has(source, ["<|{{ item['role'] }}|>", "<|begin_of_image|>"]) { return .Some(.Glmedge) }
+    if has(source, ["<|user|>", "<|endoftext|>"]) { return .Some(.Zephyr) }
+    if source.contains("bos_token + message['role']") { return .Some(.Monarch) }
+    if source.contains("<start_of_turn>") { return .Some(.Gemma) }
+    if source.contains("'\\n\\nAssistant: ' + eos_token") { return .Some(.Orion) }
+    if source.contains("GPT4 Correct ") { return .Some(.Openchat) }
+    if has(source, ["USER: ", "ASSISTANT: "]) {
+        return .Some(if source.contains("SYSTEM: ") { .VicunaOrca } else { .Vicuna })
+    }
+    if has(source, ["### Instruction:", "<|EOT|>"]) { return .Some(.Deepseek) }
+    if has(source, ["<|START_OF_TURN_TOKEN|>", "<|USER_TOKEN|>"]) { return .Some(.CommandR) }
+    if has(source, ["<|start_header_id|>", "<|end_header_id|>"]) { return .Some(.Llama3) }
+    if source.contains("[gMASK]sop") { return .Some(.Chatglm3) }
+    if source.contains("<用户>") { return .Some(.Minicpm) }
+    if source.contains("'Assistant: ' + message['content'] + eos_token") { return .Some(.Deepseek2) }
+    if has(source, ["<｜Assistant｜>", "<｜User｜>", "<｜end▁of▁sentence｜>"]) { return .Some(.Deepseek3) }
+    if has(source, ["[|system|]", "[|assistant|]", "[|endofturn|]"]) {
+        return .Some(if source.contains("[|tool|]") { .Exaone4 } else { .Exaone3 })
+    }
+    if source.contains("rwkv-world") || source.contains("{{- 'User: ' + message['content']|trim + '\\n\\n' -}}") {
+        return .Some(.RwkvWorld)
+    }
+    if source.contains("<|start_of_role|>") {
+        if !source.contains("<tool_call>") && !source.contains("<tools>") { return .Some(.Granite3) }
+        return .Some(if source.contains("g4_default_system_message") { .Granite40 } else { .Granite41 })
+    }
+    if source.contains("message['role'] + additional_special_tokens[0] + message['content'] + additional_special_tokens[1]") {
+        return .Some(.Gigachat)
+    }
+    if source.contains("<|role_start|>") { return .Some(.Megrez) }
+    if source.contains(" Ассистент:") { return .Some(.Yandex) }
+    if has(source, ["<role>ASSISTANT</role>", "'HUMAN'"]) { return .Some(.Bailing) }
+    if has(source, ["<role>ASSISTANT</role>", "\"HUMAN\"", "<think>"]) { return .Some(.BailingThink) }
+    if has(source, ["<role>ASSISTANT</role>", "<role>HUMAN</role>", "<|role_end|>"]) { return .Some(.Bailing2) }
+    if has(source, ["<|header_start|>", "<|header_end|>"]) { return .Some(.Llama4) }
+    if source.contains("<|endofuserprompt|>") { return .Some(.Dots1) }
+    if has(source, ["<|extra_0|>", "<|extra_4|>"]) { return .Some(.HunyuanMoe) }
+    if has(source, ["<|start|>", "<|channel|>"]) { return .Some(.GptOss) }
+    if has(source, ["<｜hy_Assistant｜>", "<｜hy_begin▁of▁sentence｜>"]) { return .Some(.HunyuanVl) }
+    if has(source, ["<｜hy_Assistant｜>", "<｜hy_place▁holder▁no▁3｜>"]) { return .Some(.HunyuanDense) }
+    if source.contains("<|im_assistant|>assistant<|im_middle|>") { return .Some(.KimiK2) }
+    if source.contains("<seed:bos>") { return .Some(.SeedOss) }
+    if source.contains("'Assistant: '  + message['content'] + '<|separator|>") { return .Some(.Grok2) }
+    if source.contains("[unused9]系统：[unused10]") { return .Some(.Pangu) }
+    if has(source, ["<|begin|>", "<|end|>", "<|content|>"]) { return .Some(.SolarOpen) }
+    .None
+}
+
+/// Tells apart the templates built around `[INST]`.
+fn detect_inst(source: str) -> Template {
+    if source.contains("[SYSTEM_PROMPT]") { return .MistralV7 }
+    if source.contains("' [INST] ' + system_message") || source.contains("[AVAILABLE_TOOLS]") {
+        if source.contains(" [INST]") { return .MistralV1 }
+        return if source.contains("\"[INST]\"") { .MistralV3Tekken } else { .MistralV3 }
+    }
+    if source.contains("content.strip()") { return .Llama2SysStrip }
+    if source.contains("bos_token + '[INST]") { return .Llama2SysBos }
+    if source.contains("<<SYS>>") { .Llama2Sys } else { .Llama2 }
+}
+
+fn has(source: str, markers: [str]) -> bool {
+    for m in markers { if !source.contains(m) { return false } }
+    true
+}
+
+fn by_name(name: str) -> std.Option<Template> {
+    match name {
+        "chatml" => .Some(.Chatml),
+        "llama2" => .Some(.Llama2),
+        "llama2-sys" => .Some(.Llama2Sys),
+        "llama2-sys-bos" => .Some(.Llama2SysBos),
+        "llama2-sys-strip" => .Some(.Llama2SysStrip),
+        "mistral-v1" => .Some(.MistralV1),
+        "mistral-v3" => .Some(.MistralV3),
+        "mistral-v3-tekken" => .Some(.MistralV3Tekken),
+        "mistral-v7" => .Some(.MistralV7),
+        "mistral-v7-tekken" => .Some(.MistralV7Tekken),
+        "phi3" => .Some(.Phi3),
+        "phi4" => .Some(.Phi4),
+        "falcon3" => .Some(.Falcon3),
+        "zephyr" => .Some(.Zephyr),
+        "monarch" => .Some(.Monarch),
+        "gemma" => .Some(.Gemma),
+        "orion" => .Some(.Orion),
+        "openchat" => .Some(.Openchat),
+        "vicuna" => .Some(.Vicuna),
+        "vicuna-orca" => .Some(.VicunaOrca),
+        "deepseek" => .Some(.Deepseek),
+        "deepseek2" => .Some(.Deepseek2),
+        "deepseek3" => .Some(.Deepseek3),
+        "deepseek-ocr" => .Some(.DeepseekOcr),
+        "command-r" => .Some(.CommandR),
+        "llama3" => .Some(.Llama3),
+        "chatglm3" => .Some(.Chatglm3),
+        "chatglm4" => .Some(.Chatglm4),
+        "glmedge" => .Some(.Glmedge),
+        "minicpm" => .Some(.Minicpm),
+        "exaone3" => .Some(.Exaone3),
+        "exaone4" => .Some(.Exaone4),
+        "exaone-moe" => .Some(.ExaoneMoe),
+        "rwkv-world" => .Some(.RwkvWorld),
+        "granite" => .Some(.Granite3),
+        "granite-4.0" => .Some(.Granite40),
+        "granite-4.1" => .Some(.Granite41),
+        "gigachat" => .Some(.Gigachat),
+        "megrez" => .Some(.Megrez),
+        "yandex" => .Some(.Yandex),
+        "bailing" => .Some(.Bailing),
+        "bailing-think" => .Some(.BailingThink),
+        "bailing2" => .Some(.Bailing2),
+        "llama4" => .Some(.Llama4),
+        "smolvlm" => .Some(.Smolvlm),
+        "hunyuan-moe" => .Some(.HunyuanMoe),
+        "gpt-oss" => .Some(.GptOss),
+        "hunyuan-dense" => .Some(.HunyuanDense),
+        "hunyuan-vl" => .Some(.HunyuanVl),
+        "kimi-k2" => .Some(.KimiK2),
+        "seed_oss" => .Some(.SeedOss),
+        "grok-2" => .Some(.Grok2),
+        "pangu-embedded" => .Some(.Pangu),
+        "solar-open" => .Some(.SolarOpen),
+        _ => .None,
+    }
+}
+
+/// The tokens llama-server feeds the model for a conversation. They match `encode(build(..).text, true)`,
+/// except that a BOS or EOS written by the template is dropped if the tokenizer adds one itself.
+pub fn encode(
+    tokenizer: bllama.tokenizer.Tokenizer, t: Template, messages: [Message], add_assistant: bool,
+) -> Vec<u32> {
+    let p = build(t, messages, add_assistant)
+    let start: u64 = 0
+    let end = p.text.len()
+    let bos: view str = tokenizer.pieces[tokenizer.bos.to_u64()]
+    let eos: view str = tokenizer.pieces[tokenizer.eos.to_u64()]
+    if tokenizer.add_bos && !p.starts_with_input && p.text.starts_with(bos) { start = bos.len() }
+    if tokenizer.add_eos && !p.ends_with_input && p.text[start..end].ends_with(eos) { end -= eos.len() }
+    tokenizer.encode(p.text[start..end], true)
+}
+
+/// A formatted conversation. It remembers whether its ends came from a message or from the template.
+pub struct Prompt { pub text: str, starts_with_input: bool, ends_with_input: bool }
+
+fn Prompt.put(mut p: Prompt, literal: str) {
+    if literal.is_empty() { return }
+    p.text.push(literal)
+    p.ends_with_input = false
+}
+
+fn Prompt.input(mut p: Prompt, text: str) {
+    if text.is_empty() { return }
+    if p.text.is_empty() { p.starts_with_input = true }
+    p.text.push(text)
+    p.ends_with_input = true
+}
+
+/// Writes every message as `open role middle content close`.
+fn Prompt.tagged(mut p: Prompt, messages: [Message], open: str, middle: str, close: str) {
+    for m in messages {
+        p.put(open)
+        p.input(m.role)
+        p.put(middle)
+        p.input(m.content)
+        p.put(close)
+    }
+}
+
+/// What a template writes around the content of messages with this role. `ANY` matches the rest.
+struct Around { role: str, before: str, after: str }
+
+const ANY: str = "*"
+
+/// Writes each message with the first matching entry of `styles`, and skips it if there is none.
+fn Prompt.by_role(mut p: Prompt, messages: [Message], trimmed: bool, styles: [Around]) {
+    for m in messages {
+        for s in styles {
+            if s.role != ANY && s.role != m.role { continue }
+            p.put(s.before)
+            p.input(trim_if(m.content, trimmed))
+            p.put(s.after)
+            break
+        }
+    }
+}
+
+fn around(role: str, before: str, after: str) -> Around {
+    Around { role: role.clone(), before: before.clone(), after: after.clone() }
+}
+
+/// Formats a conversation. `add_assistant` also opens the reply the model should write, in the
+/// templates that mark its start.
+pub fn build(t: Template, messages: [Message], add_assistant: bool) -> Prompt {
+    let p = Prompt { text: "", starts_with_input: false, ends_with_input: false }
+    let has_system = messages.len() > 0 && messages[0].role == "system"
+    match t {
+        .Chatml => p.tagged(messages, "<|im_start|>", "\n", "<|im_end|>\n"),
+        .ChatmlSystem { system } => {
+            if messages.len() > 0 && !has_system {
+                p.put("<|im_start|>system\n")
+                p.put(system)
+                p.put("<|im_end|>\n")
+            }
+            p.tagged(messages, "<|im_start|>", "\n", "<|im_end|>\n")
+        }
+        .Llama2 | .Llama2Sys | .Llama2SysBos | .Llama2SysStrip => llama2(mut p, t, messages),
+        .MistralV1 | .MistralV3 | .MistralV3Tekken => mistral(mut p, t, messages),
+        .MistralV7 => p.by_role(messages, false, [
+            around("system", "[SYSTEM_PROMPT] ", "[/SYSTEM_PROMPT]"), around("user", "[INST] ", "[/INST]"), around(ANY, " ", "</s>"),
+        ]),
+        .MistralV7Tekken => p.by_role(messages, false, [
+            around("system", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"), around("user", "[INST]", "[/INST]"), around(ANY, "", "</s>"),
+        ]),
+        .Phi3 => p.tagged(messages, "<|", "|>\n", "<|end|>\n"),
+        .Phi4 => p.tagged(messages, "<|im_start|>", "<|im_sep|>", "<|im_end|>"),
+        .Falcon3 => p.tagged(messages, "<|", "|>\n", "\n"),
+        .Zephyr => p.tagged(messages, "<|", "|>\n", "<|endoftext|>\n"),
+        .Monarch => {
+            for i in 0..messages.len() { p.tagged(messages[i..i + 1], if i == 0 { "" } else { "<s>" }, "\n", "</s>\n") }
+        }
+        .Gemma => gemma(mut p, messages),
+        .Orion => orion(mut p, messages),
+        .Openchat => {
+            for m in messages {
+                if m.role != "system" {
+                    p.put("GPT4 Correct ")
+                    p.input(upper(m.role, 1))
+                    p.put(": ")
+                }
+                p.input(m.content)
+                p.put("<|end_of_turn|>")
+            }
+        }
+        .Vicuna => p.by_role(messages, false, [
+            around("system", "", "\n\n"), around("user", "USER: ", "\n"), around("assistant", "ASSISTANT: ", "</s>\n"),
+        ]),
+        .VicunaOrca => p.by_role(messages, false, [
+            around("system", "SYSTEM: ", "\n"), around("user", "USER: ", "\n"), around("assistant", "ASSISTANT: ", "</s>\n"),
+        ]),
+        .Deepseek => p.by_role(messages, false, [
+            around("system", "", ""), around("user", "### Instruction:\n", "\n"), around("assistant", "### Response:\n", "\n<|EOT|>\n"),
+        ]),
+        .Deepseek2 => p.by_role(messages, false, [
+            around("system", "", "\n\n"), around("user", "User: ", "\n\n"), around("assistant", "Assistant: ", "<｜end▁of▁sentence｜>"),
+        ]),
+        .Deepseek3 => p.by_role(messages, false, [
+            around("system", "", "\n\n"), around("user", "<｜User｜>", ""), around("assistant", "<｜Assistant｜>", "<｜end▁of▁sentence｜>"),
+        ]),
+        .DeepseekOcr => p.by_role(messages, false, [around(ANY, "", "")]),
+        .CommandR => p.by_role(messages, true, [
+            around("system", "<|START_OF_TURN_TOKEN|><|SYSTEM_TOKEN|>", "<|END_OF_TURN_TOKEN|>"),
+            around("user", "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>", "<|END_OF_TURN_TOKEN|>"),
+            around("assistant", "<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>", "<|END_OF_TURN_TOKEN|>"),
+        ]),
+        .Llama3 => p.tagged(trim_all(messages), "<|start_header_id|>", "<|end_header_id|>\n\n", "<|eot_id|>"),
+        .Llama4 => p.tagged(trim_all(messages), "<|header_start|>", "<|header_end|>\n\n", "<|eot|>"),
+        .Chatglm3 => {
+            p.put("[gMASK]sop")
+            p.tagged(messages, "<|", "|>\n ", "")
+        }
+        .Chatglm4 => {
+            p.put("[gMASK]<sop>")
+            p.tagged(messages, "<|", "|>\n", "")
+        }
+        .Glmedge => p.tagged(messages, "<|", "|>\n", ""),
+        .Minicpm => p.by_role(messages, true, [around("user", "<用户>", "<AI>"), around(ANY, "", "")]),
+        .Exaone3 => p.by_role(messages, true, [
+            around("system", "[|system|]", "[|endofturn|]\n"), around("user", "[|user|]", "\n"),
+            around("assistant", "[|assistant|]", "[|endofturn|]\n"),
+        ]),
+        .Exaone4 => p.by_role(messages, true, [
+            around("system", "[|system|]", "[|endofturn|]\n"), around("user", "[|user|]", "\n"),
+            around("assistant", "[|assistant|]", "[|endofturn|]\n"), around("tool", "[|tool|]", "[|endofturn|]\n"),
+        ]),
+        .ExaoneMoe => p.by_role(messages, true, [
+            around("system", "<|system|>\n", "<|endofturn|>\n"), around("user", "<|user|>\n", "<|endofturn|>\n"),
+            around("assistant", "<|assistant|>\n", "<|endofturn|>\n"), around("tool", "<|tool|>\n", "<|endofturn|>\n"),
+        ]),
+        .RwkvWorld => p.by_role(messages, true, [
+            around("system", "System: ", "\n\n"), around("user", "User: ", "\n\n"), around("assistant", "Assistant: ", "\n\n"),
+        ]),
+        .Granite3 | .Granite40 | .Granite41 => granite(mut p, t, messages),
+        .Gigachat => {
+            p.put("<s>")
+            if has_system {
+                p.input(messages[0].content)
+                p.put("<|message_sep|>")
+            }
+            p.by_role(messages[(if has_system { 1u64 } else { 0u64 })..messages.len()], false, [
+                around("user", "user<|role_sep|>", "<|message_sep|>available functions<|role_sep|>[]<|message_sep|>"),
+                around("assistant", "assistant<|role_sep|>", "<|message_sep|>"),
+            ])
+        }
+        .Megrez => p.tagged(messages, "<|role_start|>", "<|role_end|>", "<|turn_end|>"),
+        .Yandex => p.by_role(messages, false, [
+            around("user", " Пользователь: ", "\n\n"), around("assistant", " Ассистент: ", "\n\n"),
+        ]),
+        .Bailing | .BailingThink => bailing(mut p, messages, ""),
+        .Bailing2 => {
+            if !has_system { p.put("<role>SYSTEM</role>detailed thinking off<|role_end|>") }
+            bailing(mut p, messages, "<|role_end|>")
+        }
+        .Smolvlm => {
+            p.put("<|im_start|>")
+            p.by_role(messages, false, [
+                around("system", "", "\n\n"), around("user", "User: ", "<end_of_utterance>\n"),
+                around(ANY, "Assistant: ", "<end_of_utterance>\n"),
+            ])
+        }
+        .Dots1 => p.by_role(messages, false, [
+            around("system", "<|system|>", "<|endofsystem|>"), around("user", "<|userprompt|>", "<|endofuserprompt|>"),
+            around(ANY, "<|response|>", "<|endofresponse|>"),
+        ]),
+        .HunyuanMoe => p.by_role(messages, false, [
+            around("system", "<|startoftext|>", "<|extra_4|>"), around("assistant", "", "<|eos|>"),
+            around(ANY, "<|startoftext|>", "<|extra_0|>"),
+        ]),
+        .HunyuanDense => {
+            if has_system {
+                p.input(messages[0].content)
+                p.put("<｜hy_place▁holder▁no▁3｜>")
+            }
+            p.by_role(messages, false, [
+                around("assistant", "<｜hy_Assistant｜>", "<｜hy_place▁holder▁no▁2｜>"),
+                around("user", "<｜hy_User｜>", "<｜hy_Assistant｜>"),
+            ])
+        }
+        .HunyuanVl => {
+            p.put("<｜hy_begin▁of▁sentence｜>")
+            if has_system {
+                p.input(messages[0].content)
+                p.put("<｜hy_place▁holder▁no▁3｜>")
+            }
+            p.by_role(messages, false, [around("user", "", "<｜hy_User｜>"), around("assistant", "", "<｜hy_Assistant｜>")])
+        }
+        .GptOss => {
+            for m in messages {
+                p.put("<|start|>")
+                p.input(m.role)
+                p.put("<|message|>")
+                p.input(m.content)
+                p.put(if m.role == "assistant" { "<|return|>" } else { "<|end|>" })
+            }
+        }
+        .KimiK2 => p.by_role(messages, false, [
+            around("system", "<|im_system|>system<|im_middle|>", "<|im_end|>"), around("user", "<|im_user|>user<|im_middle|>", "<|im_end|>"),
+            around("assistant", "<|im_assistant|>assistant<|im_middle|>", "<|im_end|>"),
+            around("tool", "<|im_system|>tool<|im_middle|>", "<|im_end|>"), around(ANY, "", "<|im_end|>"),
+        ]),
+        .SeedOss => {
+            for m in messages {
+                p.put("<seed:bos>")
+                p.input(m.role)
+                p.put("\n")
+                p.input(trim_if(m.content, m.role == "assistant"))
+                p.put("<seed:eos>")
+            }
+        }
+        .Grok2 => {
+            for i in 0..messages.len() {
+                p.by_role(messages[i..i + 1], messages[i].role != "assistant", [
+                    around("system", "System: ", "<|separator|>\n\n"), around("user", "Human: ", "<|separator|>\n\n"),
+                    around("assistant", "Assistant: ", "<|separator|>\n\n"),
+                ])
+            }
+        }
+        .Pangu => {
+            if messages.len() > 0 && !has_system { p.put("[unused9]系统：[unused10]") }
+            p.by_role(messages, false, [
+                around("system", "[unused9]系统：", "[unused10]"), around("user", "[unused9]用户：", "[unused10]"),
+                around("assistant", "[unused9]助手：", "[unused10]"), around("tool", "[unused9]工具：", "[unused10]"),
+                around("function", "[unused9]方法：", "[unused10]"),
+            ])
+        }
+        .SolarOpen => p.tagged(messages, "<|begin|>", "<|content|>", "<|end|>"),
+    }
+    // RWKV opens a reply to a final user message, even if not asked to.
+    let opens = if t is .RwkvWorld { messages.len() > 0 && messages[messages.len() - 1].role == "user" } else { add_assistant }
+    if opens { p.put(reply_start(t)) }
+    p
+}
+
+/// What opens the assistant's reply.
+fn reply_start(t: Template) -> str {
+    match t {
+        .Chatml | .ChatmlSystem { .. } => "<|im_start|>assistant\n",
+        .Phi3 | .Falcon3 | .Zephyr | .Chatglm4 | .ExaoneMoe => "<|assistant|>\n",
+        .Phi4 => "<|im_start|>assistant<|im_sep|>",
+        .Monarch => "<s>assistant\n",
+        .Gemma => "<start_of_turn>model\n",
+        .Openchat => "GPT4 Correct Assistant:",
+        .Vicuna | .VicunaOrca => "ASSISTANT:",
+        .Deepseek => "### Response:\n",
+        .Deepseek2 | .RwkvWorld | .Smolvlm | .Grok2 => "Assistant:",
+        .Deepseek3 => "<｜Assistant｜>",
+        .CommandR => "<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>",
+        .Llama3 => "<|start_header_id|>assistant<|end_header_id|>\n\n",
+        .Llama4 => "<|header_start|>assistant<|header_end|>\n\n",
+        .Chatglm3 | .Glmedge => "<|assistant|>",
+        .Exaone3 | .Exaone4 => "[|assistant|]",
+        .Granite3 | .Granite40 | .Granite41 => "<|start_of_role|>assistant<|end_of_role|>",
+        .Gigachat => "assistant<|role_sep|>",
+        .Megrez => "<|role_start|>assistant<|role_end|>",
+        .Yandex => " Ассистент:[SEP]",
+        .Bailing | .Bailing2 => "<role>ASSISTANT</role>",
+        .BailingThink => "<role>ASSISTANT</role><think>",
+        .Dots1 => "<|response|>",
+        .GptOss => "<|start|>assistant",
+        .KimiK2 => "<|im_assistant|>assistant<|im_middle|>",
+        .SeedOss => "<seed:bos>assistant\n",
+        .Pangu => "[unused9]助手：",
+        .SolarOpen => "<|begin|>assistant",
+        .Llama2 | .Llama2Sys | .Llama2SysBos | .Llama2SysStrip | .MistralV1 | .MistralV3 | .MistralV3Tekken
+        | .MistralV7 | .MistralV7Tekken | .Orion | .DeepseekOcr | .Minicpm | .HunyuanMoe | .HunyuanDense | .HunyuanVl => "",
+    }
+}
+
+fn llama2(mut p: Prompt, t: Template, messages: [Message]) {
+    p.put("[INST] ")
+    let in_turn = true
+    for m in messages {
+        let content: view str = trim_if(m.content, t is .Llama2SysStrip)
+        if !in_turn { p.put(if t is .Llama2SysBos { "<s>[INST] " } else { "[INST] " }) }
+        in_turn = m.role == "system" || m.role == "user"
+        let tagged = m.role == "system" && !(t is .Llama2)
+        if tagged { p.put("<<SYS>>\n") }
+        p.input(content)
+        p.put(if tagged { "\n<</SYS>>\n\n" } else if m.role == "system" { "\n" } else if m.role == "user" { " [/INST]" } else { "</s>" })
+    }
+}
+
+fn mistral(mut p: Prompt, t: Template, messages: [Message]) {
+    let leading = if t is .MistralV1 { " " } else { "" }
+    let trailing = if t is .MistralV3Tekken { "" } else { " " }
+    let in_turn = false
+    for m in messages {
+        if !in_turn {
+            p.put(leading)
+            p.put("[INST]")
+            p.put(trailing)
+        }
+        in_turn = m.role == "system" || m.role == "user"
+        if in_turn {
+            p.input(m.content)
+            p.put(if m.role == "system" { "\n\n" } else { leading })
+            if m.role == "user" { p.put("[/INST]") }
+        } else {
+            p.put(trailing)
+            p.input(trim_if(m.content, t is .MistralV3))
+            p.put("</s>")
+        }
+    }
+}
+
+/// Gemma has no system role, so system messages go in front of the next user message.
+fn gemma(mut p: Prompt, messages: [Message]) {
+    let system = ""
+    for m in messages {
+        if m.role == "system" {
+            system.push(trim(m.content))
+            continue
+        }
+        let is_model = m.role == "assistant" || m.role == "model"
+        p.put("<start_of_turn>")
+        p.input(if is_model { "model" } else { m.role.clone() })
+        p.put("\n")
+        if !system.is_empty() && !is_model {
+            p.input(system)
+            p.put("\n\n")
+            system = ""
+        }
+        p.input(trim(m.content))
+        p.put("<end_of_turn>\n")
+    }
+}
+
+/// Orion has no system role either.
+fn orion(mut p: Prompt, messages: [Message]) {
+    let system = ""
+    for m in messages {
+        if m.role == "system" {
+            system.push(m.content)
+            continue
+        }
+        if m.role == "user" {
+            p.put("Human: ")
+            if !system.is_empty() {
+                p.input(system)
+                p.put("\n\n")
+                system = ""
+            }
+            p.input(m.content)
+            p.put("\n\nAssistant: </s>")
+        } else {
+            p.input(m.content)
+            p.put("</s>")
+        }
+    }
+}
+
+fn granite(mut p: Prompt, t: Template, messages: [Message]) {
+    for m in messages {
+        let is_call = m.role == "assistant_tool_call"
+        p.put("<|start_of_role|>")
+        p.input(if is_call && !(t is .Granite3) { "assistant" } else { m.role.clone() })
+        p.put("<|end_of_role|>")
+        if is_call { p.put("<|tool_call|>") }
+        p.input(m.content)
+        p.put("<|end_of_text|>\n")
+    }
+}
+
+fn bailing(mut p: Prompt, messages: [Message], close: str) {
+    for m in messages {
+        p.put("<role>")
+        p.input(if m.role == "user" { "HUMAN" } else { upper(m.role, m.role.len()) })
+        p.put("</role>")
+        p.input(m.content)
+        p.put(close)
+    }
+}
+
+fn trim_all(messages: [Message]) -> Vec<Message> {
+    let out: Vec<Message> = []
+    for m in messages { out.push(Message { role: m.role.clone(), content: trim(m.content).to_owned() }) }
+    out
+}
+
+/// Removes ASCII whitespace from both ends, like C's `isspace`. Other Unicode spaces stay.
+fn trim(s: str) -> view str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && is_space(s.byte(start)) { start += 1 }
+    while end > start && is_space(s.byte(end - 1)) { end -= 1 }
+    s[start..end]
+}
+
+fn trim_if(s: str, wanted: bool) -> view str { if wanted { trim(s) } else { s[0..s.len()] } }
+
+fn is_space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+/// Upper-cases the ASCII letters among the first `count` bytes.
+fn upper(s: str, count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if i < count && b >= 97 && b <= 122 { b - 32 } else { b })
+    }
+    std.text.from_utf8_lossy(out)
+}
