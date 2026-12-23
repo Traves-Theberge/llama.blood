@@ -1,0 +1,303 @@
+/// Tests of the running server over loopback sockets.
+namespace bllama_server.service_tests
+
+/// Counts the normalizations, 13 for each token of the small model, and slows them down so that a
+/// reply takes seconds. A count that stands still shows that nothing is being computed.
+layer Slow(count: std.sync.Atomic<u64>): bllama.backend.ComputeBackend needs { bllama.backend.ComputeBackend } {
+    fn rmsnorm(mut out: [f32], x: [f32], weight: [u8], eps: f32) -> () {
+        count.fetch_add(1, .Relaxed)
+        pause(1)
+        bllama.backend.ComputeBackend.rmsnorm(mut out, x, weight, eps)
+    }
+    ..
+}
+
+/// A small model without a chat template, which therefore gets ChatML.
+const SMALL: str = "stories15M-q4_0.gguf"
+const SMOL: str = "SmolLM2-135M-Instruct-Q4_K_M.gguf"
+
+const STREAM: str = r#"{"messages":[{"role":"user","content":"hi"}],"temperature":0,"stream":true}"#
+const WHOLE: str = r#"{"messages":[{"role":"user","content":"hi"}],"temperature":0}"#
+const SHORT: str = r#"{"messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":2}"#
+
+@derive(Copy)
+enum Script { Golden, Answers, Limits, Leaving, Slowness, Queue }
+
+fn options() -> bllama_server.Options {
+    bllama_server.Options { port: 0, slots: 1, queue: 4, timeout_ns: 60 * bllama_server.SECOND, max_body: 100000 }
+}
+
+fn pause(ms: u64) {
+    let f = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1000000)
+    f.close()
+}
+
+fn engine(name: str, ctx: u64) -> bllama.server.Engine
+needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bllama.server.EngineError } {
+    bllama.server.Engine.load(bllama.testing_tests.model(name)?, name, ctx, false)?
+}
+
+fn connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+}
+
+/// Sends a request. HTTP/1.0 keeps chunk sizes out of the reply.
+fn send(c: std.os.Fd, line: str, body: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(c, "$line HTTP/1.0\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+}
+
+/// Reads until `mark` arrives or the server closes the connection.
+fn read_until(c: std.os.Fd, mark: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(got)
+        if text.contains(mark) || std.sys.Net.recv_upto(c, mut got, 65536)? == 0 { return text }
+    }
+}
+
+fn ask(port: u16, line: str, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = connect(port)?
+    defer std.sys.Net.close_quiet(move c)
+    send(c, line, body)?
+    read_until(c, "\u{0}")?
+}
+
+const CHAT: str = "POST /v1/chat/completions"
+
+@derive(std.Json)
+struct Case { request: str, content: str, finish_reason: str, prompt_tokens: u64, completion_tokens: u64 }
+
+@derive(std.Json)
+struct Cases { cases: Vec<Case> }
+
+/// The text of a streamed reply.
+fn streamed(reply: str) -> str fails { std.json.Bad } {
+    let out = ""
+    for line in reply.split("\n") {
+        if !line.starts_with("data: {") { continue }
+        let doc = std.json.Doc.parse(line[6..line.len()])?
+        let .Some(choices) = doc.root().get("choices") else { continue }
+        let .Some(choice) = choices.at(0) else { continue }
+        let .Some(delta) = choice.get("delta") else { continue }
+        if delta.get("content") is .Some(text) { out.push(text.as_str() ?? "") }
+    }
+    out
+}
+
+/// Replies equal llama.cpp's. These two are short; `server-suite` in `parity/bllama_parity.py` sends all.
+fn golden(port: u16) needs { std.sys.Net, std.sys.Fs }
+fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let golden = std.json.decode<Cases>(std.sys.Fs.read_text("parity/fixtures/golden/ref_server.json")?)?
+    assert golden.cases.len() == 11
+    // Characters split over tokens, and a stop string split over tokens.
+    for i in [9u64, 10] {
+        let c: view Case = golden.cases[i]
+        let events = ask(port, CHAT, "{\"stream\":true,${c.request[1..c.request.len()]}")?
+        assert streamed(events)? == c.content
+        assert events.contains("\"finish_reason\":\"${c.finish_reason}\"") && events.ends_with("\n\ndata: [DONE]\n\n")
+    }
+    let c: view Case = golden.cases[10]
+    let reply = ask(port, CHAT, c.request)?
+    assert reply.contains("\"message\":{\"role\":\"assistant\",\"content\":${std.json.encode(c.content.clone())}}")
+    assert reply.contains("\"finish_reason\":\"${c.finish_reason}\"")
+    assert reply.contains("\"usage\":{\"completion_tokens\":${c.completion_tokens},\"prompt_tokens\":${c.prompt_tokens},")
+}
+
+fn answers(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    for path in ["/health", "/v1/health"] {
+        let reply = ask(port, "GET $path", "")?
+        assert reply.starts_with("HTTP/1.0 200") || reply.starts_with("HTTP/1.1 200")
+        assert reply.ends_with("\r\n\r\n{\"status\":\"ok\"}")
+    }
+    for path in ["/models", "/v1/models"] {
+        let reply = ask(port, "GET $path", "")?
+        assert reply.contains("\"object\":\"list\",\"data\":[{\"id\":\"$SMALL\"") && reply.contains("\"n_vocab\":32000,\"n_ctx\":256,")
+    }
+    for line in ["GET /nope", "GET /v1/chat/completions", "POST /health"] {
+        let reply = ask(port, line, "")?
+        assert reply.contains(" 404 ") && reply.ends_with(r#"{"error":{"code":404,"message":"File Not Found","type":"not_found_error"}}"#)
+    }
+    let reply = ask(port, CHAT, SHORT)?
+    assert reply.contains(" 200 ") && reply.contains("\"object\":\"chat.completion\"") && reply.contains("\"id\":\"chatcmpl-")
+    assert reply.contains("\"finish_reason\":\"length\"") && reply.contains("\"completion_tokens\":2,")
+
+    let events = ask(port, CHAT, "{\"stream\":true,\"stream_options\":{\"include_usage\":true},${SHORT[1..SHORT.len()]}")?
+    assert events.contains("Content-Type: text/event-stream")
+    assert events.contains("\r\n\r\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}]")
+    assert events.contains("data: {\"choices\":[],") && events.contains("\"usage\":{\"completion_tokens\":2,")
+}
+
+fn limits(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    assert ask(port, CHAT, "{}")?.contains("'messages' is required")
+    assert ask(port, CHAT, "")?.contains(" 400 ")
+    let long = "{\"messages\":[{\"role\":\"user\",\"content\":\"${"word ".repeat(300)}\"}]}"
+    for body in [long.clone(), "{\"stream\":true,${long[1..long.len()]}"] {
+        let reply = ask(port, CHAT, body)?
+        assert reply.contains(" 400 ") && reply.contains("exceed_context_size_error") && reply.contains("\"n_ctx\":256")
+    }
+    assert ask(port, CHAT, " ".repeat(100001))?.contains(" 413 ")
+    let deep = "[".repeat(50000)
+    assert ask(port, CHAT, deep)?.contains("not valid JSON")
+    assert ask(port, CHAT, SHORT)?.contains(" 200 ")
+}
+
+/// Waits until computing has gone on for a few tokens, or has stopped.
+fn settle(count: std.sync.Atomic<u64>, running: bool) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + 5 * bllama_server.SECOND
+    let last = count.load(.Relaxed)
+    while std.sys.Clock.now() < end {
+        pause(300)
+        let next = count.load(.Relaxed)
+        if (next > last + 26) == running && (running || next == last) { return true }
+        last = next
+    }
+    false
+}
+
+/// Sends a request and leaves while it is being computed. Returns false if that did not happen.
+fn start(port: u16, count: std.sync.Atomic<u64>, body: str) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let c = connect(port)?
+    defer std.sys.Net.close_quiet(move c)
+    send(c, CHAT, body)?
+    // A stream's text arrives while the rest is still being computed.
+    let text = "\"delta\":{\"content\":"
+    (body != STREAM || read_until(c, text)?.contains(text)) && settle(count, true)
+}
+
+/// A client that leaves ends its computation, streamed or not.
+fn leaving(port: u16, count: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for body in [STREAM, WHOLE] {
+        let before = count.load(.Relaxed)
+        assert start(port, count, body)?
+        assert settle(count, false)
+        // The whole reply fills the context: 256 tokens.
+        assert count.load(.Relaxed) - before < 200 * 13
+    }
+    assert ask(port, CHAT, SHORT)?.contains(" 200 ")
+}
+
+/// A request that takes too long is ended.
+fn slowness(port: u16, count: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let reply = ask(port, CHAT, WHOLE)?
+    assert reply.contains(" 504 ") && reply.contains(r#"{"error":{"code":504,"message":"The request took too long","type":"timeout_error"}}"#)
+    let events = ask(port, CHAT, STREAM)?
+    assert events.contains(" 200 ") && events.ends_with("data: {\"error\":{\"code\":504,\"message\":\"The request took too long\",\"type\":\"timeout_error\"}}\n\n")
+    assert !events.contains("[DONE]") && settle(count, false)
+}
+
+/// Requests wait their turn, a full queue refuses more, and cheap requests are never held up.
+fn queue(port: u16, count: std.sync.Atomic<u64>) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let first = connect(port)?
+    defer std.sys.Net.close_quiet(move first)
+    send(first, CHAT, STREAM)?
+    let busy = settle(count, true)
+    let second = connect(port)?
+    defer std.sys.Net.close_quiet(move second)
+    send(second, CHAT, STREAM)?
+    pause(200)
+    let third = ask(port, CHAT, STREAM)?
+    busy && third.contains(" 503 ") && third.contains("\"type\":\"unavailable_error\"")
+        && ask(port, "GET /health", "")?.contains("{\"status\":\"ok\"}")
+}
+
+fn client(script: Script, port: u16, count: std.sync.Atomic<u64>) -> bool
+needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    try {
+        match script {
+            .Golden => golden(port)?,
+            .Answers => answers(port)?,
+            .Limits => limits(port)?,
+            .Leaving => leaving(port, count)?,
+            .Slowness => slowness(port, count)?,
+            .Queue => return queue(port, count)?,
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } | std.Malformed { .. } => false,
+    }
+}
+
+/// Runs a server and a client script side by side, then shuts the server down.
+fn play(e: bllama.server.Engine, o: bllama_server.Options, script: Script, count: std.sync.Atomic<u64>) -> bool
+needs {
+    std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs,
+    std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let signals = std.sys.Signals.open([std.sys.Signal.Usr1])?
+    defer signals.close() ?? ()
+    let (server, handle) = bllama_server.bind(o)?
+    defer handle.release()
+    let port = handle.port()
+    scope {
+        let t = fork {
+            let ok = client(script, port, count)
+            handle.shutdown()
+            ok
+        }
+        bllama_server.serve(e, o, move server, handle, signals) catch { why => {
+            let _ = t.join_ok()
+            fail why
+        } }
+        t.join_ok()
+    }
+}
+
+test "replies equal llama.cpp's" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, http.SseHub.None } {
+        assert play(engine(SMOL, 256)?, options(), .Golden, std.sync.Atomic.new(0))?
+    }
+}
+
+test "every path answers like llama-server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, http.SseHub.None } {
+        assert play(engine(SMALL, 0)?, options(), .Answers, std.sync.Atomic.new(0))?
+    }
+}
+
+test "oversized and broken requests are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, http.SseHub.None } {
+        assert play(engine(SMALL, 0)?, options(), .Limits, std.sync.Atomic.new(0))?
+    }
+}
+
+/// Runs a script against the slowed-down model.
+fn play_slowly(o: bllama_server.Options, script: Script) -> bool
+needs {
+    std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Env,
+    std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, bllama.server.EngineError } {
+    let e = engine(SMALL, 0)?
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    slowed(e, o, script, count)?
+}
+
+fn slowed(e: bllama.server.Engine, o: bllama_server.Options, script: Script, count: std.sync.Atomic<u64>) -> bool
+needs {
+    std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs,
+    std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    provide { Slow(count) } { play(e, o, script, count)? }
+}
+
+test "a client that leaves ends its computation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, http.SseHub.None } {
+        assert play_slowly(options(), .Leaving)?
+    }
+}
+
+test "a request that takes too long is ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, http.SseHub.None } {
+        let o = options()
+        o.timeout_ns = bllama_server.SECOND
+        assert play_slowly(o, .Slowness)?
+    }
+}
+
+test "a full queue refuses requests but not health checks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, http.SseHub.None } {
+        let o = options()
+        o.queue = 1
+        assert play_slowly(o, .Queue)?
+    }
+}

@@ -1,0 +1,269 @@
+/// Tests of the chat API without HTTP. `tools/server` tests it over a socket.
+namespace bllama.server_tests
+
+const CTX: u64 = 2048
+
+fn parse(body: str) -> bllama.server.Request fails { bllama.server.ApiError } {
+    bllama.server.Request.parse(std.bytes.of_str(body), CTX, 7)?
+}
+
+/// The message of the error for `body`, or nothing if it is accepted.
+fn refusal(body: str) -> str {
+    try {
+        let _ = parse(body)?
+        ""
+    } catch { bllama.server.ApiError { message, .. } => message }
+}
+
+/// A valid request with `fields` added.
+fn with(fields: str) -> str { "{\"messages\":[{\"role\":\"user\",\"content\":\"Tell me a story.\"}],$fields}" }
+
+test "request fields are read" {
+    let r = parse(with(r#""stream":true,"stream_options":{"include_usage":true},"stop":["a","","b"],"max_tokens":9,
+        "temperature":0,"top_k":-3,"top_p":7,"min_p":0.25,"seed":4294967295,"repeat_last_n":-1,"dry_base":0.5,"mirostat":9"#))?
+    assert r.stream && r.include_usage
+    assert r.stops == ["a", "b"]
+    assert r.max_tokens == .Some(9)
+    assert r.settings.temp == 0.0 && r.settings.top_k == 0 && r.settings.top_p == 1.0 && r.settings.min_p == 0.25
+    assert r.settings.seed == 4294967295 && r.settings.repeat_last_n == CTX && r.settings.dry_base == 1.75
+    assert r.settings.mirostat == 2
+}
+
+test "missing and null fields use llama.cpp's defaults" {
+    for body in [with(r#""model":"x""#), with(r#""stream":null,"stop":null,"max_tokens":null,"temperature":null,"seed":-1,"tools":null"#)] {
+        let r = parse(body)?
+        assert !r.stream && r.stops.is_empty() && r.max_tokens.is_none()
+        assert r.settings.seed == 7 && r.settings.top_k == 40
+        assert (r.settings.temp - 0.8).abs() < 0.0001
+    }
+}
+
+test "the names for max_tokens have an order" {
+    assert parse(with(r#""max_tokens":3,"max_completion_tokens":2,"n_predict":1"#))?.max_tokens == .Some(1)
+    assert parse(with(r#""max_completion_tokens":2,"max_tokens":3"#))?.max_tokens == .Some(2)
+    assert parse(with(r#""max_tokens":-1"#))?.max_tokens.is_none()
+}
+
+test "message content may be text, parts or null" {
+    let r = parse(r#"{"messages":[{"role":"developer","content":"be \u00e9"},
+        {"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]},{"role":"assistant","content":null}]}"#)?
+    assert r.messages[0].role == "system" && r.messages[0].content == "be \u{e9}"
+    assert r.messages[1].content == "a\nb" && r.messages[2].content == ""
+}
+
+test "bad requests are refused" {
+    for (body, message) in [
+        ("{", "The body is not valid JSON"),
+        ("[]", "The body must be a JSON object"),
+        ("{}", "'messages' is required"),
+        (r#"{"messages":3}"#, "Expected 'messages' to be an array"),
+        (r#"{"messages":null}"#, "Expected 'messages' to be an array"),
+        (r#"{"messages":["x"]}"#, "Each message must be an object"),
+        (r#"{"messages":[{"content":"x"}]}"#, "Missing 'role' in message"),
+        (r#"{"messages":[{"role":"user"}]}"#, "All non-assistant messages must contain 'content'"),
+        (r#"{"messages":[{"role":"assistant"}]}"#, "Assistant message must contain either 'content' or 'tool_calls'!"),
+        (r#"{"messages":[{"role":"user","content":3}]}"#, "Expected 'content' to be a string or an array"),
+        (r#"{"messages":[{"role":"user","content":[{}]}]}"#, "Missing content part type"),
+        (r#"{"messages":[{"role":"user","content":[{"type":"image_url"}]}]}"#, "bllama only supports content parts of type 'text'"),
+        (r#"{"messages":[{"role":"assistant","content":"a"},{"role":"assistant","content":"b"}]}"#,
+            "Cannot have 2 or more assistant messages at the end of the list."),
+        (with(r#""max_tokens":-2"#), "Field 'max_tokens': Value must be between -1 <= value <= 2147483647, but got -2"),
+        (with(r#""max_tokens":"9""#), "Field 'max_tokens': Value must be a whole number"),
+        (with(r#""temperature":"hot""#), "Field 'temperature': Value must be a number"),
+        (with(r#""temperature":1e39"#), "Sampling settings must be finite 32-bit numbers"),
+        (with(r#""repeat_penalty":0"#), "Field 'repeat_penalty': Value must be above 0"),
+        (with(r#""stop":[1]"#), "Field 'stop': Value must be a string or an array of strings"),
+        (with(r#""stream":1"#), "Field 'stream': Value must be a boolean"),
+    ] {
+        assert refusal(body) == message
+    }
+}
+
+test "limits hold" {
+    let many = "{\"messages\":["
+    for i in 0..bllama.server.MAX_MESSAGES + 1 {
+        if i > 0 { many.push(",") }
+        many.push(r#"{"role":"user","content":""}"#)
+    }
+    many.push("]}")
+    assert refusal(many) == "There may be at most 1024 messages"
+    assert refusal(with("\"stop\":\"${"x".repeat(1025)}\"")).contains("at most 1024 bytes")
+    let stops = "\"a\""
+    for _i in 0..64u64 { stops.push(",\"a\"") }
+    assert refusal(with("\"stop\":[$stops]")).contains("at most 64 stop strings")
+}
+
+test "options that would change the reply are refused unless they are off" {
+    for field in [
+        "\"n\":2", "\"tools\":[{}]", "\"tool_choice\":\"required\"", "\"response_format\":{\"type\":\"json_object\"}",
+        "\"logprobs\":true", "\"grammar\":\"root ::= x\"", "\"logit_bias\":{\"5\":1}", "\"ignore_eos\":true",
+        "\"samplers\":[\"top_k\"]", "\"chat_template_kwargs\":{\"a\":1}", "\"never_heard_of\":1",
+    ] {
+        assert refusal(with(field)).contains("bllama does not support this value")
+    }
+    for field in [
+        "\"n\":1", "\"tools\":[]", "\"tool_choice\":\"auto\"", "\"response_format\":{\"type\":\"text\"}", "\"logprobs\":false",
+        "\"grammar\":\"\"", "\"logit_bias\":{}", "\"ignore_eos\":false", "\"user\":\"u\"", "\"cache_prompt\":true",
+    ] {
+        assert refusal(with(field)) == ""
+    }
+}
+
+/// Feeds `pieces` through a filter and returns what comes out of each push, joined by `|`.
+fn filtered(stops: [str], pieces: [str]) -> str {
+    let f = bllama.server.StopFilter.new(stops)
+    let out = ""
+    for i in 0..pieces.len() {
+        if i > 0 { out.push("|") }
+        out.push(f.push(pieces[i], i + 1 == pieces.len()))
+    }
+    out
+}
+
+test "stop strings never leak, even when split" {
+    assert filtered(["END"], ["one E", "N", "D two", "three"]) == "one |||"
+    assert filtered(["END"], ["one E", "N", "G two", "!"]) == "one ||ENG two|!"
+    assert filtered(["END"], ["one E", "N"]) == "one |EN"
+    assert filtered(["bcd", "ab"], ["xabcd"]) == "x"
+    assert filtered(["aab"], ["aa", "a", "b"]) == "|a|"
+    assert filtered(["\u{e9}!"], ["caf\u{e9}", "?"]) == "caf|\u{e9}?"
+    assert filtered([], ["a", "b"]) == "a|b"
+}
+
+test "errors have llama-server's shape" {
+    let e = bllama.server.invalid("a \"b\"\n")
+    assert e.json() == r#"{"error":{"code":400,"message":"a \"b\"\n","type":"invalid_request_error"}}"#
+    assert e.event() == "data: ${e.json()}\n\n"
+}
+
+/// Collects a reply, and gives up after `patience` tokens.
+struct Collector { text: str, pieces: u64, patience: u64 }
+
+impl bllama.server.Listener for Collector {
+    fn halt(l: Collector, _now: u64) -> std.Option<bllama.server.Halt> { if l.pieces >= l.patience { .Some(.Cancelled) } else { .None } }
+    fn text(mut l: Collector, piece: str) {
+        l.text.push(piece)
+        l.pieces += 1
+    }
+}
+
+const MODEL: str = "SmolLM2-135M-Instruct-Q4_K_M.gguf"
+
+/// A small model without a chat template, which therefore gets ChatML.
+const SMALL: str = "stories15M-q4_0.gguf"
+
+fn engine(name: str, ctx: u64, shift: bool) -> bllama.server.Engine
+needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bllama.server.EngineError } {
+    bllama.server.Engine.load(bllama.testing_tests.model(name)?, name, ctx, shift)?
+}
+
+test "generation obeys stop strings, limits and the listener" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } {
+        let e = engine(SMALL, 0, false)?
+        let s = bllama.server.Slot.new(e)
+        let r = parse(with(r#""temperature":0,"max_tokens":12"#))?
+        let prompt = e.prompt(r)?
+        let whole = Collector { text: "", pieces: 0, patience: 1000 }
+        let end = e.generate(mut s, r, prompt, mut whole)?
+        assert !end.natural && end.generated == 12 && end.prompt_tokens == prompt.len()
+
+        // A stop string from the middle of that reply cuts it there.
+        let middle = whole.text.len() / 2
+        let stop: str = whole.text[middle..middle + 4]
+        r.stops.push(stop.clone())
+        let cut = Collector { text: "", pieces: 0, patience: 1000 }
+        let end = e.generate(mut s, r, prompt, mut cut)?
+        assert end.natural
+        let at = whole.text.find_sub_in(0, whole.text.len(), stop) ?? 0
+        assert cut.text == whole.text[0..at]
+
+        // No limit: the context is the limit.
+        let r = parse(with(r#""temperature":0,"stop":"\u0000""#))?
+        let full = Collector { text: "", pieces: 0, patience: 1000 }
+        let end = e.generate(mut s, r, prompt, mut full)?
+        assert end.natural || end.generated + prompt.len() == e.ctx
+
+        // Zero tokens still run the prompt.
+        let r = parse(with(r#""max_tokens":0"#))?
+        let none = Collector { text: "", pieces: 0, patience: 1000 }
+        let end = e.generate(mut s, r, prompt, mut none)?
+        assert end.generated == 0 && none.text == "" && s.session.pos == prompt.len()
+
+        let r = parse(with(r#""temperature":0"#))?
+        let brief = Collector { text: "", pieces: 0, patience: 2 }
+        let halted = try {
+            let _ = e.generate(mut s, r, prompt, mut brief)?
+            false
+        } catch { bllama.server.GenerateError.Halted { why } => why == .Cancelled, e => fail e }
+        assert halted && s.session.pos < prompt.len() + 4
+    }
+}
+
+test "a prompt that fills the context is refused, and a final assistant message is continued" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let e = engine(MODEL, 200, false)?
+        let refused = try {
+            let _ = e.prompt(parse("{\"messages\":[{\"role\":\"user\",\"content\":\"${"word ".repeat(300)}\"}]}")?)?
+            ""
+        } catch { why => why.json() }
+        assert refused.contains("\"code\":400,\"message\":\"request (")
+        assert refused.contains("exceeds the available context size (256 tokens), try increasing it")
+        assert refused.contains("\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":") && refused.contains("\"n_ctx\":256")
+
+        let e = engine(MODEL, 0, false)?
+        assert e.ctx == e.model.config.train_ctx
+        let open = parse(r#"{"messages":[{"role":"system","content":"s"},{"role":"user","content":"hi"},{"role":"assistant","content":"Hel"}]}"#)?
+        let want = "<|im_start|>system\ns<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nHel"
+        assert e.prompt(open)? == e.tokenizer.encode(want, true)
+    }
+}
+
+/// Runs `r` on `s` and returns the text, the tokens reused, and the final logits as bits.
+fn run(e: bllama.server.Engine, mut s: bllama.server.Slot, r: bllama.server.Request) -> (str, u64, Vec<u32>)
+needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.ApiError, bllama.server.GenerateError } {
+    let c = Collector { text: "", pieces: 0, patience: 1000 }
+    let end = e.generate(mut s, r, e.prompt(r)?, mut c)?
+    let bits: Vec<u32> = []
+    for v in s.session.logits { bits.push(v.to_bits()) }
+    (c.text.clone(), end.cached, bits)
+}
+
+test "a slot that is used again replies like a new one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } {
+        let e = engine(SMALL, 0, true)?
+        let s = bllama.server.Slot.new(e)
+        // The second request continues the first, the third shares only its start, the fourth
+        // overflows the context, and the last two repeat the first with and without reuse.
+        let first = r#"{"role":"user","content":"Tell me a story."}"#
+        for (messages, fields, shares) in [
+            (first.clone(), r#""temperature":0,"max_tokens":8"#, false),
+            ("$first,{\"role\":\"assistant\",\"content\":\"No.\"},$first", r#""temperature":0,"max_tokens":8"#, true),
+            (r#"{"role":"user","content":"Tell a joke."}"#, r#""seed":3,"max_tokens":8"#, true),
+            (first.clone(), r#""seed":5,"temperature":1.5,"max_tokens":300,"n_keep":20"#, true),
+            (first.clone(), r#""temperature":0,"max_tokens":8"#, true),
+            (first.clone(), r#""temperature":0,"max_tokens":8,"cache_prompt":false"#, false),
+        ] {
+            let r = parse("{\"messages\":[$messages],$fields}")?
+            let fresh = bllama.server.Slot.new(e)
+            let (want, none, want_bits) = run(e, mut fresh, r)?
+            let (got, cached, bits) = run(e, mut s, r)?
+            assert got == want && bits == want_bits
+            assert none == 0 && (cached > 0) == shares
+        }
+    }
+}
+
+test "a full context ends the reply, or drops old tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } {
+        let r = parse(with(r#""seed":5,"temperature":1.5,"max_tokens":300"#))?
+        for shift in [false, true] {
+            let e = engine(SMALL, 0, shift)?
+            let s = bllama.server.Slot.new(e)
+            let prompt = e.prompt(r)?
+            let c = Collector { text: "", pieces: 0, patience: 1000 }
+            let end = e.generate(mut s, r, prompt, mut c)?
+            assert !end.natural
+            assert end.generated == (if shift { 300 } else { e.ctx - prompt.len() })
+        }
+    }
+}
