@@ -27,16 +27,38 @@ fails {
     cli.Usage, Mismatch, std.sys.IoError, std.Malformed, std.json.Bad,
     bllama.loader.LoadError, bllama.tokenizer.TokenizerError, bllama.model.ModelError,
 } {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } { run(cli.parse<Args>(std.os.args())?)? }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = cli.parse<Args>(std.os.args())?
+        let file = std.sys.Fs.read(a.model)?
+        let crew = bllama.crew.Crew.new(bllama.crew.threads(0, std.tasks.Tasks.width()))
+        defer crew.release()
+        run_with(crew, a, file)?
+    }
 }
 
-fn run(a: Args) -> ()
+/// `run` with the crew's helpers working beside it.
+fn run_with(crew: bllama.crew.Crew, a: Args, file: [u8]) -> ()
+needs { std.sys.Fs, std.tasks.Tasks }
+fails {
+    Mismatch, std.sys.IoError, std.Malformed, std.json.Bad,
+    bllama.loader.LoadError, bllama.tokenizer.TokenizerError, bllama.model.ModelError,
+} {
+    scope {
+        let helpers = fork { crew.help(file) }
+        defer {
+            crew.stop()
+            move helpers.join_ok()
+        }
+        provide { bllama.crew.Shared(crew) } { run(a, file)? }
+    }
+}
+
+fn run(a: Args, file: [u8]) -> ()
 needs { std.sys.Fs, bllama.backend.ComputeBackend }
 fails {
     Mismatch, std.sys.IoError, std.Malformed, std.json.Bad,
     bllama.loader.LoadError, bllama.tokenizer.TokenizerError, bllama.model.ModelError,
 } {
-    let file = std.sys.Fs.read(a.model)?
     let info = bllama.loader.open(file)?
     let tokenizer = bllama.tokenizer.Tokenizer.load(file)?
     let model = bllama.model.Model.load(file, info)?

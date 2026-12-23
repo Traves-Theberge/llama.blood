@@ -1,0 +1,222 @@
+/// Math kernels on several threads: Checklist Item #12.
+///
+/// A small model multiplies a matrix every few microseconds, which is less than it takes to wake a
+/// thread. So the crew's helpers keep watching for work for a while before they go to sleep, as
+/// ggml's threads do. Everything they share is atomic, so a mistake here could give wrong numbers
+/// but not unsafe memory access.
+namespace bllama.crew
+
+/// Largest vector and most rows per job. Longer vectors stay on the calling thread, and matrices
+/// with more rows take several jobs.
+const MAX_X: u64 = 65536
+const MAX_ROWS: u64 = 65536
+
+/// Matrices with fewer elements stay on the calling thread.
+const MIN_ELEMENTS: u64 = 65536
+
+/// Chunks per thread. More than one, because some CPUs mix fast and slow cores.
+const CHUNKS_PER_THREAD: u64 = 4
+
+/// How long a helper watches for work before it sleeps.
+const WATCH_NS: u64 = 500000
+
+/// `Crew.work` puts the job's number above these bits and the chunks nobody has taken yet in them.
+const CHUNK_BITS: u32 = 16
+const CHUNK_MASK: u64 = 65535
+
+/// The bits of an F32 that several threads can reach.
+struct Cell { bits: std.sync.Atomic<u32> }
+
+@inline
+fn Cell.get(c: Cell) -> f32 { std.f32.from_bits(c.bits.load(.Relaxed)) }
+
+@inline
+fn Cell.set(c: Cell, v: f32) { c.bits.store(v.to_bits(), .Relaxed) }
+
+/// The current matrix and what is left to do. Only the thread that holds `taken` changes a job, and
+/// only after every chunk of the one before is finished.
+pub struct Crew {
+    size: u64,
+    taken: std.sync.Atomic<bool>,
+    work: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    finished: std.sync.CachePadded<std.sync.Atomic<u64>>,
+
+    kind: std.sync.Atomic<u32>,
+    interleaved: std.sync.Atomic<bool>,
+    /// Where the first row starts in the file.
+    offset: std.sync.Atomic<u64>,
+    row_bytes: std.sync.Atomic<u64>,
+    rows: std.sync.Atomic<u64>,
+    chunk_rows: std.sync.Atomic<u64>,
+    x_len: std.sync.Atomic<u64>,
+    /// The vector and the results.
+    x: Vec<Cell>,
+    out: Vec<Cell>,
+
+    stopping: std.sync.Atomic<bool>,
+    asleep: std.sync.Atomic<u64>,
+    bell: std.sync.Channel<()>,
+}
+
+/// A crew of `size` threads, counting the one that calls it.
+pub fn Crew.new(size: u64) -> Crew {
+    Crew {
+        size: std.num.clamp(size, 1, 256),
+        taken: std.sync.Atomic.new(false),
+        work: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
+        finished: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
+        kind: std.sync.Atomic.new(0u32), interleaved: std.sync.Atomic.new(false), offset: std.sync.Atomic.new(0u64),
+        row_bytes: std.sync.Atomic.new(0u64), rows: std.sync.Atomic.new(0u64), chunk_rows: std.sync.Atomic.new(0u64),
+        x_len: std.sync.Atomic.new(0u64), x: cells(MAX_X), out: cells(MAX_ROWS),
+        stopping: std.sync.Atomic.new(false), asleep: std.sync.Atomic.new(0u64), bell: std.sync.Channel.new(256),
+    }
+}
+
+/// How many threads to use: `asked`, or if that is 0 half of the `cpus`, because the two halves of
+/// a core share the unit that multiplies.
+pub fn threads(asked: u64, cpus: u64) -> u64 { if asked == 0 { (cpus + 1) / 2 } else { asked } }
+
+pub fn Crew.release(move c: Crew) {
+    let Crew { bell, .. } = move c
+    bell.release()
+}
+
+/// Runs the helpers until `stop`. `file` must be the model file whose matrices will be multiplied.
+pub fn Crew.help(c: Crew, file: [u8]) needs { std.tasks.Tasks } {
+    if c.size == 1 { return }
+    let helpers: Vec<u64> = []
+    for i in 1..c.size { helpers.push(i) }
+    std.tasks.par_for(helpers, { _ => c.watch(file) })
+}
+
+/// Lets `help` return.
+pub fn Crew.stop(c: Crew) {
+    c.stopping.store(true, .SeqCst)
+    for _i in 1..c.size { let _ = c.bell.try_send(()) }
+}
+
+fn Crew.watch(c: Crew, file: [u8]) {
+    let scratch = bllama.quant.Activations.new()
+    let last: u64 = 0
+    let since = std.perf.now_ns()
+    let idle: u64 = 0
+    while !c.stopping.load(.Acquire) {
+        if c.work.value.load(.Relaxed) & CHUNK_MASK != 0 {
+            last = c.do_chunks(file, mut scratch, last)
+            idle = 0
+            continue
+        }
+        idle += 1
+        if idle % 1024 == 1 {
+            let now = std.perf.now_ns()
+            if idle == 1 { since = now }
+            if now - since > WATCH_NS {
+                c.sleep()
+                idle = 0
+            }
+        }
+    }
+}
+
+fn Crew.sleep(c: Crew) {
+    let _ = c.asleep.fetch_add(1, .SeqCst)
+    // `run` publishes its work before it looks for sleepers, so one of the two sees the other.
+    if c.work.value.load(.SeqCst) & CHUNK_MASK == 0 && !c.stopping.load(.SeqCst) {
+        let _ = c.bell.recv_timeout(100000000)
+    }
+    let _ = c.asleep.fetch_sub(1, .SeqCst)
+}
+
+/// Takes chunks of the current job until none are left. `scratch` holds the rounded vector of job
+/// `last`. Returns the job it holds afterwards.
+fn Crew.do_chunks(c: Crew, file: [u8], mut scratch: bllama.quant.Activations, last: u64) -> u64 {
+    let held = last
+    loop {
+        let seen = c.work.value.load(.Acquire)
+        let left = seen & CHUNK_MASK
+        if left == 0 { return held }
+        let (_was, ours) = c.work.value.compare_exchange(seen, seen - 1, .AcqRel, .Relaxed)
+        if !ours { continue }
+        // The job cannot end before this chunk does, so nothing below changes meanwhile.
+        let kind = c.kind.load(.Relaxed)
+        let job = seen >> CHUNK_BITS
+        if job != held {
+            let x: Vec<f32> = Vec.with_capacity(c.x_len.load(.Relaxed))
+            for i in 0..c.x_len.load(.Relaxed) { x.push(c.x[i].get()) }
+            scratch.set(kind, x)
+            held = job
+        }
+        let interleaved = c.interleaved.load(.Relaxed)
+        let offset = c.offset.load(.Relaxed)
+        let row_bytes = c.row_bytes.load(.Relaxed)
+        let first = (left - 1) * c.chunk_rows.load(.Relaxed)
+        for r in first..std.num.min(first + c.chunk_rows.load(.Relaxed), c.rows.load(.Relaxed)) {
+            let at = offset + r * row_bytes
+            let result = scratch.dot(kind, interleaved, file[at..at + row_bytes])
+            c.out[r].set(result)
+        }
+        let _ = c.finished.value.fetch_add(1, .Release)
+    }
+}
+
+fn cells(n: u64) -> Vec<Cell> {
+    let v: Vec<Cell> = Vec.with_capacity(n)
+    for _i in 0..n { v.push(Cell { bits: std.sync.Atomic.new(0u32) }) }
+    v
+}
+
+/// `bllama.backend.multiply` with the crew's help.
+fn Crew.multiply(c: Crew, mut out: [f32], mut scratch: bllama.quant.Activations, file: [u8], m: bllama.weights.Matrix, x: [f32]) {
+    let alone = c.size == 1 || x.len() > MAX_X || out.len() * x.len() < MIN_ELEMENTS
+    // Another conversation may be using the crew.
+    if alone || c.taken.swap(true, .Acquire) {
+        bllama.backend.multiply(mut out, mut scratch, file, m, x)
+        return
+    }
+    defer c.taken.store(false, .Release)
+    scratch.set(m.kind, x)
+    for i in 0..x.len() { c.x[i].set(x[i]) }
+    c.x_len.store(x.len(), .Relaxed)
+    c.kind.store(m.kind, .Relaxed)
+    c.interleaved.store(bllama.quant.is_interleaved(m.kind, out.len()), .Relaxed)
+    let row_bytes = m.span.len / out.len()
+    c.row_bytes.store(row_bytes, .Relaxed)
+    let start: u64 = 0
+    while start < out.len() {
+        let rows = std.num.min(out.len() - start, MAX_ROWS)
+        c.run(file, mut scratch, m.span.offset + start * row_bytes, rows)
+        for r in 0..rows { out[start + r] = c.out[r].get() }
+        start += rows
+    }
+}
+
+/// Runs one job, whose vector and format are already set, and waits for it.
+fn Crew.run(c: Crew, file: [u8], mut scratch: bllama.quant.Activations, offset: u64, rows: u64) {
+    let chunks = std.num.min(c.size * CHUNKS_PER_THREAD, rows)
+    let chunk_rows = (rows + chunks - 1) / chunks
+    let used = (rows + chunk_rows - 1) / chunk_rows
+    c.offset.store(offset, .Relaxed)
+    c.rows.store(rows, .Relaxed)
+    c.chunk_rows.store(chunk_rows, .Relaxed)
+    c.finished.value.store(0, .Relaxed)
+    let job = (c.work.value.load(.Relaxed) >> CHUNK_BITS) + 1
+    c.work.value.store(job << CHUNK_BITS | used, .SeqCst)
+    let asleep = c.asleep.load(.SeqCst)
+    for _i in 0..asleep { let _ = c.bell.try_send(()) }
+    let _held = c.do_chunks(file, mut scratch, job)
+    while c.finished.value.load(.Acquire) != used {}
+}
+
+/// The CPU kernels, with matrices shared among a crew.
+pub layer Shared(crew: Crew): bllama.backend.ComputeBackend {
+    fn matvec(mut out: [f32], mut scratch: bllama.quant.Activations, file: [u8], m: bllama.weights.Matrix, x: [f32]) -> () {
+        crew.multiply(mut out, mut scratch, file, m, x)
+    }
+    fn rmsnorm(mut out: [f32], x: [f32], w: [u8], eps: f32) -> () { bllama.backend.normalize(mut out, x, w, eps) }
+    fn rope(mut x: [f32], pos: i64, head_dim: u64, theta: f32) -> () { bllama.backend.rotate(mut x, pos, head_dim, theta) }
+    fn softmax(mut x: [f32]) -> () { bllama.backend.softmax_in_place(mut x) }
+    fn silu_mul(mut gate: [f32], up: [f32]) -> () { bllama.backend.gate_silu(mut gate, up) }
+    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64, holes: [u64]) -> () {
+        bllama.backend.attend_cells(mut out, mut scores, q, keys, values, stride, holes)
+    }
+}

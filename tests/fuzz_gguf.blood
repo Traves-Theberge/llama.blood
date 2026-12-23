@@ -266,21 +266,21 @@ fn reached(seen: Tally, names: [str]) needs { std.test.Asserts } {
 }
 
 test "fuzz: noise" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, HeapMeter } {
+    provide { std.sys.Host, bllama.backend.SingleThread, HeapMeter } {
         let seen = fuzz(.Noise, 4000)?
         reached(seen, ["open: Status.BadMagic", "open: Status.LimitExceeded", "open: Status.NeedMoreBytes"])
     }
 }
 
 test "fuzz: damaged" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, HeapMeter } {
+    provide { std.sys.Host, bllama.backend.SingleThread, HeapMeter } {
         let seen = fuzz(.Damaged, 4000)?
         reached(seen, ["open: ok", "open: Status.BadTensor", "open: Status.BadType", "tokenizer: llama", "tokenizer: gpt2", "forward: ok"])
     }
 }
 
 test "fuzz: mistakes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, HeapMeter } {
+    provide { std.sys.Host, bllama.backend.SingleThread, HeapMeter } {
         let seen = fuzz(.Mistakes, 4000)?
         reached(seen, [
             "open: ok", "open: Status.BadAlignment", "open: Status.BadTensor", "open: Status.BadType", "open: Status.LimitExceeded",
@@ -291,7 +291,7 @@ test "fuzz: mistakes" {
 }
 
 test "fuzz: valid" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, HeapMeter } {
+    provide { std.sys.Host, bllama.backend.SingleThread, HeapMeter } {
         let seen = fuzz(.Valid, 4000)?
         reached(seen, [
             "tokenizer: llama", "tokenizer: gpt2", "forward: ok", "forward: ModelError.ContextFull", "forward: ModelError.UnknownToken",
@@ -304,7 +304,7 @@ test "fuzz: valid" {
 }
 
 test "damaged fixtures" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, HeapMeter } {
+    provide { std.sys.Host, bllama.backend.SingleThread, HeapMeter } {
         let files: Vec<Vec<u8>> = [std.sys.Fs.read("parity/fixtures/synthetic_valid.gguf")?]
         let dir = "parity/fixtures/malformed"
         for entry in std.sys.Fs.list(dir)? { files.push(std.sys.Fs.read("$dir/${entry.name}")?) }
@@ -372,7 +372,7 @@ test "the context is no larger than a run needs" {
 }
 
 test "every shorter copy of a file is rejected" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, HeapMeter } {
+    provide { std.sys.Host, bllama.backend.SingleThread, HeapMeter } {
         let files: Vec<Vec<u8>> = [std.sys.Fs.read("parity/fixtures/synthetic_valid.gguf")?]
         for vocab in [bllama.fuzz_files.Vocab.Bpe, bllama.fuzz_files.Vocab.SentencePiece] {
             let t = std.tape.fresh(1)
@@ -392,28 +392,28 @@ test "every shorter copy of a file is rejected" {
 }
 
 test "shrink: noise" (seed: u64, mut t: std.Tape) {
-    provide { std.tasks.Tasks.Deterministic, bllama.backend.Cpu, NoMeter } {
+    provide { bllama.backend.SingleThread, NoMeter } {
         let seen = Tally { counts: Map.new() }
         run_case(mut t, mut seen, .Noise)
     }
 }
 
 test "shrink: damaged" (seed: u64, mut t: std.Tape) {
-    provide { std.tasks.Tasks.Deterministic, bllama.backend.Cpu, NoMeter } {
+    provide { bllama.backend.SingleThread, NoMeter } {
         let seen = Tally { counts: Map.new() }
         run_case(mut t, mut seen, .Damaged)
     }
 }
 
 test "shrink: mistakes" (seed: u64, mut t: std.Tape) {
-    provide { std.tasks.Tasks.Deterministic, bllama.backend.Cpu, NoMeter } {
+    provide { bllama.backend.SingleThread, NoMeter } {
         let seen = Tally { counts: Map.new() }
         run_case(mut t, mut seen, .Mistakes)
     }
 }
 
 test "shrink: valid" (seed: u64, mut t: std.Tape) {
-    provide { std.tasks.Tasks.Deterministic, bllama.backend.Cpu, NoMeter } {
+    provide { bllama.backend.SingleThread, NoMeter } {
         let seen = Tally { counts: Map.new() }
         run_case(mut t, mut seen, .Valid)
     }

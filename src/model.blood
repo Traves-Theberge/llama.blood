@@ -226,11 +226,11 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
 
         let base = l * s.ctx * kv_dim
         let slot = base + cell * kv_dim
-        bllama.backend.ComputeBackend.matvec(mut s.q, mut s.rounded, w.q.kind, bllama.weights.bytes(file, w.q.span), s.normed)
+        bllama.backend.ComputeBackend.matvec(mut s.q, mut s.rounded, file, w.q, s.normed)
         bllama.backend.ComputeBackend.rope(mut s.q, pos, c.head_dim, c.theta)
-        bllama.backend.ComputeBackend.matvec(mut s.keys.slice_mut(slot, slot + kv_dim), mut s.rounded, w.k.kind, bllama.weights.bytes(file, w.k.span), s.normed)
+        bllama.backend.ComputeBackend.matvec(mut s.keys.slice_mut(slot, slot + kv_dim), mut s.rounded, file, w.k, s.normed)
         bllama.backend.ComputeBackend.rope(mut s.keys.slice_mut(slot, slot + kv_dim), pos, c.head_dim, c.theta)
-        bllama.backend.ComputeBackend.matvec(mut s.values.slice_mut(slot, slot + kv_dim), mut s.rounded, w.v.kind, bllama.weights.bytes(file, w.v.span), s.normed)
+        bllama.backend.ComputeBackend.matvec(mut s.values.slice_mut(slot, slot + kv_dim), mut s.rounded, file, w.v, s.normed)
 
         for h in 0..c.heads {
             let at = h * c.head_dim
@@ -246,18 +246,18 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
                 holes,
             )
         }
-        bllama.backend.ComputeBackend.matvec(mut s.projected, mut s.rounded, w.attn_out.kind, bllama.weights.bytes(file, w.attn_out.span), s.attn)
+        bllama.backend.ComputeBackend.matvec(mut s.projected, mut s.rounded, file, w.attn_out, s.attn)
         for i in 0..c.dim { s.x[i] += s.projected[i] }
 
         bllama.backend.ComputeBackend.rmsnorm(mut s.normed, s.x, bllama.weights.bytes(file, w.ffn_norm), c.eps)
-        bllama.backend.ComputeBackend.matvec(mut s.gate, mut s.rounded, w.gate.kind, bllama.weights.bytes(file, w.gate.span), s.normed)
-        bllama.backend.ComputeBackend.matvec(mut s.up, mut s.rounded, w.up.kind, bllama.weights.bytes(file, w.up.span), s.normed)
+        bllama.backend.ComputeBackend.matvec(mut s.gate, mut s.rounded, file, w.gate, s.normed)
+        bllama.backend.ComputeBackend.matvec(mut s.up, mut s.rounded, file, w.up, s.normed)
         bllama.backend.ComputeBackend.silu_mul(mut s.gate, s.up)
-        bllama.backend.ComputeBackend.matvec(mut s.projected, mut s.rounded, w.down.kind, bllama.weights.bytes(file, w.down.span), s.gate)
+        bllama.backend.ComputeBackend.matvec(mut s.projected, mut s.rounded, file, w.down, s.gate)
         for i in 0..c.dim { s.x[i] += s.projected[i] }
     }
 
     bllama.backend.ComputeBackend.rmsnorm(mut s.normed, s.x, bllama.weights.bytes(file, m.output_norm), c.eps)
-    bllama.backend.ComputeBackend.matvec(mut s.logits, mut s.rounded, m.output.kind, bllama.weights.bytes(file, m.output.span), s.normed)
+    bllama.backend.ComputeBackend.matvec(mut s.logits, mut s.rounded, file, m.output, s.normed)
     s.pos = s.cells.len()
 }

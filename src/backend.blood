@@ -4,9 +4,9 @@
 namespace bllama.backend
 
 pub shareable service ComputeBackend {
-    /// `out[r] = dot(row r of w, x)` for a matrix stored as `out.len()` rows of ggml type `kind`.
+    /// `out[r] = dot(row r of m, x)` for a matrix with `out.len()` rows in `file`.
     /// `scratch` holds the rounded copy of `x` and can be reused for any call.
-    fn matvec(mut out: [f32], mut scratch: bllama.quant.Activations, kind: u32, w: [u8], x: [f32]) -> ()
+    fn matvec(mut out: [f32], mut scratch: bllama.quant.Activations, file: [u8], m: bllama.weights.Matrix, x: [f32]) -> ()
     /// `out[i] = w[i] * x[i] / sqrt(mean(x * x) + eps)` for a little-endian F32 vector `w`.
     fn rmsnorm(mut out: [f32], x: [f32], w: [u8], eps: f32) -> ()
     /// Rotates adjacent pairs in every `head_dim`-long run of `x` by `pos` positions.
@@ -19,44 +19,13 @@ pub shareable service ComputeBackend {
     fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64, holes: [u64]) -> ()
 }
 
-/// Handing work to another thread costs about as much as multiplying this many elements, so smaller
-/// matrices stay on one thread. Measured on a 16-thread x86-64 machine.
-const PARALLEL_ELEMENTS: u64 = 1000000
-/// Fewest elements worth giving each thread.
-const ELEMENTS_PER_THREAD: u64 = 250000
-
-pub layer Cpu: ComputeBackend needs { std.tasks.Tasks } {
-    fn matvec(mut out: [f32], mut scratch: bllama.quant.Activations, kind: u32, w: [u8], x: [f32]) -> () {
-        scratch.set(kind, x)
-        let rows = out.len()
-        let row_bytes = w.len() / rows
-        let interleaved = bllama.quant.is_interleaved(kind, rows)
-        let elements = rows * x.len()
-        let width = if elements < PARALLEL_ELEMENTS { 1 } else {
-            std.num.min(std.tasks.Tasks.width(), elements / ELEMENTS_PER_THREAD)
-        }
-        if width <= 1 {
-            for r in 0..rows { out[r] = scratch.dot(kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes]) }
-            return
-        }
-        let chunk = (rows + width - 1) / width
-        std.tasks.par_for_chunks_mut(mut out, chunk) { index, mut part =>
-            for i in 0..part.len() {
-                let r = index * chunk + i
-                part[i] = scratch.dot(kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes])
-            }
-        }
-    }
-
-    fn rmsnorm(mut out: [f32], x: [f32], w: [u8], eps: f32) -> () { normalize(mut out, x, w, eps) }
-    fn rope(mut x: [f32], pos: i64, head_dim: u64, theta: f32) -> () { rotate(mut x, pos, head_dim, theta) }
-    fn softmax(mut x: [f32]) -> () { softmax_in_place(mut x) }
-
-    fn silu_mul(mut gate: [f32], up: [f32]) -> () { gate_silu(mut gate, up) }
-
-    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64, holes: [u64]) -> () {
-        attend_cells(mut out, mut scores, q, keys, values, stride, holes)
-    }
+/// `ComputeBackend.matvec` on the calling thread.
+pub fn multiply(mut out: [f32], mut scratch: bllama.quant.Activations, file: [u8], m: bllama.weights.Matrix, x: [f32]) {
+    scratch.set(m.kind, x)
+    let w = bllama.weights.bytes(file, m.span)
+    let row_bytes = w.len() / out.len()
+    let interleaved = bllama.quant.is_interleaved(m.kind, out.len())
+    for r in 0..out.len() { out[r] = scratch.dot(m.kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes]) }
 }
 
 /// `ComputeBackend.rmsnorm` for any target.

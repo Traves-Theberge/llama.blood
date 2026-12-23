@@ -244,19 +244,19 @@ needs {
 }
 
 test "replies equal llama.cpp's" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
         assert play(engine(SMOL, 256)?, options(), .Golden, std.sync.Atomic.new(0))?
     }
 }
 
 test "every path answers like llama-server" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
         assert play(engine(SMALL, 0)?, options(), .Answers, std.sync.Atomic.new(0))?
     }
 }
 
 test "oversized and broken requests are refused" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
         assert play(engine(SMALL, 0)?, options(), .Limits, std.sync.Atomic.new(0))?
     }
 }
@@ -281,13 +281,13 @@ needs {
 }
 
 test "a client that leaves ends its computation" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
         assert play_slowly(options(), .Leaving)?
     }
 }
 
 test "a request that takes too long is ended" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
         let o = options()
         o.timeout_ns = bllama_server.SECOND
         assert play_slowly(o, .Slowness)?
@@ -295,7 +295,7 @@ test "a request that takes too long is ended" {
 }
 
 test "a full queue refuses requests but not health checks" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
         let o = options()
         o.queue = 1
         assert play_slowly(o, .Queue)?

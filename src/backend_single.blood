@@ -1,13 +1,9 @@
-/// Math kernels on one thread, for WebAssembly: Checklist Item #17.
+/// Math kernels on the calling thread. WebAssembly uses these: Checklist Item #17.
 namespace bllama.backend
 
-/// The `Cpu` layer without `std.tasks`, whose parallel loops do not link for WebAssembly.
 pub layer SingleThread: ComputeBackend {
-    fn matvec(mut out: [f32], mut scratch: bllama.quant.Activations, kind: u32, w: [u8], x: [f32]) -> () {
-        scratch.set(kind, x)
-        let row_bytes = w.len() / out.len()
-        let interleaved = bllama.quant.is_interleaved(kind, out.len())
-        for r in 0..out.len() { out[r] = scratch.dot(kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes]) }
+    fn matvec(mut out: [f32], mut scratch: bllama.quant.Activations, file: [u8], m: bllama.weights.Matrix, x: [f32]) -> () {
+        multiply(mut out, mut scratch, file, m, x)
     }
     fn rmsnorm(mut out: [f32], x: [f32], w: [u8], eps: f32) -> () { normalize(mut out, x, w, eps) }
     fn rope(mut x: [f32], pos: i64, head_dim: u64, theta: f32) -> () { rotate(mut x, pos, head_dim, theta) }

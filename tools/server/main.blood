@@ -14,6 +14,8 @@ struct Args {
     context_shift: bool,
     @cli.Command(short: "a", help: "Name of the model in replies; the file name if empty", default: "")
     alias: str,
+    @cli.Command(short: "t", help: "Threads that do the maths; 0 uses half of the CPUs", default: "0")
+    threads: u64,
     @cli.Command(help: "How many requests to generate at once", default: "1")
     parallel: u64,
     @cli.Command(help: "How many more requests may wait", default: "16")
@@ -31,9 +33,13 @@ const MAX_CACHE_BYTES: u64 = 8589934592
 struct Failure { message: str }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
         try {
-            run(cli.parse<Args>(std.os.args())?)?
+            let a = cli.parse<Args>(std.os.args())?
+            let engine = load(a)?
+            let crew = bllama.crew.Crew.new(bllama.crew.threads(a.threads, std.tasks.Tasks.width()))
+            defer crew.release()
+            run_with(crew, a, engine)?
             0
         } catch {
             std.sys.IoError { .. } => report("could not read the model or open the port"),
@@ -43,19 +49,29 @@ pub fn main() -> u8 {
     }
 }
 
+/// `run` with the crew's helpers working beside it.
+fn run_with(crew: bllama.crew.Crew, a: Args, engine: bllama.server.Engine) -> ()
+needs {
+    std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    std.tasks.Tasks, http.SseHub,
+} fails { std.sys.IoError, Failure } {
+    scope {
+        let helpers = fork { crew.help(engine.file) }
+        defer {
+            crew.stop()
+            move helpers.join_ok()
+        }
+        provide { bllama.crew.Shared(crew) } { run(a, engine)? }
+    }
+}
+
 fn report(message: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("bllama-server: $message")
     1
 }
 
-fn run(a: Args) -> ()
-needs {
-    std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
-    std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
-} fails { std.sys.IoError, Failure } {
+fn load(a: Args) -> bllama.server.Engine needs { std.sys.Fs } fails { std.sys.IoError, Failure } {
     if a.parallel == 0 || a.parallel > 64 { fail Failure { message: "--parallel must be from 1 to 64" } }
-    if a.queue > 1024 { fail Failure { message: "--queue must be at most 1024" } }
-    if a.timeout == 0 || a.timeout > 86400 { fail Failure { message: "--timeout must be from 1 to 86400" } }
     let name = if a.alias.is_empty() { file_name(a.model) } else { a.alias.clone() }
     let file = std.sys.Fs.read(a.model)?
     let engine = bllama.server.Engine.load(move file, name, a.ctx, a.context_shift) catch {
@@ -64,12 +80,22 @@ needs {
     if a.ctx == 0 && engine.model.config.cache_bytes(engine.ctx) > MAX_CACHE_BYTES / a.parallel {
         fail Failure { message: "the model's own context of ${engine.ctx} tokens needs too much memory; choose one with --ctx" }
     }
+    engine
+}
+
+fn run(a: Args, engine: bllama.server.Engine) -> ()
+needs {
+    std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
+} fails { std.sys.IoError, Failure } {
+    if a.queue > 1024 { fail Failure { message: "--queue must be at most 1024" } }
+    if a.timeout == 0 || a.timeout > 86400 { fail Failure { message: "--timeout must be from 1 to 86400" } }
     let options = Options { port: a.port, slots: a.parallel, queue: a.queue, timeout_ns: a.timeout * SECOND, max_body: a.max_body }
     let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
     defer signals.close() ?? ()
     let (server, handle) = bind(options)?
     defer handle.release()
-    std.sys.Stdio.eprintln("bllama-server: $name is ready on http://127.0.0.1:${handle.port()}")
+    std.sys.Stdio.eprintln("bllama-server: ${engine.name} is ready on http://127.0.0.1:${handle.port()}")
     serve(engine, options, move server, handle, signals) catch {
         std.sys.IoError { kind, .. } => fail Failure { message: "the server stopped: $kind" },
         _ => fail Failure { message: "the server could not start" },

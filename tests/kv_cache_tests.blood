@@ -11,23 +11,23 @@ struct Run { model: str, ctx: u64, steps: Vec<Step> }
 struct Golden { runs: Vec<Run> }
 
 test "stories15M F32 after cache edits" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } { replay("stories15M.gguf")? }
+    provide { std.sys.Host, bllama.backend.SingleThread } { replay("stories15M.gguf")? }
 }
 
 test "stories15M Q8_0 after cache edits" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } { replay("stories15M-q8_0.gguf")? }
+    provide { std.sys.Host, bllama.backend.SingleThread } { replay("stories15M-q8_0.gguf")? }
 }
 
 test "stories15M Q4_0 after cache edits" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } { replay("stories15M-q4_0.gguf")? }
+    provide { std.sys.Host, bllama.backend.SingleThread } { replay("stories15M-q4_0.gguf")? }
 }
 
 test "SmolLM2 Q4_K_M after cache edits" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } { replay("SmolLM2-135M-Instruct-Q4_K_M.gguf")? }
+    provide { std.sys.Host, bllama.backend.SingleThread } { replay("SmolLM2-135M-Instruct-Q4_K_M.gguf")? }
 }
 
 test "stories110M F16 after cache edits" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.Cpu } { replay("llama2.c-stories110M.f16.gguf")? }
+    provide { std.sys.Host, bllama.backend.SingleThread } { replay("llama2.c-stories110M.f16.gguf")? }
 }
 
 /// Repeats every step recorded for one model and compares a hash of all logits after each.

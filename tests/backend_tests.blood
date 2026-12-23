@@ -10,7 +10,7 @@ fn le(v: [f32]) -> Vec<u8> {
 fn near(a: f32, b: f64) -> bool { std.f64.abs(a.to_f64() - b) <= 1e-6 * std.f64.max(1.0, std.f64.abs(b)) }
 
 test "matvec covers whole blocks and the tail" {
-    provide { std.tasks.PoolTasks, bllama.backend.Cpu } {
+    provide { bllama.backend.SingleThread } {
         // Row r holds (r + 1) * c; whole numbers this small are exact in F32.
         for cols in [1u64, 7, 32, 45, 288] {
             let w: Vec<f32> = []
@@ -19,14 +19,16 @@ test "matvec covers whole blocks and the tail" {
             for c in 0..cols { x.push((c % 5).to_f32()); sum += c * (c % 5) }
             for r in 0..3u64 { for c in 0..cols { w.push(((r + 1) * c).to_f32()) } }
             let out: [f32; 3] = [9.0, 9.0, 9.0]
-            bllama.backend.ComputeBackend.matvec(mut out, mut bllama.quant.Activations.new(), bllama.quant.F32, le(w), x)
+            let file = le(w)
+            let m = bllama.weights.Matrix { span: gguf.Span { offset: 0, len: file.len() }, kind: bllama.quant.F32 }
+            bllama.backend.ComputeBackend.matvec(mut out, mut bllama.quant.Activations.new(), file, m, x)
             for r in 0..3u64 { assert out[r] == ((r + 1) * sum).to_f32() }
         }
     }
 }
 
 test "rmsnorm" {
-    provide { std.tasks.PoolTasks, bllama.backend.Cpu } {
+    provide { bllama.backend.SingleThread } {
         let out: [f32; 2] = [0.0, 0.0]
         bllama.backend.ComputeBackend.rmsnorm(mut out, [3.0f32, 4.0], le([1.0f32, 2.0]), 0.5)
         assert near(out[0], 3.0 / std.f64.sqrt(13.0))
@@ -35,7 +37,7 @@ test "rmsnorm" {
 }
 
 test "rope rotates adjacent pairs in every head" {
-    provide { std.tasks.PoolTasks, bllama.backend.Cpu } {
+    provide { bllama.backend.SingleThread } {
         let x: [f32; 8] = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0]
         bllama.backend.ComputeBackend.rope(mut x, 0, 4, 10000.0)
         assert x[0] == 1.0 && x[1] == 0.0 && x[2] == 0.0 && x[3] == 1.0
@@ -50,7 +52,7 @@ test "rope rotates adjacent pairs in every head" {
 }
 
 test "softmax handles large scores" {
-    provide { std.tasks.PoolTasks, bllama.backend.Cpu } {
+    provide { bllama.backend.SingleThread } {
         let x: [f32; 3] = [1000.0, 1001.0, 1002.0]
         bllama.backend.ComputeBackend.softmax(mut x)
         let z = 1.0 + std.f64.exp(-1.0) + std.f64.exp(-2.0)
@@ -60,7 +62,7 @@ test "softmax handles large scores" {
 }
 
 test "silu_mul" {
-    provide { std.tasks.PoolTasks, bllama.backend.Cpu } {
+    provide { bllama.backend.SingleThread } {
         let gate: [f32; 3] = [0.0, 1.0, -2.0]
         bllama.backend.ComputeBackend.silu_mul(mut gate, [5.0f32, 2.0, 3.0])
         assert gate[0] == 0.0
@@ -70,7 +72,7 @@ test "silu_mul" {
 }
 
 test "attend mixes values by key similarity" {
-    provide { std.tasks.PoolTasks, bllama.backend.Cpu } {
+    provide { bllama.backend.SingleThread } {
         let out: [f32; 2] = [0.0, 0.0]
         let scores: [f32; 2] = [0.0, 0.0]
         // Stride 3: the third float of each entry belongs to another head.
