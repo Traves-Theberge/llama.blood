@@ -67,5 +67,7 @@ Check off items only after passing their corresponding parity gate in `docs/HAND
 
 - [ ] **#16 — Write property tests & model checks**
   - Fuzz the GGUF parser with malformed byte streams and use verify on KV-cache eviction / context shifting invariants
-- [ ] **#17 — Compile to WebAssembly or attach GPU FFI**
+  - KV half passed 2026-12-23: shift, truncate and clear match llama.cpp's logits bit for bit on 5 models, and `tests/verify_kv.blood` proves 5 invariants over every reachable state for capacities 1–6 with up to 2 protected tokens. Larger caches are not covered by the proof
+- [x] **#17 — Compile to WebAssembly or attach GPU FFI**
   - Provide a Wasm build for in-browser small models, or bind Metal/CUDA/Vulkan kernels behind your ComputeBackend effect
+  - Passed 2026-12-23 (WebAssembly; no GPU backend): `node tools/web/check.mjs` finds every logit bit-identical to llama.cpp over 32 greedy tokens for stories15M F32 (1,024,000 logits), stories15M Q4_0 (1,024,000) and SmolLM2 Q4_K_M (1,572,864). SmolLM2 also answered a chat message in Chrome
