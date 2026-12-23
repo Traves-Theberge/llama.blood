@@ -24,6 +24,9 @@ struct Args {
     max_body: u64,
 }
 
+/// Most memory the KV caches may take when the model file, not the user, chose the context size.
+const MAX_CACHE_BYTES: u64 = 8589934592
+
 /// A failure to show the user.
 struct Failure { message: str }
 
@@ -57,6 +60,9 @@ needs {
     let file = std.sys.Fs.read(a.model)?
     let engine = bllama.server.Engine.load(move file, name, a.ctx, a.context_shift) catch {
         why => fail Failure { message: "cannot load the model: $why" }
+    }
+    if a.ctx == 0 && engine.model.config.cache_bytes(engine.ctx) > MAX_CACHE_BYTES / a.parallel {
+        fail Failure { message: "the model's own context of ${engine.ctx} tokens needs too much memory; choose one with --ctx" }
     }
     let options = Options { port: a.port, slots: a.parallel, queue: a.queue, timeout_ns: a.timeout * SECOND, max_body: a.max_body }
     let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?

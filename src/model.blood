@@ -7,6 +7,10 @@ pub enum ModelError { MissingKey, Unsupported, BadShape, MissingTensor, ContextF
 /// Largest accepted value for any size in the metadata.
 const MAX_SIZE: u64 = 1048576
 
+/// Most tensors a file may have: llama.cpp allows 512 layers, and Llama layers have 9 tensors.
+/// Finding a tensor scans the whole list, so without a limit loading could take hours.
+const MAX_TENSORS: u64 = 8192
+
 pub struct Config {
     pub dim: u64,
     pub hidden: u64,
@@ -72,6 +76,7 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
 }
 
 fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
+    if info.tensor_count > MAX_TENSORS { fail .Unsupported }
     let dim = size(file, "llama.embedding_length")?
     let heads = size(file, "llama.attention.head_count")?
     let kv_heads = size_or(file, "llama.attention.head_count_kv", heads)?
@@ -90,6 +95,8 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
     let .Some(embedding) = gguf.find_tensor(file, info, "token_embd.weight") else { fail .MissingTensor }
     let vocab = embedding.dims[1]
     if vocab > MAX_SIZE { fail .Unsupported }
+    // Otherwise the model could choose tokens that the tokenizer doesn't have.
+    if gguf.get_array_info(file, "tokenizer.ggml.tokens") is .Some(tokens) && tokens.count != vocab { fail .BadShape }
     Config {
         dim,
         hidden: size(file, "llama.feed_forward_length")?,
@@ -137,6 +144,10 @@ pub struct Session {
     priv scores: Vec<f32>,
     priv rounded: bllama.quant.Activations,
 }
+
+/// Bytes a KV cache of `ctx` tokens takes. Every size is at most 2^20 and each head adds to `dim`, so
+/// this cannot overflow for contexts of up to 2^20 tokens.
+pub fn Config.cache_bytes(c: Config, ctx: u64) -> u64 { c.layers * ctx * (c.kv_heads * c.head_dim) * 8 }
 
 pub fn Session.new(c: Config, ctx: u64) -> Session {
     let cache = c.layers * ctx * c.kv_heads * c.head_dim

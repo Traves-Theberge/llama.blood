@@ -124,21 +124,22 @@ fails { std.sys.IoError, Failure } {
     let info = bllama.loader.open(file) catch { e => fail Failure { message: "cannot load the model: $e" } }
     let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch { e => fail Failure { message: "cannot use the vocabulary: $e" } }
     let model = bllama.model.Model.load(file, info) catch { e => fail Failure { message: "cannot use the weights: $e" } }
-    let ctx = if a.ctx == 0 { model.config.train_ctx } else { a.ctx }
-    if ctx > MAX_CTX { fail Failure { message: "the context can have at most $MAX_CTX tokens" } }
+    let limit = if a.ctx == 0 { model.config.train_ctx } else { a.ctx }
+    if limit > MAX_CTX { fail Failure { message: "the context can have at most $MAX_CTX tokens" } }
     // llama.cpp rounds the same way, which decides when a long text runs out of room.
-    let session = bllama.model.Session.new(model.config, (ctx + 255) / 256 * 256)
+    let ctx = (limit + 255) / 256 * 256
 
-    let choices = settings(a, session.ctx)?
+    let choices = settings(a, ctx)?
     let sampler = bllama.sampler.Sampler.new(choices, tokenizer) catch {
         e => fail Failure { message: "cannot use these sampling settings: $e" }
     }
 
     let dump = TokenDump { prompt_tokens: prompt_tokens(a, file, tokenizer)?, generated_tokens: [] }
     let prompt_len = dump.prompt_tokens.len()
-    if prompt_len > session.ctx - 4 {
-        fail Failure { message: "the prompt has $prompt_len tokens, but the context only has room for ${session.ctx - 4}" }
+    if prompt_len > ctx - 4 {
+        fail Failure { message: "the prompt has $prompt_len tokens, but the context only has room for ${ctx - 4}" }
     }
+    let session = bllama.model.Session.new(model.config, context_size(ctx, prompt_len, a.max_tokens))
     let logits = std.bytes.Bytes.new()
     for id in dump.prompt_tokens {
         step(model, file, mut session, id)?
@@ -155,7 +156,7 @@ fails { std.sys.IoError, Failure } {
         if tokenizer.is_end(id) { break }
         std.sys.Stdio.write_out(text.push(tokenizer, id) catch { e => fail Failure { message: "cannot decode token $id: $e" } })?
         if dump.generated_tokens.len() == a.max_tokens { break }
-        if bllama.kv.completion_shift(session.pos, session.ctx, 1, prompt_len, a.keep, tokenizer.add_bos) is .Some(shift) {
+        if bllama.kv.completion_shift(session.pos, ctx, 1, prompt_len, a.keep, tokenizer.add_bos) is .Some(shift) {
             if !a.context_shift { break }
             session.shift(shift.keep, shift.discard)
         }
@@ -166,6 +167,12 @@ fails { std.sys.IoError, Failure } {
 
     if !a.logits_out.is_empty() { std.sys.Fs.write(a.logits_out, logits.into_vec())? }
     if !a.tokens_out.is_empty() { std.sys.write_text(a.tokens_out, std.json.encode(dump))? }
+}
+
+/// How many tokens to make room for: `limit`, or fewer if the run cannot fill that many. A model
+/// file can claim a context of a million tokens, whose cache would not fit in memory.
+pub fn context_size(limit: u64, prompt: u64, generated: u64) -> u64 {
+    if prompt < limit && generated < limit - prompt { prompt + generated } else { limit }
 }
 
 fn step(m: bllama.model.Model, file: [u8], mut s: bllama.model.Session, id: u32) -> ()

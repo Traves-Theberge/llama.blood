@@ -15,6 +15,10 @@ const KIND_USER: u32 = 4
 const KIND_UNUSED: u32 = 5
 const KIND_BYTE: u32 = 6
 
+/// Longest BPE piece, in bytes, that may contain characters standing for no byte. Each of those
+/// decodes to a copy of the whole piece, so a long one would decode to far more text than the file.
+const MAX_UNSPELLABLE: u64 = 256
+
 /// Tokens that end a reply, whatever the file says about them. The list is llama.cpp's.
 const END_PIECES: [str; 24] = [
     "<|eot_id|>", "<|eot|>", "<|im_end|>", "<|end|>", "<|return|>", "<|call|>", "<|flush|>", "<|calls|>",
@@ -46,7 +50,7 @@ pub struct Tokenizer {
     priv pieces: Vec<str>,
     priv scores: Vec<f32>,
     priv kinds: Vec<u32>,
-    priv ids: Map<str, u32>,
+    priv ids: std.SecureMap<str, u32>,
     /// SentencePiece only: the token for each byte.
     priv byte_ids: Vec<u32>,
     priv bpe: std.Option<Bpe>,
@@ -63,7 +67,7 @@ pub struct Tokenizer {
 struct Bpe {
     splitter: bllama.bpe.Splitter,
     /// Rank of each `left right` pair; lower ranks merge first.
-    ranks: Map<str, u32>,
+    ranks: std.SecureMap<str, u32>,
     byte_chars: Vec<str>,
 }
 
@@ -76,7 +80,7 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
     let pieces = strings(file, "tokenizer.ggml.tokens")?
     let count = pieces.len()
     if count == 0 { fail .BadVocab }
-    let ids: Map<str, u32> = Map.new()
+    let ids: std.SecureMap<str, u32> = std.SecureMap.with_key(hash_key(pieces))
     for id in 0..count { ids.insert(pieces[id].clone(), id.to_u32()) }
     let kinds = words(file, "tokenizer.ggml.token_type", .Int32, count)?
 
@@ -92,7 +96,7 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
             let name = "<0x"
             name.push(std.enc.hex_str_in([b.to_u8()], .Upper))
             name.push(">")
-            let .Some(id) = ids.lookup_str(name) else { fail .BadVocab }
+            let .Some(id) = ids.get_cloned_str(name) else { fail .BadVocab }
             byte_ids.push(id)
         }
     }
@@ -118,10 +122,15 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
     let _after = marker(file, ids, mut kinds, "tokenizer.ggml.fim_suf_token_id", AFTER_PIECES)
     let _middle = marker(file, ids, mut kinds, "tokenizer.ggml.fim_mid_token_id", MIDDLE_PIECES)
     for piece in END_PIECES {
-        if ids.lookup_str(piece) is .Some(id) {
+        if ids.get_cloned_str(piece) is .Some(id) {
             kinds[id.to_u64()] = KIND_CONTROL
             if !ends.contains(id) { ends.push(id) }
         }
+    }
+
+    for id in 0..count {
+        let piece: view str = pieces[id]
+        if is_bpe && piece.len() > MAX_UNSPELLABLE && is_spelled(kinds[id]) && !bllama.bpe.is_spellable(piece) { fail .BadVocab }
     }
 
     let special: Vec<u32> = []
@@ -144,10 +153,10 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
 
 /// The token named by metadata `key`, or else the first of `pieces` in the vocabulary.
 /// One found by name counts as a control token, whatever its type says.
-fn marker(file: [u8], ids: Map<str, u32>, mut kinds: Vec<u32>, key: str, pieces: [str]) -> std.Option<u32> {
+fn marker(file: [u8], ids: std.SecureMap<str, u32>, mut kinds: Vec<u32>, key: str, pieces: [str]) -> std.Option<u32> {
     if gguf.get_u32(file, key) is .Some(id) { return .Some(id) }
     for piece in pieces {
-        if ids.lookup_str(piece) is .Some(id) {
+        if ids.get_cloned_str(piece) is .Some(id) {
             kinds[id.to_u64()] = KIND_CONTROL
             return .Some(id)
         }
@@ -158,10 +167,11 @@ fn marker(file: [u8], ids: Map<str, u32>, mut kinds: Vec<u32>, key: str, pieces:
 fn load_bpe(file: [u8]) -> Bpe fails { TokenizerError } {
     // A wrong splitter gives slightly wrong tokens, so refuse the ones we don't know.
     let .Some(splitter) = bllama.bpe.splitter(gguf.get_str(file, "tokenizer.ggml.pre") ?? "") else { fail .Unsupported }
-    let ranks: Map<str, u32> = Map.new()
+    let merges = strings(file, "tokenizer.ggml.merges")?
+    let ranks: std.SecureMap<str, u32> = std.SecureMap.with_key(hash_key(merges))
     let rank: u32 = 0
-    for merge in strings(file, "tokenizer.ggml.merges")? {
-        if ranks.lookup_str(merge).is_none() { ranks.insert(merge.clone(), rank) }
+    for merge in merges {
+        if ranks.get_cloned_str(merge).is_none() { ranks.insert(merge.clone(), rank) }
         rank += 1
     }
     // Ranks are compared as F32, which is exact up to 2^24.
@@ -169,8 +179,24 @@ fn load_bpe(file: [u8]) -> Bpe fails { TokenizerError } {
     Bpe { splitter, ranks, byte_chars: bllama.bpe.byte_chars() }
 }
 
+/// Whether a BPE token of this kind is decoded character by character.
+fn is_spelled(kind: u32) -> bool {
+    kind != KIND_CONTROL && kind != KIND_UNKNOWN && kind != KIND_UNUSED && kind != KIND_USER
+}
+
 /// Whether generation stops at `id`.
 pub fn Tokenizer.is_end(t: Tokenizer, id: u32) -> bool { t.ends.contains(id) }
+
+/// A hash key made from the strings a map will hold. With a fixed key, a file could be written whose
+/// strings all collide, and loading it would take time quadratic in its size.
+fn hash_key(items: [str]) -> std.crypto.SipKey {
+    let h = std.hash.Blake3.new()
+    for item in items { h.update(item) }
+    let digest = h.finish()
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16u64 { key[i] = digest[i] }
+    std.crypto.SipKey.from_bytes(key)
+}
 
 /// Reads a metadata array of strings.
 fn strings(file: [u8], key: str) -> Vec<str> fails { TokenizerError } {
@@ -317,12 +343,12 @@ fn Tokenizer.join(t: Tokenizer, escaped: str, mut out: Vec<u32>) {
     for s in symbols {
         if s.len == 0 { continue }
         let piece: view str = escaped[s.start..s.start + s.len]
-        if t.ids.lookup_str(piece) is .Some(id) {
+        if t.ids.get_cloned_str(piece) is .Some(id) {
             out.push(id)
         } else if t.bpe.is_some() {
             // A byte the vocabulary has no token for. Like llama.cpp, keep only ASCII characters.
             for i in 0..piece.len() {
-                if piece.byte(i) < 128 && t.ids.lookup_str(piece[i..i + 1]) is .Some(id) { out.push(id) }
+                if piece.byte(i) < 128 && t.ids.get_cloned_str(piece[i..i + 1]) is .Some(id) { out.push(id) }
             }
         } else {
             for i in 0..piece.len() { out.push(t.byte_ids[piece.byte(i).to_u64()]) }
@@ -340,11 +366,11 @@ fn Tokenizer.propose(
         let pair = text[start..start + symbols[left].len]
         pair.push(" ")
         pair.push(text[symbols[right].start..start + len])
-        if bpe.ranks.lookup_str(pair) is .Some(rank) { queue.push(Merge { score: -rank.to_f32(), left, right, len }) }
+        if bpe.ranks.get_cloned_str(pair) is .Some(rank) { queue.push(Merge { score: -rank.to_f32(), left, right, len }) }
         return
     }
     let piece: view str = text[start..start + len]
-    if t.ids.lookup_str(piece) is .Some(id) {
+    if t.ids.get_cloned_str(piece) is .Some(id) {
         queue.push(Merge { score: t.scores[id.to_u64()], left, right, len })
     }
 }
