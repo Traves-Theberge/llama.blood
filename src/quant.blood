@@ -98,8 +98,8 @@ fn Activations.dot_q8_0(a: Activations, row: [u8]) -> f32 {
         let first = std.simd.i8x16.sdot(zero, std.simd.i8x16.load(row, at + 2), std.simd.i8x16.load_slice(a.q, b * 32))
         let second = std.simd.i8x16.sdot(zero, std.simd.i8x16.load(row, at + 18), std.simd.i8x16.load_slice(a.q, b * 32 + 16))
         let scale = std.simd.f32x4.splat(halves(row, at).lane(0) * a.scale[b])
-        low = std.simd.f32x4.fma(scale, first.to_f32(), low)
-        high = std.simd.f32x4.fma(scale, second.to_f32(), high)
+        low = bllama.fma.x4(scale, first.to_f32(), low)
+        high = bllama.fma.x4(scale, second.to_f32(), high)
     }
     let l = std.simd.f32x4.to_array(low)
     let h = std.simd.f32x4.to_array(high)
@@ -131,7 +131,7 @@ fn Activations.dot_q4_0(a: Activations, row: [u8]) -> f32 {
             w[i + 16] = ((byte >> 4) - 8).to_i8()
         }
         let scale = std.simd.f32x8.splat(f16_le(row, at) * a.scale[b])
-        acc = std.simd.f32x8.fma(scale, dot_lanes(w, a.q, b * 32).to_f32(), acc)
+        acc = bllama.fma.x8(scale, dot_lanes(w, a.q, b * 32).to_f32(), acc)
     }
     bllama.mathf.sum8(std.simd.f32x8.to_array(acc))
 }
@@ -143,7 +143,7 @@ fn Activations.dot_q5_0(a: Activations, row: [u8]) -> f32 {
         let block = row[b * 22..b * 22 + 22]
         unpack_q5_0(block, mut w)
         let scale = std.simd.f32x8.splat(f16_le(block, 0) * a.scale[b])
-        acc = std.simd.f32x8.fma(scale, dot_lanes(w, a.q, b * 32).to_f32(), acc)
+        acc = bllama.fma.x8(scale, dot_lanes(w, a.q, b * 32).to_f32(), acc)
     }
     bllama.mathf.sum8(std.simd.f32x8.to_array(acc))
 }
@@ -204,7 +204,7 @@ fn Activations.dot_q4_k(a: Activations, row: [u8]) -> f32 {
             mins[j / 2] += min * (a.sums[b * 16 + j * 2] + a.sums[b * 16 + j * 2 + 1])
         }
         let scale = std.simd.f32x8.splat(f16_le(block, 0) * a.scale[b])
-        acc = std.simd.f32x8.fma(scale, std.simd.i32x8.from_array(ints).to_f32(), acc)
+        acc = bllama.fma.x8(scale, std.simd.i32x8.from_array(ints).to_f32(), acc)
         let min_scale = -(f16_le(block, 2) * a.scale[b])
         for k in 0..4u64 { min_acc[k] = std.f32.fma(min_scale, mins[k].to_f32(), min_acc[k]) }
     }
@@ -237,7 +237,7 @@ fn Activations.dot_q6_k(a: Activations, row: [u8]) -> f32 {
         ]) - std.simd.i32x8.from_array(offsets)
         // The scale is the block's last two bytes, so load the 16 bytes that end with it.
         let scale = std.simd.f32x8.splat(halves(block, 194).lane(7) * a.scale[b])
-        acc = std.simd.f32x8.fma(scale, ints.to_f32(), acc)
+        acc = bllama.fma.x8(scale, ints.to_f32(), acc)
     }
     bllama.mathf.sum8(std.simd.f32x8.to_array(acc))
 }
@@ -349,10 +349,10 @@ fn dot_f32(w: [u8], x: [f32]) -> f32 {
     let whole = x.len() / 32 * 32
     let i: u64 = 0
     while i < whole {
-        s0 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4), std.simd.f32x8.load_slice(x, i), s0)
-        s1 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 32), std.simd.f32x8.load_slice(x, i + 8), s1)
-        s2 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 64), std.simd.f32x8.load_slice(x, i + 16), s2)
-        s3 = std.simd.f32x8.fma(std.simd.f32x8.load(w, i * 4 + 96), std.simd.f32x8.load_slice(x, i + 24), s3)
+        s0 = bllama.fma.x8(std.simd.f32x8.load(w, i * 4), std.simd.f32x8.load_slice(x, i), s0)
+        s1 = bllama.fma.x8(std.simd.f32x8.load(w, i * 4 + 32), std.simd.f32x8.load_slice(x, i + 8), s1)
+        s2 = bllama.fma.x8(std.simd.f32x8.load(w, i * 4 + 64), std.simd.f32x8.load_slice(x, i + 16), s2)
+        s3 = bllama.fma.x8(std.simd.f32x8.load(w, i * 4 + 96), std.simd.f32x8.load_slice(x, i + 24), s3)
         i += 32
     }
     let total = sum_vectors(s0, s1, s2, s3)
@@ -368,14 +368,14 @@ fn dot_f16(w: [u8], x: [f32]) -> f32 {
     let s3 = s0
     let i: u64 = 0
     while i + 32 <= x.len() {
-        s0 = std.simd.f32x8.fma(std.simd.f16x8.load(w, i * 2).to_f32(), std.simd.f32x8.load_slice(x, i), s0)
-        s1 = std.simd.f32x8.fma(std.simd.f16x8.load(w, i * 2 + 16).to_f32(), std.simd.f32x8.load_slice(x, i + 8), s1)
-        s2 = std.simd.f32x8.fma(std.simd.f16x8.load(w, i * 2 + 32).to_f32(), std.simd.f32x8.load_slice(x, i + 16), s2)
-        s3 = std.simd.f32x8.fma(std.simd.f16x8.load(w, i * 2 + 48).to_f32(), std.simd.f32x8.load_slice(x, i + 24), s3)
+        s0 = bllama.fma.x8(std.simd.f16x8.load(w, i * 2).to_f32(), std.simd.f32x8.load_slice(x, i), s0)
+        s1 = bllama.fma.x8(std.simd.f16x8.load(w, i * 2 + 16).to_f32(), std.simd.f32x8.load_slice(x, i + 8), s1)
+        s2 = bllama.fma.x8(std.simd.f16x8.load(w, i * 2 + 32).to_f32(), std.simd.f32x8.load_slice(x, i + 16), s2)
+        s3 = bllama.fma.x8(std.simd.f16x8.load(w, i * 2 + 48).to_f32(), std.simd.f32x8.load_slice(x, i + 24), s3)
         i += 32
     }
     while i + 8 <= x.len() {
-        s0 = std.simd.f32x8.fma(std.simd.f16x8.load(w, i * 2).to_f32(), std.simd.f32x8.load_slice(x, i), s0)
+        s0 = bllama.fma.x8(std.simd.f16x8.load(w, i * 2).to_f32(), std.simd.f32x8.load_slice(x, i), s0)
         i += 8
     }
     let sums = std.simd.f32x8.add(std.simd.f32x8.add(s0, s1), std.simd.f32x8.add(s2, s3))

@@ -1,0 +1,73 @@
+namespace bllama_web.engine_tests
+
+@derive(std.Json)
+struct Golden {
+    model: str, prompt: str, prompt_tokens: Vec<u32>, generated_tokens: Vec<u32>,
+    decoded_text: str, vocab_size: u64, logit_steps: u64, kv_cache_type: str,
+}
+
+fn model(name: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.sys.Env.var("BLLAMA_MODELS") ?? "models"
+    std.sys.Fs.read("$dir/$name")?
+}
+
+fn message(out: [u8], len: u32) -> str fails { std.Malformed } { std.text.from_utf8_slice(out[0..len.to_u64()])? }
+
+test "two runs through the exported functions match the golden run" {
+    provide { std.sys.Host } {
+        let golden = std.json.decode<Golden>(std.sys.Fs.read_text("parity/fixtures/golden/ref_golden.json")?)?
+        let expected = std.sys.Fs.read("parity/fixtures/golden/ref_logits.f32")?
+        let file = model("stories15M.gguf")?
+        let out: [u8; 256] = [0; 256]
+        let len: u32 = 0
+        let engine = bllama_web.load(file, 64, mut out, mut len)
+        assert engine != 0
+        defer bllama_web.free(engine)
+        for _run in 0..2u64 {
+            assert bllama_web.start(engine, golden.prompt, 32, 0, 0.0, 0, mut out) == 0
+            let text = ""
+            let r = std.bytes.Reader.new(expected)
+            let steps: u64 = 0
+            while bllama_web.step(engine, file, mut out, mut len) == 0 {
+                text.push(message(out, len)?)
+                steps += 1
+                if steps < golden.prompt_tokens.len() { continue }
+                let scores: [f32; 32000] = [0.0; 32000]
+                assert bllama_web.logits(engine, mut scores) == 32000
+                for v in scores { assert v.to_bits() == (r.u32_le() ?? 0) }
+            }
+            text.push(message(out, len)?)
+            assert text == golden.decoded_text
+            let ids: [u32; 37] = [0; 37]
+            assert bllama_web.tokens(engine, mut ids) == 37
+            assert ids[5..37] == golden.generated_tokens.view_of()
+        }
+    }
+}
+
+test "problems are reported as text" {
+    provide { std.sys.Host } {
+        let out: [u8; 256] = [0; 256]
+        let len: u32 = 0
+        assert bllama_web.load(std.sys.Fs.read("parity/fixtures/malformed/bad_magic.gguf")?, 64, mut out, mut len) == 0
+        assert message(out, len)?.starts_with("Cannot load the model")
+        // A valid file that is not a language model.
+        assert bllama_web.load(std.sys.Fs.read("parity/fixtures/synthetic_valid.gguf")?, 64, mut out, mut len) == 0
+        assert len > 0
+
+        let file = model("stories15M-q4_0.gguf")?
+        assert bllama_web.load(file, 0, mut out, mut len) == 0
+        assert message(out, len)?.contains("context size")
+        let engine = bllama_web.load(file, 4, mut out, mut len)
+        defer bllama_web.free(engine)
+        let failed = bllama_web.start(engine, "Once upon a time", 8, 0, 0.0, 0, mut out)
+        assert message(out, failed)? == "The prompt has 5 tokens, but there is only room for 4"
+        let not_text: [u8; 1] = [0xff]
+        assert bllama_web.start(engine, not_text, 8, 0, 0.0, 0, mut out) > 0
+        // The engine still works, and stops when its context is full.
+        assert bllama_web.start(engine, "Once", 8, 0, 0.0, 0, mut out) == 0
+        let steps: u64 = 0
+        while bllama_web.step(engine, file, mut out, mut len) == 0 { steps += 1 }
+        assert steps == 4
+    }
+}

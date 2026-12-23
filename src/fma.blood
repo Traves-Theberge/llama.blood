@@ -1,0 +1,78 @@
+/// Fused multiply-add of F32 vectors, `a * b + c` rounded once: Checklist Item #17.
+///
+/// WebAssembly has no such instruction, and the exact routine Blood calls instead takes one lane at
+/// a time. There, these work on pairs in F64, which holds every product exactly, and use that
+/// routine only for the rare lanes where going from F64 to F32 could round a second time.
+namespace bllama.fma
+
+@inline(always)
+pub fn x4(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>) -> simd<f32, 4> {
+    if std.os.target() is .Wasm { paired_x4(a, b, c) } else { std.simd.f32x4.fma(a, b, c) }
+}
+
+/// `x4` for WebAssembly.
+@inline(always)
+pub fn paired_x4(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>) -> simd<f32, 4> {
+    let p = Pair.of([a.lane(0), a.lane(1)], [b.lane(0), b.lane(1)], [c.lane(0), c.lane(1)])
+    let q = Pair.of([a.lane(2), a.lane(3)], [b.lane(2), b.lane(3)], [c.lane(2), c.lane(3)])
+    if p.rounds_twice() || q.rounds_twice() { return exact_x4(a, b, c) }
+    std.simd.f32x4.from_array([p.lane(0), p.lane(1), q.lane(0), q.lane(1)])
+}
+
+@inline(always)
+pub fn x8(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> {
+    if std.os.target() is .Wasm { paired_x8(a, b, c) } else { std.simd.f32x8.fma(a, b, c) }
+}
+
+/// `x8` for WebAssembly.
+@inline(always)
+pub fn paired_x8(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> {
+    let p = Pair.of([a.lane(0), a.lane(1)], [b.lane(0), b.lane(1)], [c.lane(0), c.lane(1)])
+    let q = Pair.of([a.lane(2), a.lane(3)], [b.lane(2), b.lane(3)], [c.lane(2), c.lane(3)])
+    let r = Pair.of([a.lane(4), a.lane(5)], [b.lane(4), b.lane(5)], [c.lane(4), c.lane(5)])
+    let s = Pair.of([a.lane(6), a.lane(7)], [b.lane(6), b.lane(7)], [c.lane(6), c.lane(7)])
+    if p.rounds_twice() || q.rounds_twice() || r.rounds_twice() || s.rounds_twice() { return exact_x8(a, b, c) }
+    std.simd.f32x8.from_array([p.lane(0), p.lane(1), q.lane(0), q.lane(1), r.lane(0), r.lane(1), s.lane(0), s.lane(1)])
+}
+
+@cold
+fn exact_x4(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.fma(a, b, c) }
+
+@cold
+fn exact_x8(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(a, b, c) }
+
+/// Two lanes in F64: exact products, and their sums with `added` rounded to F64.
+@derive(Copy)
+struct Pair { product: simd<f64, 2>, added: simd<f64, 2>, sum: simd<f64, 2> }
+
+@inline(always)
+fn Pair.of(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> Pair {
+    let product = std.simd.f64x2.mul(widen(a), widen(b))
+    let added = widen(c)
+    Pair { product, added, sum: std.simd.f64x2.add(product, added) }
+}
+
+@inline(always)
+fn widen(v: [f32; 2]) -> simd<f64, 2> { std.simd.f64x2.from_array([v[0].to_f64(), v[1].to_f64()]) }
+
+@inline(always)
+fn Pair.lane(p: Pair, i: u64) -> f32 { std.simd.f64x2.lane(p.sum, i).to_f32() }
+
+/// Whether a lane may have been rounded to F64 and then sit exactly between two F32 values: always
+/// possible below the smallest normal F32, otherwise only if the 29 bits F32 lacks are a one and 28 zeros.
+@inline(always)
+fn Pair.rounds_twice(p: Pair) -> bool {
+    let bytes: [u8; 16] = [0; 16]
+    std.simd.f64x2.store(p.sum, mut bytes, 0)
+    let low = std.simd.u32x4.load(bytes, 0) & std.simd.u32x4.from_array([0x1fffffff, 0, 0x1fffffff, 0])
+    let size = std.simd.f64x2.abs(p.sum)
+    let tiny = (size < std.simd.f64x2.splat(1.1754943508222875e-38)) & (size > std.simd.f64x2.splat(0.0))
+    let middle = low == std.simd.u32x4.from_array([0x10000000, 1, 0x10000000, 1])
+    (std.simd.boolx4.any(middle) || std.simd.boolx2.any(tiny)) && !p.is_exact()
+}
+
+/// Whether both sums are exact, so that only going to F32 rounds.
+fn Pair.is_exact(p: Pair) -> bool {
+    std.simd.boolx2.all(std.simd.f64x2.sub(p.sum, p.product) == p.added)
+        && std.simd.boolx2.all(std.simd.f64x2.sub(p.sum, p.added) == p.product)
+}

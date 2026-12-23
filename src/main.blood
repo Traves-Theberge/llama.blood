@@ -14,8 +14,12 @@ struct Args {
     system: str,
     @cli.Command(short: "n", help: "Most tokens to generate", default: "32")
     max_tokens: u64,
-    @cli.Command(short: "c", help: "Context size in tokens; 0 uses the model's own", default: "0")
+    @cli.Command(short: "c", help: "Context size in tokens, rounded up to a multiple of 256; 0 uses the model's own", default: "0")
     ctx: u64,
+    @cli.Command(help: "When the context is full, drop older tokens instead of stopping")
+    context_shift: bool,
+    @cli.Command(help: "How many prompt tokens a context shift keeps; -1 keeps them all", default: "0")
+    keep: i64,
     @cli.Command(short: "s", help: "Random seed; -1 picks one", default: "-1")
     seed: i64,
     @cli.Command(help: "Temperature; 0 always takes the likeliest token", default: "0.8")
@@ -69,6 +73,9 @@ struct Args {
 @derive(std.Json)
 struct TokenDump { prompt_tokens: Vec<u32>, generated_tokens: Vec<u32> }
 
+/// Largest accepted context size.
+const MAX_CTX: u64 = 1048576
+
 /// A failure to show the user.
 struct Failure { message: str }
 
@@ -117,7 +124,10 @@ fails { std.sys.IoError, Failure } {
     let info = bllama.loader.open(file) catch { e => fail Failure { message: "cannot load the model: $e" } }
     let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch { e => fail Failure { message: "cannot use the vocabulary: $e" } }
     let model = bllama.model.Model.load(file, info) catch { e => fail Failure { message: "cannot use the weights: $e" } }
-    let session = bllama.model.Session.new(model.config, if a.ctx == 0 { model.config.train_ctx } else { a.ctx })
+    let ctx = if a.ctx == 0 { model.config.train_ctx } else { a.ctx }
+    if ctx > MAX_CTX { fail Failure { message: "the context can have at most $MAX_CTX tokens" } }
+    // llama.cpp rounds the same way, which decides when a long text runs out of room.
+    let session = bllama.model.Session.new(model.config, (ctx + 255) / 256 * 256)
 
     let choices = settings(a, session.ctx)?
     let sampler = bllama.sampler.Sampler.new(choices, tokenizer) catch {
@@ -125,6 +135,10 @@ fails { std.sys.IoError, Failure } {
     }
 
     let dump = TokenDump { prompt_tokens: prompt_tokens(a, file, tokenizer)?, generated_tokens: [] }
+    let prompt_len = dump.prompt_tokens.len()
+    if prompt_len > session.ctx - 4 {
+        fail Failure { message: "the prompt has $prompt_len tokens, but the context only has room for ${session.ctx - 4}" }
+    }
     let logits = std.bytes.Bytes.new()
     for id in dump.prompt_tokens {
         step(model, file, mut session, id)?
@@ -140,7 +154,11 @@ fails { std.sys.IoError, Failure } {
         dump.generated_tokens.push(id)
         if tokenizer.is_end(id) { break }
         std.sys.Stdio.write_out(text.push(tokenizer, id) catch { e => fail Failure { message: "cannot decode token $id: $e" } })?
-        if dump.generated_tokens.len() == a.max_tokens || session.pos == session.ctx { break }
+        if dump.generated_tokens.len() == a.max_tokens { break }
+        if bllama.kv.completion_shift(session.pos, session.ctx, 1, prompt_len, a.keep, tokenizer.add_bos) is .Some(shift) {
+            if !a.context_shift { break }
+            session.shift(shift.keep, shift.discard)
+        }
         step(model, file, mut session, id)?
     }
     std.sys.Stdio.write_out(text.finish())?

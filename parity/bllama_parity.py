@@ -1745,6 +1745,121 @@ def cmd_dump_libm(args: argparse.Namespace) -> int:
         out[name] = rows
     Path(args.output).write_text(json.dumps(out) + "\n", encoding="utf-8")
     print(f"Wrote {sum(map(len, out.values()))} libm cases to {args.output}")
+
+
+def cache_script(rng: random.Random, n_ctx: int, full: bool, short: bool) -> list[tuple[str, int, int]]:
+    """Steps for one model: ("eval", count, 0), ("shift", keep, discard), ("truncate", len, 0), ("clear", 0, 0)."""
+    steps: list[tuple[str, int, int]] = []
+    used = 0
+
+    def add(op: str, a: int = 0, b: int = 0) -> None:
+        nonlocal used
+        steps.append((op, a, b))
+        used = {"eval": used + a, "shift": used - b, "truncate": a, "clear": 0}[op]
+
+    if full:
+        # Fill the cache and shift as llama-server does, until new tokens have wrapped around twice.
+        for keep in (1, 5, 1, 40):
+            add("eval", n_ctx - 1 - used)
+            add("shift", keep, (used - keep) // 2)
+        add("eval", 3)
+        add("clear")
+    add("eval", 8 if short else 24)
+    for _ in range(3 if short else 14):
+        op = rng.choice(["shift", "shift", "shift", "truncate", "clear"])
+        if op == "clear" and rng.random() < 0.6:
+            op = "shift"
+        if op == "shift":
+            # Sometimes twice in a row, so that rotations add up before they are applied.
+            for _ in range(rng.choice([1, 1, 2])):
+                keep = rng.randint(0, used - 2)
+                add("shift", keep, rng.randint(1, used - keep - 1))
+        elif op == "truncate":
+            add("truncate", rng.randint(1, used - 1))
+        else:
+            add("clear")
+        add("eval", rng.randint(1, 2 if short else 12) + (6 if used < 8 else 0))
+    return steps
+
+
+def cmd_dump_cache(args: argparse.Namespace) -> int:
+    """Run context shifts, truncations and clears in llama.cpp and record a hash of the logits after each."""
+    import llama_cpp  # type: ignore
+    from llama_cpp import Llama  # type: ignore
+
+    runs = []
+    for index, model in enumerate(args.model):
+        rng = random.Random(args.seed + index)
+        short = args.short and Path(model).stat().st_size > 100_000_000
+        llm = Llama(model_path=model, n_ctx=256, logits_all=True, type_k=0, type_v=0, verbose=False)
+        memory = llama_cpp.llama_get_memory(llm.ctx)
+        steps = []
+        for op, a, b in cache_script(rng, llm.n_ctx(), full=index == 0, short=short):
+            step: dict[str, Any] = {"op": op, "a": a, "b": b, "tokens": [], "logits_sha256": ""}
+            if op == "eval":
+                digest = hashlib.sha256()
+                for i in range(a):
+                    # Greedy text with a random token now and then, so that it does not repeat itself.
+                    if i == 0 or rng.random() < 0.2:
+                        token = rng.randrange(llm.n_vocab())
+                    else:
+                        token = int(llm._scores[llm.n_tokens - 1].argmax())
+                    llm.eval([token])
+                    step["tokens"].append(token)
+                    digest.update(llm._scores[llm.n_tokens - 1].astype("<f4").tobytes())
+                step["logits_sha256"] = digest.hexdigest()
+            elif op == "shift":
+                used = llm.n_tokens
+                if not llama_cpp.llama_memory_seq_rm(memory, 0, a, a + b):
+                    raise ValueError("llama_memory_seq_rm failed")
+                llama_cpp.llama_memory_seq_add(memory, 0, a + b, used, -b)
+                llm.n_tokens = used - b
+            elif op == "truncate":
+                if not llama_cpp.llama_memory_seq_rm(memory, 0, a, -1):
+                    raise ValueError("llama_memory_seq_rm failed")
+                llm.n_tokens = a
+            else:
+                llama_cpp.llama_memory_clear(memory, True)
+                llm.n_tokens = 0
+            steps.append(step)
+        runs.append({"model": Path(model).name, "ctx": llm.n_ctx(), "steps": steps})
+        print(f"{Path(model).name}: {sum(len(s['tokens']) for s in steps)} tokens, {len(steps)} steps")
+        del memory
+        llm.close()
+    Path(args.output).write_text(
+        '{"runs": [\n' + ",\n".join(
+            f'{{"model": {json.dumps(r["model"])}, "ctx": {r["ctx"]}, "steps": [\n'
+            + ",\n".join(json.dumps(s) for s in r["steps"]) + "\n]}" for r in runs
+        ) + "\n]}\n",
+        encoding="utf-8",
+    )
+    print(f"Wrote {args.output}")
+    return 0
+
+
+def cmd_dump_sincos(args: argparse.Namespace) -> int:
+    """Record glibc's sinf and cosf for negative angles, which K-shift uses."""
+    import ctypes as ct
+
+    libm = ct.CDLL("libm.so.6")
+    libm.sinf.restype = libm.cosf.restype = ct.c_float
+    libm.sinf.argtypes = libm.cosf.argtypes = [ct.c_float]
+
+    def bits(x: float) -> int:
+        return struct.unpack("<I", struct.pack("<f", x))[0]
+
+    positive = json.loads((FIXTURES_DIR / "golden" / "ref_sincos.json").read_text(encoding="utf-8"))["cases"]
+    xs = {c["x"] | 0x80000000 for c in positive}
+    # Where the nearest multiple of pi/2 changes, and just around it.
+    for k in range(0, 80):
+        middle = bits(-(2 * k + 1) * math.pi / 4)
+        xs.update(range(middle - 2, middle + 3))
+    cases = []
+    for x in sorted(xs):
+        value = struct.unpack("<f", struct.pack("<I", x))[0]
+        cases.append({"x": x, "sin": bits(libm.sinf(value)), "cos": bits(libm.cosf(value))})
+    Path(args.output).write_text(json.dumps({"cases": cases}, separators=(",", ":")) + "\n", encoding="utf-8")
+    print(f"Wrote {len(cases)} cases to {args.output}")
     return 0
 
 
@@ -1977,6 +2092,17 @@ def main() -> int:
     sp = sub.add_parser("dump-libm", help="Dump the C library's expf, logf, log2f and powf")
     sp.add_argument("-o", "--output", default=str(FIXTURES_DIR / "golden" / "ref_libm.json"))
     sp.set_defaults(func=cmd_dump_libm)
+
+    sp = sub.add_parser("dump-cache", help="Dump logits after KV cache shifts via llama-cpp-python")
+    sp.add_argument("-m", "--model", required=True, action="append", help="Repeat for more models")
+    sp.add_argument("-o", "--output", default=str(FIXTURES_DIR / "golden" / "ref_cache.json"))
+    sp.add_argument("--seed", type=int, default=20261223)
+    sp.add_argument("--short", action="store_true", help="Fewer steps for models over 100 MB, to keep the test quick")
+    sp.set_defaults(func=cmd_dump_cache)
+
+    sp = sub.add_parser("dump-sincos", help="Dump glibc sinf and cosf for negative angles (Linux)")
+    sp.add_argument("-o", "--output", default=str(FIXTURES_DIR / "golden" / "ref_sincos_negative.json"))
+    sp.set_defaults(func=cmd_dump_sincos)
 
     sp = sub.add_parser("parity-suite", help="Compare bllama with llama.cpp on many prompts")
     sp.add_argument("-m", "--model", required=True)

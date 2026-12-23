@@ -51,6 +51,7 @@ curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15
 | `-p, --prompt` | Text to continue |
 | `--chat`, `--system` | Send the prompt as a chat message, optionally with a system message |
 | `-n, --max-tokens` | Most tokens to generate (default 32) |
+| `--context-shift`, `--keep` | When the context is full, drop older tokens instead of stopping |
 | `-c, --ctx` | Context size in tokens (default: the model's own) |
 | `-s, --seed` | Random seed (default: a new one each time) |
 | `--temp`, `--top-k`, `--top-p`, `--min-p` | Sampling, with llama.cpp's defaults: 0.8, 40, 0.95 and 0.05 |
@@ -59,6 +60,17 @@ curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15
 | `--tokens-out` | Write prompt and generated token IDs as JSON |
 
 `--help` also lists typical, top-n-sigma, XTC, DRY, dynamic temperature and Mirostat sampling. The same seed picks the same tokens as llama.cpp.
+
+### In the browser
+
+The same engine builds to WebAssembly, with a small page that runs a model from your disk in a browser tab. Nothing is uploaded.
+
+```sh
+bash tools/web/build.sh
+python3 -m http.server 8080 --bind 127.0.0.1 -d out/web    # then open http://127.0.0.1:8080
+```
+
+Its logits are bit for bit the same as llama.cpp's too, but it runs on one thread and is much slower than the native build.
 
 ## Supported models
 
@@ -125,8 +137,9 @@ These are rough: `bllama` was timed as a whole program with startup subtracted, 
 | Chat templates | Done; all 55 of llama.cpp's built-in formats |
 | Sampling | Done; llama.cpp's whole default chain, and Mirostat |
 | OpenAI-compatible HTTP server | In progress |
-| Parser fuzzing, KV cache proofs | In progress |
-| WebAssembly build | In progress |
+| KV cache shift, truncate and clear | Done; bookkeeping proved correct for caches of up to 6 tokens |
+| Parser fuzzing | In progress |
+| WebAssembly build | Done; the optional GPU backend is not |
 
 ## Development
 

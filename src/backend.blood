@@ -9,14 +9,14 @@ pub shareable service ComputeBackend {
     fn matvec(mut out: [f32], mut scratch: bllama.quant.Activations, kind: u32, w: [u8], x: [f32]) -> ()
     /// `out[i] = w[i] * x[i] / sqrt(mean(x * x) + eps)` for a little-endian F32 vector `w`.
     fn rmsnorm(mut out: [f32], x: [f32], w: [u8], eps: f32) -> ()
-    /// Rotates adjacent pairs in every `head_dim`-long run of `x` for sequence position `pos`.
-    fn rope(mut x: [f32], pos: u64, head_dim: u64, theta: f32) -> ()
+    /// Rotates adjacent pairs in every `head_dim`-long run of `x` by `pos` positions.
+    fn rope(mut x: [f32], pos: i64, head_dim: u64, theta: f32) -> ()
     fn softmax(mut x: [f32]) -> ()
     /// `gate[i] = silu(gate[i]) * up[i]`.
     fn silu_mul(mut gate: [f32], up: [f32]) -> ()
-    /// Scaled dot-product attention for one head over `scores.len()` cached positions, whose keys
-    /// and values start `stride` floats apart.
-    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64) -> ()
+    /// Scaled dot-product attention for one head over `scores.len()` cache cells, whose keys and
+    /// values start `stride` floats apart. The cells listed in `holes` take no part.
+    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64, holes: [u64]) -> ()
 }
 
 /// Handing work to another thread costs about as much as multiplying this many elements, so smaller
@@ -48,46 +48,61 @@ pub layer Cpu: ComputeBackend needs { std.tasks.Tasks } {
         }
     }
 
-    fn rmsnorm(mut out: [f32], x: [f32], w: [u8], eps: f32) -> () {
-        let sum: f64 = 0.0
-        for v in x { sum += (v * v).to_f64() }
-        let mean = (sum / x.len().to_f64()).to_f32()
-        let scale = 1.0f32 / std.f32.sqrt(mean + eps)
-        for i in 0..x.len() { out[i] = x[i] * scale * bllama.quant.f32_le(w, i * 4) }
-    }
-
-    fn rope(mut x: [f32], pos: u64, head_dim: u64, theta: f32) -> () {
-        let step = std.f64.pow(theta.to_f64(), (-2.0f32 / head_dim.to_f32()).to_f64()).to_f32()
-        let angle = pos.to_f32()
-        for pair in 0..head_dim / 2 {
-            let (sin, cos) = bllama.mathf.sin_cos(angle)
-            for head in 0..x.len() / head_dim {
-                let i = head * head_dim + pair * 2
-                let a = x[i]
-                let b = x[i + 1]
-                x[i] = std.f32.fma(a, cos, -(b * sin))
-                x[i + 1] = std.f32.fma(a, sin, b * cos)
-            }
-            angle *= step
-        }
-    }
-
+    fn rmsnorm(mut out: [f32], x: [f32], w: [u8], eps: f32) -> () { normalize(mut out, x, w, eps) }
+    fn rope(mut x: [f32], pos: i64, head_dim: u64, theta: f32) -> () { rotate(mut x, pos, head_dim, theta) }
     fn softmax(mut x: [f32]) -> () { softmax_in_place(mut x) }
 
-    fn silu_mul(mut gate: [f32], up: [f32]) -> () {
-        for i in 0..gate.len() {
-            let g = gate[i]
-            gate[i] = g / (1.0f32 + bllama.mathf.exp(0.0f32 - g)) * up[i]
-        }
-    }
+    fn silu_mul(mut gate: [f32], up: [f32]) -> () { gate_silu(mut gate, up) }
 
-    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64) -> () {
-        let n = q.len()
-        let scale = 1.0f32 / std.f32.sqrt(n.to_f32())
-        for t in 0..scores.len() { scores[t] = dot(q, keys[t * stride..t * stride + n]) * scale }
-        softmax_in_place(mut scores)
-        mix(mut out, scores, values, stride)
+    fn attend(mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64, holes: [u64]) -> () {
+        attend_cells(mut out, mut scores, q, keys, values, stride, holes)
     }
+}
+
+/// `ComputeBackend.rmsnorm` for any target.
+pub fn normalize(mut out: [f32], x: [f32], w: [u8], eps: f32) {
+    let sum: f64 = 0.0
+    for v in x { sum += (v * v).to_f64() }
+    let mean = (sum / x.len().to_f64()).to_f32()
+    let scale = 1.0f32 / std.f32.sqrt(mean + eps)
+    for i in 0..x.len() { out[i] = x[i] * scale * bllama.quant.f32_le(w, i * 4) }
+}
+
+/// `ComputeBackend.rope` for any target.
+pub fn rotate(mut x: [f32], pos: i64, head_dim: u64, theta: f32) {
+    let step = std.f64.pow(theta.to_f64(), (-2.0f32 / head_dim.to_f32()).to_f64()).to_f32()
+    let angle = pos.to_f32()
+    for pair in 0..head_dim / 2 {
+        let (sin, cos) = bllama.mathf.sin_cos(angle)
+        for head in 0..x.len() / head_dim {
+            let i = head * head_dim + pair * 2
+            let a = x[i]
+            let b = x[i + 1]
+            x[i] = std.f32.fma(a, cos, -(b * sin))
+            x[i + 1] = std.f32.fma(a, sin, b * cos)
+        }
+        angle *= step
+    }
+}
+
+/// `ComputeBackend.silu_mul` for any target.
+pub fn gate_silu(mut gate: [f32], up: [f32]) {
+    for i in 0..gate.len() {
+        let g = gate[i]
+        gate[i] = g / (1.0f32 + bllama.mathf.exp(0.0f32 - g)) * up[i]
+    }
+}
+
+/// `ComputeBackend.attend` for any target.
+pub fn attend_cells(
+    mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], stride: u64, holes: [u64],
+) {
+    let n = q.len()
+    let scale = 1.0f32 / std.f32.sqrt(n.to_f32())
+    for t in 0..scores.len() { scores[t] = dot(q, keys[t * stride..t * stride + n]) * scale }
+    for t in holes { scores[t] = std.f32.NEG_INFINITY }
+    softmax_in_place(mut scores)
+    mix(mut out, scores, values, stride)
 }
 
 /// `out[i] = sum over t of scores[t] * values[t * stride + i]`, kept as 32 running totals by `t`
@@ -99,7 +114,7 @@ fn mix(mut out: [f32], scores: [f32], values: [f32], stride: u64) {
         let zero = std.simd.f32x8.splat(0.0)
         let acc: [simd<f32, 8>; 32] = [zero; 32]
         for t in 0..scores.len() {
-            acc[t % 32] = std.simd.f32x8.fma(
+            acc[t % 32] = bllama.fma.x8(
                 std.simd.f32x8.splat(scores[t]), std.simd.f32x8.load_slice(values, t * stride + i), acc[t % 32])
         }
         std.simd.f32x8.store_slice(sum_totals(acc), mut out, i)
@@ -108,7 +123,7 @@ fn mix(mut out: [f32], scores: [f32], values: [f32], stride: u64) {
     for d in whole..out.len() {
         let acc: [simd<f32, 8>; 32] = [std.simd.f32x8.splat(0.0); 32]
         for t in 0..scores.len() {
-            acc[t % 32] = std.simd.f32x8.fma(
+            acc[t % 32] = bllama.fma.x8(
                 std.simd.f32x8.splat(scores[t]), std.simd.f32x8.splat(values[t * stride + d]), acc[t % 32])
         }
         out[d] = std.simd.f32x8.lane(sum_totals(acc), 0)
@@ -126,7 +141,8 @@ fn sum_totals(v: [simd<f32, 8>; 32]) -> simd<f32, 8> {
     std.simd.f32x8.add(left, right)
 }
 
-fn softmax_in_place(mut x: [f32]) {
+/// `ComputeBackend.softmax` for any target.
+pub fn softmax_in_place(mut x: [f32]) {
     let max = std.f32.NEG_INFINITY
     for v in x { max = std.f32.max(max, v) }
     let sum: f64 = 0.0
@@ -153,7 +169,7 @@ fn dot(a: [f32], b: [f32]) -> f32 {
     while i < whole {
         for k in 0..4u64 {
             let at = i + k * 8
-            s[k] = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, at), std.simd.f32x8.load_slice(b, at), s[k])
+            s[k] = bllama.fma.x8(std.simd.f32x8.load_slice(a, at), std.simd.f32x8.load_slice(b, at), s[k])
         }
         i += 32
     }

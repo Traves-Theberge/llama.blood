@@ -1,0 +1,63 @@
+namespace bllama.fma_tests
+
+/// A random F32 with an exponent field in `low..low + span` and only its top `bits` fraction bits set.
+@overflow(wrap)
+fn random(mut state: u32, low: u32, span: u32, bits: u32) -> f32 {
+    state = state * 1664525 + 1013904223
+    let exponent = low + (state >> 8) % span
+    state = state * 1664525 + 1013904223
+    std.f32.from_bits((state & 0x80000000) | exponent << 23 | (state >> 8 & (0x7fffff << (23 - bits)) & 0x7fffff))
+}
+
+/// Compares the WebAssembly version with this machine's instruction, lane by lane.
+fn agrees(a: [f32; 8], b: [f32; 8], c: [f32; 8]) -> bool {
+    let (x, y, z) = (std.simd.f32x8.from_array(a), std.simd.f32x8.from_array(b), std.simd.f32x8.from_array(c))
+    let whole = bllama.fma.paired_x8(x, y, z).to_array()
+    let half = bllama.fma.paired_x4(
+        std.simd.f32x4.load_slice(a, 0), std.simd.f32x4.load_slice(b, 0), std.simd.f32x4.load_slice(c, 0)).to_array()
+    let same = true
+    for i in 0..8u64 {
+        let wanted = std.f32.fma(a[i], b[i], c[i]).to_bits()
+        if whole[i].to_bits() != wanted || (i < 4 && half[i].to_bits() != wanted) { same = false }
+    }
+    same
+}
+
+/// Adds to the F32 with bits `c` a little less than half its last place. The difference is too small
+/// for F64, which rounds the sum to exactly halfway. `exponent` is that of both factors.
+fn agrees_beside_middle(exponent: u32, c: u32) -> bool {
+    let above: [f32; 8] = [std.f32.from_bits((exponent << 23) + 256); 8]
+    let below: [f32; 8] = [std.f32.from_bits((exponent << 23) - 512); 8]
+    agrees(above, below, [std.f32.from_bits(c); 8])
+}
+
+test "the WebAssembly multiply-add rounds once" {
+    let state: u32 = 20261223
+    // Each row: exponents of the factors, their fraction bits, and exponents of what is added.
+    let ranges: [[u32; 6]; 3] = [
+        [110, 30, 23, 100, 60, 23],
+        [126, 3, 12, 100, 30, 4],  // sums exactly between two F32 values
+        [0, 254, 23, 0, 254, 23],
+    ]
+    for r in ranges {
+        for _i in 0..50000u64 {
+            let a: [f32; 8] = [0.0; 8]
+            let b = a
+            let c = a
+            for k in 0..8u64 {
+                a[k] = random(mut state, r[0], r[1], r[2])
+                b[k] = random(mut state, r[0], r[1], r[2])
+                c[k] = random(mut state, r[3], r[4], r[5])
+            }
+            assert agrees(a, b, c)
+        }
+    }
+    assert agrees_beside_middle(115, 0x3f800001)
+    assert agrees_beside_middle(52, 0x00400001)
+    let zero: [f32; 8] = [0.0; 8]
+    let minus: [f32; 8] = [-0.0; 8]
+    let one: [f32; 8] = [1.0; 8]
+    let infinite: [f32; 8] = [std.f32.INFINITY; 8]
+    assert agrees(zero, one, zero) && agrees(minus, one, minus) && agrees(minus, one, zero)
+    assert agrees(infinite, one, one) && agrees(one, one, infinite)
+}
