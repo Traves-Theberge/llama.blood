@@ -1413,11 +1413,22 @@ def cmd_dump_kernels(args: argparse.Namespace) -> int:
         None, ct.c_int, ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_int
     )
 
+    class BaseTraits(ct.Structure):
+        _fields_ = [
+            ("name", ct.c_char_p), ("block", ct.c_int64), ("interleave", ct.c_int64), ("size", ct.c_size_t),
+            ("quantized", ct.c_bool), ("to_float", ct.c_void_p), ("from_float_ref", ct.c_void_p),
+        ]
+
+    base.ggml_get_type_traits.restype = ct.POINTER(BaseTraits)
+    to_float_t = ct.CFUNCTYPE(None, ct.c_void_p, ct.c_void_p, ct.c_int64)
+
     rng = random.Random(20261223)
     cases = []
-    for kind in (0, 1, 2, 6, 8, 12, 14):
+    for kind in (0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 34, 35, 39):
         traits = cpu.ggml_get_type_traits_cpu(kind)[0]
-        for n in (256, 768):
+        decoder = base.ggml_get_type_traits(kind)[0]
+        # Besides whole blocks of every format: rows with an odd number of small blocks, and with ends of 1 to 7 values.
+        for n in (256, 768) if decoder.block == 256 else (96, 256, 768) if decoder.block == 32 else (43, 78, 256, 768):
             # The widely spread sizes give every block a different scale.
             w = (ct.c_float * n)(*(rng.gauss(0, 1) * 4.0 ** rng.randint(-2, 1) for _ in range(n)))
             x = (ct.c_float * n)(*(rng.gauss(0, 1) * 4.0 ** rng.randint(-2, 1) for _ in range(n)))
@@ -1425,7 +1436,12 @@ def cmd_dump_kernels(args: argparse.Namespace) -> int:
             if kind == 0:
                 ct.memmove(row, w, len(row))
             else:
-                base.ggml_quantize_chunk(kind, w, row, 0, 1, n, None)
+                # Some formats need to know how much each column matters.
+                base.ggml_quantize_chunk(kind, w, row, 0, 1, n, (ct.c_float * n)(*([1.0] * n)))
+            decoded = w
+            if kind != 0:
+                decoded = (ct.c_float * n)()
+                to_float_t(decoder.to_float)(row, decoded, n)
             y = x
             if traits.vec_dot_type != 0:
                 y = (ct.c_ubyte * base.ggml_row_size(traits.vec_dot_type, n))()
@@ -1434,6 +1450,7 @@ def cmd_dump_kernels(args: argparse.Namespace) -> int:
             vec_dot_t(traits.vec_dot)(n, ct.addressof(out), 0, ct.addressof(row), 0, ct.addressof(y), 0, 1)
             cases.append({
                 "kind": kind, "row_hex": bytes(row).hex(), "x_hex": bytes(x).hex(), "dot": out.value,
+                "decoded_sha256": hashlib.sha256(bytes(decoded)).hexdigest(),
             })
     out_path = Path(args.output)
     out_path.write_text(json.dumps({"cases": cases}, indent=1) + "\n", encoding="utf-8")

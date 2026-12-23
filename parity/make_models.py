@@ -3,14 +3,18 @@
 loader supports. Needs numpy and llama.cpp's gguf-py (put it on PYTHONPATH).
 
     python3 parity/make_models.py models/stories15M.gguf models/arch
+
+With a third argument, writes one Llama model per tensor type there. This also needs llama-cpp-python,
+whose ggml quantizes the weights.
 """
 from __future__ import annotations
 
+import ctypes
 import sys
 from pathlib import Path
 
 import numpy as np
-from gguf import GGUFReader, GGUFWriter
+from gguf import GGMLQuantizationType, GGUFReader, GGUFWriter
 
 VOCAB = 512
 SPECIAL = [b"<|endoftext|>", b"<|im_start|>", b"<|im_end|>"]
@@ -19,7 +23,7 @@ BASE = {"dim": 48, "heads": 4, "kv": 2, "head_dim": 12, "hidden": 80, "layers": 
 SWA = {"attention.sliding_window": 7}
 MODELS: dict[str, dict] = {
     "llama-bias": {"arch": "llama", "bias": "qkvogud"},
-    "llama-headdim": {"arch": "llama", "head_dim": 16, "own_output": True},
+    "llama-headdim": {"arch": "llama", "head_dim": 16, "hidden": 77, "own_output": True},
     "llama-freqs": {"arch": "llama", "factors": {"rope_freqs": (1.0, 9.0)}, "floats": {"rope.freq_base": 500000.0}},
     "llama-linear": {"arch": "llama", "floats": {"rope.scaling.factor": 4.0}, "strs": {"rope.scaling.type": "linear"}},
     "llama-yarn": {"arch": "llama", "floats": {"rope.scaling.factor": 4.0}, "strs": {"rope.scaling.type": "yarn"},
@@ -28,6 +32,11 @@ MODELS: dict[str, dict] = {
     "qwen2-yarn": {"arch": "qwen2", "bias": "qkv", "floats": {"rope.freq_base": 1000000.0, "rope.scaling.factor": 8.0},
                    "strs": {"rope.scaling.type": "yarn"}, "ints": {"rope.scaling.original_context_length": 32}},
     "qwen3": {"arch": "qwen3", "head_dim": 16, "qk_norm": True, "own_output": True},
+    "llama-moe": {"arch": "llama", "experts": (8, 2)},
+    "qwen2moe": {"arch": "qwen2moe", "bias": "qkv", "experts": (12, 4), "own_output": True, "shared": True,
+                 "ints": {"expert_feed_forward_length": 36, "expert_shared_feed_forward_length": 70}},
+    "qwen3moe": {"arch": "qwen3moe", "head_dim": 16, "qk_norm": True, "experts": (19, 3),
+                 "ints": {"expert_feed_forward_length": 40}},
     "gemma": {"arch": "gemma", "head_dim": 16, "kv": 1},
     "gemma2": {"arch": "gemma2", "head_dim": 16, "post": True, "layers": 4, "ints": SWA,
                "floats": {"attn_logit_softcapping": 5.0, "final_logit_softcapping": 3.0}},
@@ -43,6 +52,23 @@ MODELS: dict[str, dict] = {
                   "factors": {"rope_factors_long": (1.0, 40.0), "rope_factors_short": (1.0, 2.0)},
                   "strs": {"rope.scaling.type": "longrope"}, "ints": {"rope.scaling.original_context_length": 128}},
 }
+
+KINDS = "Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q2_K Q3_K Q4_K Q5_K Q6_K IQ2_XXS IQ2_XS IQ3_XXS IQ1_S IQ4_NL IQ3_S IQ2_S IQ4_XS " \
+    "IQ1_M F16 BF16 TQ1_0 TQ2_0 MXFP4".split()
+
+
+def quantize(kind: GGMLQuantizationType, values: np.ndarray) -> np.ndarray:
+    import llama_cpp  # type: ignore
+
+    ggml = ctypes.CDLL(str(Path(llama_cpp.__file__).parent / "lib" / "libggml-base.so"))
+    ggml.ggml_row_size.restype = ggml.ggml_quantize_chunk.restype = ctypes.c_size_t
+    ggml.ggml_row_size.argtypes = [ctypes.c_int, ctypes.c_int64]
+    ggml.ggml_quantize_chunk.argtypes = [ctypes.c_int, *[ctypes.c_void_p] * 2, *[ctypes.c_int64] * 3, ctypes.c_void_p]
+    rows, cols = values.shape
+    out = np.zeros((rows, ggml.ggml_row_size(kind, cols)), dtype=np.uint8)
+    matter = np.ones(cols, dtype=np.float32)
+    ggml.ggml_quantize_chunk(kind, values.ctypes.data, out.ctypes.data, 0, rows, cols, matter.ctypes.data)
+    return out
 
 
 def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
@@ -69,6 +95,12 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     for key, value in m["strs"].items():
         w.add_string(f"{m['arch']}.{key}", value)
 
+    experts, used = m.get("experts", (0, 0))
+    if experts:
+        w.add_expert_count(experts)
+        w.add_expert_used_count(used)
+        expert_hidden = m["ints"].get("expert_feed_forward_length", hidden)
+
     def field(key: str) -> list:
         f = vocab.fields[key]
         return [f.parts[i] for i in f.data[:VOCAB]]
@@ -83,7 +115,11 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     w.add_eos_token_id(2)
 
     def tensor(key: str, *shape: int, scale: float = 1.0, offset: float = 0.0) -> None:
-        w.add_tensor(key, (rng.standard_normal(shape) * scale + offset).astype(np.float32))
+        values = (rng.standard_normal(shape) * scale + offset).astype(np.float32)
+        if "kind" in m and len(shape) == 2:
+            w.add_tensor(key, quantize(m["kind"], values), raw_dtype=m["kind"])
+        else:
+            w.add_tensor(key, values)
 
     inner, kv_dim = heads * hd, kv * hd
     tensor("token_embd.weight", VOCAB, dim)
@@ -107,10 +143,23 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             tensor(f"{b}attn_q.weight", inner, dim, scale=s)
             tensor(f"{b}attn_k.weight", kv_dim, dim, scale=s)
             tensor(f"{b}attn_v.weight", kv_dim, dim, scale=s)
-            tensor(f"{b}ffn_gate.weight", hidden, dim, scale=s)
-            tensor(f"{b}ffn_up.weight", hidden, dim, scale=s)
+            if not experts:
+                tensor(f"{b}ffn_gate.weight", hidden, dim, scale=s)
+                tensor(f"{b}ffn_up.weight", hidden, dim, scale=s)
         tensor(f"{b}attn_output.weight", dim, inner, scale=s)
-        tensor(f"{b}ffn_down.weight", dim, hidden, scale=s)
+        if experts:
+            tensor(f"{b}ffn_gate_inp.weight", experts, dim, scale=s)
+            tensor(f"{b}ffn_gate_exps.weight", experts, expert_hidden, dim, scale=s)
+            tensor(f"{b}ffn_up_exps.weight", experts, expert_hidden, dim, scale=s)
+            tensor(f"{b}ffn_down_exps.weight", experts, dim, expert_hidden, scale=s)
+        else:
+            tensor(f"{b}ffn_down.weight", dim, hidden, scale=s)
+        if m.get("shared"):
+            size = m["ints"]["expert_shared_feed_forward_length"]
+            tensor(f"{b}ffn_gate_inp_shexp.weight", 1, dim, scale=s)
+            tensor(f"{b}ffn_gate_shexp.weight", size, dim, scale=s)
+            tensor(f"{b}ffn_up_shexp.weight", size, dim, scale=s)
+            tensor(f"{b}ffn_down_shexp.weight", dim, size, scale=s)
         sizes = {"q": ("attn_q", inner), "k": ("attn_k", kv_dim), "v": ("attn_v", kv_dim), "o": ("attn_output", dim),
                  "g": ("ffn_gate", hidden), "u": ("ffn_up", hidden), "d": ("ffn_down", dim)}
         for letter in m.get("bias", ""):
@@ -127,6 +176,14 @@ def main() -> int:
     for name, spec in MODELS.items():
         write(out / f"{name}.gguf", name, spec, vocab)
         print(name, (out / f"{name}.gguf").stat().st_size)
+    if len(sys.argv) > 3:
+        out = Path(sys.argv[3])
+        out.mkdir(parents=True, exist_ok=True)
+        for name in KINDS:
+            kind = GGMLQuantizationType[name]
+            spec = {"arch": "llama", "dim": 256, "hidden": 512, "head_dim": 64, "layers": 2, "own_output": True, "kind": kind}
+            write(out / f"{name.lower()}.gguf", name.lower(), spec, vocab)
+        print(f"{len(KINDS)} tensor types")
     return 0
 
 

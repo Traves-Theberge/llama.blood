@@ -13,9 +13,11 @@ pub const Q5_0: u32 = 6
 pub const Q8_0: u32 = 8
 pub const Q4_K: u32 = 12
 pub const Q6_K: u32 = 14
+pub const BF16: u32 = 30
 
 pub fn is_supported(kind: u32) -> bool {
-    kind == F32 || kind == F16 || kind == Q4_0 || kind == Q5_0 || kind == Q8_0 || kind == Q4_K || kind == Q6_K
+    kind == F32 || kind == F16 || kind == Q4_0 || kind == Q5_0 || kind == Q8_0 || kind == Q4_K || kind == Q6_K || kind == BF16
+        || bllama.blocks.layout(kind).is_some()
 }
 
 /// Most vectors that a row is multiplied with at once, so that its weights are unpacked only once.
@@ -58,9 +60,11 @@ pub struct Activations {
     priv scale: Vec<f32>,
     /// Sums of 16 neighbouring values of `q`, for K-quants. At most 2048 from zero.
     priv sums: Vec<i16>,
+    /// Sums of the values each block of `q` stands for, for Q4_1 and Q5_1.
+    priv totals: Vec<f32>,
 }
 
-pub fn Activations.new() -> Activations { Activations { count: 1, exact: [], q: [], scale: [], sums: [] } }
+pub fn Activations.new() -> Activations { Activations { count: 1, exact: [], q: [], scale: [], sums: [], totals: [] } }
 
 /// Rounds `x` for multiplying with rows of type `kind`.
 pub fn Activations.set(mut a: Activations, kind: u32, x: [f32]) { a.set_many(kind, x, 1) }
@@ -71,9 +75,15 @@ pub fn Activations.set_many(mut a: Activations, kind: u32, x: [f32], count: u64)
     a.exact.clear()
     a.scale.clear()
     a.sums.clear()
+    a.totals.clear()
     if kind == F32 || kind == F16 {
         a.exact.reserve(x.len())
         for v in x { a.exact.push(v) }
+        return
+    }
+    if kind == BF16 {
+        a.exact.reserve(x.len())
+        for v in x { a.exact.push(to_bf16(v)) }
         return
     }
     if a.q.len() != x.len() {
@@ -81,6 +91,7 @@ pub fn Activations.set_many(mut a: Activations, kind: u32, x: [f32], count: u64)
         for _v in x { a.q.push(0) }
     }
     let small = kind == Q4_0 || kind == Q5_0 || kind == Q8_0
+        || (if bllama.blocks.layout(kind) is .Some((values, _)) { values == 32 } else { false })
     let size: u64 = if small { 32 } else { 256 }
     let cols = x.len() / count
     for b in 0..cols / size {
@@ -94,8 +105,12 @@ pub fn Activations.set_many(mut a: Activations, kind: u32, x: [f32], count: u64)
 /// Rounds one block of 32 values and stores it as block `at`.
 fn Activations.set_q8_0(mut a: Activations, block: [f32], at: u64) {
     let max = largest(block)
-    a.scale.push((max / 127.0f32).to_f16().to_f32())
+    let scale = max / 127.0f32
+    a.scale.push(scale.to_f16().to_f32())
     round_scaled(block, if max != 0.0 { 127.0f32 / max } else { 0.0 }, mut a.q.slice_mut(at * 32, at * 32 + 32))
+    let q = a.q[at * 32..at * 32 + 32]
+    let sum = std.simd.i16x16.wrapping_add(std.simd.i16x16.load_slice(q, 0), std.simd.i16x16.load_slice(q, 16)).reduce_add()
+    a.totals.push((scale * sum.to_f32()).to_f16().to_f32())
 }
 
 /// Rounds one block of 256 values and stores it as block `at`.
@@ -139,7 +154,9 @@ fn round_scaled(x: [f32], factor: f32, mut out: [i16]) {
 }
 
 /// Whether llama.cpp stores this matrix with 8 rows interleaved, which changes how it rounds sums.
-pub fn is_interleaved(kind: u32, rows: u64) -> bool { (kind == Q4_0 || kind == Q4_K) && rows % 8 == 0 }
+pub fn is_interleaved(kind: u32, rows: u64) -> bool {
+    rows % 8 == 0 && (kind == Q4_0 || kind == Q4_K || kind == bllama.blocks.IQ4_NL || kind == bllama.blocks.MXFP4)
+}
 
 /// Dot product of one encoded row with the vector last given to `Activations.set` for `kind`.
 /// `interleaved` selects the rounding of ggml's 8-row kernels; see `is_interleaved`.
@@ -156,9 +173,13 @@ pub fn Activations.dot_many(a: Activations, kind: u32, interleaved: bool, row: [
 /// calls inside a kernel's innermost loop would double its time.
 fn Activations.dots_of<W: Width>(a: Activations, kind: u32, interleaved: bool, row: [u8], width: W) -> [f32; 4] {
     let n = width.vectors()
-    if kind == F32 || kind == F16 {
+    if kind == F32 || kind == F16 || kind == BF16 {
         let out: [f32; 4] = [0.0; 4]
         let len = a.exact.len() / n
+        if kind == BF16 {
+            for k in 0..n { out[k] = dot_bf16(row, a.exact[k * len..(k + 1) * len]) }
+            return out
+        }
         if n == 1 {
             out[0] = if kind == F32 { dots_f32(row, a.exact, One {})[0] } else { dots_f16(row, a.exact, One {})[0] }
             return out
@@ -176,7 +197,154 @@ fn Activations.dots_of<W: Width>(a: Activations, kind: u32, interleaved: bool, r
     if kind == Q5_0 { return a.dot_q5_0(row, width) }
     if kind == Q4_0 { return if interleaved { a.dot_q4_0_interleaved(row, width) } else { a.dot_q4_0(row, width) } }
     if kind == Q4_K { return if interleaved { a.dot_q4_k_interleaved(row, width) } else { a.dot_q4_k(row, width) } }
-    a.dot_q6_k(row, width)
+    if kind == Q6_K { return a.dot_q6_k(row, width) }
+    if bllama.blocks.layout(kind) is .Some((values, bytes)) && values == 256 { return a.dot_blocks(kind, bytes, row, width) }
+    a.dot_small_blocks(kind, interleaved, row, width)
+}
+
+/// The kernel for every format of `bllama.blocks` with 256 values per block.
+@inline(never)
+@overflow(wrap)
+fn Activations.dot_blocks<W: Width>(a: Activations, kind: u32, bytes: u64, row: [u8], width: W) -> [f32; 4] {
+    let n = width.vectors()
+    let acc: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    // What the format adds or subtracts, in the forms ggml keeps it.
+    let extra: [f32; 4] = [0.0; 4]
+    let nudges: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    let block = bllama.blocks.Block.new()
+    let w: [i16; 256] = [0; 256]
+    for b in 0..a.scale.len() / n {
+        block.unpack(kind, row[b * bytes..(b + 1) * bytes])
+        for g in 0..32u64 { for i in 0..8u64 { w[g * 8 + i] = block.v[g * 8 + i] * block.by[g] } }
+        let q = a.q[b * n * 256..(b + 1) * n * 256]
+        let sums = a.sums[b * n * 16..(b + 1) * n * 16]
+        let scale = a.scale[b * n..(b + 1) * n]
+        for k in 0..n {
+            let whole = scale[k] * block.scale
+            let less = scale[k] * block.min_scale
+            let lanes = lanes_of(w, q[k * 256..(k + 1) * 256])
+            let s = sums[k * 16..(k + 1) * 16]
+            if kind == bllama.blocks.Q2_K {
+                let m = in_quads_order(madd(std.simd.i16x16.load_slice(block.mins, 0), s, 0))
+                acc[k] = bllama.fma.x8(std.simd.f32x8.splat(-less), m.to_f32(), acc[k])
+            } else if kind == bllama.blocks.Q5_K {
+                let m = madd(std.simd.i16x16.load_slice(block.mins, 0), s, 0).reduce_add()
+                extra[k] = std.f32.fma(-less, m.to_f32(), extra[k])
+            } else if kind == bllama.blocks.TQ1_0 || kind == bllama.blocks.TQ2_0 {
+                lanes = lanes - in_quads_order(madd(std.simd.i16x16.splat(1), s, 0))
+            } else if kind == bllama.blocks.IQ1_S {
+                let total: i32 = 0
+                for g in 0..8u64 {
+                    total += (s[g * 2].to_i32() + s[g * 2 + 1].to_i32()) * block.nudge[g * 4].to_i32() * block.by[g * 4].to_i32()
+                }
+                extra[k] = std.f32.fma(whole, total.to_f32(), extra[k])
+            } else if kind == bllama.blocks.IQ1_M {
+                let signs: [i16; 256] = [0; 256]
+                for g in 0..32u64 { for i in 0..8u64 { signs[g * 8 + i] = block.nudge[g] * block.by[g] } }
+                nudges[k] = bllama.fma.x8(std.simd.f32x8.splat(whole), lanes_of(signs, q[k * 256..(k + 1) * 256]).to_f32(), nudges[k])
+            }
+            acc[k] = bllama.fma.x8(std.simd.f32x8.splat(whole), lanes.to_f32(), acc[k])
+        }
+    }
+    let out = totals_of(acc, width)
+    for k in 0..n {
+        out[k] = match kind {
+            13 => out[k] + extra[k],
+            16 | 17 | 22 => 0.125f32 * out[k],
+            18 => 0.25f32 * out[k],
+            19 => std.f32.fma(0.125, extra[k], out[k]),
+            29 => std.f32.fma(0.125, sum_quads(nudges[k]), out[k]),
+            _ => out[k],
+        }
+    }
+    out
+}
+
+/// Sums of products over a block, in the order of `quads`.
+@inline(always)
+@overflow(wrap)
+fn lanes_of(w: [i16; 256], q: [i16]) -> simd<i32, 8> {
+    let low = std.simd.i32x8.splat(0)
+    let high = std.simd.i32x8.splat(0)
+    for part in 0..8u64 {
+        low = low + madd(std.simd.i16x16.load_slice(w, part * 32), q, part * 32)
+        high = high + madd(std.simd.i16x16.load_slice(w, part * 32 + 16), q, part * 32 + 16)
+    }
+    add_neighbours(low, high)
+}
+
+/// Lanes in ggml's order, rearranged to the order of `quads`.
+@inline(always)
+fn in_quads_order(v: simd<i32, 8>) -> simd<i32, 8> {
+    std.simd.i32x8.from_array([v.lane(0), v.lane(1), v.lane(4), v.lane(5), v.lane(2), v.lane(3), v.lane(6), v.lane(7)])
+}
+
+/// The kernel for every format of `bllama.blocks` with 32 values per block.
+@inline(never)
+fn Activations.dot_small_blocks<W: Width>(a: Activations, kind: u32, interleaved: bool, row: [u8], width: W) -> [f32; 4] {
+    let n = width.vectors()
+    let bytes = row.len() / (a.scale.len() / n)
+    let has_minimum = kind == bllama.blocks.Q4_1 || kind == bllama.blocks.Q5_1
+    let blocks = a.scale.len() / n
+    // ggml's kernels for the other two formats take two blocks at a time and add up a last one apart.
+    let paired = if has_minimum { blocks } else { blocks / 2 * 2 }
+    let even: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    let odd: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    let extra: [f32; 4] = [0.0; 4]
+    let last: [f32; 4] = [0.0; 4]
+    let block = bllama.blocks.Block.new()
+    for b in 0..blocks {
+        block.unpack(kind, row[b * bytes..(b + 1) * bytes])
+        let low = std.simd.i16x16.load_slice(block.v, 0)
+        let high = std.simd.i16x16.load_slice(block.v, 16)
+        for k in 0..n {
+            let ints = quads(low, high, a.q, (b * n + k) * 32)
+            let whole = a.scale[b * n + k] * block.scale
+            if interleaved {
+                extra[k] = std.f32.fma(ints.reduce_add().to_f32(), whole, extra[k])
+            } else if b >= paired {
+                last[k] = whole * ints.reduce_add().to_f32()
+            } else if has_minimum || b % 2 == 0 {
+                even[k] = bllama.fma.x8(std.simd.f32x8.splat(whole), ints.to_f32(), even[k])
+            } else {
+                odd[k] = bllama.fma.x8(std.simd.f32x8.splat(whole), ints.to_f32(), odd[k])
+            }
+            if has_minimum { extra[k] = std.f32.fma(block.min_scale, a.totals[b * n + k], extra[k]) }
+        }
+    }
+    if interleaved { return extra }
+    let out: [f32; 4] = [0.0; 4]
+    for k in 0..n { out[k] = sum_quads(std.simd.f32x8.add(even[k], odd[k])) + (if has_minimum { extra[k] } else { last[k] }) }
+    out
+}
+
+/// The nearest number with 16 fewer bits, or the even one of two.
+@overflow(wrap)
+fn to_bf16(x: f32) -> f32 {
+    let bits = x.to_bits()
+    std.f32.from_bits((bits + (0x7FFF + (bits >> 16 & 1))) & 0xFFFF0000)
+}
+
+fn bf16_le(d: [u8], at: u64) -> f32 { std.f32.from_bits(d[at].to_u32() << 16 | d[at + 1].to_u32() << 24) }
+
+/// Dot product of a BF16 row with values rounded by `to_bf16`.
+@inline(never)
+fn dot_bf16(row: [u8], x: [f32]) -> f32 {
+    let s: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    let whole = x.len() / 32 * 32
+    let i: u64 = 0
+    while i < whole {
+        for j in 0..4u64 {
+            let w: [f32; 8] = [0.0; 8]
+            for l in 0..8u64 { w[l] = bf16_le(row, (i + j * 8 + l) * 2) }
+            s[j] = bllama.fma.x8(std.simd.f32x8.load_slice(w, 0), std.simd.f32x8.load_slice(x, i + j * 8), s[j])
+        }
+        i += 32
+    }
+    let sums = std.simd.f32x8.add(std.simd.f32x8.add(s[0], s[2]), std.simd.f32x8.add(s[1], s[3]))
+    let total = bllama.mathf.sum8(std.simd.f32x8.to_array(sums)).to_f64()
+    for j in whole..x.len() { total += (bf16_le(row, j * 2) * x[j]).to_f64() }
+    total.to_f32()
 }
 
 @inline(always)
@@ -505,7 +673,7 @@ fn halves(d: [u8], at: u64) -> simd<f32, 8> { std.simd.f16x8.load(d, at).to_f32(
 /// Unpacks the 6-bit scales and minimums of a Q4_K block, one per byte. The first four of each are
 /// stored whole; the others have their low 4 bits together and their high 2 bits above the first four.
 @inline(always)
-fn scales_mins_k4(block: [u8]) -> (u64, u64) {
+pub fn scales_mins_k4(block: [u8]) -> (u64, u64) {
     let s = u32_le(block, 4)
     let m = u32_le(block, 8)
     let rest = u32_le(block, 12)
@@ -537,6 +705,10 @@ pub fn decode_row(kind: u32, row: [u8], mut out: [f32]) {
         for i in 0..n { out[i] = f32_le(row, i * 4) }
     } else if kind == F16 {
         for i in 0..n { out[i] = f16_le(row, i * 2) }
+    } else if kind == BF16 {
+        for i in 0..n { out[i] = bf16_le(row, i * 2) }
+    } else if bllama.blocks.layout(kind).is_some() {
+        bllama.blocks.decode_row(kind, row, mut out)
     } else if kind == Q8_0 {
         for i in 0..n {
             let at = i / 32 * 34
@@ -606,10 +778,17 @@ fn dots_f32<W: Width>(w: [u8], x: [f32], width: W) -> [f32; 2] {
     let out: [f32; 2] = [0.0; 2]
     for k in 0..n {
         let total = sum_vectors(s[k * 4], s[k * 4 + 1], s[k * 4 + 2], s[k * 4 + 3])
-        for j in whole..len { total += f32_le(w, j * 4) * x[k * len + j] }
+        for j in whole..len { total = add_last(total, f32_le(w, j * 4), x[k * len + j], j < len / 4 * 4) }
         out[k] = total
     }
     out
+}
+
+/// Adds a product after the last whole 32. The compiler of llama.cpp's releases takes these 4 at a time,
+/// rounding each product, and fuses the multiplication and addition only for the 1 to 3 that remain.
+@inline(always)
+pub fn add_last(total: f32, a: f32, b: f32, in_four: bool) -> f32 {
+    if in_four { total + a * b } else { std.f32.fma(a, b, total) }
 }
 
 /// `dots_f32` for little-endian F16 bytes. ggml pairs its totals differently here than for F32.

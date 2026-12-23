@@ -227,7 +227,7 @@ pub fn gate_silu(mut gate: [f32], up: [f32]) {
         for k in 0..8u64 { gate[i + k] = gate[i + k] / (1.0f32 + e[k]) * up[i + k] }
         i += 8
     }
-    for j in whole..gate.len() { gate[j] = gate[j] / (1.0f32 + bllama.mathf.exp(0.0f32 - gate[j])) * up[j] }
+    for j in whole..gate.len() { gate[j] = gate[j] / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - gate[j])) * up[j] }
 }
 
 /// Attention for one head over `scores.len()` cache cells. The cells listed in `holes` take no part.
@@ -239,7 +239,7 @@ fn attend_cells(
     if cap != 0.0 { soften(mut scores, cap) }
     for s in mut scores { s *= scale }
     for t in holes { scores[t] = std.f32.NEG_INFINITY }
-    softmax(mut scores)
+    softmax(mut scores, true)
     mix(mut out, scores, values)
 }
 
@@ -290,13 +290,15 @@ fn sum_totals(v: [simd<f32, 8>; 32]) -> simd<f32, 8> {
     std.simd.f32x8.add(left, right)
 }
 
-pub fn softmax(mut x: [f32]) {
+/// Turns scores into weights that add up to 1. `padded` says whether ggml's row goes on with ignored
+/// cells after `x`, as in its KV cache: it adds up 8 values at a time, but single ones at the end of a row.
+pub fn softmax(mut x: [f32], padded: bool) {
     let max = std.f32.NEG_INFINITY
     for v in x { max = std.f32.max(max, v) }
     let sum: f64 = 0.0
     let start: u64 = 0
     while start < x.len() {
-        // Sums run 8 values at a time; ggml's cache is padded, so a short last group ends in zeros.
+        // Sums run 8 values at a time; ggml takes single ones, with libm's `exp`, at the end of a row.
         let group: [f32; 8] = [0.0; 8]
         if x.len() - start >= 8 {
             for k in 0..8u64 { group[k] = x[start + k] - max }
@@ -304,11 +306,16 @@ pub fn softmax(mut x: [f32]) {
             for k in 0..8u64 { x[start + k] = group[k] }
         } else {
             for k in 0..x.len() - start {
-                group[k] = bllama.mathf.exp(x[start + k] - max)
+                let v = x[start + k] - max
+                group[k] = if padded { bllama.mathf.exp(v) } else { bllama.mathf.libm_exp(v) }
                 x[start + k] = group[k]
             }
         }
-        sum += bllama.mathf.sum8(group).to_f64()
+        if x.len() - start >= 8 || padded {
+            sum += bllama.mathf.sum8(group).to_f64()
+        } else {
+            for v in group { sum += v.to_f64() }
+        }
         start += 8
     }
     let scale = (1.0f64 / sum).to_f32()
@@ -328,6 +335,6 @@ fn dot(a: [f32], b: [f32]) -> f32 {
         i += 32
     }
     let total = bllama.quant.sum_vectors(s[0], s[1], s[2], s[3])
-    for j in whole..a.len() { total += a[j] * b[j] }
+    for j in whole..a.len() { total = bllama.quant.add_last(total, a[j], b[j], j < a.len() / 4 * 4) }
     total
 }

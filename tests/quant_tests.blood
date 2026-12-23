@@ -2,15 +2,15 @@
 namespace bllama.quant_tests
 
 @derive(std.Json)
-struct KernelCase { kind: u32, row_hex: str, x_hex: str, dot: f64 }
+struct KernelCase { kind: u32, row_hex: str, x_hex: str, dot: f64, decoded_sha256: str }
 
 @derive(std.Json)
 struct KernelFile { cases: Vec<KernelCase> }
 
-test "row dot products match ggml" {
+test "rows decode and multiply like in ggml" {
     provide { std.sys.Host } {
         let golden = std.json.decode<KernelFile>(std.sys.Fs.read_text("parity/fixtures/golden/ref_kernels.json")?)?
-        assert golden.cases.len() == 14
+        assert golden.cases.len() == 63
         let a = bllama.quant.Activations.new()
         for case in golden.cases {
             let row = std.enc.hex_decode_vec(case.row_hex)?
@@ -20,6 +20,14 @@ test "row dot products match ggml" {
             a.set(case.kind, x)
             let got = a.dot(case.kind, false, row).to_f64()
             std.test.assert_eq("kind ${case.kind}, ${x.len()} values", got, case.dot)
+            let decoded: Vec<f32> = []
+            for _v in x { decoded.push(0.0) }
+            bllama.quant.decode_row(case.kind, row, mut decoded)
+            let bytes = std.bytes.Bytes.with_capacity(x.len() * 4)
+            for v in decoded { bytes.push_u32_le(v.to_bits()) }
+            let hash = std.crypto.Sha256.new()
+            hash.update(bytes)
+            std.test.assert_eq("decoded kind ${case.kind}", std.enc.hex_str(hash.finish()), case.decoded_sha256)
         }
     }
 }
@@ -78,10 +86,12 @@ test "every special half-precision value decodes" {
 }
 
 test "four vectors at once give the same bits as one at a time" {
-    let kinds: [(u32, u64, u64); 7] = [
+    let kinds: Vec<(u32, u64, u64)> = [
         (bllama.quant.F32, 1, 4), (bllama.quant.F16, 1, 2), (bllama.quant.Q4_0, 32, 18), (bllama.quant.Q5_0, 32, 22),
         (bllama.quant.Q8_0, 32, 34), (bllama.quant.Q4_K, 256, 144), (bllama.quant.Q6_K, 256, 210),
+        (bllama.quant.BF16, 1, 2),
     ]
+    for kind in 0..40u32 { if bllama.blocks.layout(kind) is .Some((block, bytes)) { kinds.push((kind, block, bytes)) } }
     let four = bllama.quant.Activations.new()
     let one = bllama.quant.Activations.new()
     for (kind, block, bytes) in kinds {

@@ -46,7 +46,7 @@ bllama/
 │   ├── backend.blood       # ComputeBackend service and its F32 kernels
 │   ├── backend_single.blood # The kernels on one thread, for WebAssembly and tests
 │   ├── crew.blood          # The kernels on several threads
-│   ├── quant.blood         # Kernels for F32, F16, Q8_0, Q5_0, Q4_0, Q4_K and Q6_K
+│   ├── quant.blood         # Kernels for every tensor type; the rarer ones are unpacked by blocks.blood and grids.blood
 │   ├── fma.blood, mathf.blood # Exact fused multiply-add, exp, log, pow, sin and cos
 │   ├── kv.blood            # Which token each KV cache cell holds; shift, truncate, clear
 │   ├── model.blood         # Llama transformer, prompts in batches

@@ -161,7 +161,8 @@ const LOG_2: [f64; 16] = [
     0.2384046664317681, 0.31288288605863257, 0.38370422656453185, 0.451211048935815,
 ]
 
-/// Bit for bit what glibc's `expf` returns, unlike `exp` above. The samplers use this one.
+/// Bit for bit what glibc's `expf` returns, unlike `exp` above. The samplers use this one,
+/// as does ggml for the last values of a row whose length is not a multiple of 8.
 pub fn libm_exp(x: f32) -> f32 {
     if x.is_nan() { return x }
     if x > 88.72283 { return std.f32.INFINITY }

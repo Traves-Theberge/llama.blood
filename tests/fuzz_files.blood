@@ -182,18 +182,28 @@ fn block(kind: u32) -> (u64, u64) {
     if kind == bllama.quant.Q5_0 { return (32, 22) }
     if kind == bllama.quant.Q8_0 { return (32, 34) }
     if kind == bllama.quant.Q4_K { return (256, 144) }
+    if kind == bllama.quant.BF16 { return (1, 2) }
+    if bllama.blocks.layout(kind) is .Some(size) { return size }
     (256, 210)
 }
 
 /// Adds a tensor filled with zeros, small F32 numbers or random bytes.
-fn Draft.tensor(mut d: Draft, mut t: std.Tape, name: str, want_cols: u64, want_rows: u64, want_kind: u32) {
+fn Draft.tensor(mut d: Draft, mut t: std.Tape, name: str, cols: u64, rows: u64, kind: u32) {
+    d.stack(mut t, name, cols, rows, 1, kind)
+}
+
+/// Adds `want_depth` matrices as one tensor.
+fn Draft.stack(
+    mut d: Draft, mut t: std.Tape, name: str, want_cols: u64, want_rows: u64, want_depth: u64, want_kind: u32,
+) {
+    let depth = want_depth
     let cols = want_cols
     let rows = want_rows
     let kind = want_kind
     if d.odd(mut t) {
         let how = t.pick(4)
         if how == 0 { return }
-        if how == 1 { rows = 1 + t.pick(40) }
+        if how == 1 { if depth > 1 && t.bool() { depth = 1 + t.pick(8) } else { rows = 1 + t.pick(40) } }
         if how == 2 { cols = (1 + t.pick(8)) * 32 }
         // 32-bit integers, which no weight uses, are the same size as F32.
         if how == 3 && kind == bllama.quant.F32 { kind = 26 }
@@ -203,15 +213,16 @@ fn Draft.tensor(mut d: Draft, mut t: std.Tape, name: str, want_cols: u64, want_r
         d.tensor_count += 1
         d.infos.push_u64_le(d.long(mut t, name.len()))
         d.infos.push_str(name)
-        let dims: u32 = if rows == 1 { 1 } else { 2 }
+        let dims: u32 = if depth != 1 { 3 } else if rows == 1 { 1 } else { 2 }
         d.infos.push_u32_le(d.word(mut t, dims))
         d.infos.push_u64_le(d.long(mut t, cols))
-        if rows != 1 { d.infos.push_u64_le(d.long(mut t, rows)) }
+        if dims > 1 { d.infos.push_u64_le(d.long(mut t, rows)) }
+        if dims > 2 { d.infos.push_u64_le(d.long(mut t, depth)) }
         d.infos.push_u32_le(d.word(mut t, kind))
         d.infos.push_u64_le(d.long(mut t, d.data.len()))
 
         let (elements, bytes) = block(kind)
-        let len = cols * rows / elements * bytes
+        let len = cols * rows * depth / elements * bytes
         let fill = t.pick(3)
         if fill == 0 {
             d.data.resize(d.data.len() + len, 0)
@@ -234,7 +245,7 @@ fn Draft.weights(mut d: Draft, mut t: std.Tape, name: str, cols: u64, rows: u64,
     d.tensor(mut t, name, cols, rows, kind)
 }
 
-const ARCHITECTURES: [str; 7] = ["llama", "qwen2", "qwen3", "gemma", "gemma2", "gemma3", "phi3"]
+const ARCHITECTURES: [str; 9] = ["llama", "qwen2moe", "qwen3moe", "qwen2", "qwen3", "gemma", "gemma2", "gemma3", "phi3"]
 
 /// Adds the settings and weights of a tiny model.
 fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
@@ -250,11 +261,15 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
     } else if size < 47 {
         dim = 32 + 32 * t.pick(2)
         hidden = 32 + 32 * t.pick(2)
-        kinds = [bllama.quant.F32, bllama.quant.F16, bllama.quant.Q8_0, bllama.quant.Q4_0, bllama.quant.Q5_0]
+        kinds = [
+            bllama.quant.F32, bllama.quant.F16, bllama.quant.BF16, bllama.quant.Q8_0, bllama.quant.Q4_0, bllama.quant.Q5_0,
+            bllama.blocks.Q4_1, bllama.blocks.Q5_1, bllama.blocks.IQ4_NL, bllama.blocks.MXFP4,
+        ]
     } else {
         dim = 256
         hidden = 256
         kinds = [bllama.quant.Q4_K, bllama.quant.Q6_K, bllama.quant.Q8_0, bllama.quant.Q4_0]
+        for kind in 0..40u32 { if bllama.blocks.layout(kind).is_some() { kinds.push(kind) } }
     }
     let head_dim = dim / heads
     if t.pick(4) == 3 {
@@ -286,6 +301,19 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
         if t.bool() { d.set_word(mut t, "$arch.rope.scaling.original_context_length", trained) }
         if t.bool() { d.set_float(mut t, "$arch.rope.scaling.attn_factor", 1.25) }
     }
+    let experts: u64 = 0
+    let expert_hidden = hidden
+    if arch.ends_with("moe") || arch == "llama" && t.pick(6) == 5 {
+        experts = 2 + t.pick(8)
+        let used = 1 + t.pick(experts)
+        d.set_word(mut t, "$arch.expert_count", experts.to_u32())
+        d.set_word(mut t, "$arch.expert_used_count", used.to_u32())
+        if size < 36 && t.bool() { expert_hidden = 1 + t.pick(12) }
+        if expert_hidden != hidden || arch != "llama" {
+            d.set_word(mut t, "$arch.expert_feed_forward_length", expert_hidden.to_u32())
+        }
+        if arch == "qwen2moe" { d.set_word(mut t, "$arch.expert_shared_feed_forward_length", hidden.to_u32()) }
+    }
     let window = 1 + t.pick(4).to_u32()
     if t.pick(3) == 2 { d.set_word(mut t, "$arch.attention.sliding_window", window) }
     if t.pick(4) == 3 {
@@ -296,7 +324,7 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
     let inner = heads * head_dim
     let kv_dim = kv_heads * head_dim
     let biases = t.pick(4) == 3
-    let norms_queries = arch == "qwen3" || arch == "gemma3"
+    let norms_queries = arch.starts_with("qwen3") || arch == "gemma3"
     let norms_results = arch == "gemma2" || arch == "gemma3"
     d.weights(mut t, "token_embd.weight", dim, vocab, kinds)
     if t.pick(8) == 7 {
@@ -317,11 +345,24 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
         d.tensor(mut t, "blk.$l.ffn_norm.weight", dim, 1, bllama.quant.F32)
         if arch == "phi3" {
             d.weights(mut t, "blk.$l.ffn_up.weight", dim, hidden * 2, kinds)
+        } else if experts > 0 {
+            d.weights(mut t, "blk.$l.ffn_gate_inp.weight", dim, experts, kinds)
+            for name in ["gate", "up", "down"] {
+                let kind = kinds[t.pick(kinds.len())]
+                let (cols, rows) = if name == "down" { (expert_hidden, dim) } else { (dim, expert_hidden) }
+                d.stack(mut t, "blk.$l.ffn_${name}_exps.weight", cols, rows, experts, kind)
+            }
+            if arch == "qwen2moe" {
+                d.weights(mut t, "blk.$l.ffn_gate_inp_shexp.weight", dim, 1, kinds)
+                d.weights(mut t, "blk.$l.ffn_gate_shexp.weight", dim, hidden, kinds)
+                d.weights(mut t, "blk.$l.ffn_up_shexp.weight", dim, hidden, kinds)
+                d.weights(mut t, "blk.$l.ffn_down_shexp.weight", hidden, dim, kinds)
+            }
         } else {
             d.weights(mut t, "blk.$l.ffn_gate.weight", dim, hidden, kinds)
             d.weights(mut t, "blk.$l.ffn_up.weight", dim, hidden, kinds)
         }
-        d.weights(mut t, "blk.$l.ffn_down.weight", hidden, dim, kinds)
+        if experts == 0 { d.weights(mut t, "blk.$l.ffn_down.weight", hidden, dim, kinds) }
         if norms_queries {
             d.tensor(mut t, "blk.$l.attn_q_norm.weight", head_dim, 1, bllama.quant.F32)
             d.tensor(mut t, "blk.$l.attn_k_norm.weight", head_dim, 1, bllama.quant.F32)
@@ -452,7 +493,7 @@ fn Draft.vocabulary(mut d: Draft, mut t: std.Tape, vocab: Vocab) -> u64 {
 /// Writes a whole model file.
 pub fn build(mut t: std.Tape, mistakes: Mistakes, vocab: Vocab, with_model: bool) -> Vec<u8> {
     let d = Draft.new(mistakes)
-    let arch = ARCHITECTURES[t.pick(7)]
+    let arch = ARCHITECTURES[t.pick(ARCHITECTURES.len())]
     d.set_str(mut t, "general.architecture", arch)
     if t.pick(4) == 3 {
         d.align = 8 << t.pick(4)

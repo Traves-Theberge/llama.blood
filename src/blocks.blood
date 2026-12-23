@@ -1,0 +1,374 @@
+/// Formats whose blocks are unpacked before they are multiplied: Checklist Item #11.
+///
+/// Each block turns into whole numbers and whole scales, which one kernel then multiplies for all of
+/// these formats. ggml has a kernel for each, but they all add up whole numbers in the same 8 lanes and
+/// round only once per block, so the results have the same bits.
+namespace bllama.blocks
+
+// `ggml_type` values.
+pub const Q4_1: u32 = 3
+pub const Q5_1: u32 = 7
+pub const Q2_K: u32 = 10
+pub const Q3_K: u32 = 11
+pub const Q5_K: u32 = 13
+pub const IQ2_XXS: u32 = 16
+pub const IQ2_XS: u32 = 17
+pub const IQ3_XXS: u32 = 18
+pub const IQ1_S: u32 = 19
+pub const IQ4_NL: u32 = 20
+pub const IQ3_S: u32 = 21
+pub const IQ2_S: u32 = 22
+pub const IQ4_XS: u32 = 23
+pub const IQ1_M: u32 = 29
+pub const TQ1_0: u32 = 34
+pub const TQ2_0: u32 = 35
+pub const MXFP4: u32 = 39
+
+/// Values and bytes in a block of `kind`, or nothing if this file doesn't read it.
+pub fn layout(kind: u32) -> Option<(u64, u64)> {
+    match kind {
+        3 => .Some((32, 20)),
+        7 => .Some((32, 24)),
+        10 => .Some((256, 84)),
+        11 => .Some((256, 110)),
+        13 => .Some((256, 176)),
+        16 => .Some((256, 66)),
+        17 => .Some((256, 74)),
+        18 => .Some((256, 98)),
+        19 => .Some((256, 50)),
+        20 => .Some((32, 18)),
+        21 => .Some((256, 110)),
+        22 => .Some((256, 82)),
+        23 => .Some((256, 136)),
+        29 => .Some((256, 56)),
+        34 => .Some((256, 54)),
+        35 => .Some((256, 66)),
+        39 => .Some((32, 17)),
+        _ => .None,
+    }
+}
+
+/// An unpacked block. Weight `i` is `scale * by[i / 8] * v[i]`, give or take what the format adds.
+pub struct Block {
+    pub scale: f32,
+    pub v: [i16; 256],
+    pub by: [i16; 32],
+    /// What is subtracted from each 16 weights of a Q2_K or Q5_K block, in units of `min_scale`, and
+    /// in `min_scale` what is added to every weight of a Q4_1 or Q5_1 block.
+    pub mins: [i16; 16],
+    pub min_scale: f32,
+    /// Whether 1/8 is added to (1) or subtracted from (-1) each 8 values of an IQ1 block.
+    pub nudge: [i16; 32],
+}
+
+pub fn Block.new() -> Block {
+    Block { scale: 0.0, v: [0; 256], by: [1; 32], mins: [0; 16], min_scale: 0.0, nudge: [0; 32] }
+}
+
+const IQ4_VALUES: [i16; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+/// Twice the values of 4-bit floats.
+const FP4_VALUES: [i16; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12]
+
+fn u16_le(d: [u8], at: u64) -> u32 { d[at].to_u32() | d[at + 1].to_u32() << 8 }
+
+fn u32_le(d: [u8], at: u64) -> u32 { u16_le(d, at) | u16_le(d, at + 2) << 16 }
+
+/// Unpacks one block, whose length is that of `layout`.
+pub fn Block.unpack(mut b: Block, kind: u32, d: [u8]) {
+    match kind {
+        3 => b.q4_1(d),
+        7 => b.q5_1(d),
+        10 => b.q2_k(d),
+        11 => b.q3_k(d),
+        13 => b.q5_k(d),
+        16 => b.iq2_xxs(d),
+        17 => b.iq2_xs(d),
+        18 => b.iq3_xxs(d),
+        19 => b.iq1_s(d),
+        20 => b.table(d, IQ4_VALUES, 2),
+        21 => b.iq3_s(d),
+        22 => b.iq2_s(d),
+        23 => b.iq4_xs(d),
+        29 => b.iq1_m(d),
+        34 => b.tq1_0(d),
+        35 => b.tq2_0(d),
+        _ => b.table(d, FP4_VALUES, 1),
+    }
+}
+
+fn Block.q4_1(mut b: Block, d: [u8]) {
+    b.scale = bllama.quant.f16_le(d, 0)
+    b.min_scale = bllama.quant.f16_le(d, 2)
+    let from = d[4..20]
+    for i in 0..16u64 { b.v[i] = (from[i] & 15).to_i16() }
+    for i in 0..16u64 { b.v[16 + i] = (from[i] >> 4).to_i16() }
+}
+
+fn Block.q5_1(mut b: Block, d: [u8]) {
+    b.scale = bllama.quant.f16_le(d, 0)
+    b.min_scale = bllama.quant.f16_le(d, 2)
+    let high = u32_le(d, 4)
+    for i in 0..16u64 {
+        let bit = i.to_u32()
+        b.v[i] = (d[8 + i].to_u32() & 15 | (high >> bit & 1) << 4).to_i16()
+        b.v[16 + i] = (d[8 + i].to_u32() >> 4 | (high >> (bit + 16) & 1) << 4).to_i16()
+    }
+}
+
+/// 4-bit indexes into `values` after a scale of `head` bytes.
+fn Block.table(mut b: Block, d: [u8], values: [i16; 16], head: u64) {
+    b.scale = if head == 2 { bllama.quant.f16_le(d, 0) } else { half_power(d[0]) }
+    for i in 0..16u64 {
+        b.v[i] = values[(d[head + i] & 15).to_u64()]
+        b.v[16 + i] = values[(d[head + i] >> 4).to_u64()]
+    }
+}
+
+/// 2^(e - 128): half of what an MXFP4 block's exponent means.
+fn half_power(exponent: u8) -> f32 {
+    let e = exponent.to_u32()
+    std.f32.from_bits(if e < 2 { 0x00200000u32 << e } else { (e - 1) << 23 })
+}
+
+@overflow(wrap)
+fn Block.q2_k(mut b: Block, d: [u8]) {
+    for g in 0..16u64 {
+        let both = d[g]
+        b.by[g * 2] = (both & 15).to_i16()
+        b.by[g * 2 + 1] = (both & 15).to_i16()
+        b.mins[g] = (both >> 4).to_i16()
+    }
+    for part in 0..8u64 { spread(mut b.v, part * 32, d[16 + part / 4 * 32..48 + part / 4 * 32], (part % 4 * 2).to_u8(), 3) }
+    b.scale = bllama.quant.f16_le(d, 80)
+    b.min_scale = bllama.quant.f16_le(d, 82)
+}
+
+/// `v[at + i] = from[i] >> shift & mask` for 32 bytes.
+@overflow(wrap)
+fn spread(mut v: [i16; 256], at: u64, from: [u8], shift: u8, mask: u8) {
+    let s = std.simd.u8x16.splat(shift)
+    let m = std.simd.u8x16.splat(mask)
+    let low = std.simd.i16x16.widen_u8((std.simd.u8x16.load(from, 0) >> s) & m).to_array()
+    let high = std.simd.i16x16.widen_u8((std.simd.u8x16.load(from, 16) >> s) & m).to_array()
+    for i in 0..16u64 { v[at + i] = low[i] }
+    for i in 0..16u64 { v[at + 16 + i] = high[i] }
+}
+
+/// `v[at + i] += (from[i] >> shift & 1) * amount - less` for 32 bytes.
+@overflow(wrap)
+fn add_bits(mut v: [i16; 256], at: u64, from: [u8], shift: u8, amount: i16, less: i16) {
+    let s = std.simd.u8x16.splat(shift)
+    let one = std.simd.u8x16.splat(1)
+    let a = std.simd.i16x16.splat(amount)
+    let low = (std.simd.i16x16.widen_u8((std.simd.u8x16.load(from, 0) >> s) & one) * a).to_array()
+    let high = (std.simd.i16x16.widen_u8((std.simd.u8x16.load(from, 16) >> s) & one) * a).to_array()
+    for i in 0..16u64 { v[at + i] = v[at + i] + low[i] - less }
+    for i in 0..16u64 { v[at + 16 + i] = v[at + 16 + i] + high[i] - less }
+}
+
+@overflow(wrap)
+fn Block.q3_k(mut b: Block, d: [u8]) {
+    // 6-bit scales: the low 4 bits of all 16, then the high 2.
+    for g in 0..16u64 {
+        let low = d[96 + g % 8].to_u32() >> (g / 8 * 4).to_u32() & 15
+        let high = d[104 + g % 4].to_u32() >> (g / 4 * 2).to_u32() & 3
+        let s = (low | high << 4).to_i16() - 32
+        b.by[g * 2] = s
+        b.by[g * 2 + 1] = s
+    }
+    for part in 0..8u64 {
+        spread(mut b.v, part * 32, d[32 + part / 4 * 32..64 + part / 4 * 32], (part % 4 * 2).to_u8(), 3)
+        add_bits(mut b.v, part * 32, d[0..32], part.to_u8(), 4, 4)
+    }
+    b.scale = bllama.quant.f16_le(d, 108)
+}
+
+@overflow(wrap)
+fn Block.q5_k(mut b: Block, d: [u8]) {
+    b.scale = bllama.quant.f16_le(d, 0)
+    b.min_scale = bllama.quant.f16_le(d, 2)
+    let (scales, mins) = bllama.quant.scales_mins_k4(d)
+    for part in 0..8u64 {
+        let s = ((scales >> (part * 8).to_u32()) & 255).to_i16()
+        for g in 0..4u64 { b.by[part * 4 + g] = s }
+        let m = ((mins >> (part * 8).to_u32()) & 255).to_i16()
+        b.mins[part * 2] = m
+        b.mins[part * 2 + 1] = m
+        spread(mut b.v, part * 32, d[48 + part / 2 * 32..80 + part / 2 * 32], (part % 2 * 4).to_u8(), 15)
+        add_bits(mut b.v, part * 32, d[16..48], part.to_u8(), 16, 0)
+    }
+}
+
+@overflow(wrap)
+fn Block.iq4_xs(mut b: Block, d: [u8]) {
+    b.scale = bllama.quant.f16_le(d, 0)
+    let high = u16_le(d, 2)
+    for part in 0..8u64 {
+        let low = d[4 + part / 2].to_u32() >> (part % 2 * 4).to_u32() & 15
+        let s = (low | (high >> (part * 2).to_u32() & 3) << 4).to_i16() - 32
+        for g in 0..4u64 { b.by[part * 4 + g] = s }
+        let from = d[8 + part * 16..24 + part * 16]
+        for i in 0..16u64 {
+            b.v[part * 32 + i] = IQ4_VALUES[(from[i] & 15).to_u64()]
+            b.v[part * 32 + 16 + i] = IQ4_VALUES[(from[i] >> 4).to_u64()]
+        }
+    }
+}
+
+/// Stores 8 values of which `sizes` has the sizes, one per byte, and `signs` a bit for each negative one.
+@inline(always)
+@overflow(wrap)
+fn Block.eight(mut b: Block, group: u64, sizes: u64, signs: u32) {
+    for i in 0..8u64 {
+        let size = ((sizes >> (i * 8).to_u32()) & 255).to_i16()
+        let minus = (signs >> i.to_u32() & 1).to_i16()
+        b.v[group * 8 + i] = (size ^ (0 - minus)) + minus
+    }
+}
+
+/// 7 bits of signs and an eighth that makes the number of negative ones even.
+@inline(always)
+@overflow(wrap)
+fn even_signs(bits: u32) -> u32 {
+    let seven = bits & 127
+    let folded = seven ^ seven >> 4
+    seven | ((folded ^ folded >> 1 ^ folded >> 2 ^ folded >> 3) & 1) << 7
+}
+
+@overflow(wrap)
+fn Block.iq2_xxs(mut b: Block, d: [u8]) {
+    b.scale = bllama.quant.f16_le(d, 0)
+    for part in 0..8u64 {
+        let rest = u32_le(d, 6 + part * 8)
+        for g in 0..4u64 {
+            b.by[part * 4 + g] = (rest >> 28).to_i16() * 2 + 1
+            b.eight(part * 4 + g, bllama.grids.IQ2XXS[d[2 + part * 8 + g].to_u64()], even_signs(rest >> (g * 7).to_u32()))
+        }
+    }
+}
+
+@overflow(wrap)
+fn Block.iq2_xs(mut b: Block, d: [u8]) {
+    b.scale = bllama.quant.f16_le(d, 0)
+    for g in 0..32u64 {
+        let word = u16_le(d, 2 + g * 2)
+        b.by[g] = small_scale(d[66 + g / 4], g % 4 / 2)
+        b.eight(g, bllama.grids.IQ2XS[(word & 511).to_u64()], even_signs(word >> 9))
+    }
+}
+
+/// `2 * s + 1` for the low (`half` 0) or high (1) 4 bits of `both`.
+@inline(always)
+@overflow(wrap)
+fn small_scale(both: u8, half: u64) -> i16 { (both.to_u32() >> (half * 4).to_u32() & 15).to_i16() * 2 + 1 }
+
+@overflow(wrap)
+fn Block.iq2_s(mut b: Block, d: [u8]) {
+    b.scale = bllama.quant.f16_le(d, 0)
+    for g in 0..32u64 {
+        let high = (d[66 + g / 4].to_u32() >> (g % 4 * 2).to_u32() & 3) << 8
+        b.by[g] = small_scale(d[74 + g / 4], g % 4 / 2)
+        b.eight(g, bllama.grids.IQ2S[(d[2 + g].to_u32() | high).to_u64()], d[34 + g].to_u32())
+    }
+}
+
+@overflow(wrap)
+fn Block.iq3_xxs(mut b: Block, d: [u8]) {
+    b.scale = bllama.quant.f16_le(d, 0)
+    for part in 0..8u64 {
+        let rest = u32_le(d, 66 + part * 4)
+        for g in 0..4u64 {
+            let at = 2 + part * 8 + g * 2
+            let low = bllama.grids.IQ3XXS[d[at].to_u64()].to_u64()
+            let high = bllama.grids.IQ3XXS[d[at + 1].to_u64()].to_u64()
+            b.by[part * 4 + g] = (rest >> 28).to_i16() * 2 + 1
+            b.eight(part * 4 + g, low | high << 32, even_signs(rest >> (g * 7).to_u32()))
+        }
+    }
+}
+
+@overflow(wrap)
+fn Block.iq3_s(mut b: Block, d: [u8]) {
+    b.scale = bllama.quant.f16_le(d, 0)
+    for g in 0..32u64 {
+        let ninth = d[66 + g / 4].to_u32() >> (g % 4 * 2).to_u32()
+        let low = bllama.grids.IQ3S[(d[2 + g * 2].to_u32() | (ninth & 1) << 8).to_u64()].to_u64()
+        let high = bllama.grids.IQ3S[(d[3 + g * 2].to_u32() | (ninth >> 1 & 1) << 8).to_u64()].to_u64()
+        b.by[g] = small_scale(d[106 + g / 8], g % 8 / 4)
+        b.eight(g, low | high << 32, d[74 + g].to_u32())
+    }
+}
+
+/// Stores 8 values of -1, 0 or 1, one per byte of `trits`.
+@inline(always)
+@overflow(wrap)
+fn Block.eight_trits(mut b: Block, group: u64, trits: u64) {
+    for i in 0..8u64 { b.v[group * 8 + i] = ((trits >> (i * 8).to_u32()) & 255).to_u8().to_i8().to_i16() }
+}
+
+@overflow(wrap)
+fn Block.iq1_s(mut b: Block, d: [u8]) {
+    b.scale = bllama.quant.f16_le(d, 0)
+    for g in 0..32u64 {
+        let high = u16_le(d, 34 + g / 4 * 2)
+        b.by[g] = (high >> 12 & 7).to_i16() * 2 + 1
+        b.nudge[g] = if high & 0x8000 != 0 { -1 } else { 1 }
+        b.eight_trits(g, bllama.grids.IQ1S[(d[2 + g].to_u32() | (high >> (g % 4 * 3).to_u32() & 7) << 8).to_u64()])
+    }
+}
+
+@overflow(wrap)
+fn Block.iq1_m(mut b: Block, d: [u8]) {
+    // The scale is spread over the high 4 bits of the four words that hold the 3-bit scales.
+    let whole = u16_le(d, 48) >> 12 | (u16_le(d, 50) >> 12) << 4 | (u16_le(d, 52) >> 12) << 8 | (u16_le(d, 54) >> 12) << 12
+    b.scale = std.f16.from_bits(whole.to_u16()).to_f32()
+    for g in 0..32u64 {
+        let high = d[32 + g / 2].to_u32() >> (g % 2 * 4).to_u32()
+        b.by[g] = (u16_le(d, 48 + g / 8 * 2) >> (g % 8 / 2 * 3).to_u32() & 7).to_i16() * 2 + 1
+        b.nudge[g] = if high & 8 != 0 { -1 } else { 1 }
+        b.eight_trits(g, bllama.grids.IQ1S[(d[g].to_u32() | (high & 7) << 8).to_u64()])
+    }
+}
+
+/// Digit `n` of a byte that holds base-3 digits: 0, 1 or 2.
+@inline(always)
+@overflow(wrap)
+fn digit(byte: u8, power: u8) -> i16 { ((byte * power).to_u32() * 3 >> 8).to_i16() }
+
+const POWERS: [u8; 5] = [1, 3, 9, 27, 81]
+
+/// The values of both ternary formats are 1 too large.
+fn Block.tq1_0(mut b: Block, d: [u8]) {
+    b.scale = bllama.quant.f16_le(d, 52)
+    for n in 0..5u64 {
+        for i in 0..32u64 { b.v[n * 32 + i] = digit(d[i], POWERS[n]) }
+        for i in 0..16u64 { b.v[160 + n * 16 + i] = digit(d[32 + i], POWERS[n]) }
+    }
+    for n in 0..4u64 { for i in 0..4u64 { b.v[240 + n * 4 + i] = digit(d[48 + i], POWERS[n]) } }
+}
+
+fn Block.tq2_0(mut b: Block, d: [u8]) {
+    b.scale = bllama.quant.f16_le(d, 64)
+    for part in 0..8u64 { spread(mut b.v, part * 32, d[part / 4 * 32..32 + part / 4 * 32], (part % 4 * 2).to_u8(), 3) }
+}
+
+/// Decodes a row, multiplying in the same order as ggml's `dequantize_row_*` functions.
+pub fn decode_row(kind: u32, row: [u8], mut out: [f32]) {
+    let .Some((size, bytes)) = layout(kind) else { return }
+    let b = Block.new()
+    for i in 0..out.len() {
+        let at = i % size
+        if at == 0 { b.unpack(kind, row[i / size * bytes..(i / size + 1) * bytes]) }
+        let v = b.v[at].to_f32()
+        let by = b.by[at / 8].to_f32()
+        out[i] = match kind {
+            3 | 7 => v * b.scale + b.min_scale,
+            10 | 13 => b.scale * by * v - b.min_scale * b.mins[at / 16].to_f32(),
+            16 | 17 | 22 => b.scale * (by * 0.5f32) * 0.25f32 * v,
+            18 => b.scale * (by * 0.5f32) * 0.5f32 * v,
+            19 | 29 => b.scale * by * (v + b.nudge[at / 8].to_f32() * 0.125f32),
+            34 | 35 => (v - 1.0f32) * b.scale,
+            _ => b.scale * by * v,
+        }
+    }
+}

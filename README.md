@@ -90,9 +90,9 @@ Its logits are bit for bit the same as llama.cpp's too, but it runs on one threa
 
 ## Supported models
 
-- **Architectures:** `llama` (Llama 1 to 3.3, Mistral, SmolLM), `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3` and `phi3`. Mixture-of-experts models aren't supported yet.
+- **Architectures:** `llama` (Llama 1 to 3.3, Mistral, SmolLM), `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3` and `phi3`, and the mixtures of experts `qwen2moe`, `qwen3moe` and `llama` (Mixtral).
 - **RoPE scaling:** linear, YaRN, LongRoPE and Llama 3's frequency factors. Other kinds are refused, not ignored.
-- **Tensor types:** `F32`, `F16`, `Q8_0`, `Q5_0`, `Q4_0`, `Q4_K` and `Q6_K`, mixed freely within a file.
+- **Tensor types:** `F32`, `F16`, `BF16`, `Q8_0`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `Q2_K` to `Q6_K`, every IQ type from `IQ1_S` to `IQ4_XS`, `TQ1_0`, `TQ2_0` and `MXFP4`, mixed freely within a file.
 - **Tokenizer:** SentencePiece, and byte-level BPE with the GPT-2, SmolLM, Llama 3 or Qwen2 pre-tokenizer. Others are refused.
 - **Chat templates:** the 55 formats llama.cpp has built in. There is no Jinja interpreter, so a customized template gets the plain version of its format, as with llama.cpp's `--no-jinja`. SmolLM2 and Qwen2 templates match their Jinja exactly.
 
@@ -115,7 +115,9 @@ Each model gets 8 prompts (7 for SmolLM2 and Qwen, which can't take an empty one
 | Qwen2.5-0.5B-Instruct | Q4_K_M | 0.0 | 100% |
 | Qwen3-0.6B | Q8_0 | 0.0 | 100% |
 | Gemma-3-270m-it | Q8_0 | 0.0 | 100% |
-| 15 tiny random models, covering all seven architectures and every RoPE scaling | F32 | 0.0 | 100% |
+| SmolLM2-135M-Instruct | Q2_K, Q3_K_S, Q3_K_M, Q3_K_L, Q5_K_S, Q5_K_M, IQ3_XS, IQ3_M, IQ4_XS | 0.0 | 100% |
+| 18 tiny random models, covering all nine architectures and every RoPE scaling | F32 | 0.0 | 100% |
+| 24 tiny random models, one for each tensor type | all but F32 | 0.0 | 100% |
 
 What "the same as llama.cpp" means here:
 
@@ -168,9 +170,9 @@ It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in
 | :--- | :--- |
 | GGUF v3 loader | Done |
 | Tokenizers | Done; six vocabularies match llama.cpp on 356 texts each |
-| Transformer for seven architectures, KV cache, multithreaded CPU backend | Done |
+| Transformer for nine architectures, KV cache, multithreaded CPU backend | Done |
 | Streaming CLI | Done |
-| Quantized models (`Q8_0`, `Q5_0`, `Q4_0`, `Q4_K`, `Q6_K`) | Done |
+| Quantized models | Done; 22 formats |
 | Chat templates | Done; all 55 of llama.cpp's built-in formats |
 | Sampling | Done; llama.cpp's whole default chain, and Mirostat |
 | OpenAI-compatible HTTP server | Done; chat completions, without tools or grammars |

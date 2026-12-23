@@ -17,9 +17,9 @@ pub struct Layer {
     v: bllama.weights.Matrix,
     attn_out: bllama.weights.Matrix,
     ffn_norm: gguf.Span,
-    gate: bllama.weights.Matrix,
-    up: bllama.weights.Matrix,
-    down: bllama.weights.Matrix,
+    /// The feed-forward network. In a mixture of experts, it is the one that every token goes through.
+    network: Option<Network>,
+    experts: Option<Experts>,
     /// Vectors that only some models have: norms for each head's queries and keys and for the results
     /// of attention and the feed-forward network, then what is added after each matrix.
     q_norm: Option<gguf.Span>,
@@ -30,10 +30,28 @@ pub struct Layer {
     k_bias: Option<gguf.Span>,
     v_bias: Option<gguf.Span>,
     attn_out_bias: Option<gguf.Span>,
+    windowed: bool,
+}
+
+pub struct Network {
+    hidden: u64,
+    gate: bllama.weights.Matrix,
+    up: bllama.weights.Matrix,
+    down: bllama.weights.Matrix,
     gate_bias: Option<gguf.Span>,
     up_bias: Option<gguf.Span>,
     down_bias: Option<gguf.Span>,
-    windowed: bool,
+}
+
+/// Networks that each token goes through a few of. The matrices hold every expert's rows in turn.
+pub struct Experts {
+    /// Scores the experts for a token.
+    router: bllama.weights.Matrix,
+    gate: bllama.weights.Matrix,
+    up: bllama.weights.Matrix,
+    down: bllama.weights.Matrix,
+    /// Decides how much of `Layer.network` to add.
+    shared_router: Option<bllama.weights.Matrix>,
 }
 
 /// Where each weight lives in the model file. The file itself is passed to `forward`.
@@ -67,7 +85,7 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
 fn read_layer(file: [u8], info: gguf.Info, c: Config, l: u64) -> Layer fails { ModelError } {
     let dim = c.dim
     let kv_dim = c.kv_heads * c.head_dim
-    // Phi-3 stores the three projections as the rows of one matrix, and the gate and up matrices too.
+    // Phi-3 stores the three projections as the rows of one matrix.
     let fused = gguf.find_tensor(file, info, "blk.$l.attn_qkv.weight").is_some()
     let (q, k, v) = if fused {
         let all = bllama.weights.matrix(file, info, "blk.$l.attn_qkv.weight", dim, c.inner() + kv_dim * 2)?
@@ -80,30 +98,40 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, l: u64) -> Layer fails { M
         )
     }
     if gguf.find_tensor(file, info, "blk.$l.attn_qkv.bias").is_some() { fail .Unsupported }
-    let (gate, up) = if gguf.find_tensor(file, info, "blk.$l.ffn_gate.weight").is_none() {
-        let both = bllama.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, c.hidden * 2)?
-        (both.rows(0, c.hidden), both.rows(c.hidden, c.hidden))
+    let network: Option<Network> = .None
+    let experts: Option<Experts> = .None
+    if c.experts == 0 {
+        network = .Some(read_network(file, info, c, l)?)
     } else {
-        (
-            bllama.weights.matrix(file, info, "blk.$l.ffn_gate.weight", dim, c.hidden)?,
-            bllama.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, c.hidden)?,
-        )
+        experts = .Some(Experts {
+            router: bllama.weights.matrix(file, info, "blk.$l.ffn_gate_inp.weight", dim, c.experts)?,
+            gate: bllama.weights.stack(file, info, "blk.$l.ffn_gate_exps.weight", dim, c.expert_hidden, c.experts)?,
+            up: bllama.weights.stack(file, info, "blk.$l.ffn_up_exps.weight", dim, c.expert_hidden, c.experts)?,
+            down: bllama.weights.stack(file, info, "blk.$l.ffn_down_exps.weight", c.expert_hidden, dim, c.experts)?,
+            shared_router: if c.shared_hidden == 0 { .None }
+                else { .Some(bllama.weights.matrix(file, info, "blk.$l.ffn_gate_inp_shexp.weight", dim, 1)?) },
+        })
+        if c.shared_hidden != 0 {
+            network = .Some(Network {
+                hidden: c.shared_hidden,
+                gate: bllama.weights.matrix(file, info, "blk.$l.ffn_gate_shexp.weight", dim, c.shared_hidden)?,
+                up: bllama.weights.matrix(file, info, "blk.$l.ffn_up_shexp.weight", dim, c.shared_hidden)?,
+                down: bllama.weights.matrix(file, info, "blk.$l.ffn_down_shexp.weight", c.shared_hidden, dim)?,
+                gate_bias: .None, up_bias: .None, down_bias: .None,
+            })
+        }
     }
     let layer = Layer {
         attn_norm: bllama.weights.norm(file, info, "blk.$l.attn_norm.weight", dim)?,
         q, k, v,
         attn_out: bllama.weights.matrix(file, info, "blk.$l.attn_output.weight", c.inner(), dim)?,
         ffn_norm: bllama.weights.norm(file, info, "blk.$l.ffn_norm.weight", dim)?,
-        gate, up,
-        down: bllama.weights.matrix(file, info, "blk.$l.ffn_down.weight", c.hidden, dim)?,
+        network, experts,
         q_norm: .None, k_norm: .None, attn_post_norm: .None, ffn_post_norm: .None,
         q_bias: bllama.weights.optional(file, info, "blk.$l.attn_q.bias", c.inner())?,
         k_bias: bllama.weights.optional(file, info, "blk.$l.attn_k.bias", kv_dim)?,
         v_bias: bllama.weights.optional(file, info, "blk.$l.attn_v.bias", kv_dim)?,
         attn_out_bias: bllama.weights.optional(file, info, "blk.$l.attn_output.bias", dim)?,
-        gate_bias: bllama.weights.optional(file, info, "blk.$l.ffn_gate.bias", c.hidden)?,
-        up_bias: bllama.weights.optional(file, info, "blk.$l.ffn_up.bias", c.hidden)?,
-        down_bias: bllama.weights.optional(file, info, "blk.$l.ffn_down.bias", dim)?,
         windowed: c.windowed[l],
     }
     if c.norms_queries {
@@ -115,6 +143,29 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, l: u64) -> Layer fails { M
         layer.ffn_post_norm = .Some(bllama.weights.norm(file, info, "blk.$l.post_ffw_norm.weight", dim)?)
     }
     layer
+}
+
+/// The only feed-forward network of layer `l`.
+fn read_network(file: [u8], info: gguf.Info, c: Config, l: u64) -> Network fails { ModelError } {
+    let dim = c.dim
+    // Phi-3 stores the gate and up matrices as one.
+    let (gate, up) = if gguf.find_tensor(file, info, "blk.$l.ffn_gate.weight").is_none() {
+        let both = bllama.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, c.hidden * 2)?
+        (both.rows(0, c.hidden), both.rows(c.hidden, c.hidden))
+    } else {
+        (
+            bllama.weights.matrix(file, info, "blk.$l.ffn_gate.weight", dim, c.hidden)?,
+            bllama.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, c.hidden)?,
+        )
+    }
+    Network {
+        hidden: c.hidden,
+        gate, up,
+        down: bllama.weights.matrix(file, info, "blk.$l.ffn_down.weight", c.hidden, dim)?,
+        gate_bias: bllama.weights.optional(file, info, "blk.$l.ffn_gate.bias", c.hidden)?,
+        up_bias: bllama.weights.optional(file, info, "blk.$l.ffn_up.bias", c.hidden)?,
+        down_bias: bllama.weights.optional(file, info, "blk.$l.ffn_down.bias", dim)?,
+    }
 }
 
 /// One sequence's KV cache and scratch space, allocated once.
@@ -150,6 +201,23 @@ pub struct Group {
     gate: Vec<f32>,
     up: Vec<f32>,
     scratch: Vec<bllama.quant.Activations>,
+    mixture: Mixture,
+}
+
+/// Scratch space for a mixture of experts.
+struct Mixture {
+    /// Every expert's probability for each token.
+    odds: Vec<f32>,
+    /// The experts each token goes through, best first, and their weights.
+    picks: Vec<u64>,
+    weights: Vec<f32>,
+    /// What one expert reads and returns.
+    inputs: Vec<f32>,
+    outputs: Vec<f32>,
+    /// A weighted vector for each pick.
+    results: Vec<f32>,
+    /// What the network that every token goes through adds.
+    shared: Vec<f32>,
 }
 
 pub fn Session.new(c: Config, ctx: u64) -> Session {
@@ -219,6 +287,7 @@ fn Session.divide(mut s: Session, c: Config, n: u64) {
     while s.groups.len() < groups {
         s.groups.push(Group {
             first: 0, count: 0, x: [], normed: [], q: [], k: [], v: [], attn: [], projected: [], gate: [], up: [], scratch: [],
+            mixture: Mixture { odds: [], picks: [], weights: [], inputs: [], outputs: [], results: [], shared: [] },
         })
     }
     let kv_dim = c.kv_heads * c.head_dim
@@ -234,8 +303,6 @@ fn Session.divide(mut s: Session, c: Config, n: u64) {
         resize(mut s.groups[i].v, count * kv_dim)
         resize(mut s.groups[i].attn, count * c.inner())
         resize(mut s.groups[i].projected, count * c.dim)
-        resize(mut s.groups[i].gate, count * c.hidden)
-        resize(mut s.groups[i].up, count * c.hidden)
     }
 }
 
@@ -400,15 +467,133 @@ pub fn Group.finish(
     for i in 0..n * c.dim { g.x[i] += g.projected[i] }
 
     g.norm(bllama.weights.bytes(file, w.ffn_norm), c)
+    if w.network is .Some(network) { g.feed(file, network, c, multiply) }
+    if w.experts is .Some(experts) {
+        if experts.shared_router is .Some(router) {
+            resize(mut g.mixture.odds, n)
+            multiply(mut g.mixture.odds, mut g.scratch, router, g.normed, n)
+            resize(mut g.mixture.shared, n * c.dim)
+            for i in 0..n {
+                let score = g.mixture.odds[i]
+                // llama.cpp computes the sigmoid as SiLU(x) / x.
+                let share = score / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - score)) / score
+                for d in i * c.dim..(i + 1) * c.dim { g.mixture.shared[d] = g.projected[d] * share }
+            }
+        }
+        g.consult(file, experts, c, multiply)
+        if experts.shared_router.is_some() { for i in 0..n * c.dim { g.projected[i] += g.mixture.shared[i] } }
+    }
+    normalize_all(mut g.projected, file, w.ffn_post_norm, c.eps, c.dim)
+    for i in 0..n * c.dim { g.x[i] += g.projected[i] }
+}
+
+/// Runs `normed` through a feed-forward network into `projected`.
+fn Group.feed(
+    mut g: Group, file: [u8], w: Network, c: Config,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let n = g.count
+    resize(mut g.gate, n * w.hidden)
+    resize(mut g.up, n * w.hidden)
     multiply(mut g.gate, mut g.scratch, w.gate, g.normed, n)
     multiply(mut g.up, mut g.scratch, w.up, g.normed, n)
     for i in 0..n {
-        add_bias(mut g.gate.slice_mut(i * c.hidden, (i + 1) * c.hidden), file, w.gate_bias)
-        add_bias(mut g.up.slice_mut(i * c.hidden, (i + 1) * c.hidden), file, w.up_bias)
+        add_bias(mut g.gate.slice_mut(i * w.hidden, (i + 1) * w.hidden), file, w.gate_bias)
+        add_bias(mut g.up.slice_mut(i * w.hidden, (i + 1) * w.hidden), file, w.up_bias)
     }
-    if c.gelu.is_empty() { bllama.backend.gate_silu(mut g.gate, g.up) } else { bllama.backend.gate_gelu(mut g.gate, g.up, c.gelu) }
+    g.open_gates(n, w.hidden, c)
     multiply(mut g.projected, mut g.scratch, w.down, g.gate, n)
     for i in 0..n { add_bias(mut g.projected.slice_mut(i * c.dim, (i + 1) * c.dim), file, w.down_bias) }
-    normalize_all(mut g.projected, file, w.ffn_post_norm, c.eps, c.dim)
-    for i in 0..n * c.dim { g.x[i] += g.projected[i] }
+}
+
+/// Applies the activation function to each of the first `n` vectors of `gate` and multiplies it by `up`.
+fn Group.open_gates(mut g: Group, n: u64, hidden: u64, c: Config) {
+    for i in 0..n {
+        let from = i * hidden
+        // One vector at a time, because the last few values of each are rounded differently.
+        if c.gelu.is_empty() { bllama.backend.gate_silu(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden]) }
+        else { bllama.backend.gate_gelu(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden], c.gelu) }
+    }
+}
+
+/// Runs each vector of `normed` through the experts its router likes best and adds up their results,
+/// weighted, in `projected`.
+fn Group.consult(
+    mut g: Group, file: [u8], w: Experts, c: Config,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let n = g.count
+    let used = c.experts_used
+    let hidden = c.expert_hidden
+    resize(mut g.mixture.odds, n * c.experts)
+    multiply(mut g.mixture.odds, mut g.scratch, w.router, g.normed, n)
+    g.mixture.picks.clear()
+    g.mixture.weights.clear()
+    for i in 0..n {
+        bllama.backend.softmax(mut g.mixture.odds.slice_mut(i * c.experts, (i + 1) * c.experts), false)
+        choose(g.mixture.odds[i * c.experts..(i + 1) * c.experts], used, mut g.mixture.picks, mut g.mixture.weights)
+        if c.evens_experts { even_out(mut g.mixture.weights.slice_mut(i * used, (i + 1) * used)) }
+    }
+
+    resize(mut g.mixture.results, n * used * c.dim)
+    for x in 0..c.experts {
+        g.mixture.inputs.clear()
+        let picked: Vec<u64> = []
+        for p in 0..n * used {
+            if g.mixture.picks[p] != x { continue }
+            picked.push(p)
+            let from = p / used * c.dim
+            for d in from..from + c.dim { g.mixture.inputs.push(g.normed[d]) }
+        }
+        let count = picked.len()
+        if count == 0 { continue }
+        resize(mut g.gate, count * hidden)
+        resize(mut g.up, count * hidden)
+        resize(mut g.mixture.outputs, count * c.dim)
+        multiply(mut g.gate, mut g.scratch, w.gate.rows(x * hidden, hidden), g.mixture.inputs, count)
+        multiply(mut g.up, mut g.scratch, w.up.rows(x * hidden, hidden), g.mixture.inputs, count)
+        g.open_gates(count, hidden, c)
+        multiply(mut g.mixture.outputs, mut g.scratch, w.down.rows(x * c.dim, c.dim), g.gate, count)
+        for k in 0..count {
+            let weight = g.mixture.weights[picked[k]]
+            for d in 0..c.dim { g.mixture.results[picked[k] * c.dim + d] = g.mixture.outputs[k * c.dim + d] * weight }
+        }
+    }
+    for i in 0..n {
+        for d in 0..c.dim {
+            let sum = g.mixture.results[i * used * c.dim + d]
+            for p in 1..used { sum += g.mixture.results[(i * used + p) * c.dim + d] }
+            g.projected[i * c.dim + d] = sum
+        }
+    }
+}
+
+/// Appends the `used` best experts, best first, and their odds.
+fn choose(odds: [f32], used: u64, mut picks: Vec<u64>, mut weights: Vec<f32>) {
+    let start = picks.len()
+    for _p in 0..used {
+        let best: Option<u64> = .None
+        for x in 0..odds.len() {
+            if taken(picks[start..], x) { continue }
+            let better = if best is .Some(b) { odds[x] > odds[b] } else { true }
+            if better { best = .Some(x) }
+        }
+        let .Some(x) = best else { return }
+        picks.push(x)
+        weights.push(odds[x])
+    }
+}
+
+fn taken(picks: [u64], x: u64) -> bool {
+    for p in picks { if p == x { return true } }
+    false
+}
+
+/// Scales weights so that they add up to 1.
+fn even_out(mut weights: [f32]) {
+    let sum: f64 = 0.0
+    for v in weights { sum += v.to_f64() }
+    // ggml's guard against dividing by zero.
+    let total = std.f32.max(sum.to_f32(), 0.00006103515625)
+    for v in mut weights { v /= total }
 }

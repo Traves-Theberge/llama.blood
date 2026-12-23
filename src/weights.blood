@@ -27,12 +27,19 @@ pub fn Matrix.rows(m: Matrix, first: u64, count: u64) -> Matrix {
 
 /// Finds a tensor and checks it has exactly `cols` by `rows` elements in a format we can read.
 pub fn matrix(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Matrix fails { bllama.model.ModelError } {
+    stack(file, info, name, cols, rows, 1)?
+}
+
+/// `matrix` for a tensor of `count` matrices, whose rows follow each other.
+pub fn stack(
+    file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64, count: u64,
+) -> Matrix fails { bllama.model.ModelError } {
     let .Some(t) = gguf.find_tensor(file, info, name) else { fail .MissingTensor }
     if !bllama.quant.is_supported(t.elem_type) { fail .Unsupported }
-    if t.dims[0] != cols || t.dims[1] != rows || t.dims[2] != 1 || t.dims[3] != 1 { fail .BadShape }
+    if t.dims[0] != cols || t.dims[1] != rows || t.dims[2] != count || t.dims[3] != 1 { fail .BadShape }
     let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
-    if rows == 0 { fail .BadShape }
-    Matrix { span, kind: t.elem_type, interleaved: bllama.quant.is_interleaved(t.elem_type, rows), stride: span.len / rows }
+    if rows == 0 || count == 0 { fail .BadShape }
+    Matrix { span, kind: t.elem_type, interleaved: bllama.quant.is_interleaved(t.elem_type, rows), stride: span.len / rows / count }
 }
 
 /// Finds a normalization vector, which ggml always stores as F32.

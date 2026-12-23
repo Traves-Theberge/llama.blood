@@ -82,6 +82,8 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
 
 - [x] **More architectures:** `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3` and `phi3`, with linear, YaRN, LongRoPE and Llama 3 RoPE scaling
   - Passed 2026-12-23: `parity-suite --tier exact` reports `max_abs_diff 0.0` for Llama-3.2-1B Q4_K_M, Qwen2.5-0.5B Q4_K_M, Qwen3-0.6B Q8_0, Gemma-3-270m Q8_0 and the 15 tiny models from `parity/make_models.py`. Context shifts on those 15 match too, and 160,000 generated files loaded or were refused without a crash
-- [ ] **Mixture-of-experts models**
-- [ ] **More tensor types:** `Q5_K`, `Q3_K`, `Q2_K` and the IQ types
+- [x] **Mixture-of-experts models:** `qwen2moe`, `qwen3moe` and Mixtral's form of `llama`
+  - Passed 2026-12-23: `parity-suite --tier exact` reports `max_abs_diff 0.0` over 384 steps for a tiny model of each kind, and context shifts match. No full-size model was tried
+- [x] **More tensor types:** `BF16`, `Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, the IQ types, `TQ1_0`, `TQ2_0` and `MXFP4`
+  - Passed 2026-12-23: `parity-suite --tier exact` reports `max_abs_diff 0.0` for SmolLM2-135M in Q2_K, Q3_K_S, Q3_K_M, Q3_K_L, Q5_K_S, Q5_K_M, IQ3_XS, IQ3_M and IQ4_XS, and for 24 tiny models with one tensor type each. Decoded rows and row products also match ggml's in `./blood.sh test`
 - [ ] **Server:** log probabilities, grammars, JSON schemas, Jinja templates and tool calls
