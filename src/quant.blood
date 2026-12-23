@@ -18,26 +18,61 @@ pub fn is_supported(kind: u32) -> bool {
     kind == F32 || kind == F16 || kind == Q4_0 || kind == Q5_0 || kind == Q8_0 || kind == Q4_K || kind == Q6_K
 }
 
-/// A vector rounded to the form its matrix's format is multiplied with. Reused between calls.
+/// Most vectors that a row is multiplied with at once, so that its weights are unpacked only once.
+pub const TILE: u64 = 4
+
+/// How many vectors a kernel works on, as a type, so that the compiler makes a version of the kernel
+/// for each number instead of checking it in the innermost loop.
+trait Width { fn vectors(w: Self) -> u64 }
+
+@derive(Copy)
+struct One {}
+@derive(Copy)
+struct Two {}
+@derive(Copy)
+struct Four {}
+
+impl Width for One {
+    @inline(always)
+    fn vectors(_w: One) -> u64 { 1 }
+}
+impl Width for Two {
+    @inline(always)
+    fn vectors(_w: Two) -> u64 { 2 }
+}
+impl Width for Four {
+    @inline(always)
+    fn vectors(_w: Four) -> u64 { 4 }
+}
+
+/// Vectors rounded to the form their matrix's format is multiplied with. Reused between calls. The
+/// rounded fields hold the first block of every vector, then the second of every vector, and so on.
 pub struct Activations {
-    /// The values unrounded, for F32 and F16 rows.
+    /// How many vectors there are: 1 or `TILE`.
+    priv count: u64,
+    /// The values unrounded, one vector after another, for F32 and F16 rows.
     priv exact: Vec<f32>,
     /// The rounded values, all from -128 to 127, already as wide as the products need.
     priv q: Vec<i16>,
     /// One scale per block of `q`.
     priv scale: Vec<f32>,
-    /// Sums of 16 neighbouring values of `q`, for K-quants.
-    priv sums: Vec<i32>,
+    /// Sums of 16 neighbouring values of `q`, for K-quants. At most 2048 from zero.
+    priv sums: Vec<i16>,
 }
 
-pub fn Activations.new() -> Activations { Activations { exact: [], q: [], scale: [], sums: [] } }
+pub fn Activations.new() -> Activations { Activations { count: 1, exact: [], q: [], scale: [], sums: [] } }
 
 /// Rounds `x` for multiplying with rows of type `kind`.
-pub fn Activations.set(mut a: Activations, kind: u32, x: [f32]) {
+pub fn Activations.set(mut a: Activations, kind: u32, x: [f32]) { a.set_many(kind, x, 1) }
+
+/// `set` for `count` vectors that follow each other in `x`: 1 or `TILE`.
+pub fn Activations.set_many(mut a: Activations, kind: u32, x: [f32], count: u64) {
+    a.count = count
     a.exact.clear()
     a.scale.clear()
     a.sums.clear()
     if kind == F32 || kind == F16 {
+        a.exact.reserve(x.len())
         for v in x { a.exact.push(v) }
         return
     }
@@ -45,37 +80,41 @@ pub fn Activations.set(mut a: Activations, kind: u32, x: [f32]) {
         a.q.clear()
         for _v in x { a.q.push(0) }
     }
-    if kind == Q4_0 || kind == Q5_0 || kind == Q8_0 { a.set_q8_0(x) } else { a.set_q8_k(x) }
-}
-
-fn Activations.set_q8_0(mut a: Activations, x: [f32]) {
-    for b in 0..x.len() / 32 {
-        let block = x[b * 32..b * 32 + 32]
-        let max = largest(block)
-        a.scale.push((max / 127.0f32).to_f16().to_f32())
-        round_scaled(block, if max != 0.0 { 127.0f32 / max } else { 0.0 }, mut a.q.slice_mut(b * 32, b * 32 + 32))
-    }
-}
-
-fn Activations.set_q8_k(mut a: Activations, x: [f32]) {
-    for b in 0..x.len() / 256 {
-        let block = x[b * 256..b * 256 + 256]
-        // The value furthest from zero, with its sign.
-        let size = largest(block)
-        let max: f32 = 0.0
-        for v in block {
-            if std.f32.abs(v) == size {
-                max = v
-                break
-            }
+    let small = kind == Q4_0 || kind == Q5_0 || kind == Q8_0
+    let size: u64 = if small { 32 } else { 256 }
+    let cols = x.len() / count
+    for b in 0..cols / size {
+        for k in 0..count {
+            let block = x[k * cols + b * size..k * cols + (b + 1) * size]
+            if small { a.set_q8_0(block, b * count + k) } else { a.set_q8_k(block, b * count + k) }
         }
-        // The largest value becomes -127, so nothing leaves the range of 8 bits.
-        let inverse = if max != 0.0 { -127.0f32 / max } else { 0.0 }
-        a.scale.push(if max != 0.0 { 1.0f32 / inverse } else { 0.0 })
-        round_scaled(block, inverse, mut a.q.slice_mut(b * 256, b * 256 + 256))
-        let q = a.q[b * 256..b * 256 + 256]
-        for group in 0..16u64 { a.sums.push(std.simd.i16x16.load_slice(q, group * 16).reduce_add().to_i32()) }
     }
+}
+
+/// Rounds one block of 32 values and stores it as block `at`.
+fn Activations.set_q8_0(mut a: Activations, block: [f32], at: u64) {
+    let max = largest(block)
+    a.scale.push((max / 127.0f32).to_f16().to_f32())
+    round_scaled(block, if max != 0.0 { 127.0f32 / max } else { 0.0 }, mut a.q.slice_mut(at * 32, at * 32 + 32))
+}
+
+/// Rounds one block of 256 values and stores it as block `at`.
+fn Activations.set_q8_k(mut a: Activations, block: [f32], at: u64) {
+    // The value furthest from zero, with its sign.
+    let size = largest(block)
+    let max: f32 = 0.0
+    for v in block {
+        if std.f32.abs(v) == size {
+            max = v
+            break
+        }
+    }
+    // The largest value becomes -127, so nothing leaves the range of 8 bits.
+    let inverse = if max != 0.0 { -127.0f32 / max } else { 0.0 }
+    a.scale.push(if max != 0.0 { 1.0f32 / inverse } else { 0.0 })
+    round_scaled(block, inverse, mut a.q.slice_mut(at * 256, at * 256 + 256))
+    let q = a.q[at * 256..at * 256 + 256]
+    for group in 0..16u64 { a.sums.push(std.simd.i16x16.load_slice(q, group * 16).reduce_add()) }
 }
 
 /// The largest absolute value in a slice whose length is a multiple of 8.
@@ -105,68 +144,126 @@ pub fn is_interleaved(kind: u32, rows: u64) -> bool { (kind == Q4_0 || kind == Q
 /// Dot product of one encoded row with the vector last given to `Activations.set` for `kind`.
 /// `interleaved` selects the rounding of ggml's 8-row kernels; see `is_interleaved`.
 pub fn Activations.dot(a: Activations, kind: u32, interleaved: bool, row: [u8]) -> f32 {
-    if kind == F32 { return dot_f32(row, a.exact) }
-    if kind == F16 { return dot_f16(row, a.exact) }
-    if kind == Q8_0 { return a.dot_q8_0(row) }
-    if kind == Q5_0 { return a.dot_q5_0(row) }
-    if kind == Q4_0 { return if interleaved { a.dot_q4_0_interleaved(row) } else { a.dot_q4_0(row) } }
-    if kind == Q4_K { return if interleaved { a.dot_q4_k_interleaved(row) } else { a.dot_q4_k(row) } }
-    a.dot_q6_k(row)
+    a.dots_of(kind, interleaved, row, One {})[0]
 }
 
-fn Activations.dot_q8_0(a: Activations, row: [u8]) -> f32 {
-    let acc = std.simd.f32x8.splat(0.0)
-    for b in 0..a.scale.len() {
+/// `dot` for each of the `TILE` vectors last given to `Activations.set_many`, with the same bits.
+pub fn Activations.dot_many(a: Activations, kind: u32, interleaved: bool, row: [u8]) -> [f32; 4] {
+    a.dots_of(kind, interleaved, row, Four {})
+}
+
+/// Every kernel is a function of its own: the compiler only inlines so much into one function, and
+/// calls inside a kernel's innermost loop would double its time.
+fn Activations.dots_of<W: Width>(a: Activations, kind: u32, interleaved: bool, row: [u8], width: W) -> [f32; 4] {
+    let n = width.vectors()
+    if kind == F32 || kind == F16 {
+        let out: [f32; 4] = [0.0; 4]
+        let len = a.exact.len() / n
+        if n == 1 {
+            out[0] = if kind == F32 { dots_f32(row, a.exact, One {})[0] } else { dots_f16(row, a.exact, One {})[0] }
+            return out
+        }
+        // Two at a time, because each needs four running totals and there are only 16 registers.
+        for pair in 0..n / 2 {
+            let x = a.exact[pair * 2 * len..(pair + 1) * 2 * len]
+            let two = if kind == F32 { dots_f32(row, x, Two {}) } else { dots_f16(row, x, Two {}) }
+            out[pair * 2] = two[0]
+            out[pair * 2 + 1] = two[1]
+        }
+        return out
+    }
+    if kind == Q8_0 { return a.dot_q8_0(row, width) }
+    if kind == Q5_0 { return a.dot_q5_0(row, width) }
+    if kind == Q4_0 { return if interleaved { a.dot_q4_0_interleaved(row, width) } else { a.dot_q4_0(row, width) } }
+    if kind == Q4_K { return if interleaved { a.dot_q4_k_interleaved(row, width) } else { a.dot_q4_k(row, width) } }
+    a.dot_q6_k(row, width)
+}
+
+@inline(always)
+fn totals_of<W: Width>(acc: [simd<f32, 8>; 4], width: W) -> [f32; 4] {
+    let n = width.vectors()
+    let out: [f32; 4] = [0.0; 4]
+    for k in 0..n { out[k] = sum_quads(acc[k]) }
+    out
+}
+
+@inline(never)
+fn Activations.dot_q8_0<W: Width>(a: Activations, row: [u8], width: W) -> [f32; 4] {
+    let n = width.vectors()
+    let acc: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    for b in 0..a.scale.len() / n {
         let block = row[b * 34..b * 34 + 34]
         let low = std.simd.i16x16.widen_i8(std.simd.i8x16.load(block, 2))
         let high = std.simd.i16x16.widen_i8(std.simd.i8x16.load(block, 18))
-        let scale = std.simd.f32x8.splat(halves(block, 0).lane(0) * a.scale[b])
-        acc = bllama.fma.x8(scale, quads(low, high, a.q[b * 32..b * 32 + 32], 0).to_f32(), acc)
+        let weight = halves(block, 0).lane(0)
+        let q = a.q[b * n * 32..(b + 1) * n * 32]
+        let scales = a.scale[b * n..(b + 1) * n]
+        for k in 0..n {
+            acc[k] = bllama.fma.x8(std.simd.f32x8.splat(weight * scales[k]), quads(low, high, q, k * 32).to_f32(), acc[k])
+        }
     }
-    sum_quads(acc)
+    totals_of(acc, width)
 }
 
-fn Activations.dot_q4_0_interleaved(a: Activations, row: [u8]) -> f32 {
-    let total: f32 = 0.0
+@inline(never)
+fn Activations.dot_q4_0_interleaved<W: Width>(a: Activations, row: [u8], width: W) -> [f32; 4] {
+    let n = width.vectors()
+    let total: [f32; 4] = [0.0; 4]
     let eight = std.simd.i16x16.splat(8)
-    for b in 0..a.scale.len() {
+    for b in 0..a.scale.len() / n {
         let block = row[b * 18..b * 18 + 18]
-        let q = a.q[b * 32..b * 32 + 32]
+        let q = a.q[b * n * 32..(b + 1) * n * 32]
+        let scales = a.scale[b * n..(b + 1) * n]
         let bytes = std.simd.u8x16.load(block, 2)
         let low = std.simd.i16x16.wrapping_sub(low_bits(bytes), eight)
         let high = std.simd.i16x16.wrapping_sub(high_bits(bytes), eight)
-        let ints = std.simd.i32x8.wrapping_add(madd(low, q, 0), madd(high, q, 16))
-        total = std.f32.fma(ints.reduce_add().to_f32(), halves(block, 0).lane(0) * a.scale[b], total)
+        let weight = halves(block, 0).lane(0)
+        for k in 0..n {
+            let ints = std.simd.i32x8.wrapping_add(madd(low, q, k * 32), madd(high, q, k * 32 + 16))
+            total[k] = std.f32.fma(ints.reduce_add().to_f32(), weight * scales[k], total[k])
+        }
     }
     total
 }
 
-fn Activations.dot_q4_0(a: Activations, row: [u8]) -> f32 {
-    let acc = std.simd.f32x8.splat(0.0)
+@inline(never)
+fn Activations.dot_q4_0<W: Width>(a: Activations, row: [u8], width: W) -> [f32; 4] {
+    let n = width.vectors()
+    let acc: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
     let eight = std.simd.i16x16.splat(8)
-    for b in 0..a.scale.len() {
+    for b in 0..a.scale.len() / n {
         let block = row[b * 18..b * 18 + 18]
         let bytes = std.simd.u8x16.load(block, 2)
         let low = std.simd.i16x16.wrapping_sub(low_bits(bytes), eight)
         let high = std.simd.i16x16.wrapping_sub(high_bits(bytes), eight)
-        let scale = std.simd.f32x8.splat(halves(block, 0).lane(0) * a.scale[b])
-        acc = bllama.fma.x8(scale, quads(low, high, a.q[b * 32..b * 32 + 32], 0).to_f32(), acc)
+        let weight = halves(block, 0).lane(0)
+        let q = a.q[b * n * 32..(b + 1) * n * 32]
+        let scales = a.scale[b * n..(b + 1) * n]
+        for k in 0..n {
+            acc[k] = bllama.fma.x8(std.simd.f32x8.splat(weight * scales[k]), quads(low, high, q, k * 32).to_f32(), acc[k])
+        }
     }
-    sum_quads(acc)
+    totals_of(acc, width)
 }
 
-fn Activations.dot_q5_0(a: Activations, row: [u8]) -> f32 {
-    let acc = std.simd.f32x8.splat(0.0)
+@inline(never)
+fn Activations.dot_q5_0<W: Width>(a: Activations, row: [u8], width: W) -> [f32; 4] {
+    let n = width.vectors()
+    let acc: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
     let w: [i8; 32] = [0; 32]
-    for b in 0..a.scale.len() {
+    for b in 0..a.scale.len() / n {
         let block = row[b * 22..b * 22 + 22]
         unpack_q5_0(block, mut w)
         let low = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w, 0))
         let high = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w, 16))
-        let scale = std.simd.f32x8.splat(f16_le(block, 0) * a.scale[b])
-        acc = bllama.fma.x8(scale, quads(low, high, a.q[b * 32..b * 32 + 32], 0).to_f32(), acc)
+        let weight = f16_le(block, 0)
+        let q = a.q[b * n * 32..(b + 1) * n * 32]
+        let scales = a.scale[b * n..(b + 1) * n]
+        for k in 0..n {
+            acc[k] = bllama.fma.x8(std.simd.f32x8.splat(weight * scales[k]), quads(low, high, q, k * 32).to_f32(), acc[k])
+        }
     }
-    sum_quads(acc)
+    totals_of(acc, width)
 }
 
 /// Unpacks a Q5_0 block: 32 fifth bits after the scale, then the low 4 bits, minus 16.
@@ -180,123 +277,198 @@ fn unpack_q5_0(block: [u8], mut w: [i8; 32]) {
     }
 }
 
-@overflow(wrap)
-fn Activations.dot_q4_k_interleaved(a: Activations, row: [u8]) -> f32 {
-    let total: f32 = 0.0
-    let min_total: f32 = 0.0
-    for b in 0..a.scale.len() {
-        let block = row[b * 144..b * 144 + 144]
-        let q = a.q[b * 256..b * 256 + 256]
-        let sums = a.sums[b * 16..b * 16 + 16]
-        let (scales, minimums) = scales_mins_k4(block)
-        let ints = std.simd.i32x8.splat(0)
-        let mins: i32 = 0
-        for pair in 0..4u64 {
-            // 32 bytes hold two sub-blocks of 32 values: one in the low halves, one in the high.
-            let first = std.simd.u8x16.load(block, 16 + pair * 32)
-            let second = std.simd.u8x16.load(block, 32 + pair * 32)
-            let low = std.simd.i16x16.splat(byte_of(scales, pair * 2).to_i16())
-            let high = std.simd.i16x16.splat(byte_of(scales, pair * 2 + 1).to_i16())
-            ints = ints + madd(low_bits(first) * low, q, pair * 64) + madd(low_bits(second) * low, q, pair * 64 + 16)
-                + madd(high_bits(first) * high, q, pair * 64 + 32) + madd(high_bits(second) * high, q, pair * 64 + 48)
-            mins += byte_of(minimums, pair * 2) * (sums[pair * 4] + sums[pair * 4 + 1])
-                + byte_of(minimums, pair * 2 + 1) * (sums[pair * 4 + 2] + sums[pair * 4 + 3])
-        }
-        let head = halves(block, 0)
-        total = std.f32.fma(ints.reduce_add().to_f32(), head.lane(0) * a.scale[b], total)
-        min_total = std.f32.fma(mins.to_f32(), head.lane(1) * a.scale[b], min_total)
-    }
-    total - min_total
+/// Where the 8 minimums of a Q4_K block are among its first 16 bytes, each twice: the first four are
+/// stored whole, and above them are the high 2 bits of the others, whose low 4 bits come later.
+const MIN_BYTES: [u8; 16] = [8, 8, 9, 9, 10, 10, 11, 11, 8, 8, 9, 9, 10, 10, 11, 11]
+const LOW_MIN_BYTES: [u8; 16] = [12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 14, 14, 15, 15]
+const FIRST_MINS: [u8; 16] = [63, 63, 63, 63, 63, 63, 63, 63, 0, 0, 0, 0, 0, 0, 0, 0]
+const LAST_MINS_HIGH: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 48, 48, 48, 48, 48, 48, 48, 48]
+const LAST_MINS_LOW: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 15, 15, 15, 15, 15, 15, 15, 15]
+
+/// The minimums of a Q4_K block, one for each 16 values.
+@inline(always)
+fn mins_q4_k(block: [u8]) -> simd<i16, 16> {
+    let head = std.simd.u8x16.load(block, 0)
+    let whole = std.simd.u8x16.swizzle(head, std.simd.u8x16.from_array(MIN_BYTES))
+    let low = std.simd.u8x16.swizzle(head, std.simd.u8x16.from_array(LOW_MIN_BYTES))
+    std.simd.i16x16.widen_u8((whole & std.simd.u8x16.from_array(FIRST_MINS))
+        | ((whole >> std.simd.u8x16.splat(2)) & std.simd.u8x16.from_array(LAST_MINS_HIGH))
+        | ((low >> std.simd.u8x16.splat(4)) & std.simd.u8x16.from_array(LAST_MINS_LOW)))
 }
 
+/// The four sub-block halves of pair `pair` of a Q4_K block, times their scales. 32 bytes hold two
+/// sub-blocks of 32 values: one in the low halves, one in the high.
+@inline(always)
 @overflow(wrap)
-fn Activations.dot_q4_k(a: Activations, row: [u8]) -> f32 {
-    let acc = std.simd.f32x8.splat(0.0)
-    let min_acc: [f32; 4] = [0.0; 4]
-    for b in 0..a.scale.len() {
-        let block = row[b * 144..b * 144 + 144]
-        let q = a.q[b * 256..b * 256 + 256]
-        let sums = a.sums[b * 16..b * 16 + 16]
-        let (scales, minimums) = scales_mins_k4(block)
-        let ints = std.simd.i32x8.splat(0)
-        let mins: [i32; 4] = [0; 4]
-        for pair in 0..4u64 {
-            let first = std.simd.u8x16.load(block, 16 + pair * 32)
-            let second = std.simd.u8x16.load(block, 32 + pair * 32)
-            let low = std.simd.i16x16.splat(byte_of(scales, pair * 2).to_i16())
-            let high = std.simd.i16x16.splat(byte_of(scales, pair * 2 + 1).to_i16())
-            ints = ints + quads(low_bits(first) * low, low_bits(second) * low, q, pair * 64)
-                + quads(high_bits(first) * high, high_bits(second) * high, q, pair * 64 + 32)
-            mins[pair] = byte_of(minimums, pair * 2) * (sums[pair * 4] + sums[pair * 4 + 1])
-                + byte_of(minimums, pair * 2 + 1) * (sums[pair * 4 + 2] + sums[pair * 4 + 3])
-        }
-        let head = halves(block, 0)
-        acc = bllama.fma.x8(std.simd.f32x8.splat(head.lane(0) * a.scale[b]), ints.to_f32(), acc)
-        let min_scale = -(head.lane(1) * a.scale[b])
-        for k in 0..4u64 { min_acc[k] = std.f32.fma(min_scale, mins[k].to_f32(), min_acc[k]) }
-    }
-    sum_quads(acc) + ((min_acc[0] + min_acc[2]) + (min_acc[1] + min_acc[3]))
+fn weights_q4_k(block: [u8], scales: u64, pair: u64) -> [simd<i16, 16>; 4] {
+    let first = std.simd.u8x16.load(block, 16 + pair * 32)
+    let second = std.simd.u8x16.load(block, 32 + pair * 32)
+    let low = std.simd.i16x16.splat(byte_of(scales, pair * 2).to_i16())
+    let high = std.simd.i16x16.splat(byte_of(scales, pair * 2 + 1).to_i16())
+    [low_bits(first) * low, low_bits(second) * low, high_bits(first) * high, high_bits(second) * high]
 }
 
+/// Adds pair `pair` of a Q4_K block to the sums of each vector. Callers write out the four pairs,
+/// because the compiler doesn't always unroll a loop over them.
+@inline(always)
 @overflow(wrap)
-fn Activations.dot_q6_k(a: Activations, row: [u8]) -> f32 {
-    let acc = std.simd.f32x8.splat(0.0)
-    for b in 0..a.scale.len() {
+fn add_pair<W: Width>(mut ints: [simd<i32, 8>; 4], block: [u8], scales: u64, q: [i16], pair: u64, width: W) {
+    let n = width.vectors()
+    let w = weights_q4_k(block, scales, pair)
+    for k in 0..n {
+        let at = k * 256 + pair * 64
+        ints[k] = ints[k] + madd(w[0], q, at) + madd(w[1], q, at + 16) + madd(w[2], q, at + 32) + madd(w[3], q, at + 48)
+    }
+}
+
+/// `add_pair` with the sums in the order of `quads`.
+@inline(always)
+@overflow(wrap)
+fn add_pair_quads<W: Width>(mut ints: [simd<i32, 8>; 4], block: [u8], scales: u64, q: [i16], pair: u64, width: W) {
+    let n = width.vectors()
+    let w = weights_q4_k(block, scales, pair)
+    for k in 0..n {
+        let at = k * 256 + pair * 64
+        ints[k] = ints[k] + quads(w[0], w[1], q, at) + quads(w[2], w[3], q, at + 32)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+fn Activations.dot_q4_k_interleaved<W: Width>(a: Activations, row: [u8], width: W) -> [f32; 4] {
+    let n = width.vectors()
+    let total: [f32; 4] = [0.0; 4]
+    let min_total: [f32; 4] = [0.0; 4]
+    for b in 0..a.scale.len() / n {
+        let block = row[b * 144..b * 144 + 144]
+        let q = a.q[b * n * 256..(b + 1) * n * 256]
+        let sums = a.sums[b * n * 16..(b + 1) * n * 16]
+        let scale = a.scale[b * n..(b + 1) * n]
+        let (scales, _) = scales_mins_k4(block)
+        let minimums = mins_q4_k(block)
+        let ints: [simd<i32, 8>; 4] = [std.simd.i32x8.splat(0); 4]
+        add_pair(mut ints, block, scales, q, 0, width)
+        add_pair(mut ints, block, scales, q, 1, width)
+        add_pair(mut ints, block, scales, q, 2, width)
+        add_pair(mut ints, block, scales, q, 3, width)
+        let head = halves(block, 0)
+        for k in 0..n {
+            let mins = madd(minimums, sums, k * 16).reduce_add()
+            total[k] = std.f32.fma(ints[k].reduce_add().to_f32(), head.lane(0) * scale[k], total[k])
+            min_total[k] = std.f32.fma(mins.to_f32(), head.lane(1) * scale[k], min_total[k])
+        }
+    }
+    for k in 0..n { total[k] -= min_total[k] }
+    total
+}
+
+@inline(never)
+@overflow(wrap)
+fn Activations.dot_q4_k<W: Width>(a: Activations, row: [u8], width: W) -> [f32; 4] {
+    let n = width.vectors()
+    let acc: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    let min_acc: [f32; 16] = [0.0; 16]
+    for b in 0..a.scale.len() / n {
+        let block = row[b * 144..b * 144 + 144]
+        let q = a.q[b * n * 256..(b + 1) * n * 256]
+        let sums = a.sums[b * n * 16..(b + 1) * n * 16]
+        let scale = a.scale[b * n..(b + 1) * n]
+        let (scales, _) = scales_mins_k4(block)
+        let minimums = mins_q4_k(block)
+        let ints: [simd<i32, 8>; 4] = [std.simd.i32x8.splat(0); 4]
+        add_pair_quads(mut ints, block, scales, q, 0, width)
+        add_pair_quads(mut ints, block, scales, q, 1, width)
+        add_pair_quads(mut ints, block, scales, q, 2, width)
+        add_pair_quads(mut ints, block, scales, q, 3, width)
+        let head = halves(block, 0)
+        for k in 0..n {
+            let mins = madd(minimums, sums, k * 16).to_array()
+            acc[k] = bllama.fma.x8(std.simd.f32x8.splat(head.lane(0) * scale[k]), ints[k].to_f32(), acc[k])
+            let min_scale = -(head.lane(1) * scale[k])
+            for p in 0..4u64 { min_acc[k * 4 + p] = std.f32.fma(min_scale, (mins[p * 2] + mins[p * 2 + 1]).to_f32(), min_acc[k * 4 + p]) }
+        }
+    }
+    let out = totals_of(acc, width)
+    for k in 0..n { out[k] += (min_acc[k * 4] + min_acc[k * 4 + 2]) + (min_acc[k * 4 + 1] + min_acc[k * 4 + 3]) }
+    out
+}
+
+/// For each vector, sums of neighbouring pairs over the first (`side` 0) or second (1) 16 of every 32
+/// values of a Q6_K block.
+@inline(always)
+@overflow(wrap)
+fn pairs_q6_k<W: Width>(block: [u8], q: [i16], side: u64, width: W) -> [simd<i32, 8>; 4] {
+    let sums: [simd<i32, 8>; 4] = [std.simd.i32x8.splat(0); 4]
+    add_half_q6_k(mut sums, block, q, 0, side, width)
+    add_half_q6_k(mut sums, block, q, 1, side, width)
+    sums
+}
+
+@inline(always)
+@overflow(wrap)
+fn add_half_q6_k<W: Width>(mut sums: [simd<i32, 8>; 4], block: [u8], q: [i16], half: u64, side: u64, width: W) {
+    let n = width.vectors()
+    let from = side * 16
+    let high = std.simd.u8x16.load(block, 128 + half * 32 + from)
+    let even = std.simd.u8x16.load(block, half * 64 + from)
+    let odd = std.simd.u8x16.load(block, half * 64 + 32 + from)
+    let scales = 192 + half * 8 + side
+    let two = std.simd.u8x16.splat(0x30)
+    let w0 = scaled(low_bits(even), (high << std.simd.u8x16.splat(4)) & two, block[scales])
+    let w1 = scaled(low_bits(odd), (high << std.simd.u8x16.splat(2)) & two, block[scales + 2])
+    let w2 = scaled(high_bits(even), high & two, block[scales + 4])
+    let w3 = scaled(high_bits(odd), (high >> std.simd.u8x16.splat(2)) & two, block[scales + 6])
+    for k in 0..n {
+        let at = k * 256 + half * 128 + from
+        sums[k] = sums[k] + madd(w0, q, at) + madd(w1, q, at + 32) + madd(w2, q, at + 64) + madd(w3, q, at + 96)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+fn Activations.dot_q6_k<W: Width>(a: Activations, row: [u8], width: W) -> [f32; 4] {
+    let n = width.vectors()
+    let acc: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    for b in 0..a.scale.len() / n {
         let block = row[b * 210..b * 210 + 210]
-        let q = a.q[b * 256..b * 256 + 256]
-        let sums = a.sums[b * 16..b * 16 + 16]
-        // Each 32 values span two 16-value groups with their own scales. These are sums of
-        // neighbouring pairs for the first and second groups.
-        let pairs: [simd<i32, 8>; 2] = [std.simd.i32x8.splat(0); 2]
-        for half in 0..2u64 {
-            for side in 0..2u64 {
-                let from = side * 16
-                let high = std.simd.u8x16.load(block, 128 + half * 32 + from)
-                let even = std.simd.u8x16.load(block, half * 64 + from)
-                let odd = std.simd.u8x16.load(block, half * 64 + 32 + from)
-                let at = half * 128 + from
-                let scales = 192 + half * 8 + side
-                let two = std.simd.u8x16.splat(0x30)
-                pairs[side] = pairs[side]
-                    + madd(scaled(low_bits(even), (high << std.simd.u8x16.splat(4)) & two, block[scales]), q, at)
-                    + madd(scaled(low_bits(odd), (high << std.simd.u8x16.splat(2)) & two, block[scales + 2]), q, at + 32)
-                    + madd(scaled(high_bits(even), high & two, block[scales + 4]), q, at + 64)
-                    + madd(scaled(high_bits(odd), (high >> std.simd.u8x16.splat(2)) & two, block[scales + 6]), q, at + 96)
-            }
-        }
-        // The offset of 32 on every weight, taken from the lane where ggml takes it.
-        let offsets: [i32; 8] = [0; 8]
-        for j in 0..8u64 {
-            let first = block[192 + j * 2].to_i8().to_i32() * sums[j * 2]
-            let second = block[193 + j * 2].to_i8().to_i32() * sums[j * 2 + 1]
-            offsets[QUAD_LANES[j]] = 32 * (first + second)
-        }
-        let ints = add_neighbours(pairs[0], pairs[1]) - std.simd.i32x8.from_array(offsets)
+        let q = a.q[b * n * 256..(b + 1) * n * 256]
+        let sums = a.sums[b * n * 16..(b + 1) * n * 16]
+        let scale = a.scale[b * n..(b + 1) * n]
+        // Each 32 values span two 16-value groups with their own scales.
+        let firsts = pairs_q6_k(block, q, 0, width)
+        let seconds = pairs_q6_k(block, q, 1, width)
         // The scale is the block's last two bytes, so load the 16 bytes that end with it.
-        let scale = std.simd.f32x8.splat(halves(block, 194).lane(7) * a.scale[b])
-        acc = bllama.fma.x8(scale, ints.to_f32(), acc)
+        let weight = halves(block, 194).lane(7)
+        let group_scales = std.simd.i16x16.widen_i8(std.simd.i8x16.load(block, 192))
+        for k in 0..n {
+            // The offset of 32 on every weight, taken from the lane where ggml takes it.
+            let v = madd(group_scales, sums, k * 16)
+            let offsets = std.simd.i32x8.from_array([
+                v.lane(0), v.lane(1), v.lane(4), v.lane(5), v.lane(2), v.lane(3), v.lane(6), v.lane(7),
+            ]) << std.simd.i32x8.splat(5)
+            let ints = add_neighbours(firsts[k], seconds[k]) - offsets
+            acc[k] = bllama.fma.x8(std.simd.f32x8.splat(weight * scale[k]), ints.to_f32(), acc[k])
+        }
     }
-    sum_quads(acc)
+    totals_of(acc, width)
 }
 
 /// 16 weights of a Q6_K block, 32 too large, times their scale.
-@inline
+@inline(always)
 @overflow(wrap)
 fn scaled(low: simd<i16, 16>, high: simd<u8, 16>, scale: u8) -> simd<i16, 16> {
     (low | std.simd.i16x16.widen_u8(high)) * std.simd.i16x16.splat(scale.to_i8().to_i16())
 }
 
-/// Where `add_neighbours` puts each group of 4 among 32 values. AVX2 adds within 128-bit halves.
-const QUAD_LANES: [u64; 8] = [0, 1, 4, 5, 2, 3, 6, 7]
-
-/// Dot products of 8 groups of 4 neighbouring values, in the lanes given by `QUAD_LANES`.
-@inline
+/// Dot products of 8 groups of 4 neighbouring values, in this order: 0, 1, 4, 5, 2, 3, 6, 7. AVX2 adds
+/// neighbours within 128-bit halves.
+@inline(always)
 fn quads(low: simd<i16, 16>, high: simd<i16, 16>, q: [i16], at: u64) -> simd<i32, 8> {
     add_neighbours(madd(low, q, at), madd(high, q, at + 16))
 }
 
 /// Sums of neighbouring lanes. The order lets this be a single instruction, `vphaddd`.
-@inline
+@inline(always)
 @overflow(wrap)
 fn add_neighbours(p: simd<i32, 8>, q: simd<i32, 8>) -> simd<i32, 8> {
     std.simd.i32x8.from_array([
@@ -305,33 +477,34 @@ fn add_neighbours(p: simd<i32, 8>, q: simd<i32, 8>) -> simd<i32, 8> {
     ])
 }
 
-/// Adds totals kept in the lanes of `QUAD_LANES`, in ggml's order.
+/// Adds totals kept in the order of `quads`, in ggml's order.
+@inline(always)
 fn sum_quads(acc: simd<f32, 8>) -> f32 {
     let v = std.simd.f32x8.to_array(acc)
     bllama.mathf.sum8([v[0], v[1], v[4], v[5], v[2], v[3], v[6], v[7]])
 }
 
 /// The low 4 bits of 16 bytes.
-@inline
+@inline(always)
 fn low_bits(bytes: simd<u8, 16>) -> simd<i16, 16> { std.simd.i16x16.widen_u8(bytes & std.simd.u8x16.splat(15)) }
 
 /// The high 4 bits of 16 bytes.
-@inline
+@inline(always)
 fn high_bits(bytes: simd<u8, 16>) -> simd<i16, 16> { std.simd.i16x16.widen_u8(bytes >> std.simd.u8x16.splat(4)) }
 
 /// Multiplies 16 weights with the rounded activations from `at` on and adds neighbouring pairs.
-@inline
+@inline(always)
 fn madd(w: simd<i16, 16>, q: [i16], at: u64) -> simd<i32, 8> {
     std.simd.i16x16.madd(w, std.simd.i16x16.load_slice(q, at))
 }
 
 /// Eight F16 values from byte `at` on.
-@inline
+@inline(always)
 fn halves(d: [u8], at: u64) -> simd<f32, 8> { std.simd.f16x8.load(d, at).to_f32() }
 
 /// Unpacks the 6-bit scales and minimums of a Q4_K block, one per byte. The first four of each are
 /// stored whole; the others have their low 4 bits together and their high 2 bits above the first four.
-@inline
+@inline(always)
 fn scales_mins_k4(block: [u8]) -> (u64, u64) {
     let s = u32_le(block, 4)
     let m = u32_le(block, 8)
@@ -342,12 +515,12 @@ fn scales_mins_k4(block: [u8]) -> (u64, u64) {
 }
 
 /// Byte `i` of `v`, counting from the lowest.
-@inline
+@inline(always)
 @overflow(wrap)
 fn byte_of(v: u64, i: u64) -> i32 { ((v >> (i * 8).to_u32()) & 255).to_i32() }
 
 /// Unpacks 16 values of a Q6_K block, from `32 * j + from` on: 4 low bits and 2 high bits, 32 too large.
-@inline
+@inline(always)
 @overflow(wrap)
 fn q6_k_half(block: [u8], j: u64, from: u64) -> simd<u8, 16> {
     let low = std.simd.u8x16.load(block, j / 4 * 64 + j % 2 * 32 + from)
@@ -412,51 +585,69 @@ pub fn f32_le(d: [u8], at: u64) -> f32 { std.f32.from_bits(u32_le(d, at)) }
 /// Reads the little-endian F16 at byte `at`.
 pub fn f16_le(d: [u8], at: u64) -> f32 { std.f16.from_bits(d[at].to_u16() | d[at + 1].to_u16() << 8).to_f32() }
 
-/// Dot product of little-endian F32 bytes with `x`, summed in 32 lanes like ggml.
-fn dot_f32(w: [u8], x: [f32]) -> f32 {
-    let s0 = std.simd.f32x8.splat(0.0)
-    let s1 = s0
-    let s2 = s0
-    let s3 = s0
-    let whole = x.len() / 32 * 32
+/// Dot products of little-endian F32 bytes with the `n` vectors in `x`, summed in 32 lanes like ggml.
+@inline(never)
+fn dots_f32<W: Width>(w: [u8], x: [f32], width: W) -> [f32; 2] {
+    let n = width.vectors()
+    let s: [simd<f32, 8>; 8] = [std.simd.f32x8.splat(0.0); 8]
+    let len = x.len() / n
+    let whole = len / 32 * 32
     let i: u64 = 0
     while i < whole {
-        s0 = bllama.fma.x8(std.simd.f32x8.load(w, i * 4), std.simd.f32x8.load_slice(x, i), s0)
-        s1 = bllama.fma.x8(std.simd.f32x8.load(w, i * 4 + 32), std.simd.f32x8.load_slice(x, i + 8), s1)
-        s2 = bllama.fma.x8(std.simd.f32x8.load(w, i * 4 + 64), std.simd.f32x8.load_slice(x, i + 16), s2)
-        s3 = bllama.fma.x8(std.simd.f32x8.load(w, i * 4 + 96), std.simd.f32x8.load_slice(x, i + 24), s3)
+        let row = w[i * 4..i * 4 + 128]
+        for k in 0..n {
+            let v = x[k * len + i..k * len + i + 32]
+            for j in 0..4u64 {
+                s[k * 4 + j] = bllama.fma.x8(std.simd.f32x8.load(row, j * 32), std.simd.f32x8.load_slice(v, j * 8), s[k * 4 + j])
+            }
+        }
         i += 32
     }
-    let total = sum_vectors(s0, s1, s2, s3)
-    for j in whole..x.len() { total += f32_le(w, j * 4) * x[j] }
-    total
+    let out: [f32; 2] = [0.0; 2]
+    for k in 0..n {
+        let total = sum_vectors(s[k * 4], s[k * 4 + 1], s[k * 4 + 2], s[k * 4 + 3])
+        for j in whole..len { total += f32_le(w, j * 4) * x[k * len + j] }
+        out[k] = total
+    }
+    out
 }
 
-/// Dot product of little-endian F16 bytes with `x`. ggml pairs its totals differently here than for F32.
-fn dot_f16(w: [u8], x: [f32]) -> f32 {
-    let s0 = std.simd.f32x8.splat(0.0)
-    let s1 = s0
-    let s2 = s0
-    let s3 = s0
+/// `dots_f32` for little-endian F16 bytes. ggml pairs its totals differently here than for F32.
+@inline(never)
+fn dots_f16<W: Width>(w: [u8], x: [f32], width: W) -> [f32; 2] {
+    let n = width.vectors()
+    let s: [simd<f32, 8>; 8] = [std.simd.f32x8.splat(0.0); 8]
+    let len = x.len() / n
     let i: u64 = 0
-    while i + 32 <= x.len() {
-        s0 = bllama.fma.x8(std.simd.f16x8.load(w, i * 2).to_f32(), std.simd.f32x8.load_slice(x, i), s0)
-        s1 = bllama.fma.x8(std.simd.f16x8.load(w, i * 2 + 16).to_f32(), std.simd.f32x8.load_slice(x, i + 8), s1)
-        s2 = bllama.fma.x8(std.simd.f16x8.load(w, i * 2 + 32).to_f32(), std.simd.f32x8.load_slice(x, i + 16), s2)
-        s3 = bllama.fma.x8(std.simd.f16x8.load(w, i * 2 + 48).to_f32(), std.simd.f32x8.load_slice(x, i + 24), s3)
+    while i + 32 <= len {
+        let row = w[i * 2..i * 2 + 64]
+        let weights: [simd<f32, 8>; 4] = [
+            std.simd.f16x8.load(row, 0).to_f32(), std.simd.f16x8.load(row, 16).to_f32(),
+            std.simd.f16x8.load(row, 32).to_f32(), std.simd.f16x8.load(row, 48).to_f32(),
+        ]
+        for k in 0..n {
+            let v = x[k * len + i..k * len + i + 32]
+            for j in 0..4u64 { s[k * 4 + j] = bllama.fma.x8(weights[j], std.simd.f32x8.load_slice(v, j * 8), s[k * 4 + j]) }
+        }
         i += 32
     }
-    while i + 8 <= x.len() {
-        s0 = bllama.fma.x8(std.simd.f16x8.load(w, i * 2).to_f32(), std.simd.f32x8.load_slice(x, i), s0)
+    while i + 8 <= len {
+        let weights = std.simd.f16x8.load(w, i * 2).to_f32()
+        for k in 0..n { s[k * 4] = bllama.fma.x8(weights, std.simd.f32x8.load_slice(x, k * len + i), s[k * 4]) }
         i += 8
     }
-    let sums = std.simd.f32x8.add(std.simd.f32x8.add(s0, s1), std.simd.f32x8.add(s2, s3))
-    let total = bllama.mathf.sum8(std.simd.f32x8.to_array(sums)).to_f64()
-    for j in i..x.len() { total += (f16_le(w, j * 2) * x[j]).to_f64() }
-    total.to_f32()
+    let out: [f32; 2] = [0.0; 2]
+    for k in 0..n {
+        let sums = std.simd.f32x8.add(std.simd.f32x8.add(s[k * 4], s[k * 4 + 1]), std.simd.f32x8.add(s[k * 4 + 2], s[k * 4 + 3]))
+        let total = bllama.mathf.sum8(std.simd.f32x8.to_array(sums)).to_f64()
+        for j in i..len { total += (f16_le(w, j * 2) * x[k * len + j]).to_f64() }
+        out[k] = total.to_f32()
+    }
+    out
 }
 
 /// Adds four running totals in the order of ggml's `GGML_F32_VEC_REDUCE`.
+@inline(always)
 pub fn sum_vectors(s0: simd<f32, 8>, s1: simd<f32, 8>, s2: simd<f32, 8>, s3: simd<f32, 8>) -> f32 {
     let s = std.simd.f32x8.to_array(
         std.simd.f32x8.add(std.simd.f32x8.add(s0, s2), std.simd.f32x8.add(s1, s3)))

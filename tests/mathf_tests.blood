@@ -58,3 +58,19 @@ test "libm functions match glibc" {
         }
     }
 }
+
+test "exp8 gives the same bits as exp" {
+    let x: [f32; 8] = [0.0; 8]
+    for i in 0..20000u64 {
+        // From -100 to 100, so that some groups need the slow path; the first half stays close to 0.
+        let spread: f32 = if i < 10000 { 86.9 } else { 100.0 }
+        for k in 0..8u64 { x[k] = ((i * 8 + k) * 7919 % 200003).to_f32() / 100001.0 * spread - spread }
+        let got = bllama.mathf.exp8(x)
+        for k in 0..8u64 { assert got[k].to_bits() == bllama.mathf.exp(x[k]).to_bits() }
+    }
+    for odd in [std.f32.NEG_INFINITY, std.f32.INFINITY, -0.0f32, 1.0e-40f32, -87.0f32] {
+        x[3] = odd
+        let got = bllama.mathf.exp8(x)
+        for k in 0..8u64 { assert got[k].to_bits() == bllama.mathf.exp(x[k]).to_bits() }
+    }
+}

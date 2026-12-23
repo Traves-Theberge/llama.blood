@@ -37,15 +37,26 @@ pub fn multiply(
 ) {
     let rows = out.len() / count
     let cols = x.len() / count
-    while scratch.len() < count { scratch.push(bllama.quant.Activations.new()) }
-    for k in 0..count { scratch[k].set(m.kind, x[k * cols..(k + 1) * cols]) }
+    let tiles = count / bllama.quant.TILE
+    // Whatever doesn't fill a tile goes one vector at a time, after the tiles.
+    let alone = tiles * bllama.quant.TILE
+    while scratch.len() < tiles + count - alone { scratch.push(bllama.quant.Activations.new()) }
+    for t in 0..tiles {
+        let from = t * bllama.quant.TILE * cols
+        scratch[t].set_many(m.kind, x[from..from + bllama.quant.TILE * cols], bllama.quant.TILE)
+    }
+    for k in alone..count { scratch[tiles + k - alone].set(m.kind, x[k * cols..(k + 1) * cols]) }
     let w = bllama.weights.bytes(file, m.span)
     let row_bytes = w.len() / rows
     let interleaved = bllama.quant.is_interleaved(m.kind, rows)
     // One row with every vector, so that each row is read from memory once.
     for r in 0..rows {
         let row = w[r * row_bytes..(r + 1) * row_bytes]
-        for k in 0..count { out[k * rows + r] = scratch[k].dot(m.kind, interleaved, row) }
+        for t in 0..tiles {
+            let four = scratch[t].dot_many(m.kind, interleaved, row)
+            for i in 0..bllama.quant.TILE { out[(t * bllama.quant.TILE + i) * rows + r] = four[i] }
+        }
+        for k in alone..count { out[k * rows + r] = scratch[tiles + k - alone].dot(m.kind, interleaved, row) }
     }
 }
 
@@ -106,10 +117,16 @@ pub fn rotate(mut x: [f32], pos: i64, head_dim: u64, theta: f32) {
 
 /// `gate[i] = silu(gate[i]) * up[i]`.
 pub fn gate_silu(mut gate: [f32], up: [f32]) {
-    for i in 0..gate.len() {
-        let g = gate[i]
-        gate[i] = g / (1.0f32 + bllama.mathf.exp(0.0f32 - g)) * up[i]
+    let whole = gate.len() / 8 * 8
+    let i: u64 = 0
+    while i < whole {
+        let g: [f32; 8] = [0.0; 8]
+        for k in 0..8u64 { g[k] = 0.0f32 - gate[i + k] }
+        let e = bllama.mathf.exp8(g)
+        for k in 0..8u64 { gate[i + k] = gate[i + k] / (1.0f32 + e[k]) * up[i + k] }
+        i += 8
     }
+    for j in whole..gate.len() { gate[j] = gate[j] / (1.0f32 + bllama.mathf.exp(0.0f32 - gate[j])) * up[j] }
 }
 
 /// Attention for one head over `scores.len()` cache cells. The cells listed in `holes` take no part.
@@ -179,9 +196,15 @@ pub fn softmax(mut x: [f32]) {
     while start < x.len() {
         // Sums run 8 values at a time; ggml's cache is padded, so a short last group ends in zeros.
         let group: [f32; 8] = [0.0; 8]
-        for k in 0..std.num.min(8u64, x.len() - start) {
-            group[k] = bllama.mathf.exp(x[start + k] - max)
-            x[start + k] = group[k]
+        if x.len() - start >= 8 {
+            for k in 0..8u64 { group[k] = x[start + k] - max }
+            group = bllama.mathf.exp8(group)
+            for k in 0..8u64 { x[start + k] = group[k] }
+        } else {
+            for k in 0..x.len() - start {
+                group[k] = bllama.mathf.exp(x[start + k] - max)
+                x[start + k] = group[k]
+            }
         }
         sum += bllama.mathf.sum8(group).to_f64()
         start += 8

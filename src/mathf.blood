@@ -86,7 +86,34 @@ pub fn exp(x: f32) -> f32 {
     std.f32.fma(s2, j, s2) * s1
 }
 
+/// `exp` of 8 values, with the same bits.
+pub fn exp8(x: [f32; 8]) -> [f32; 8] {
+    let most: f32 = 0.0
+    for v in x { most = if std.f32.abs(v) <= most { most } else { std.f32.abs(v) } }
+    let out: [f32; 8] = [0.0; 8]
+    // Beyond this, or for NaN, some lane may need `exp`'s last steps.
+    if !(most < 87.0) {
+        for k in 0..8u64 { out[k] = exp(x[k]) }
+        return out
+    }
+    let v = std.simd.f32x8.from_array(x)
+    let shifter = std.simd.f32x8.splat(12582912.0)
+    let z = bllama.fma.x8(v, std.simd.f32x8.splat(1.44269502), shifter)
+    let n = std.simd.f32x8.sub(shifter, z)
+    let b = bllama.fma.x8(n, std.simd.f32x8.splat(1.42860677e-06), bllama.fma.x8(n, std.simd.f32x8.splat(0.693145752), v))
+    let powers: [f32; 8] = [0.0; 8]
+    let bits = z.to_array()
+    for k in 0..8u64 { powers[k] = std.f32.from_bits(std.u32.wrapping_add((bits[k].to_bits() & 0x1ff) << 23, 0x3f800000)) }
+    let k = std.simd.f32x8.from_array(powers)
+    let u = std.simd.f32x8.mul(b, b)
+    let high = bllama.fma.x8(std.simd.f32x8.splat(0.00824739039), b, std.simd.f32x8.splat(0.0418997668))
+    let low = bllama.fma.x8(std.simd.f32x8.splat(0.166683957), b, std.simd.f32x8.splat(0.499991268))
+    let j = bllama.fma.x8(bllama.fma.x8(high, u, low), u, std.simd.f32x8.mul(std.simd.f32x8.splat(0.999999404), b))
+    bllama.fma.x8(k, j, k).to_array()
+}
+
 /// Sums 8 lanes in the order of ggml's `hsum_float_8`.
+@inline(always)
 pub fn sum8(v: [f32; 8]) -> f32 { ((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7])) }
 
 // The rest of this file follows Arm's Optimized Routines, which glibc uses for these functions.

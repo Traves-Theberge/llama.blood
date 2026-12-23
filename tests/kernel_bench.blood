@@ -21,6 +21,70 @@ pub fn bench_row_q4_0(mut b: std.perf.Bencher) -> u64 { run(mut b, bllama.quant.
 pub fn bench_row_q4_k(mut b: std.perf.Bencher) -> u64 { run(mut b, bllama.quant.Q4_K, 432) }
 pub fn bench_row_q6_k(mut b: std.perf.Bencher) -> u64 { run(mut b, bllama.quant.Q6_K, 630) }
 
+/// The same row with four vectors at once. Divide by four to compare.
+fn run_four(mut b: std.perf.Bencher, kind: u32, row_bytes: u64) -> u64 {
+    let row: Vec<u8> = []
+    for i in 0..row_bytes { row.push((i * 37 % 61).to_u8()) }
+    let x: Vec<f32> = []
+    for i in 0..3072u64 { x.push((i * 13 % 101).to_f32() / 50.0 - 1.0) }
+    let a = bllama.quant.Activations.new()
+    a.set_many(kind, x, 4)
+    let interleaved = bllama.quant.is_interleaved(kind, 8)
+    let sum: u64 = 0
+    while b.step() {
+        let got = a.dot_many(kind, interleaved, row)
+        for v in got { sum = sum ^ v.to_bits().to_u64() }
+    }
+    sum
+}
+
+pub fn bench_four_f32(mut b: std.perf.Bencher) -> u64 { run_four(mut b, bllama.quant.F32, 3072) }
+pub fn bench_four_f16(mut b: std.perf.Bencher) -> u64 { run_four(mut b, bllama.quant.F16, 1536) }
+pub fn bench_four_q8_0(mut b: std.perf.Bencher) -> u64 { run_four(mut b, bllama.quant.Q8_0, 816) }
+pub fn bench_four_q4_0(mut b: std.perf.Bencher) -> u64 { run_four(mut b, bllama.quant.Q4_0, 432) }
+pub fn bench_four_q4_k(mut b: std.perf.Bencher) -> u64 { run_four(mut b, bllama.quant.Q4_K, 432) }
+pub fn bench_four_q6_k(mut b: std.perf.Bencher) -> u64 { run_four(mut b, bllama.quant.Q6_K, 630) }
+
+/// A whole 768 x 768 matrix with 32 vectors, as in a prompt. Divide by 24576 to compare with one row.
+fn run_matrix(mut b: std.perf.Bencher, kind: u32, row_bytes: u64) -> u64 {
+    let file: Vec<u8> = []
+    for i in 0..row_bytes * 768 { file.push((i * 37 % 61).to_u8()) }
+    let x: Vec<f32> = []
+    for i in 0..24576u64 { x.push((i * 13 % 101).to_f32() / 50.0 - 1.0) }
+    let out: Vec<f32> = x.clone()
+    let scratch: Vec<bllama.quant.Activations> = []
+    let m = bllama.weights.Matrix { kind: kind.black_box(), span: gguf.Span { offset: 0, len: file.len() } }
+    while b.step() { bllama.backend.multiply(mut out, mut scratch, file, m, x, 32) }
+    out[0].to_bits().to_u64()
+}
+
+pub fn bench_matrix_f32(mut b: std.perf.Bencher) -> u64 { run_matrix(mut b, bllama.quant.F32, 3072) }
+pub fn bench_matrix_q8_0(mut b: std.perf.Bencher) -> u64 { run_matrix(mut b, bllama.quant.Q8_0, 816) }
+pub fn bench_matrix_q4_0(mut b: std.perf.Bencher) -> u64 { run_matrix(mut b, bllama.quant.Q4_0, 432) }
+pub fn bench_matrix_q4_k(mut b: std.perf.Bencher) -> u64 { run_matrix(mut b, bllama.quant.Q4_K, 432) }
+
+/// Attention of one 64-value head over 256 cells.
+pub fn bench_attention(mut b: std.perf.Bencher) -> u64 {
+    let q: Vec<f32> = []
+    for i in 0..64u64 { q.push((i * 13 % 101).to_f32() / 50.0 - 1.0) }
+    let keys: Vec<f32> = []
+    for i in 0..16384u64 { keys.push((i * 31 % 103).to_f32() / 50.0 - 1.0) }
+    let values = keys.clone()
+    let cache = bllama.backend.HeadCache { keys, values }
+    let out: Vec<f32> = q.clone()
+    let scores: Vec<f32> = []
+    while b.step() { bllama.backend.attend_shared(mut out, mut scores, q, cache, 64, 256, []) }
+    out[0].to_bits().to_u64()
+}
+
+/// The softmax in it.
+pub fn bench_softmax(mut b: std.perf.Bencher) -> u64 {
+    let x: Vec<f32> = []
+    for i in 0..256u64 { x.push((i * 13 % 101).to_f32() / 50.0 - 1.0) }
+    while b.step() { bllama.backend.softmax(mut x) }
+    x[0].to_bits().to_u64()
+}
+
 /// Rounding 768 activations, which happens before every matrix.
 fn run_set(mut b: std.perf.Bencher, kind: u32) -> u64 {
     let x: Vec<f32> = []
