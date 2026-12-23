@@ -106,7 +106,7 @@ pub fn mix(mut out: [f32], scores: [f32], values: [f32], stride: u64) {
         let zero = std.simd.f32x8.splat(0.0)
         let acc: [simd<f32, 8>; 32] = [zero; 32]
         for t in 0..scores.len() {
-            acc[t % 32] = std.simd.f32x8.fma(
+            acc[t % 32] = bllama.fma.x8(
                 std.simd.f32x8.splat(scores[t]), std.simd.f32x8.load_slice(values, t * stride + i), acc[t % 32])
         }
         std.simd.f32x8.store_slice(sum_totals(acc), mut out, i)
@@ -115,7 +115,7 @@ pub fn mix(mut out: [f32], scores: [f32], values: [f32], stride: u64) {
     for d in whole..out.len() {
         let acc: [simd<f32, 8>; 32] = [std.simd.f32x8.splat(0.0); 32]
         for t in 0..scores.len() {
-            acc[t % 32] = std.simd.f32x8.fma(
+            acc[t % 32] = bllama.fma.x8(
                 std.simd.f32x8.splat(scores[t]), std.simd.f32x8.splat(values[t * stride + d]), acc[t % 32])
         }
         out[d] = std.simd.f32x8.lane(sum_totals(acc), 0)
@@ -161,7 +161,7 @@ pub fn dot(a: [f32], b: [f32]) -> f32 {
     while i < whole {
         for k in 0..4u64 {
             let at = i + k * 8
-            s[k] = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, at), std.simd.f32x8.load_slice(b, at), s[k])
+            s[k] = bllama.fma.x8(std.simd.f32x8.load_slice(a, at), std.simd.f32x8.load_slice(b, at), s[k])
         }
         i += 32
     }
