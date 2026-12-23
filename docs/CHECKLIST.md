@@ -1,6 +1,6 @@
 # Blood-Llama (`bllama`) End-to-End Build Checklist
 
-Canonical 17-item milestone checklist exported from the design session (`parity/checklist.json`).
+Canonical 18-item milestone checklist exported from the design session (`parity/checklist.json`).
 Check off items only after passing their corresponding parity gate in `docs/HANDOFF_AND_PARITY.md`.
 
 ## 1. Setup & GGUF Parser
@@ -53,6 +53,8 @@ Check off items only after passing their corresponding parity gate in `docs/HAND
 
 - [ ] **#13 — Implement token samplers**
   - Temperature, Top-K, Top-P (nucleus), Min-P, and repetition penalty
+- [ ] **#18 — Implement chat templates**
+  - Format messages exactly as llama.cpp does for the template named in the model's metadata; refuse templates that aren't recognized
 - [ ] **#14 — Build the streaming CLI (bllama-cli)**
   - Use @derive for CLI flags and stream decoded tokens to stdout as they are generated
 - [ ] **#15 — Build OpenAI-compatible HTTP server (bllama-server)**

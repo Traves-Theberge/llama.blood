@@ -64,7 +64,7 @@ bllama/
 
 ---
 
-## 3. Detailed Implementation Specification (Phases 1–6 / Items 1–17)
+## 3. Detailed Implementation Specification (Phases 1–6 / Items 1–18)
 
 ### Phase 1 — Setup & Safe GGUF v3 Parser (Items 1–4)
 
@@ -167,7 +167,7 @@ Canonical block definitions live in `ggml-org/ggml/include/ggml.h`, `src/ggml-co
 
 ---
 
-### Phase 5 — Sampling, Streaming CLI & HTTP/SSE Server (Items 13–15)
+### Phase 5 — Sampling, Streaming CLI & HTTP/SSE Server (Items 13–15, 18)
 
 1. **Sampler Chain (`src/sampler.blood`):** Deterministic order against logit slice, injecting PRNG as a `needs` service (or `std.Tape` in tests):
    1. Repetition penalty (positive logits `/= penalty`, negative logits `*= penalty`)

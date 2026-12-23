@@ -59,7 +59,7 @@ bash parity/run_parity.sh
    - Do **NOT** terminate public-facing TLS directly with Blood's unaudited TLS stack; bind localhost behind Caddy/nginx.
 
 ## 4. Phase Gates & Stop Conditions
-Work sequentially through `parity/checklist.json` (Items 1–17). Do not cross a gate until its command exits `0`:
+Work sequentially through `parity/checklist.json` (Items 1–18; #18 belongs to G5). Do not cross a gate until its command exits `0`:
 
 | Gate | Checklist Items | Mandatory Exit Check |
 | :--- | :--- | :--- |
@@ -68,7 +68,7 @@ Work sequentially through `parity/checklist.json` (Items 1–17). Do not cross a
 | **G2 — Tokenizer & Ops** | 5–7 | `compare-tokens --field prompt` matches `ref_golden.json`, decode round-trips; F32 ops unit-tested |
 | **G3 — Golden F32 Parity** | 8–10 | `compare-logits --tier f32` (`max_abs_diff <= 1e-4`, `kl <= 1e-7`, `top1 == 1.0`, `cos >= 0.999999`) AND `compare-tokens` exact match across 32 tokens |
 | **G4 — Quants & Perf** | 11–12 | Passes `quant_vectors.json` (FP16, `Q4_0`, `Q8_0`, `Q4_K`, `Q6_K`) + `parity-suite --tier exact` on every quantized model + `blood bench` / `llama-bench` logged |
-| **G5 — CLI & Server** | 13–15 | `bllama-cli` streams clean UTF-8; `verify-sse` exits `0` against `bllama-server` loopback |
+| **G5 — CLI & Server** | 13–15, 18 | Sampler and chat template output matches the llama.cpp references; `bllama-cli` streams clean UTF-8; `verify-sse` exits `0` against `bllama-server` loopback |
 | **G6 — Verify & Targets** | 16–17 | `std.Tape` parser fuzz tests + `verify.spec` KV invariants proved + optional Wasm/GPU backend |
 
 ## 5. Parity Commands Reference
