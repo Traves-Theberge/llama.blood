@@ -17,10 +17,11 @@ pub layer SingleThread: ComputeBackend {
     }
     fn finish(
         mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
-        keys: [f32], values: [f32], reach: [bllama.backend.Reach],
+        mut cache: [bllama.backend.HeadCache], reach: [bllama.backend.Reach],
     ) -> () {
         for g in mut groups {
-            g.finish(file, w, c, keys, values, reach) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+            g.attend(c, cache, reach)
+            g.finish(file, w, c) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
         }
     }
 }

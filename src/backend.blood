@@ -13,16 +13,20 @@ pub shareable service ComputeBackend {
     fn project(
         mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config, start: u64,
     ) -> ()
-    /// `Group.finish` for each group of a batch, possibly at the same time.
+    /// `Group.attend` and `Group.finish` for each group of a batch, possibly at the same time. `cache` holds
+    /// the layer's heads and stays as it is, but may be lent to other threads meanwhile.
     fn finish(
         mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
-        keys: [f32], values: [f32], reach: [bllama.backend.Reach],
+        mut cache: [bllama.backend.HeadCache], reach: [bllama.backend.Reach],
     ) -> ()
 }
 
 /// How a vector is divided among attention heads.
 @derive(Copy)
 pub struct Heads { pub count: u64, pub kv_count: u64, pub dim: u64 }
+
+/// The keys and values that one head of a layer keeps, by cell.
+pub struct HeadCache { pub keys: Vec<f32>, pub values: Vec<f32> }
 
 /// A token attends to the first `cells` cache cells, except `holes`.
 pub struct Reach { pub cells: u64, pub holes: Vec<u64> }
@@ -46,26 +50,33 @@ pub fn multiply(
 }
 
 /// Scaled dot-product attention of one layer. `q` and `out` hold one vector per token, and `reach`
-/// says which cells of the cache each token looks at. `keys` and `values` hold every cell of the first
-/// head, then of the second, and so on.
-pub fn attend(mut out: [f32], q: [f32], keys: [f32], values: [f32], heads: Heads, reach: [Reach]) {
+/// says which cells of the cache each token looks at.
+pub fn attend(mut out: [f32], q: [f32], cache: [HeadCache], heads: Heads, reach: [Reach]) {
     let dim = heads.count * heads.dim
-    let room = keys.len() / heads.kv_count
     let scores: Vec<f32> = []
     for k in 0..reach.len() {
-        let r: view Reach = reach[k]
-        scores.truncate(r.cells)
-        scores.reserve(r.cells - scores.len())
-        while scores.len() < r.cells { scores.push(0.0) }
-        for h in 0..heads.count {
-            let at = k * dim + h * heads.dim
-            let kv_at = h / (heads.count / heads.kv_count) * room
-            attend_cells(
-                mut out[at..at + heads.dim], mut scores, q[at..at + heads.dim],
-                keys[kv_at..kv_at + r.cells * heads.dim], values[kv_at..kv_at + r.cells * heads.dim], r.holes)
+        for h in 0..heads.kv_count {
+            let at = k * dim + h * dim / heads.kv_count
+            let end = at + dim / heads.kv_count
+            attend_shared(mut out[at..end], mut scores, q[at..end], cache[h], heads.dim, reach[k].cells, reach[k].holes)
         }
     }
 }
+
+/// Attention of one token for the heads that share the keys and values of `cache`.
+pub fn attend_shared(
+    mut out: [f32], mut scores: Vec<f32>, q: [f32], cache: HeadCache, dim: u64, cells: u64, holes: [u64],
+) {
+    scores.truncate(cells)
+    scores.reserve(cells - scores.len())
+    while scores.len() < cells { scores.push(0.0) }
+    for i in 0..out.len() / dim {
+        attend_cells(
+            mut out[i * dim..(i + 1) * dim], mut scores, q[i * dim..(i + 1) * dim],
+            cache.keys[0..cells * dim], cache.values[0..cells * dim], holes)
+    }
+}
+
 
 /// `out[i] = w[i] * x[i] / sqrt(mean(x * x) + eps)` for a little-endian F32 vector `w`.
 pub fn normalize(mut out: [f32], x: [f32], w: [u8], eps: f32) {

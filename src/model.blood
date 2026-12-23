@@ -138,9 +138,8 @@ pub struct Session {
     /// Scores for the next token, valid after `forward`.
     pub logits: Vec<f32>,
     priv cells: bllama.kv.Cells,
-    /// By layer, then head, then cell, so that a head reads its cells in memory order.
-    priv keys: Vec<f32>,
-    priv values: Vec<f32>,
+    /// By layer, then head.
+    priv cache: Vec<bllama.backend.HeadCache>,
     priv groups: Vec<Group>,
 }
 
@@ -166,14 +165,16 @@ pub struct Group {
 pub fn Config.cache_bytes(c: Config, ctx: u64) -> u64 { c.layers * ctx * (c.kv_heads * c.head_dim) * 8 }
 
 pub fn Session.new(c: Config, ctx: u64) -> Session {
-    let cache = c.layers * ctx * c.kv_heads * c.head_dim
+    let cache: Vec<bllama.backend.HeadCache> = []
+    for _h in 0..c.layers * c.kv_heads {
+        cache.push(bllama.backend.HeadCache { keys: zeros(ctx * c.head_dim), values: zeros(ctx * c.head_dim) })
+    }
     Session {
         pos: 0,
         ctx,
         logits: zeros(c.vocab),
         cells: bllama.kv.Cells.new(ctx),
-        keys: zeros(cache),
-        values: zeros(cache),
+        cache,
         groups: [],
     }
 }
@@ -273,16 +274,11 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     m.check(s, tokens)?
     let c: view Config = m.config
     let kv_dim = c.kv_heads * c.head_dim
-    // Values one head keeps per layer.
-    let room = s.ctx * c.head_dim
     for turn in s.cells.settle() {
-        for l in 0..c.layers {
-            for h in 0..c.kv_heads {
-                let base = (l * c.kv_heads + h) * room
-                bllama.backend.ComputeBackend.rope(
-                    mut s.keys.slice_mut(base + turn.from * c.head_dim, base + turn.to * c.head_dim), -turn.by.to_i64(),
-                    c.head_dim, c.theta)
-            }
+        for head in mut s.cache {
+            bllama.backend.ComputeBackend.rope(
+                mut head.keys.slice_mut(turn.from * c.head_dim, turn.to * c.head_dim), -turn.by.to_i64(),
+                c.head_dim, c.theta)
         }
     }
     let start = s.cells.len()
@@ -307,22 +303,20 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     for l in 0..c.layers {
         let w: view Layer = m.layers[l]
         bllama.backend.ComputeBackend.project(mut s.groups, file, w, c, start)
-        let base = l * s.ctx * kv_dim
+        let base = l * c.kv_heads
         for g in s.groups {
             for i in 0..g.count {
                 for h in 0..c.kv_heads {
                     let from = i * kv_dim + h * c.head_dim
-                    let slot = base + h * room + places[g.first + i] * c.head_dim
+                    let slot = places[g.first + i] * c.head_dim
                     for d in 0..c.head_dim {
-                        s.keys[slot + d] = g.k[from + d]
-                        s.values[slot + d] = g.v[from + d]
+                        s.cache[base + h].keys[slot + d] = g.k[from + d]
+                        s.cache[base + h].values[slot + d] = g.v[from + d]
                     }
                 }
             }
         }
-        let keys = s.keys[base..base + s.ctx * kv_dim]
-        let values = s.values[base..base + s.ctx * kv_dim]
-        bllama.backend.ComputeBackend.finish(mut s.groups, file, w, c, keys, values, reach)
+        bllama.backend.ComputeBackend.finish(mut s.groups, file, w, c, mut s.cache.slice_mut(base, base + c.kv_heads), reach)
     }
     s.pos = s.cells.len()
 }
@@ -353,14 +347,21 @@ pub fn Group.project(
     }
 }
 
-/// The rest of a layer, once the cache holds the whole batch: attention and the feed-forward network.
+/// Attention, once the cache holds the whole batch.
+pub fn Group.attend(mut g: Group, c: Config, cache: [bllama.backend.HeadCache], reach: [bllama.backend.Reach]) {
+    bllama.backend.attend(mut g.attn, g.q, cache, c.shape(), reach[g.first..g.first + g.count])
+}
+
+pub fn Config.shape(c: Config) -> bllama.backend.Heads {
+    bllama.backend.Heads { count: c.heads, kv_count: c.kv_heads, dim: c.head_dim }
+}
+
+/// The rest of a layer after `attend`: its last matrix and the feed-forward network.
 pub fn Group.finish(
-    mut g: Group, file: [u8], w: Layer, c: Config, keys: [f32], values: [f32], reach: [bllama.backend.Reach],
+    mut g: Group, file: [u8], w: Layer, c: Config,
     multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
 ) {
     let n = g.count
-    let heads = bllama.backend.Heads { count: c.heads, kv_count: c.kv_heads, dim: c.head_dim }
-    bllama.backend.attend(mut g.attn, g.q, keys, values, heads, reach[g.first..g.first + n])
     multiply(mut g.projected, mut g.scratch, w.attn_out, g.attn, n)
     for i in 0..n * c.dim { g.x[i] += g.projected[i] }
 

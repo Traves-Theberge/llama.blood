@@ -75,10 +75,10 @@ test "attend mixes values by key similarity" {
     provide { bllama.backend.SingleThread } {
         let out: [f32; 2] = [0.0, 0.0]
         // The third cell is a hole and the fourth is not in reach.
-        let keys: [f32; 8] = [1.0, 0.0, 0.0, 1.0, 99.0, 99.0, 99.0, 99.0]
-        let values: [f32; 8] = [10.0, 0.0, 0.0, 10.0, 99.0, 99.0, 99.0, 99.0]
+        let keys: Vec<f32> = [1.0, 0.0, 0.0, 1.0, 99.0, 99.0, 99.0, 99.0]
+        let values: Vec<f32> = [10.0, 0.0, 0.0, 10.0, 99.0, 99.0, 99.0, 99.0]
         let heads = bllama.backend.Heads { count: 1, kv_count: 1, dim: 2 }
-        bllama.backend.attend(mut out, [1.0f32, 0.0], keys, values, heads, [bllama.backend.Reach { cells: 3, holes: [2] }])
+        bllama.backend.attend(mut out, [1.0f32, 0.0], [bllama.backend.HeadCache { keys, values }], heads, [bllama.backend.Reach { cells: 3, holes: [2] }])
         let a = std.f64.exp(1.0 / std.f64.sqrt(2.0))
         assert near(out[0], 10.0 * a / (a + 1.0))
         assert near(out[1], 10.0 / (a + 1.0))

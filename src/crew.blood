@@ -14,6 +14,10 @@ const MAX_ROWS: u64 = 65536
 /// Matrices with fewer elements stay on the calling thread.
 const MIN_ELEMENTS: u64 = 65536
 
+/// Attention of one token over fewer key values than this stays on the calling thread, because sharing
+/// it would take longer.
+const MIN_ATTENTION: u64 = 8192
+
 /// Chunks per thread. More than one, because some CPUs mix fast and slow cores.
 const CHUNKS_PER_THREAD: u64 = 4
 
@@ -23,6 +27,23 @@ const WATCH_NS: u64 = 500000
 /// `Crew.work` puts the job's number above these bits and the chunks nobody has taken yet in them.
 const CHUNK_BITS: u32 = 16
 const CHUNK_MASK: u64 = 65535
+
+/// Most key and value heads that a crew shares out.
+const MAX_PARTS: u64 = 256
+
+/// `Crew.kind` for attention, which is no `ggml_type`.
+const ATTENTION: u32 = 4294967295
+
+/// Attention of one token for one key and value head. The cache is only lent while the job runs.
+struct Part {
+    cache: bllama.backend.HeadCache,
+    q: Vec<f32>,
+    out: Vec<f32>,
+    scores: Vec<f32>,
+    dim: u64,
+    cells: u64,
+    holes: Vec<u64>,
+}
 
 /// The bits of an F32 that several threads can reach.
 struct Cell { bits: std.sync.Atomic<u32> }
@@ -52,6 +73,8 @@ pub struct Crew {
     /// The vector and the results.
     x: Vec<Cell>,
     out: Vec<Cell>,
+    /// What each chunk of an attention job works on. Nobody ever waits for these locks.
+    parts: Vec<std.sync.Mutex<Part>>,
 
     stopping: std.sync.Atomic<bool>,
     asleep: std.sync.Atomic<u64>,
@@ -60,6 +83,12 @@ pub struct Crew {
 
 /// A crew of `size` threads, counting the one that calls it.
 pub fn Crew.new(size: u64) -> Crew {
+    let parts: Vec<std.sync.Mutex<Part>> = Vec.new_linear()
+    for _i in 0..MAX_PARTS {
+        parts.push_linear(std.sync.Mutex.new(Part {
+            cache: bllama.backend.HeadCache { keys: [], values: [] }, q: [], out: [], scores: [], dim: 0, cells: 0, holes: [],
+        }))
+    }
     Crew {
         size: std.num.clamp(size, 1, 256),
         taken: std.sync.Atomic.new(false),
@@ -67,7 +96,7 @@ pub fn Crew.new(size: u64) -> Crew {
         finished: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
         kind: std.sync.Atomic.new(0u32), interleaved: std.sync.Atomic.new(false), offset: std.sync.Atomic.new(0u64),
         row_bytes: std.sync.Atomic.new(0u64), rows: std.sync.Atomic.new(0u64), chunk_rows: std.sync.Atomic.new(0u64),
-        x_len: std.sync.Atomic.new(0u64), x: cells(MAX_X), out: cells(MAX_ROWS),
+        x_len: std.sync.Atomic.new(0u64), x: cells(MAX_X), out: cells(MAX_ROWS), parts: move parts,
         stopping: std.sync.Atomic.new(false), asleep: std.sync.Atomic.new(0u64), bell: std.sync.Channel.new(256),
     }
 }
@@ -82,8 +111,9 @@ pub fn threads(asked: u64, cpus: u64) -> u64 {
 }
 
 pub fn Crew.release(move c: Crew) {
-    let Crew { bell, .. } = move c
+    let Crew { bell, parts, .. } = move c
     bell.release()
+    parts.drain_with { move p => let _ = std.sync.Mutex.into_inner(move p) }
 }
 
 /// Runs the helpers until `stop`. `file` must be the model file whose matrices will be multiplied.
@@ -144,6 +174,13 @@ fn Crew.do_chunks(c: Crew, file: [u8], mut scratch: bllama.quant.Activations, la
         if !ours { continue }
         // The job cannot end before this chunk does, so nothing below changes meanwhile.
         let kind = c.kind.load(.Relaxed)
+        if kind == ATTENTION {
+            c.parts[left - 1].with { mut p =>
+                bllama.backend.attend_shared(mut p.out, mut p.scores, p.q, p.cache, p.dim, p.cells, p.holes)
+            }
+            let _ = c.finished.value.fetch_add(1, .Release)
+            continue
+        }
         let job = seen >> CHUNK_BITS
         if job != held {
             let x: Vec<f32> = Vec.with_capacity(c.x_len.load(.Relaxed))
@@ -198,6 +235,43 @@ pub fn Crew.multiply(
     }
 }
 
+/// `Group.attend` for a single token with the crew's help. Returns false, having done nothing, if that
+/// wouldn't be worth it or another conversation is using the crew.
+fn Crew.attend(
+    c: Crew, file: [u8], mut g: bllama.model.Group, m: bllama.model.Config, mut cache: [bllama.backend.HeadCache],
+    r: bllama.backend.Reach,
+) -> bool {
+    let count = cache.len()
+    if c.size == 1 || count == 1 || count > MAX_PARTS || r.cells * m.dim < MIN_ATTENTION { return false }
+    if c.taken.swap(true, .Acquire) { return false }
+    defer c.taken.store(false, .Release)
+    let width = m.dim / count
+    for h in 0..count {
+        c.parts[h].with { mut p =>
+            std.mem.swap(mut p.cache, mut cache[h])
+            p.q.clear()
+            for i in 0..width { p.q.push(g.q[h * width + i]) }
+            p.out.truncate(width)
+            p.out.reserve(width - p.out.len())
+            while p.out.len() < width { p.out.push(0.0) }
+            p.dim = m.head_dim
+            p.cells = r.cells
+            p.holes.clear()
+            for t in r.holes { p.holes.push(t) }
+        }
+    }
+    c.kind.store(ATTENTION, .Relaxed)
+    let scratch = bllama.quant.Activations.new()
+    c.start(file, mut scratch, count)
+    for h in 0..count {
+        c.parts[h].with { mut p =>
+            std.mem.swap(mut p.cache, mut cache[h])
+            for i in 0..width { g.attn[h * width + i] = p.out[i] }
+        }
+    }
+    true
+}
+
 /// Runs one job, whose vector and format are already set, and waits for it.
 fn Crew.run(c: Crew, file: [u8], mut scratch: bllama.quant.Activations, offset: u64, rows: u64) {
     let chunks = std.num.min(c.size * CHUNKS_PER_THREAD, rows)
@@ -206,6 +280,11 @@ fn Crew.run(c: Crew, file: [u8], mut scratch: bllama.quant.Activations, offset: 
     c.offset.store(offset, .Relaxed)
     c.rows.store(rows, .Relaxed)
     c.chunk_rows.store(chunk_rows, .Relaxed)
+    c.start(file, mut scratch, used)
+}
+
+/// Shares out the chunks of a job that is otherwise ready, and waits for them.
+fn Crew.start(c: Crew, file: [u8], mut scratch: bllama.quant.Activations, used: u64) {
     c.finished.value.store(0, .Relaxed)
     let job = (c.work.value.load(.Relaxed) >> CHUNK_BITS) + 1
     c.work.value.store(job << CHUNK_BITS | used, .SeqCst)
@@ -244,17 +323,19 @@ pub layer Shared(crew: Crew): bllama.backend.ComputeBackend needs { std.tasks.Ta
     }
     fn finish(
         mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
-        keys: [f32], values: [f32], reach: [bllama.backend.Reach],
+        mut cache: [bllama.backend.HeadCache], reach: [bllama.backend.Reach],
     ) -> () {
         if groups.len() == 1 && groups[0].count == 1 {
-            groups[0].finish(file, w, c, keys, values, reach) { mut out, mut scratch, m, x, _ => crew.multiply(mut out, mut scratch, file, m, x) }
+            if !crew.attend(file, mut groups[0], c, mut cache, reach[0]) { groups[0].attend(c, cache, reach) }
+            groups[0].finish(file, w, c) { mut out, mut scratch, m, x, _ => crew.multiply(mut out, mut scratch, file, m, x) }
             return
         }
         // Each thread takes the next group when it is done with one, but only `size` work at a time.
         let turns = std.sync.Semaphore.new(crew.size)
         std.tasks.par_for_chunks_mut(mut groups, 1) { _, mut one =>
             turns.acquire(1)
-            one[0].finish(file, w, c, keys, values, reach) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+            one[0].attend(c, cache, reach)
+            one[0].finish(file, w, c) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
             turns.release(1)
         }
     }
