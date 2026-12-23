@@ -1205,7 +1205,7 @@ CHAT_CASES = [
     [("system", "You are a helpful assistant"), ("user", "Hello"), ("assistant", "Hi there"), ("user", "Who are you"),
      ("assistant", "I am an assistant"), ("user", "Another question")],
     [("user", "Hello"), ("assistant", "Hi there"), ("user", "Bye")],
-    [("system", " \n You \t"), ("user", "\t\v\f\r\n Hello  \n"), ("assistant", "\u00a0 Hi \u3000"), ("user", "  \n ")],
+    [("system", " \n You \t"), ("user", "\t\v\f\r\n Hello  \n"), ("assistant", "\u00a0 Hi \u3000\u00a0"), ("user", "  \n ")],
     [("system", ""), ("user", ""), ("assistant", ""), ("user", "x")],
     [("system", "R\u00e9ponds en fran\u00e7ais \U0001f1eb\U0001f1f7"), ("user", "\u4f60\u597d\uff0c\u4e16\u754c \U0001f600"),
      ("assistant", "\u041f\u0440\u0438\u0432\u0435\u0442"), ("user", "e\u0301 \u05e9\u05dc\u05d5\u05dd")],
