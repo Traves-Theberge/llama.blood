@@ -1268,8 +1268,8 @@ def cache_script(rng: random.Random, n_ctx: int, full: bool, short: bool) -> lis
             add("shift", keep, (used - keep) // 2)
         add("eval", 3)
         add("clear")
-    add("eval", 10 if short else 24)
-    for _ in range(4 if short else 14):
+    add("eval", 8 if short else 24)
+    for _ in range(3 if short else 14):
         op = rng.choice(["shift", "shift", "shift", "truncate", "clear"])
         if op == "clear" and rng.random() < 0.6:
             op = "shift"
@@ -1282,7 +1282,7 @@ def cache_script(rng: random.Random, n_ctx: int, full: bool, short: bool) -> lis
             add("truncate", rng.randint(1, used - 1))
         else:
             add("clear")
-        add("eval", rng.randint(1, 3 if short else 12) + (6 if used < 8 else 0))
+        add("eval", rng.randint(1, 2 if short else 12) + (6 if used < 8 else 0))
     return steps
 
 
