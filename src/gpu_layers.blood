@@ -13,10 +13,18 @@ const MARGIN: u64 = 256 * 1048576
 /// Where a layer is in the GPU's memory. Vectors that it doesn't have are at 0.
 @derive(Copy)
 struct LayerAt {
-    q: Placed, k: Placed, v: Placed, attn_out: Placed, gate: Placed, up: Placed, down: Placed,
+    q: Placed, k: Placed, v: Placed, attn_out: Placed, network: Option<NetworkAt>, experts: Option<ExpertsAt>,
     attn_norm: u64, ffn_norm: u64, q_norm: u64, k_norm: u64, attn_post_norm: u64, ffn_post_norm: u64,
-    q_bias: u64, k_bias: u64, v_bias: u64, attn_out_bias: u64, gate_bias: u64, up_bias: u64, down_bias: u64,
+    q_bias: u64, k_bias: u64, v_bias: u64, attn_out_bias: u64,
 }
+
+/// See `bllama.model.Network`.
+@derive(Copy)
+struct NetworkAt { gate: Placed, up: Placed, down: Placed, gate_bias: u64, up_bias: u64, down_bias: u64 }
+
+/// See `bllama.model.Experts`.
+@derive(Copy)
+struct ExpertsAt { router: Placed, gate: Placed, up: Placed, down: Placed, shared_router: Option<Placed> }
 
 /// A copy of a session's cache, by layer.
 struct Mirror {
@@ -40,9 +48,15 @@ struct Desk {
     /// Every layer's keys and values.
     kept: u64,
     scores: u64, peaks: u64, sums: u64, totals: u64,
+    experts: ExpertDesk,
     /// What ordinary layers need, then what those with a sliding window do.
     sights: [SightAt; 2],
 }
+
+/// What a mixture of experts needs: what the routers say, and then for each token and each of its experts a vector to read, one
+/// to write, its number, its place among the results, and its weight. `shared` is what the network that every token goes through adds.
+@derive(Copy)
+struct ExpertDesk { odds: u64, inputs: u64, results: u64, list: u64, places: u64, weights: u64, shared: u64 }
 
 /// Which cells a batch uses and sees, and how it is rotated.
 @derive(Copy)
@@ -50,7 +64,8 @@ struct SightAt { turns: u64, places: u64, reach: u64, holes: u64, cells: u64 }
 
 fn desk(mut s: Shelf, m: bllama.model.Model, layers: u64, ctx: u64) -> Desk {
     let c: view bllama.model.Config = m.config
-    let widest = std.num.max(std.num.max(c.dim, c.hidden), c.inner())
+    let hidden = std.num.max(std.num.max(c.hidden, c.expert_hidden), c.shared_hidden)
+    let widest = std.num.max(std.num.max(c.dim, hidden), c.inner())
     let rows = most_together(c, ctx) * c.heads
     let vector = BATCH * 4
     let sight = SightAt { turns: 0, places: 0, reach: 0, holes: 0, cells: 0 }
@@ -58,12 +73,19 @@ fn desk(mut s: Shelf, m: bllama.model.Model, layers: u64, ctx: u64) -> Desk {
     for i in 0..if c.window == 0 { 1u64 } else { 2 } {
         sights[i] = SightAt { turns: s.take(vector * c.head_dim), places: s.take(vector), reach: s.take(vector), holes: s.take(BATCH * ctx / 8), cells: 0 }
     }
+    let picks = vector * c.experts_used
+    let experts = if c.experts == 0 { ExpertDesk { odds: 0, inputs: 0, results: 0, list: 0, places: 0, weights: 0, shared: 0 } } else {
+        ExpertDesk {
+            odds: s.take(vector * c.experts), inputs: s.take(picks * c.dim), results: s.take(picks * c.dim), list: s.take(picks), places: s.take(picks),
+            weights: s.take(picks), shared: s.take(vector * c.dim),
+        }
+    }
     Desk {
         rounded: s.rounded(widest, BATCH), x: s.take(vector * c.dim), normed: s.take(vector * c.dim), scales: s.take(vector * c.heads), squares: s.take(BATCH * widest / 4),
         q: s.take(vector * c.inner()), attn: s.take(vector * c.inner()), projected: s.take(vector * c.dim),
-        gate: s.take(vector * c.hidden), up: s.take(vector * c.hidden), logits: s.take(c.vocab * 4),
+        gate: s.take(vector * hidden), up: s.take(vector * hidden), logits: s.take(c.vocab * 4),
         kept: s.take(layers * 2 * vector * c.kv_heads * c.head_dim),
-        scores: s.take(rows * ctx * 4), peaks: s.take(rows * 4), sums: s.take(rows * ctx / 2), totals: s.take(rows * 4), sights,
+        scores: s.take(rows * ctx * 4), peaks: s.take(rows * 4), sums: s.take(rows * ctx / 2), totals: s.take(rows * 4), experts, sights,
     }
 }
 
@@ -72,13 +94,18 @@ fn most_together(c: bllama.model.Config, cells: u64) -> u64 { std.num.clamp(SCOR
 
 /// Whether a layer is something that the programs can do.
 fn is_supported(c: bllama.model.Config, w: bllama.model.Layer) -> bool {
-    let .Some(n) = w.network else { return false }
-    if w.experts.is_some() || c.score_cap != 0.0 { return false }
-    // The CPU's last few gates of a vector are rounded differently.
-    if c.dim % 4 != 0 || c.head_dim % 4 != 0 || n.hidden % 8 != 0 { return false }
-    for (m, cols) in [(w.q, c.dim), (w.k, c.dim), (w.v, c.dim), (w.attn_out, c.inner()), (n.gate, c.dim), (n.up, c.dim), (n.down, n.hidden)] {
-        if bllama.ptx.block_size(m.kind, cols).is_none() { return false }
+    if c.dim % 4 != 0 || c.head_dim % 4 != 0 { return false }
+    if w.network is .Some(n) && !can_multiply([n.gate, n.up, n.down]) { return false }
+    if w.experts is .Some(e) {
+        if !can_multiply([e.router, e.gate, e.up, e.down]) { return false }
+        if e.shared_router is .Some(router) && !can_multiply([router]) { return false }
     }
+    can_multiply([w.q, w.k, w.v, w.attn_out])
+}
+
+/// Whether there are programs for all of these matrices.
+fn can_multiply(all: [bllama.weights.Matrix]) -> bool {
+    for m in all { if bllama.ptx.block_size(m.kind).is_none() { return false } }
     true
 }
 
@@ -89,18 +116,31 @@ fn Board.place_vector(mut b: Board, file: [u8], span: Option<gguf.Span>) -> u64 
 }
 
 fn Board.place_layer(mut b: Board, file: [u8], c: bllama.model.Config, w: bllama.model.Layer) -> LayerAt needs { Accelerator } fails { GpuError } {
-    let .Some(n) = w.network else { fail GpuError { why: "there is no network" } }
     let kv_dim = c.kv_heads * c.head_dim
+    let network: Option<NetworkAt> = .None
+    if w.network is .Some(n) {
+        network = .Some(NetworkAt {
+            gate: b.place(file, n.gate, n.hidden)?, up: b.place(file, n.up, n.hidden)?, down: b.place(file, n.down, c.dim)?,
+            gate_bias: b.place_vector(file, n.gate_bias)?, up_bias: b.place_vector(file, n.up_bias)?, down_bias: b.place_vector(file, n.down_bias)?,
+        })
+    }
+    let experts: Option<ExpertsAt> = .None
+    if w.experts is .Some(e) {
+        let shared_router: Option<Placed> = .None
+        if e.shared_router is .Some(router) { shared_router = .Some(b.place(file, router, 1)?) }
+        experts = .Some(ExpertsAt {
+            router: b.place(file, e.router, c.experts)?, gate: b.place(file, e.gate, c.expert_hidden * c.experts)?,
+            up: b.place(file, e.up, c.expert_hidden * c.experts)?, down: b.place(file, e.down, c.dim * c.experts)?, shared_router,
+        })
+    }
     LayerAt {
         q: b.place(file, w.q, c.inner())?, k: b.place(file, w.k, kv_dim)?, v: b.place(file, w.v, kv_dim)?,
-        attn_out: b.place(file, w.attn_out, c.dim)?, gate: b.place(file, n.gate, n.hidden)?, up: b.place(file, n.up, n.hidden)?,
-        down: b.place(file, n.down, c.dim)?,
+        attn_out: b.place(file, w.attn_out, c.dim)?, network, experts,
         attn_norm: b.place_vector(file, .Some(w.attn_norm))?, ffn_norm: b.place_vector(file, .Some(w.ffn_norm))?,
         q_norm: b.place_vector(file, w.q_norm)?, k_norm: b.place_vector(file, w.k_norm)?,
         attn_post_norm: b.place_vector(file, w.attn_post_norm)?, ffn_post_norm: b.place_vector(file, w.ffn_post_norm)?,
         q_bias: b.place_vector(file, w.q_bias)?, k_bias: b.place_vector(file, w.k_bias)?, v_bias: b.place_vector(file, w.v_bias)?,
-        attn_out_bias: b.place_vector(file, w.attn_out_bias)?, gate_bias: b.place_vector(file, n.gate_bias)?,
-        up_bias: b.place_vector(file, n.up_bias)?, down_bias: b.place_vector(file, n.down_bias)?,
+        attn_out_bias: b.place_vector(file, w.attn_out_bias)?,
     }
 }
 
@@ -134,7 +174,7 @@ fn Board.settle(mut b: Board, file: [u8], m: bllama.model.Model, sessions: u64, 
         }
         b.layers.push(at)
     }
-    if b.layers.len() == c.layers && bllama.ptx.block_size(m.output.kind, c.dim).is_some() {
+    if b.layers.len() == c.layers && bllama.ptx.block_size(m.output.kind).is_some() {
         let placed = try { (b.place_vector(file, .Some(m.output_norm))?, b.place(file, m.output, c.vocab)?) }
         if placed is .Ok(output) { b.output = .Some(output) }
     }
@@ -281,8 +321,12 @@ fn Board.run_layer(mut b: Board, c: bllama.model.Config, l: u64, mirror: u64, ro
         let tiles = groups(count, bllama.ptx.TOGETHER)
         grid(if tiled { "score_tile" } else { "score" }, cells, if tiled { tiles * c.heads } else { rows }, [
             d.scores, d.q + start * c.inner() * 4, keys, sight.reach + start * 4, holes, count, c.heads, shared, c.head_dim, m.ctx, cells,
-            bits(c.score_scale),
+            bits(if c.score_cap == 0.0 { c.score_scale } else { 1.0 }),
         ])?
+        if c.score_cap != 0.0 {
+            each("soften", rows * cells, [d.scores, rows * cells, bits(1.0f32 / c.score_cap), bits(c.score_cap)])?
+            if c.score_scale != 1.0 { each("scale", rows * cells, [d.scores, rows * cells, bits(c.score_scale)])? }
+        }
         each("peak", rows, [d.scores, d.peaks, rows, cells])?
         grid("weigh", cells / 8, rows, [d.scores, d.peaks, d.sums, rows, cells / 8])?
         each("total", rows, [d.sums, d.totals, rows, cells / 8])?
@@ -297,19 +341,80 @@ fn Board.run_layer(mut b: Board, c: bllama.model.Config, l: u64, mirror: u64, ro
     add(d.x, d.projected, n * c.dim, n * c.dim)?
 
     normalize(d.normed, d.x, w.ffn_norm, n, c.dim, c.eps, d)?
-    b.last = (0, 0)
-    b.product(d.gate, w.gate, d.normed, c.dim, n, d.rounded)?
-    b.product(d.up, w.up, d.normed, c.dim, n, d.rounded)?
-    let hidden = w.gate.rows
-    add(d.gate, w.gate_bias, n * hidden, hidden)?
-    add(d.up, w.up_bias, n * hidden, hidden)?
-    if b.gelu == 0 { each("gate_silu", n * hidden, [d.gate, d.up, n * hidden])? }
-    else { each("gate_gelu", n * hidden, [d.gate, d.up, n * hidden, b.gelu])? }
-    b.last = (0, 0)
-    b.product(d.projected, w.down, d.gate, hidden, n, d.rounded)?
-    add(d.projected, w.down_bias, n * c.dim, c.dim)?
+    if w.network is .Some(network) { b.feed(if w.experts.is_some() { d.experts.shared } else { d.projected }, network, d.normed, c.dim, n, d)? }
+    if w.experts is .Some(experts) { b.consult(c, experts, n, d)? }
     normalize(d.projected, d.projected, w.ffn_post_norm, n, c.dim, c.eps, d)?
     add(d.x, d.projected, n * c.dim, n * c.dim)?
+}
+
+/// Runs `n` vectors at `x` through a feed-forward network. See `bllama.model.Group.feed`.
+fn Board.feed(mut b: Board, out: u64, w: NetworkAt, x: u64, dim: u64, n: u64, d: Desk) needs { Accelerator } fails { GpuError } {
+    let hidden = w.gate.rows
+    b.last = (0, 0)
+    b.product(d.gate, w.gate, x, dim, n, d.rounded)?
+    b.product(d.up, w.up, x, dim, n, d.rounded)?
+    add(d.gate, w.gate_bias, n * hidden, hidden)?
+    add(d.up, w.up_bias, n * hidden, hidden)?
+    if b.gelu == 0 { each("gate_silu", n * hidden, [d.gate, d.up, n * hidden, hidden])? }
+    else { each("gate_gelu", n * hidden, [d.gate, d.up, n * hidden, b.gelu])? }
+    b.last = (0, 0)
+    b.product(out, w.down, d.gate, hidden, n, d.rounded)?
+    add(out, w.down_bias, n * dim, dim)?
+}
+
+/// Runs the `n` vectors at `d.normed` through their experts. See `bllama.model.Group.consult`. The CPU chooses the experts, so it
+/// has to wait for what the routers say.
+fn Board.consult(mut b: Board, c: bllama.model.Config, w: ExpertsAt, n: u64, d: Desk) needs { Accelerator } fails { GpuError } {
+    let e = d.experts
+    let used = c.experts_used
+    b.last = (0, 0)
+    if w.shared_router is .Some(router) {
+        b.product(e.odds, router, d.normed, c.dim, n, d.rounded)?
+        let shares: Vec<f32> = Vec.filled(n, 0.0f32)
+        Accelerator.read_floats(mut shares, e.odds)?
+        for s in mut shares { s = bllama.model.share_of(s) }
+        Accelerator.write_floats(e.odds, shares)?
+        grid("share", c.dim, n, [e.shared, e.odds, n, c.dim])?
+    }
+    b.product(e.odds, w.router, d.normed, c.dim, n, d.rounded)?
+    let odds: Vec<f32> = Vec.filled(n * c.experts, 0.0f32)
+    Accelerator.read_floats(mut odds, e.odds)?
+    let picks: Vec<u64> = []
+    let weights: Vec<f32> = []
+    bllama.model.choose_experts(c, mut odds, mut picks, mut weights)
+
+    // The vectors of the first expert come first, then those of the second.
+    let list: Vec<u32> = []
+    let places: Vec<u32> = Vec.filled(n * used, 0u32)
+    let starts: Vec<u64> = [0]
+    for x in 0..c.experts {
+        for p in 0..n * used {
+            if picks[p] != x { continue }
+            places[p] = list.len().to_u32()
+            list.push((p / used).to_u32())
+        }
+        starts.push(list.len())
+    }
+    Accelerator.write_numbers(e.list, list)?
+    Accelerator.write_numbers(e.places, places)?
+    Accelerator.write_floats(e.weights, weights)?
+    grid("gather", c.dim, n * used, [e.inputs, d.normed, e.list, n * used, c.dim])?
+    for x in 0..c.experts {
+        let count = starts[x + 1] - starts[x]
+        if count == 0 { continue }
+        let from = starts[x] * c.dim * 4
+        let network = NetworkAt {
+            gate: w.gate.part(x, c.expert_hidden), up: w.up.part(x, c.expert_hidden), down: w.down.part(x, c.dim), gate_bias: 0, up_bias: 0, down_bias: 0,
+        }
+        b.feed(e.results + from, network, e.inputs + from, c.dim, count, d)?
+    }
+    grid("blend", c.dim, n, [d.projected, e.results, e.places, e.weights, n, used, c.dim])?
+    if w.shared_router.is_some() { add(d.projected, e.shared, n * c.dim, n * c.dim)? }
+}
+
+/// Rows `i * rows` to `(i + 1) * rows` of a matrix.
+fn Placed.part(p: Placed, i: u64, rows: u64) -> Placed {
+    Placed { numbers: p.numbers + i * rows * p.stride, heads: p.heads + i * rows * p.head_stride, rows, ..p }
 }
 
 /// Copies what the batch sees to the GPU and returns where it is. `rope` turns the token at `start` and those after it.

@@ -35,7 +35,7 @@ pub layer Absent(): Accelerator {
 fn missing() -> GpuError { GpuError { why: "there is no GPU" } }
 
 /// Every program that `Accelerator` has to know.
-pub fn programs() -> str { "${bllama.ptx.HEAD}${bllama.ptx.dots()}${bllama.ptx.tiles()}${bllama.ptx.layers()}" }
+pub fn programs() -> str { "${bllama.ptx.HEAD}${bllama.ptx.dots()}${bllama.ptx.tiles()}${bllama.ptx.layers()}${bllama.ptx.limits_and_experts()}" }
 
 /// A matrix in the GPU's memory.
 @derive(Copy)
@@ -155,17 +155,17 @@ fn Board.place(mut b: Board, file: [u8], m: bllama.weights.Matrix, rows: u64) ->
 
 /// Multiplies a matrix of the GPU with the `count` vectors at `x`, of `cols` values.
 fn Board.product(mut b: Board, out: u64, m: Placed, x: u64, cols: u64, count: u64, r: Rounded) needs { Accelerator } fails { GpuError } {
-    let size = bllama.ptx.block_size(m.kind, cols) ?? 0
+    let size = bllama.ptx.block_size(m.kind) ?? 0
     let blocks = cols / (if size == 0 { 32 } else { size })
     if size != 0 && b.last != (x, size) {
-        if size == 32 { Accelerator.start("round_small", (groups(blocks * count, 64), 1), (64, 1), [x, r.at, r.scales, blocks * count])? }
+        if size == 32 { Accelerator.start("round_small", (groups(blocks * count, 64), 1), (64, 1), [x, r.at, r.scales, blocks * count, r.sums])? }
         else {
             let threads = bllama.ptx.LARGE_THREADS
             Accelerator.start("round_large", (groups(blocks * count * 16, threads), 1), (threads, 1), [x, r.at, r.scales, blocks * count, r.sums])?
         }
         b.last = (x, size)
     }
-    let name = bllama.ptx.dot_name(m.kind, m.interleaved)
+    let name = "${bllama.ptx.dot_name(m.kind, m.interleaved)}${if size == 0 && cols % 4 != 0 { bllama.ptx.ODD } else { "" }}"
     let args = [
         out, m.numbers, m.heads, if size == 0 { x } else { r.at }, r.scales, r.sums, count, m.rows, blocks, m.stride, m.head_stride,
         if size == 0 { cols * 4 } else { cols }, blocks * 4, std.num.max(1, bllama.ptx.ROW_THREADS / std.num.max(1, blocks)),
@@ -202,7 +202,7 @@ fn Shelf.rounded(mut s: Shelf, cols: u64, count: u64) -> Rounded {
 /// be from the same file.
 pub fn Card.matmul(c: Card, mut out: [f32], file: [u8], m: bllama.weights.Matrix, x: [f32], count: u64) -> bool needs { Accelerator } {
     let (rows, cols) = (out.len() / count, x.len() / count)
-    if bllama.ptx.block_size(m.kind, cols).is_none() { return false }
+    if bllama.ptx.block_size(m.kind).is_none() { return false }
     let b = c.take()
     let done = try {
         let p = b.place(file, m, rows)?

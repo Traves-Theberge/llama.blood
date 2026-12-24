@@ -17,11 +17,51 @@ fn expect(ok: bool, otherwise: str) needs { std.test.Asserts } { if !ok { std.te
 /// The bits of a random F16 value from 2^-11 to 2^-7, of either sign.
 fn half(mut random: bllama.mt19937.Random) -> u32 { (random.next() & 0x8FFF) + 0x1000 }
 
+/// Gives a block of `bllama.blocks` scales that aren't too large. The rest of it can be anything.
+fn set_scales(kind: u32, mut block: Vec<u8>, mut random: bllama.mt19937.Random) {
+    let h = half(mut random)
+    if kind == bllama.blocks.MXFP4 {
+        block[0] = (120 + random.next() % 8).to_u8()
+        return
+    }
+    if kind == bllama.blocks.IQ1_M {
+        // Four bits in each of four words.
+        for i in 0..4u64 { block[49 + i * 2] = (block[49 + i * 2] & 15) | ((h >> (i * 4).to_u32() & 15) << 4).to_u8() }
+        return
+    }
+    let places: Vec<u64> = match kind {
+        3 | 7 | 13 => [0, 2],
+        10 => [80, 82],
+        11 => [108],
+        34 => [52],
+        35 => [64],
+        _ => [0],
+    }
+    for at in places {
+        let h = half(mut random)
+        block[at] = (h & 255).to_u8()
+        block[at + 1] = (h >> 8).to_u8()
+    }
+}
+
 /// Random rows as in a file.
 fn rows_of(kind: u32, cols: u64, rows: u64, mut random: bllama.mt19937.Random) -> Vec<u8> {
     let out: Vec<u8> = []
     if kind == bllama.quant.F32 {
         for x in values(rows * cols, mut random) { out.push_u32_le(x.to_bits()) }
+        return out
+    }
+    if kind == bllama.quant.BF16 {
+        for x in values(rows * cols, mut random) { out.push_u16_le((x.to_bits() >> 16).to_u16()) }
+        return out
+    }
+    if bllama.blocks.layout(kind) is .Some((size, bytes)) {
+        for _ in 0..rows * cols / size {
+            let block: Vec<u8> = []
+            for _ in 0..bytes { block.push((random.next() & 255).to_u8()) }
+            set_scales(kind, mut block, mut random)
+            out.push_bytes(block)
+        }
         return out
     }
     // The values in a block, its bytes, and where its scales are.
@@ -56,10 +96,12 @@ test "a GPU multiplies like the CPU" {
 
 fn compare_products() needs { bllama.gpu.Accelerator, std.test.Asserts } {
     let random = bllama.mt19937.Random.new(20261224)
-    for kind in [bllama.quant.F32, bllama.quant.F16, bllama.quant.Q8_0, bllama.quant.Q5_0, bllama.quant.Q4_0, bllama.quant.Q4_K, bllama.quant.Q6_K] {
-        for (cols, rows) in [(256u64, 8u64), (768, 131), (2048, 40), (4096, 72), (120, 9)] {
-            // Only these two have rows that aren't made of blocks.
-            if cols == 120 && kind != bllama.quant.F32 && kind != bllama.quant.F16 { continue }
+    for kind in [bllama.quant.F32, bllama.quant.F16, bllama.quant.Q8_0, bllama.quant.Q5_0, bllama.quant.Q4_0, bllama.quant.Q4_K, bllama.quant.Q6_K, bllama.quant.BF16, 3, 7, 10, 11, 13, 16, 17, 18, 19, 20, 21, 22, 23, 29, 34, 35, 39] {
+        for (cols, rows) in [(256u64, 8u64), (768, 131), (2048, 40), (4096, 72), (120, 9), (288, 9), (77, 9), (70, 3)] {
+            let whole = kind == bllama.quant.F32 || kind == bllama.quant.F16 || kind == bllama.quant.BF16
+            // Only these three have rows that aren't made of blocks. 288 values are an odd number of small ones.
+            if cols % 32 != 0 && !whole { continue }
+            if cols % 256 != 0 && !whole && bllama.ptx.block_size(kind) == .Some(256) { continue }
             let file = rows_of(kind, cols, rows, mut random)
             let m = bllama.weights.Matrix { span: gguf.Span { offset: 0, len: file.len() }, kind, interleaved: bllama.quant.is_interleaved(kind, rows), stride: file.len() / rows }
             let card = bllama.gpu.Card.new(1, 0)
@@ -81,6 +123,53 @@ fn compare_products() needs { bllama.gpu.Accelerator, std.test.Asserts } {
     }
 }
 
+/// How far apart the bits of the numbers are that `soften` is tried with. 1 tries every number, which takes a while.
+const SPACING: u32 = 257
+
+test "a GPU limits scores like the CPU" {
+    provide { std.Unsafe } { provide { Driver } {
+        let .Some(cuda) = open() else { return }
+        provide { Nvidia(cuda) } { compare_limits()? }
+    } }
+}
+
+fn compare_limits() needs { bllama.gpu.Accelerator, std.test.Asserts } fails { bllama.gpu.GpuError } {
+    let most: u64 = 1048576
+    let at = bllama.gpu.Accelerator.reserve(most * 4)?
+    // From 2^-31 to 22.
+    let next: u32 = 0x30000000
+    while next < 0x41B00000 {
+        let x: Vec<f32> = Vec.with_capacity(most)
+        while x.len() < most && next < 0x41B00000 {
+            x.push(std.f32.from_bits(if x.len() % 2 == 0 { next } else { next | 0x80000000 }))
+            next += SPACING
+        }
+        bllama.gpu.Accelerator.write_floats(at, x)?
+        let one = (1.0f32).to_bits().to_u64()
+        bllama.gpu.Accelerator.start("soften", ((x.len() + 127) / 128, 1), (128, 1), [at, x.len(), one, one])?
+        let got: Vec<f32> = Vec.filled(x.len(), 0.0f32)
+        bllama.gpu.Accelerator.read_floats(mut got, at)?
+        for i in 0..x.len() {
+            let want = bllama.mathf.tanh(x[i])
+            if want.to_bits() != got[i].to_bits() { std.test.fail_msg("tanh of ${x[i]} is $want, not ${got[i]}") }
+        }
+    }
+    // Vectors of 7 values have no whole group of 8, so all of their gates are of the other kind.
+    let gate: Vec<f32> = []
+    for i in 0..16384 * 7u64 { gate.push((i.to_f32() - 57344.0) / 500.0) }
+    let up: Vec<f32> = Vec.filled(gate.len(), 1.5f32)
+    bllama.gpu.Accelerator.write_floats(at, gate)?
+    bllama.gpu.Accelerator.write_floats(at + gate.len() * 4, up)?
+    bllama.gpu.Accelerator.start("gate_silu", (gate.len() / 128, 1), (128, 1), [at, at + gate.len() * 4, gate.len(), 7])?
+    let got: Vec<f32> = Vec.filled(gate.len(), 0.0f32)
+    bllama.gpu.Accelerator.read_floats(mut got, at)?
+    for i in 0..gate.len() / 7 { bllama.backend.gate_silu(mut gate.slice_mut(i * 7, i * 7 + 7), up[..7]) }
+    let wrong: u64 = 0
+    for i in 0..gate.len() { if gate[i].to_bits() != got[i].to_bits() { wrong += 1 } }
+    expect(wrong == 0, "$wrong gates differ")
+    bllama.gpu.Accelerator.release(at)
+}
+
 /// Checks that two sessions are the same after the same tokens.
 fn check_same(what: str, a: bllama.model.Session, b: bllama.model.Session) needs { std.test.Asserts } {
     let wrong: u64 = 0
@@ -95,8 +184,7 @@ fn compare_model(name: str, card: bllama.gpu.Card, crew: bllama.crew.Crew, file:
         expect(false, "$name can't be loaded")
         return
     }
-    // Networks of odd sizes and limits for scores are left to the CPU.
-    let layers = if name == "arch/llama-headdim.gguf" || name == "arch/gemma2.gguf" { 0 } else { m.config.layers }
+    let layers = m.config.layers
     let a = bllama.model.Session.new(m.config, 768)
     let b = bllama.model.Session.new(m.config, 768)
     let tokens: Vec<u32> = []
@@ -164,6 +252,13 @@ test "a GPU runs other architectures like the CPU" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
         let .Some(cuda) = open() else { return }
         provide { Nvidia(cuda) } { for name in ["arch/phi3.gguf", "arch/qwen2.gguf", "arch/qwen3.gguf", "arch/gemma.gguf", "arch/gemma2.gguf", "arch/gemma3.gguf", "arch/gemma3-plain.gguf"] { compare_file(name)? } }
+    } }
+}
+
+test "a GPU runs mixtures of experts like the CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
+        let .Some(cuda) = open() else { return }
+        provide { Nvidia(cuda) } { for name in ["arch/llama-moe.gguf", "arch/qwen2moe.gguf", "arch/qwen3moe.gguf"] { compare_file(name)? } }
     } }
 }
 

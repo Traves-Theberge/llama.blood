@@ -1,0 +1,66 @@
+/// GPU programs for Gemma 2's limits on scores, and for mixtures of experts.
+namespace bllama.ptx
+
+/// Every program of this file.
+pub fn limits_and_experts() -> str { "${soften()}${gather()}${share()}${blend()}" }
+
+/// A 64-bit number as PTX writes it, by its bits.
+fn double(x: f64) -> str {
+    let bits = x.to_bits()
+    let out = "0d"
+    for i in 0..8u32 { out.push(std.enc.hex_str([(bits >> (56 - i * 8) & 255).to_u8()])) }
+    out
+}
+
+/// The factors of the series of `tanh(a) / a - 1` in `a * a`, the last first.
+const TANH: [f64; 7] = [
+    -929569.0 / 638512875.0, 21844.0 / 6081075.0, -1382.0 / 155925.0, 62.0 / 2835.0, -17.0 / 315.0, 2.0 / 15.0, -1.0 / 3.0,
+]
+
+/// `soften(x, count, 1 / cap, cap)`: see `bllama.backend.soften`. Minus infinity, the score of cells that a token doesn't see, stays.
+///
+/// `bllama.mathf.tanh` rounds correctly, so this only has to be close enough to round to the same F32. The tests compare them.
+fn soften() -> str {
+    let b = "${place("%r1", "1")}${address("%d20", "%d0", "%r20", "4")}ld.global.f32 %f0, [%d20];\nsetp.eq.f32 %p3, %f0, 0fFF800000;\n@%p3 ret;\n"
+    b.push("mov.b32 %f1, %r2;\nmul.rn.f32 %f0, %f0, %f1;\ncvt.f64.f32 %g0, %f0;\nabs.f64 %g0, %g0;\nsetp.lt.f64 %p4, %g0, ${double(0.125)};\n@%p4 bra small;\n")
+    // `1 - 2 / (exp(2 * a) + 1)`, where the power is that of two times that of a rest between -0.35 and 0.35.
+    b.push("mov.f64 %g1, ${double(1.0)};\nsetp.gt.f64 %p4, %g0, ${double(20.0)};\n@%p4 bra done;\nadd.rn.f64 %g2, %g0, %g0;\nmul.rn.f64 %g3, %g2, ${double(1.4426950408889634)};\n")
+    b.push("cvt.rni.s32.f64 %r25, %g3;\ncvt.rn.f64.s32 %g3, %r25;\nneg.f64 %g3, %g3;\n")
+    b.push("fma.rn.f64 %g2, %g3, ${double(0.6931471805599453)}, %g2;\nfma.rn.f64 %g2, %g3, ${double(2.3190468138462996e-17)}, %g2;\n")
+    let factorial: f64 = 6227020800.0
+    b.push("mov.f64 %g4, ${double(1.0 / factorial)};\n")
+    for i in 0..13u64 {
+        factorial /= (13 - i).to_f64()
+        b.push("fma.rn.f64 %g4, %g4, %g2, ${double(1.0 / factorial)};\n")
+    }
+    b.push("add.s32 %r25, %r25, 1023;\ncvt.u64.u32 %d21, %r25;\nshl.b64 %d21, %d21, 52;\nmov.b64 %g5, %d21;\nmul.rn.f64 %g4, %g4, %g5;\n")
+    b.push("add.rn.f64 %g4, %g4, ${double(1.0)};\ndiv.rn.f64 %g4, ${double(2.0)}, %g4;\nsub.rn.f64 %g1, %g1, %g4;\nbra done;\n")
+    b.push("small:\nmul.rn.f64 %g2, %g0, %g0;\nmov.f64 %g1, ${double(TANH[0])};\n")
+    for i in 1..7u64 { b.push("fma.rn.f64 %g1, %g1, %g2, ${double(TANH[i])};\n") }
+    b.push("fma.rn.f64 %g1, %g1, %g2, ${double(1.0)};\nmul.rn.f64 %g1, %g1, %g0;\n")
+    b.push("done:\nneg.f64 %g2, %g1;\nsetp.lt.f32 %p4, %f0, 0f00000000;\nselp.f64 %g1, %g2, %g1, %p4;\ncvt.rn.f32.f64 %f0, %g1;\nmov.b32 %f1, %r3;\nmul.rn.f32 %f0, %f0, %f1;\nst.global.f32 [%d20], %f0;\n")
+    kernel("soften", 4, b)
+}
+
+/// `gather(out, x, list, vectors, values)` copies the vectors of `x` that the list names.
+fn gather() -> str {
+    let b = "${place("%r4", "%r3")}${address("%d20", "%d2", "%r21", "4")}ld.global.u32 %r25, [%d20];\nmad.lo.u32 %r25, %r25, %r4, %r20;\nmad.lo.u32 %r26, %r21, %r4, %r20;\n"
+    b.push("${address("%d21", "%d1", "%r25", "4")}${address("%d22", "%d0", "%r26", "4")}ld.global.f32 %f0, [%d21];\nst.global.f32 [%d22], %f0;\n")
+    kernel("gather", 5, b)
+}
+
+/// `share(x, by, vectors, values)` multiplies each vector by a number.
+fn share() -> str {
+    let b = "${place("%r3", "%r2")}mad.lo.u32 %r25, %r21, %r3, %r20;\n${address("%d20", "%d0", "%r25", "4")}${address("%d21", "%d1", "%r21", "4")}"
+    b.push("ld.global.f32 %f0, [%d20];\nld.global.f32 %f1, [%d21];\nmul.rn.f32 %f0, %f0, %f1;\nst.global.f32 [%d20], %f0;\n")
+    kernel("share", 4, b)
+}
+
+/// `blend(out, results, places, weights, vectors, experts for each, values)` adds up the results of each vector's experts, times
+/// their weights, the best expert first. `places` says which result is whose.
+fn blend() -> str {
+    let next = "${address("%d20", "%d2", "%r26", "4")}${address("%d21", "%d3", "%r26", "4")}ld.global.u32 %r27, [%d20];\nld.global.f32 %f1, [%d21];\nmad.lo.u32 %r27, %r27, %r6, %r20;\n${address("%d22", "%d1", "%r27", "4")}ld.global.f32 %f2, [%d22];\nmul.rn.f32 %f1, %f1, %f2;\nadd.u32 %r26, %r26, 1;\n"
+    let b = "${place("%r6", "%r4")}mul.lo.u32 %r26, %r21, %r5;\n${next}mov.f32 %f0, %f1;\nsub.u32 %r25, %r5, 1;\n${repeat("more", "%r25", "${next}add.rn.f32 %f0, %f0, %f1;\n")}"
+    b.push("mad.lo.u32 %r28, %r21, %r6, %r20;\n${address("%d23", "%d0", "%r28", "4")}st.global.f32 [%d23], %f0;\n")
+    kernel("blend", 7, b)
+}

@@ -68,6 +68,13 @@ pub fn clear_floats(first: u64, count: u64) -> str {
     out
 }
 
+/// `load_floats` from an address that is only a multiple of 4.
+pub fn load_singles(first: u64, count: u64, from: str, offset: u64) -> str {
+    let out = ""
+    for i in 0..count { out.push("ld.global.f32 %f${first + i}, [$from+${offset + i * 4}];\n") }
+    out
+}
+
 /// Runs `body` as often as `times`, a register that counts down to 0, says. That can be never.
 pub fn repeat(label: str, times: str, body: str) -> str {
     "setp.eq.u32 %p2, $times, 0;\n@%p2 bra ${label}_end;\n$label:\n${body}sub.u32 $times, $times, 1;\nsetp.ne.u32 %p2, $times, 0;\n@%p2 bra $label;\n${label}_end:\n"

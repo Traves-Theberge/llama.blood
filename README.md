@@ -98,7 +98,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 With `--gpu-layers 99`, the command line and the server run a model's layers on an NVIDIA GPU, as many as fit in its memory. The results have the same bits as on the CPU.
 
 - **What you need:** NVIDIA's driver on 64-bit Linux or WSL. There is nothing else to install: `bllama` writes the GPU programs itself and finds the driver when it starts.
-- **On the GPU:** `F32`, `F16`, `Q8_0`, `Q6_K`, `Q5_0`, `Q4_0` and `Q4_K` matrices. A layer with any other format stays on the CPU, and so do the layers after it.
+- **On the GPU:** every model architecture and matrix format that runs on the CPU, including mixtures of experts, whose experts the CPU chooses. The less common formats are unpacked to a byte for each weight, so they take more of the GPU's memory than of the file.
 - **On the CPU:** mixtures of experts, Gemma 2, and the image and audio models.
 - **When it helps:** long prompts, and larger models. On a laptop's RTX 5070, limited to 30 W, Llama 3.2 1B (`Q4_K_M`) read prompts about 7 times as fast as on 8 CPU threads and generated about twice as fast. SmolLM2 135M generated faster on the CPU.
 
@@ -208,7 +208,7 @@ It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in
 | Images | SmolVLM's kind of vision model |
 | Audio | Ultravox's kind of audio model |
 | WebAssembly build | Done |
-| NVIDIA GPUs | Llama, Qwen, Gemma and Phi-3 models in seven formats; everything else runs on the CPU |
+| NVIDIA GPUs | Text models of every supported architecture and format; images and audio run on the CPU |
 
 ## Development
 

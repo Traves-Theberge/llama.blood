@@ -590,8 +590,7 @@ pub fn Group.finish(
             resize(mut g.mixture.shared, n * c.dim)
             for i in 0..n {
                 let score = g.mixture.odds[i]
-                // llama.cpp computes the sigmoid as SiLU(x) / x.
-                let share = score / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - score)) / score
+                let share = share_of(score)
                 for d in i * c.dim..(i + 1) * c.dim { g.mixture.shared[d] = g.projected[d] * share }
             }
         }
@@ -642,13 +641,7 @@ fn Group.consult(
     let hidden = c.expert_hidden
     resize(mut g.mixture.odds, n * c.experts)
     multiply(mut g.mixture.odds, mut g.scratch, w.router, g.normed, n)
-    g.mixture.picks.clear()
-    g.mixture.weights.clear()
-    for i in 0..n {
-        bllama.backend.softmax(mut g.mixture.odds.slice_mut(i * c.experts, (i + 1) * c.experts), false)
-        choose(g.mixture.odds[i * c.experts..(i + 1) * c.experts], used, mut g.mixture.picks, mut g.mixture.weights)
-        if c.evens_experts { even_out(mut g.mixture.weights.slice_mut(i * used, (i + 1) * used)) }
-    }
+    choose_experts(c, mut g.mixture.odds, mut g.mixture.picks, mut g.mixture.weights)
 
     resize(mut g.mixture.results, n * used * c.dim)
     for x in 0..c.experts {
@@ -680,6 +673,21 @@ fn Group.consult(
             for p in 1..used { sum += g.mixture.results[(i * used + p) * c.dim + d] }
             g.projected[i * c.dim + d] = sum
         }
+    }
+}
+
+/// How much to add of the network that every token goes through, by what its router says. llama.cpp computes the sigmoid as SiLU(x) / x.
+pub fn share_of(score: f32) -> f32 { score / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - score)) / score }
+
+/// Turns the routers' scores for some tokens into odds, and finds each token's experts, best first, and their weights.
+pub fn choose_experts(c: Config, mut odds: [f32], mut picks: Vec<u64>, mut weights: Vec<f32>) {
+    let used = c.experts_used
+    picks.clear()
+    weights.clear()
+    for i in 0..odds.len() / c.experts {
+        bllama.backend.softmax(mut odds[i * c.experts..(i + 1) * c.experts], false)
+        choose(odds[i * c.experts..(i + 1) * c.experts], used, mut picks, mut weights)
+        if c.evens_experts { even_out(mut weights.slice_mut(i * used, (i + 1) * used)) }
     }
 }
 
