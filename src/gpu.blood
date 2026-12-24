@@ -61,6 +61,10 @@ struct Board {
     /// The model's last norm and matrix, if the GPU does that too.
     output: Option<(LevelAt, Placed)>,
     gelu: u64,
+    /// Ones, for norms without weights.
+    ones: u64,
+    /// `bllama.backend.level_ends`, then what each of its steps divides by.
+    ends: u64,
     /// Whether it is settled which layers fit.
     settled: bool,
     /// Memory for one batch at a time, and its size.
@@ -96,7 +100,7 @@ pub struct Card {
 
 fn Board.new() -> Board {
     Board {
-        model: 0, matrices: [], layers: [], leanings: [], output: .None, gelu: 0, settled: false, work: 0, work_bytes: 0, mirrors: [],
+        model: 0, matrices: [], layers: [], leanings: [], output: .None, gelu: 0, ones: 0, ends: 0, settled: false, work: 0, work_bytes: 0, mirrors: [],
         tower: .None, kept: [], last: (0, 0), broken: false,
     }
 }

@@ -112,6 +112,20 @@ test "models whose layers differ in size, or bend values along a curve of their 
     provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["openelm", "deci", "deci-tied", "apertus"] { arch(name)? } }
 }
 
+test "models that run their layers again, or remember what the first one read" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["nanbeige", "nanbeige-skips", "nanbeige-once", "talkie"] { arch(name)? } }
+}
+
+test "models with a gate for each head, or windows in listed layers" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["laguna", "laguna-values", "spark2_5", "step35", "step35-plain", "granite-swa", "granite-swa-joined", "granite-swa-plain"] { arch(name)? }
+    }
+}
+
+test "models with experts that read shorter vectors, or bring forth large numbers" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["maion-coder", "mistral4", "mellum", "mellum-plain", "flint"] { arch(name)? } }
+}
+
 test "models with experts beside a network, LongRoPE or windows" {
     provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["arctic", "phimoe", "gpt-oss", "jais2", "plamo3", "plamo3-plain"] { arch(name)? } }
 }
@@ -132,6 +146,8 @@ fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, b
         if run.model != name { continue }
         let file = bllama.testing_tests.model(run.model)?
         let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
+        // llama.cpp refuses to shift only these.
+        assert model.config.shifts != name.starts_with("arch/step35")
         let s = bllama.model.Session.new(model.config, run.ctx)
         for i in 0..run.steps.len() {
             let step: view Step = run.steps[i]

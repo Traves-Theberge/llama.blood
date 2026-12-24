@@ -2,7 +2,7 @@
 namespace bllama.ptx
 
 /// Every program of this file.
-pub fn limits_and_experts() -> str { "${soften()}${gather()}${share()}${blend()}" }
+pub fn limits_and_experts() -> str { "${soften()}${gather()}${share("share", "mul")}${share("split", "div")}${blend()}" }
 
 /// A 64-bit number as PTX writes it, by its bits.
 fn double(x: f64) -> str {
@@ -49,11 +49,11 @@ fn gather() -> str {
     kernel("gather", 5, b)
 }
 
-/// `share(x, by, vectors, values)` multiplies each vector by a number.
-fn share() -> str {
+/// `share(x, by, vectors, values)` multiplies each vector by a number, and `split` divides them.
+fn share(name: str, op: str) -> str {
     let b = "${place("%r3", "%r2")}mad.lo.u32 %r25, %r21, %r3, %r20;\n${address("%d20", "%d0", "%r25", "4")}${address("%d21", "%d1", "%r21", "4")}"
-    b.push("ld.global.f32 %f0, [%d20];\nld.global.f32 %f1, [%d21];\nmul.rn.f32 %f0, %f0, %f1;\nst.global.f32 [%d20], %f0;\n")
-    kernel("share", 4, b)
+    b.push("ld.global.f32 %f0, [%d20];\nld.global.f32 %f1, [%d21];\n$op.rn.f32 %f0, %f0, %f1;\nst.global.f32 [%d20], %f0;\n")
+    kernel(name, 4, b)
 }
 
 /// `blend(out, results, places, weights, vectors, experts for each, values)` adds up the results of each vector's experts, times

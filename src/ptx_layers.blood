@@ -5,7 +5,7 @@ namespace bllama.ptx
 
 /// Every program of this file.
 pub fn layers() -> str {
-    "${powers()}${measure()}${square()}${measure_long()}${normalize()}${by_vector("add_vector", "add")}${by_vector("mul_vector", "mul")}${scale()}${limit()}${tilt()}${square_positive()}${bend_along()}${rotate()}${store()}${move_part()}${score()}${score_tile()}${peak()}${weigh()}${raise()}${total("total", false)}${total("total_beside", true)}${mix()}${mix_tile()}${gate("gate_silu", 4, silu())}${gate("gate_gelu", 4, gelu())}${gate("gate_capped", 4, capped())}${gate("gate_positive", 3, positive())}${gate("let_through", 3, opened())}"
+    "${powers()}${measure()}${square()}${measure_long()}${normalize()}${by_vector("add_vector", "add")}${by_vector("mul_vector", "mul")}${scale()}${limit()}${tilt()}${square_positive()}${bend_along()}${rotate()}${store()}${move_part()}${score()}${score_tile()}${peak()}${weigh()}${raise()}${total("total", false)}${total("total_beside", true)}${mix()}${mix_tile()}${gate("gate_silu", 4, silu())}${gate("gate_gelu", 4, gelu())}${gate("gate_capped", 4, capped())}${gate("gate_positive", 3, positive())}${gate("gate_limited", 5, limited())}${through("let_through", opened())}${through("let_through_softly", softened())}${measure_level()}"
 }
 
 /// `%f<to> = exp(%f<x>)` for 32-bit numbers, like `bllama.mathf.exp`. Changes `%f100` to `%f112` and `%r190` to `%r193`.
@@ -256,10 +256,37 @@ fn gate(name: str, params: u64, body: str) -> str {
     kernel(name, params, "${place("%r2", "1")}${address("%d20", "%d0", "%r20", "4")}${address("%d21", "%d1", "%r20", "4")}ld.global.f32 %f0, [%d20];\nld.global.f32 %f1, [%d21];\n${body}st.global.f32 [%d20], %f0;\n")
 }
 
+/// `through(x, gate, count, each)` multiplies every `each` numbers by what `body` makes of a gate, `%f1`, as `%f2`.
+fn through(name: str, body: str) -> str {
+    let b = "${place("%r2", "1")}div.u32 %r25, %r20, %r3;\n${address("%d20", "%d0", "%r20", "4")}${address("%d21", "%d1", "%r25", "4")}ld.global.f32 %f0, [%d20];\nld.global.f32 %f1, [%d21];\n"
+    kernel(name, 4, "$b${body}mul.rn.f32 %f0, %f0, %f2;\nst.global.f32 [%d20], %f0;\n")
+}
+
+/// `measure_level(x, by, vectors, values, ends, powers)`: what `bllama.backend.level` divides each vector by. `ends` is `level_ends`.
+fn measure_level() -> str {
+    let body = load_floats(0, 32, "%d20", 0)
+    for i in 0..32u64 { body.push("abs.f32 %f$i, %f$i;\nmax.f32 %f40, %f40, %f$i;\n") }
+    let b = "${place("%r2", "1")}mul.lo.u32 %r25, %r20, %r3;\n${address("%d20", "%d0", "%r25", "4")}${address("%d21", "%d1", "%r20", "4")}"
+    b.push("mov.f32 %f40, 0f00000000;\nshr.u32 %r26, %r3, 5;\n${repeat("most", "%r26", "${body}add.u64 %d20, %d20, 128;\n")}and.b32 %r26, %r3, 31;\n")
+    b.push("${repeat("rest", "%r26", "ld.global.f32 %f0, [%d20];\nabs.f32 %f0, %f0;\nmax.f32 %f40, %f40, %f0;\nadd.u64 %d20, %d20, 4;\n")}")
+    // The last end is infinite.
+    b.push("mov.u64 %d22, %d4;\nmov.u64 %d23, %d5;\nstep:\nld.global.f32 %f41, [%d22];\nsetp.le.f32 %p3, %f40, %f41;\n@%p3 bra found;\n")
+    b.push("add.u64 %d22, %d22, 4;\nadd.u64 %d23, %d23, 4;\nbra step;\nfound:\nld.global.f32 %f41, [%d23];\nst.global.f32 [%d21], %f41;\n")
+    kernel("measure_level", 6, b)
+}
+
 /// The fourth number is how many values each vector has. The last few, if they don't make 8, take another `exp`.
-fn silu() -> str {
+fn silu() -> str { "${silu_alone()}mul.rn.f32 %f0, %f0, %f1;\n" }
+
+/// See `bllama.backend.gate_limited`. The fifth number is the limit.
+fn limited() -> str {
+    let b = "${silu_alone()}mov.b32 %f4, %r4;\nneg.f32 %f5, %f4;\nmin.f32 %f0, %f0, %f4;\nmax.f32 %f1, %f1, %f5;\nmin.f32 %f1, %f1, %f4;\n"
+    "${b}mul.rn.f32 %f0, %f0, %f1;\n"
+}
+
+fn silu_alone() -> str {
     let last = "rem.u32 %r25, %r20, %r3;\nand.b32 %r26, %r3, 4294967288;\nsetp.ge.u32 %p3, %r25, %r26;\n@%p3 bra last;\n"
-    "sub.rn.f32 %f3, 0f00000000, %f0;\n$last${exp(2, 3)}bra known;\nlast:\n${libm_exp(2, 3)}known:\nadd.rn.f32 %f2, %f2, ${float(1.0)};\ndiv.rn.f32 %f0, %f0, %f2;\nmul.rn.f32 %f0, %f0, %f1;\n"
+    "sub.rn.f32 %f3, 0f00000000, %f0;\n$last${exp(2, 3)}bra known;\nlast:\n${libm_exp(2, 3)}known:\nadd.rn.f32 %f2, %f2, ${float(1.0)};\ndiv.rn.f32 %f0, %f0, %f2;\n"
 }
 
 /// See `bllama.backend.gate_capped`. The fourth number isn't used.
@@ -272,9 +299,28 @@ fn capped() -> str {
 /// See `bllama.backend.gate_positive`.
 fn positive() -> str { "mul.rn.f32 %f1, %f0, %f1;\nsetp.gt.f32 %p3, %f0, 0f00000000;\nselp.f32 %f0, %f1, 0f00000000, %p3;\n" }
 
-/// See `bllama.backend.let_through`. `%f1` is the gate here.
+/// See `bllama.backend.let_through`.
 fn opened() -> str {
-    "sub.rn.f32 %f3, 0f00000000, %f1;\n${libm_exp(2, 3)}add.rn.f32 %f2, %f2, ${float(1.0)};\ndiv.rn.f32 %f2, 0f3F800000, %f2;\nmul.rn.f32 %f0, %f0, %f2;\n"
+    "sub.rn.f32 %f3, 0f00000000, %f1;\n${libm_exp(2, 3)}add.rn.f32 %f2, %f2, ${float(1.0)};\ndiv.rn.f32 %f2, 0f3F800000, %f2;\n"
+}
+
+/// `bllama.mathf.softplus`, whose `log1p` splits its numbers the same way.
+fn softened() -> str {
+    let one = double(1.0)
+    let b = "${libm_exp(3, 1)}cvt.f64.f32 %g0, %f3;\nsetp.lt.f64 %p3, %g0, ${double(0.25)};\nadd.rn.f64 %g1, %g0, $one;\nmov.b64 %d22, %g1;\n"
+    b.push("shr.u64 %d23, %d22, 52;\ncvt.rn.f64.u64 %g2, %d23;\nsub.rn.f64 %g2, %g2, ${double(1023.0)};\nand.b64 %d22, %d22, 4503599627370495;\nor.b64 %d22, %d22, 4607182418800017408;\nmov.b64 %g3, %d22;\n")
+    b.push("setp.gt.f64 %p4, %g3, ${double(1.4142135623730951)};\nmul.rn.f64 %g4, %g3, ${double(0.5)};\nselp.f64 %g3, %g4, %g3, %p4;\nadd.rn.f64 %g4, %g2, $one;\nselp.f64 %g2, %g4, %g2, %p4;\n")
+    // Small numbers aren't split.
+    b.push("sub.rn.f64 %g4, %g3, $one;\nadd.rn.f64 %g5, %g3, $one;\nadd.rn.f64 %g6, %g0, ${double(2.0)};\n")
+    b.push("selp.f64 %g4, %g0, %g4, %p3;\nselp.f64 %g5, %g6, %g5, %p3;\nselp.f64 %g2, 0d0000000000000000, %g2, %p3;\n")
+    b.push("div.rn.f64 %g3, %g4, %g5;\nmul.rn.f64 %g4, %g3, %g3;\nmov.f64 %g5, ${double(bllama.mathf.ATANH[0])};\n")
+    for i in 1..11u64 { b.push("mul.rn.f64 %g5, %g5, %g4;\nadd.rn.f64 %g5, %g5, ${double(bllama.mathf.ATANH[i])};\n") }
+    b.push("add.rn.f64 %g6, %g3, %g3;\nmul.rn.f64 %g7, %g6, %g4;\nmul.rn.f64 %g7, %g7, %g5;\nadd.rn.f64 %g6, %g6, %g7;\n")
+    b.push("mul.rn.f64 %g8, %g2, ${double(1.9082149292705877e-10)};\nadd.rn.f64 %g8, %g8, %g6;\nmul.rn.f64 %g7, %g2, ${double(0.6931471803691238)};\nadd.rn.f64 %g7, %g7, %g8;\n")
+    b.push("cvt.rn.f32.f64 %f2, %g7;\nmov.b32 %r25, %f3;\nmov.b32 %r26, %f2;\n")
+    for (from, to) in bllama.mathf.LOG1P { b.push("setp.eq.u32 %p4, %r25, $from;\nselp.b32 %r26, $to, %r26, %p4;\n") }
+    b.push("mov.b32 %f2, %r26;\nsetp.gt.f32 %p3, %f1, ${float(20.0)};\nselp.f32 %f2, %f1, %f2, %p3;\n")
+    b
 }
 
 /// The fourth number is the address of `bllama.backend.gelu_table`.

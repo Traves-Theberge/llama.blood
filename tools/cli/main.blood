@@ -256,7 +256,7 @@ fails { std.sys.IoError, Failure } {
         if dump.generated_tokens.len() == a.max_tokens { break }
         if bllama.kv.completion_shift(session.pos, ctx, 1, prompt_len, a.keep, tokenizer.add_bos) is .Some(shift) {
             // A context with images or sound can't be cut.
-            if !a.context_shift || given.is_some() { break }
+            if !a.context_shift || !model.config.shifts || given.is_some() { break }
             session.shift(shift.keep, shift.discard)
         }
         step(model, file, mut session, id)?

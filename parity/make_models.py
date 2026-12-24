@@ -209,6 +209,58 @@ MODELS: dict[str, dict] = {
              "sizes": [(4, 2, 96), (4, 4, 160), (0, 0, 64), (4, 0, 96), (4, 1, 0), (0, 0, 0), (2, 1, 128)], "factors": {"rope_freqs": (1.0, 8.0)}},
     "deci-tied": {"arch": "deci", "bias": "guqkvod"},
     "apertus": {"arch": "apertus", "gate": False, "qk_norm": True, "own_output": True, "curves": True, "factors": {"rope_freqs": (1.0, 8.0)}},
+    # DeepSeek's layers with another name. "strong" experts bring forth numbers so large that llama.cpp scales them.
+    "mistral4": {"arch": "mistral4", "kv": 1, "head_dim": 24, "turned": 8, "squeeze": (28, 32, 16), "absorbed": True, "own_output": True, "experts": (8, 3),
+                 "shared": 36, "lead": 1, "strong": True, "bools": {"expert_weights_norm": True}, "strs": {"rope.scaling.type": "yarn"},
+                 "floats": {"rope.scaling.factor": 40.0, "rope.scaling.yarn_log_multiplier": 1.0, "attention.temperature_scale": 0.1},
+                 "ints": {"leading_dense_block_count": 1, "expert_feed_forward_length": 36, "expert_shared_count": 1,
+                          "rope.scaling.original_context_length": 32, "attention.temperature_length": 16}},
+    "granite-swa": {"arch": "granite_swa", "sinks": "only", "experts": (8, 3), "shared": 70, "shared_joined": True, "layers": 4,
+                    "lists": {"attention.sliding_window_pattern": [True, False, True, True], "attention.rope_pattern": [True, False, False, True]},
+                    "ints": {**SWA, "expert_shared_feed_forward_length": 70},
+                    "floats": {"logit_scale": 6.0, "residual_scale": 0.22, "embedding_scale": 12.0, "attention.scale": 0.0625}},
+    "granite-swa-joined": {"arch": "granite_swa", "sinks": "only", "own_output": True, "experts": (8, 3), "joined": True, "ints": SWA,
+                           "lists": {"attention.sliding_window_pattern": [False, True, True]}, "floats": {"logit_scale": 3.0}},
+    "granite-swa-plain": {"arch": "granite_swa", "sinks": "only", "bias": "ogud", "ints": SWA, "floats": {"logit_scale": 3.0},
+                          "lists": {"attention.sliding_window_pattern": [False, True, False]}},
+    # It runs its layers more than once.
+    "nanbeige": {"arch": "nanbeige", "head_dim": 16, "own_output": True, "factors": {"rope_freqs": (1.0, 8.0)}, "ints": {"num_loops": 2}},
+    "nanbeige-skips": {"arch": "nanbeige", "layers": 2, "ints": {"num_loops": 3}, "bools": {"skip_loop_final_norm": True}},
+    "nanbeige-once": {"arch": "nanbeige"},
+    "mellum": {"arch": "mellum", "head_dim": 16, "own_output": True, "qk_norm": True, "experts": (8, 3), "layers": 6, "extra": 1, "strong": True,
+               "strs": {"rope.scaling.type": "yarn"}, "ints": {**SWA, "expert_feed_forward_length": 36, "rope.scaling.original_context_length": 32},
+               "floats": {"rope.scaling.factor": 8.0, "rope.freq_base": 500000.0, "rope.freq_base_swa": 20000.0}},
+    "mellum-plain": {"arch": "mellum", "own_output": True, "qk_norm": True, "experts": (8, 3),
+                     "ints": {"expert_feed_forward_length": 36, "expert_gating_func": 2}, "bools": {"expert_weights_norm": False}},
+    # Its gates for attention are for each head or for each value.
+    "laguna": {"arch": "laguna", "head_dim": 16, "qk_norm": True, "doors": "heads", "own_output": True, "experts": (8, 3), "shared": 36, "lead": 1,
+               "leaning": ".bias", "strong": True, "turned": 8, "sizes": [(4, 2, 80), (6, 2, 80), (3, 1, 80), (4, 4, 80), (2, 2, 80)],
+               "strs": {"rope.scaling.type": "yarn"}, "bools": {"expert_weights_norm": True},
+               "floats": {"rope.scaling.factor": 8.0, "rope.freq_base": 500000.0, "rope.freq_base_swa": 10000.0, "expert_weights_scale": 2.5},
+               "ints": {**SWA, "leading_dense_block_count": 1, "expert_feed_forward_length": 36, "expert_shared_feed_forward_length": 36,
+                        "rope.scaling.original_context_length": 32, "rope.dimension_count_swa": 16}},
+    "laguna-values": {"arch": "laguna", "qk_norm": True, "doors": True, "experts": (8, 3), "shared": 72, "leaning": ".bias",
+                      "ints": {"leading_dense_block_count": 0, "expert_feed_forward_length": 36, "expert_shared_count": 2}},
+    "flint": {"arch": "flint", "head_dim": 16, "own_output": True, "qk_norm": True, "sinks": "only", "experts": (8, 3), "shared": 44, "lead": 1,
+              "layers": 5, "leaning": ".bias", "strong": True, "floats": {"expert_weights_scale": 1.7}, "bools": {"expert_weights_norm": True},
+              "lists": {"attention.sliding_window_pattern": [True, False, True, False, True], "attention.rope_pattern": [True, False, False, True, True]},
+              "ints": {**SWA, "leading_dense_block_count": 1, "expert_feed_forward_length": 36, "expert_shared_count": 1, "expert_gating_func": 2,
+                       "expert_shared_feed_forward_length": 44}},
+    # Its experts read shorter vectors.
+    "maion-coder": {"arch": "maion-coder", "head_dim": 16, "own_output": True, "qk_norm": True, "post": True, "experts": (8, 3), "every": 2,
+                    "narrow": 28, "layers": 5, "lists": {"attention.sliding_window_pattern": [True, True, False, True, False]},
+                    "ints": {**SWA, "expert_feed_forward_length": 36, "interleave_moe_layer_step": 2, "moe_latent_size": 28}},
+    "spark2_5": {"arch": "spark2_5", "head_dim": 16, "doors": "heads", "sizes": [(4, 2, 80), (6, 2, 80), (3, 1, 80), (4, 4, 80)],
+                 "lists": {"attention.sliding_window_pattern": [True, False, True, True]}, "ints": SWA, "floats": {"rope.freq_base_swa": 3000.0}},
+    "step35": {"arch": "step35", "head_dim": 16, "qk_norm": True, "doors": "heads", "own_output": True, "experts": (8, 3), "shared": 36, "lead": 1,
+               "extra": 1, "leaning": ".bias", "strong": True, "factors": {"rope_freqs": (1.0, 8.0)},
+               "sizes": [(4, 2, 80), (6, 2, 80), (3, 1, 80), (4, 4, 80), (2, 2, 80)],
+               "floats": {"expert_weights_scale": 1.5, "rope.freq_base": 500000.0, "rope.freq_base_swa": 10000.0}, "bools": {"expert_weights_norm": True},
+               "lists": {"attention.sliding_window_pattern": [True, False, True, False, True, True], "swiglu_clamp_exp": [0.0, 0.0, 7.0, 90.0, 0.0, 0.0],
+                         "swiglu_clamp_shexp": [0.0, 0.7, 0.0, 0.3, 0.0, 0.0]},
+               "ints": {**SWA, "expert_feed_forward_length": 36, "expert_shared_feed_forward_length": 36}},
+    "step35-plain": {"arch": "step35", "own_output": True, "ints": {**SWA, "expert_feed_forward_length": 36}, "lists": {"attention.sliding_window_pattern": [False, True, False]}},
+    "talkie": {"arch": "talkie", "own_output": True, "pre": [], "norms": False, "starts": True, "floats": {"logit_scale": 0.3}},
     "smallthinker-plain": {"arch": "smallthinker", "own_output": True, "experts": (8, 3), "ints": {"expert_feed_forward_length": 36, "expert_gating_func": 1}},
 }
 
@@ -246,6 +298,7 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     if extra:
         w.add_uint32(f"{m['arch']}.nextn_predict_layers", extra)
     if sizes:
+        sizes = sizes + sizes[-1:] * extra
         w.add_head_count([a for a, _, _ in sizes])
         w.add_head_count_kv([b for _, b, _ in sizes])
         w.add_feed_forward_length([c for _, _, c in sizes])
@@ -284,6 +337,8 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         w.add_string(f"{m['arch']}.{key}", value)
     for key, value in m["bools"].items():
         w.add_bool(f"{m['arch']}.{key}", value)
+    for key, value in m.get("lists", {}).items():
+        w.add_array(f"{m['arch']}.{key}", value)
     if m.get("windows"):
         w.add_array(f"{m['arch']}.attention.sliding_window_pattern", m["windows"])
 
@@ -336,7 +391,9 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     s = dim**-0.5
     for i in range(m["layers"] + extra):
         b = f"blk.{i}."
-        mixed = experts and i >= m.get("lead", 0)
+        mixed = experts and i >= m.get("lead", 0) and (i + 1) % m.get("every", 1) == 0
+        reads = m.get("narrow", dim)
+        strong = 40 if m.get("strong") else 1
         if sizes:
             heads, kv, hidden = sizes[i]
             inner, kv_dim = heads * hd, kv * hd
@@ -352,6 +409,8 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             tensor(f"{b}nextn.eh_proj.weight", dim, 2 * dim)
             norm(f"{b}nextn.enorm", dim)
             norm(f"{b}nextn.hnorm", dim)
+            if m["arch"] == "mellum":
+                norm(f"{b}nextn.shared_head_norm", dim)
         if m.get("late"):
             norm(f"{b}attn_sub_norm", inner)
             norm(f"{b}ffn_sub_norm", hidden)
@@ -392,16 +451,24 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         if heads:
             tensor(f"{b}attn_output.weight", dim, heads * unpacked if kv else dim, scale=s)
         if m.get("doors"):
-            tensor(f"{b}attn_gate.weight", inner, dim, scale=s)
+            tensor(f"{b}attn_gate.weight", heads if m["doors"] == "heads" else inner, dim, scale=s)
+        if m.get("starts"):
+            tensor(f"{b}attn_q_norm.weight", heads, 1, scale=0.2, offset=1.0)
+            tensor(f"{b}layer_output_scale.weight", 1, scale=0.3)
+        if m.get("sinks") == "only":
+            tensor(f"{b}attn_sinks.weight", heads)
         if mixed:
             tensor(f"{b}ffn_gate_inp.weight", experts, dim, scale=s)
             if m.get("joined"):
-                tensor(f"{b}ffn_gate_up_exps.weight", experts, expert_hidden * 2, dim, scale=s)
+                tensor(f"{b}ffn_gate_up_exps.weight", experts, expert_hidden * 2, reads, scale=s * strong)
             else:
-                tensor(f"{b}ffn_gate_exps.weight", experts, expert_hidden, dim, scale=s)
-                tensor(f"{b}ffn_up_exps.weight", experts, expert_hidden, dim, scale=s)
-            tensor(f"{b}ffn_down_exps.weight", experts, dim, expert_hidden, scale=s)
-            if m.get("sinks"):
+                tensor(f"{b}ffn_gate_exps.weight", experts, expert_hidden, reads, scale=s * strong)
+                tensor(f"{b}ffn_up_exps.weight", experts, expert_hidden, reads, scale=s * strong)
+            tensor(f"{b}ffn_down_exps.weight", experts, reads, expert_hidden, scale=s / strong**2)
+            if reads != dim:
+                tensor(f"{b}ffn_latent_down.weight", reads, dim, scale=s)
+                tensor(f"{b}ffn_latent_up.weight", dim, reads, scale=s)
+            if m.get("sinks") is True:
                 tensor(f"{b}attn_sinks.weight", heads)
                 tensor(f"{b}ffn_gate_inp.bias", experts, scale=0.3)
                 tensor(f"{b}ffn_gate_exps.bias", experts, expert_hidden, scale=3.0)
@@ -415,8 +482,9 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             size = m["shared"]
             if m["arch"] == "qwen2moe":
                 tensor(f"{b}ffn_gate_inp_shexp.weight", 1, dim, scale=s)
-            tensor(f"{b}ffn_gate_shexp.weight", size, dim, scale=s)
-            tensor(f"{b}ffn_up_shexp.weight", size, dim, scale=s)
+            if not m.get("shared_joined"):
+                tensor(f"{b}ffn_gate_shexp.weight", size, dim, scale=s)
+            tensor(f"{b}ffn_up_shexp.weight", size * (2 if m.get("shared_joined") else 1), dim, scale=s)
             tensor(f"{b}ffn_down_shexp.weight", dim, size, scale=s)
         biased = {"q": ("attn_q", inner), "k": ("attn_k", kv_dim), "v": ("attn_v", kv_dim), "o": ("attn_output", dim),
                   "g": ("ffn_gate", hidden), "u": ("ffn_up", hidden), "d": ("ffn_down", dim), "a": ("attn_qkv", inner + 2 * kv_dim)}

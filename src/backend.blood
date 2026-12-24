@@ -282,9 +282,50 @@ fn corrected(n: f32, original: f32, turns: f32, base: f32) -> f32 {
 /// Multiplies every value by `by` and keeps it between -1 and 1, then multiplies it by `cap`.
 pub fn soften(mut x: [f32], by: f32, cap: f32) { for v in mut x { v = bllama.mathf.tanh(v * by) * cap } }
 
-/// `x[i] *= sigmoid(gate[i])`.
-pub fn let_through(mut x: [f32], gate: [f32]) {
-    for i in 0..x.len() { x[i] *= 1.0f32 / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - gate[i])) }
+/// What a gate for attention lets through, which `softens` as ggml's softplus does or is a sigmoid. Each of its numbers is for `each` values.
+pub fn let_through(mut x: [f32], gate: [f32], each: u64, softens: bool) {
+    for i in 0..gate.len() {
+        let by = if softens { bllama.mathf.softplus(gate[i]) } else { 1.0f32 / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - gate[i])) }
+        for j in i * each..(i + 1) * each { x[j] *= by }
+    }
+}
+
+/// `gate_silu` where neither what goes through nor the gates are more than `limit`.
+pub fn gate_limited(mut gate: [f32], up: [f32], limit: f32) {
+    let whole: Vec<f32> = Vec.filled(gate.len(), 1.0f32)
+    gate_silu(mut gate, whole)
+    for i in 0..gate.len() { gate[i] = std.f32.min(gate[i], limit) * std.f32.min(std.f32.max(up[i], -limit), limit) }
+}
+
+/// Divides a vector by a power of 2 if it has numbers beyond 1024, so that sums of its products fit 16 bits. Returns what to multiply
+/// the products by. See `build_amax_src1_f16` in llama.cpp.
+pub fn level(mut x: [f32]) -> f32 {
+    let most: f32 = 0.0
+    for v in x { most = std.f32.max(most, std.f32.abs(v)) }
+    let by = level_by(level_step(most))
+    if by != 1.0 { for v in mut x { v /= by } }
+    by
+}
+
+/// Which power of 2 `level` divides by if `most` is the largest number.
+fn level_step(most: f32) -> f32 { std.f32.min(std.f32.max(std.f32.ceil(bllama.mathf.log(most * 0.0009765625) * 1.4426950408889634), 0.0), 127.0) }
+
+/// That power, like llama.cpp rounds it.
+pub fn level_by(step: f32) -> f32 { bllama.mathf.libm_exp(step * 0.6931471805599453) }
+
+/// The largest number for each step up to 127 with which `level_step` goes no further.
+pub fn level_ends() -> Vec<f32> {
+    let ends: Vec<f32> = []
+    for step in 0..127u32 {
+        let (low, high) = (0u32, 0x7F800000u32)
+        while high - low > 1 {
+            let middle = (low + high) / 2
+            if level_step(std.f32.from_bits(middle)) <= step.to_f32() { low = middle } else { high = middle }
+        }
+        ends.push(std.f32.from_bits(if level_step(std.f32.from_bits(high)) <= step.to_f32() { high } else { low }))
+    }
+    ends.push(std.f32.from_bits(0x7F800000))
+    ends
 }
 
 /// `gate[i] *= up[i]` where the gate is positive, and 0 elsewhere.

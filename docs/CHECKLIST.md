@@ -101,6 +101,9 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
 - [x] **3 more architectures:** `openelm`, `deci` and `apertus`. They bring layers of different sizes, some without attention or a network, and xIELU
   - Passed 2026-12-24: `parity-suite --tier exact` on all 152 models, on the CPU and with `--gpu-layers 999`, where only the tiny `mpt` had no layers on the GPU. `deepseek2`, `minicpm3` and `plm` run on the GPU now too. All 203 tests and 13 GPU tests pass, and WebAssembly gives the same tokens for 3 models
   - `expm1f` was compared with glibc's for every number that isn't positive
+- [x] **10 more architectures:** `mistral4`, `granite_swa`, `nanbeige`, `mellum`, `laguna`, `flint`, `maion-coder`, `spark2_5`, `step35` and `talkie`. They bring gates for attention, experts that read shorter vectors or have limits, layers that run more than once, and windows listed layer by layer
+  - Passed 2026-12-24: `parity-suite --tier exact` on all 169 models, on the CPU and with `--gpu-layers 999`, where only the tiny `mpt` had no layers on the GPU. All 206 tests and 13 GPU tests pass, and WebAssembly gives the same tokens for 3 models
+  - `log1pf` was compared with glibc's for the numbers from 0 to 2^33. Like llama.cpp, bllama doesn't shift the context of `step35`
 - [x] **Tokenizers for them:** 91 of llama.cpp's 100 names of BPE pre-tokenizers, with the regular expressions that `parity/gen_splitters.py` takes from its source
   - Passed 2026-12-24: `text-suite --only split` finds all 156,000 random texts split into the same words, and `--only tokens` finds the same tokens for 2,752,432 texts in 16 real vocabularies: random ones, and every token on its own and between other words
   - Refused: `gemma4`, `granite-embed-multi-311m`, `mmbert`, `sarvam-moe`, `whitespace`, `domyn-small`, `kimi-k2`, `nemotron-3.5-embed` and `soprano`
