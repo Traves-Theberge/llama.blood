@@ -56,6 +56,8 @@ struct Board {
     matrices: Vec<Placed>,
     /// The first layers of the model, those that the GPU runs.
     layers: Vec<LayerAt>,
+    /// `bllama.model.Experts.leaning` for each of them.
+    leanings: Vec<Vec<f32>>,
     /// The model's last norm and matrix, if the GPU does that too.
     output: Option<(LevelAt, Placed)>,
     gelu: u64,
@@ -94,7 +96,7 @@ pub struct Card {
 
 fn Board.new() -> Board {
     Board {
-        model: 0, matrices: [], layers: [], output: .None, gelu: 0, settled: false, work: 0, work_bytes: 0, mirrors: [],
+        model: 0, matrices: [], layers: [], leanings: [], output: .None, gelu: 0, settled: false, work: 0, work_bytes: 0, mirrors: [],
         tower: .None, kept: [], last: (0, 0), broken: false,
     }
 }

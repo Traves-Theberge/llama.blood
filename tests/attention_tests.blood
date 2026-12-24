@@ -21,10 +21,10 @@ fn plain_dot(a: [f32], b: [f32]) -> f32 {
 }
 
 /// One query's result.
-fn plain(q: [f32], cache: bllama.backend.HeadCache, scale: f32, r: bllama.backend.Reach) -> Vec<f32> {
+fn plain(q: [f32], cache: bllama.backend.HeadCache, scale: f32, r: bllama.backend.Reach, sink: Option<f32>) -> Vec<f32> {
     let dim = q.len()
     let w: Vec<f32> = []
-    let max = std.f32.NEG_INFINITY
+    let max = sink ?? std.f32.NEG_INFINITY
     for t in 0..r.cells {
         let score = if r.holes.contains(t) { std.f32.NEG_INFINITY } else { plain_dot(q, cache.keys[t * dim..(t + 1) * dim]) * scale }
         w.push(score)
@@ -43,6 +43,7 @@ fn plain(q: [f32], cache: bllama.backend.HeadCache, scale: f32, r: bllama.backen
         }
         sum += (((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7]))).to_f64()
     }
+    if sink is .Some(s) { sum += bllama.mathf.libm_exp(s - max).to_f64() }
     let by = (1.0f64 / sum).to_f32()
     let out: Vec<f32> = []
     for d in 0..dim {
@@ -66,8 +67,14 @@ fn numbers(mut state: u32, n: u64, size: f32) -> Vec<f32> {
 }
 
 /// Compares every query of a batch that follows `before` cells. `shared` queries of a token use the
-/// same keys, and every token skips `holes`.
+/// same keys, and every token skips `holes`. Then does it again with heads that may look at nothing.
 fn check(dim: u64, tokens: u64, shared: u64, before: u64, holes: [u64], size: f32) needs { std.test.Asserts } {
+    check_with(dim, tokens, shared, before, holes, size, [])
+    let state: u32 = 20261224
+    check_with(dim, tokens, shared, before, holes, size, numbers(mut state, 2 * shared, 4.0))
+}
+
+fn check_with(dim: u64, tokens: u64, shared: u64, before: u64, holes: [u64], size: f32, sinks: [f32]) needs { std.test.Asserts } {
     let state: u32 = 20261223
     let kv: u64 = 2
     let cells = before + tokens
@@ -86,9 +93,9 @@ fn check(dim: u64, tokens: u64, shared: u64, before: u64, holes: [u64], size: f3
     let heads = bllama.backend.Heads { count: kv * shared, kv_count: kv, dim, scale, cap: 0.0, tilt: 0.0 }
     let out: Vec<f32> = []
     for _v in q { out.push(9.0) }
-    bllama.backend.attend(mut out, q, cache, heads, reach)
+    bllama.backend.attend(mut out, q, cache, heads, sinks, reach)
     for i in 0..tokens * kv * shared {
-        let want = plain(q[i * dim..(i + 1) * dim], cache[i / shared % kv], scale, reach[i / shared / kv])
+        let want = plain(q[i * dim..(i + 1) * dim], cache[i / shared % kv], scale, reach[i / shared / kv], if sinks.is_empty() { .None } else { .Some(sinks[i % heads.count]) })
         for d in 0..dim {
             std.test.assert_eq("dim $dim, query $i, value $d", out[i * dim + d].to_bits(), want[d].to_bits())
         }

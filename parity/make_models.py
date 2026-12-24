@@ -35,7 +35,7 @@ MODELS: dict[str, dict] = {
     # A reranking model, with a row for "yes" and one for "no".
     "qwen3-rank": {"arch": "qwen3", "head_dim": 16, "qk_norm": True, "own_output": True, "answers": ["yes", "no"], "ints": {"pooling_type": 4}},
     "llama-moe": {"arch": "llama", "experts": (8, 2)},
-    "qwen2moe": {"arch": "qwen2moe", "bias": "qkv", "experts": (12, 4), "own_output": True, "shared": True,
+    "qwen2moe": {"arch": "qwen2moe", "bias": "qkv", "experts": (12, 4), "own_output": True, "shared": 70,
                  "ints": {"expert_feed_forward_length": 36, "expert_shared_feed_forward_length": 70}},
     "qwen3moe": {"arch": "qwen3moe", "head_dim": 16, "qk_norm": True, "experts": (19, 3),
                  "ints": {"expert_feed_forward_length": 40}},
@@ -73,7 +73,7 @@ MODELS: dict[str, dict] = {
                         "floats": {"rope.scaling.factor": 4.0, "rope.scaling.yarn_log_multiplier": 0.7}},
     "granite": {"arch": "granite", "bias": "ogud", "floats": {"logit_scale": 8.0, "residual_scale": 0.22, "embedding_scale": 12.0, "attention.scale": 0.0625}},
     "granite-still": {"arch": "granite", "floats": {"logit_scale": 3.0}, "bools": {"rope.scaling.finetuned": False}},
-    "granitemoe": {"arch": "granitemoe", "experts": (8, 3), "shared": True, "ints": {"expert_shared_feed_forward_length": 70},
+    "granitemoe": {"arch": "granitemoe", "experts": (8, 3), "shared": 70, "ints": {"expert_shared_feed_forward_length": 70},
                    "floats": {"logit_scale": 6.0, "residual_scale": 0.22, "embedding_scale": 12.0, "attention.scale": 0.015625}},
     "minicpm": {"arch": "minicpm"},
     "arcee": {"arch": "arcee", "gate": False, "own_output": True},
@@ -84,7 +84,7 @@ MODELS: dict[str, dict] = {
                      "ints": {**SWA, "rope.scaling.original_context_length": 32}, "windows": [True, False, True, True, False]},
     "olmoe": {"arch": "olmoe", "kv": 4, "qk_norm": True, "whole": True, "own_output": True, "experts": (8, 3)},
     "hunyuan-dense": {"arch": "hunyuan-dense", "head_dim": 16, "qk_norm": True, "floats": {"rope.scaling.alpha": 50.0}},
-    "hunyuan-moe": {"arch": "hunyuan-moe", "qk_norm": True, "experts": (8, 3), "shared": True,
+    "hunyuan-moe": {"arch": "hunyuan-moe", "qk_norm": True, "experts": (8, 3), "shared": 70,
                     "ints": {"expert_feed_forward_length": 80, "expert_shared_feed_forward_length": 70}},
     "pangu": {"arch": "pangu-embedded", "bias": "qkvo", "own_output": True},
     # From here on, most move the mean of what they normalize to 0 ("centers"), and many have no gate.
@@ -125,6 +125,44 @@ MODELS: dict[str, dict] = {
     "jais": {"arch": "jais", "centers": True, "norm_bias": True, "bias": "aogud", "kv": 4, "fused": True, "own_output": True,
              "floats": {"attention.max_alibi_bias": 8.0}},
     "baichuan-tilted": {"arch": "baichuan", "own_output": True, "layers": 40},
+    # Some of these have ordinary layers before those with experts.
+    "deepseek": {"arch": "deepseek", "experts": (8, 3), "shared": 72, "lead": 1, "layers": 4, "floats": {"expert_weights_scale": 1.5},
+                 "ints": {"leading_dense_block_count": 1, "expert_feed_forward_length": 36, "expert_shared_count": 2}},
+    "dots1": {"arch": "dots1", "kv": 4, "own_output": True, "qk_norm": True, "experts": (8, 3), "shared": 72, "lead": 1, "leaning": ".bias",
+              "floats": {"expert_weights_scale": 2.5}, "bools": {"expert_weights_norm": True},
+              "ints": {"leading_dense_block_count": 1, "expert_feed_forward_length": 36, "expert_shared_count": 2, "expert_gating_func": 2}},
+    # Its last layer is for guessing further tokens.
+    "glm4moe": {"arch": "glm4moe", "head_dim": 16, "turned": 8, "bias": "qkv", "own_output": True, "qk_norm": True, "experts": (8, 3), "shared": 36,
+                "lead": 1, "extra": 1, "leaning": ".bias", "pre": ["attn_norm", "post_attention_norm"], "bools": {"expert_weights_norm": True},
+                "ints": {"leading_dense_block_count": 1, "expert_feed_forward_length": 36, "expert_shared_count": 1}},
+    "glm4moe-plain": {"arch": "glm4moe", "experts": (8, 3), "shared": 36, "leaning": ".bias", "pre": ["attn_norm", "post_attention_norm"],
+                      "floats": {"expert_weights_scale": 0.75}, "ints": {"expert_feed_forward_length": 36, "expert_shared_count": 1, "expert_gating_func": 1}},
+    "bailingmoe": {"arch": "bailingmoe", "own_output": True, "experts": (8, 3), "shared": 72, "bools": {"expert_weights_norm": True},
+                   "ints": {"expert_feed_forward_length": 36, "expert_shared_count": 2}},
+    "bailingmoe2": {"arch": "bailingmoe2", "fused": True, "own_output": True, "qk_norm": True, "experts": (8, 3), "shared": 80, "lead": 1,
+                    "leaning": ".bias", "floats": {"expert_weights_scale": 2.5}, "bools": {"expert_weights_norm": True},
+                    "ints": {"leading_dense_block_count": 1, "expert_feed_forward_length": 36, "expert_shared_feed_forward_length": 40,
+                             "expert_shared_count": 2, "expert_gating_func": 2}},
+    "ernie4_5-moe": {"arch": "ernie4_5-moe", "experts": (8, 3), "shared": 72, "lead": 1, "leaning": ".bias",
+                     "ints": {"leading_dense_block_count": 1, "interleave_moe_layer_step": 1, "expert_feed_forward_length": 36,
+                              "expert_shared_feed_forward_length": 72}},
+    "exaone-moe": {"arch": "exaone-moe", "own_output": True, "qk_norm": True, "experts": (8, 3), "shared": 36, "lead": 1, "layers": 5, "leaning": ".bias",
+                   "floats": {"expert_weights_scale": 2.5}, "bools": {"expert_weights_norm": True},
+                   "ints": {**SWA, "leading_dense_block_count": 1, "expert_feed_forward_length": 36, "expert_shared_count": 1, "expert_gating_func": 2}},
+    "minimax-m2": {"arch": "minimax-m2", "head_dim": 16, "own_output": True, "qk_norm": True, "whole": True, "experts": (8, 3), "leaning": ".bias",
+                   "ints": {"expert_feed_forward_length": 80, "expert_gating_func": 2}},
+    "hy_v3": {"arch": "hy_v3", "head_dim": 16, "own_output": True, "qk_norm": True, "experts": (8, 3), "shared": 36, "lead": 1, "extra": 1,
+              "leaning": "", "bools": {"expert_weights_norm": True}, "ints": {"expert_feed_forward_length": 36}},
+    "arctic": {"arch": "arctic", "own_output": True, "experts": (8, 3), "beside": True},
+    "phimoe": {"arch": "phimoe", "norm_bias": True, "bias": "qkvo", "own_output": True, "output_bias": True, "experts": (8, 2),
+               "factors": {"rope_factors_short": (1.0, 1.5), "rope_factors_long": (1.0, 40.0)},
+               "strs": {"rope.scaling.type": "longrope"}, "ints": {"rope.scaling.original_context_length": 128}, "floats": {"rope.scaling.attn_factor": 1.19}},
+    "gpt-oss": {"arch": "gpt-oss", "head_dim": 16, "bias": "qkvo", "own_output": True, "experts": (8, 3), "layers": 4, "sinks": True,
+                "pre": ["attn_norm", "post_attention_norm"], "ints": {**SWA, "expert_feed_forward_length": 36, "rope.scaling.original_context_length": 64},
+                "strs": {"rope.scaling.type": "yarn"}, "floats": {"rope.scaling.factor": 4.0}},
+    "jais2": {"arch": "jais2", "centers": True, "norm_bias": True, "bias": "qkvoud", "gate": False, "head_dim": 16},
+    "plamo3": {"arch": "plamo3", "fused": True, "merged": True, "qk_norm": True, "post": True, "post_end": "", "layers": 9, "ints": SWA},
+    "plamo3-plain": {"arch": "plamo3", "fused": True, "merged": True, "qk_norm": True, "post": True, "post_end": "", "own_output": True},
 }
 
 KINDS = "Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q2_K Q3_K Q4_K Q5_K Q6_K IQ2_XXS IQ2_XS IQ3_XXS IQ1_S IQ4_NL IQ3_S IQ2_S IQ4_XS " \
@@ -153,7 +191,10 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     w.add_name(name)
     w.add_context_length(256)
     w.add_embedding_length(dim)
-    w.add_block_count(m["layers"])
+    extra = m.get("extra", 0)
+    w.add_block_count(m["layers"] + extra)
+    if extra:
+        w.add_uint32(f"{m['arch']}.nextn_predict_layers", extra)
     w.add_feed_forward_length(hidden * 2 if m["arch"] == "qwen" else hidden)
     w.add_head_count(heads)
     w.add_head_count_kv(kv)
@@ -203,8 +244,8 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         else:
             w.add_tensor(key, values)
 
-    def norm(key: str, *shape: int) -> None:
-        tensor(f"{key}.weight", *shape, scale=0.2, offset=1.0)
+    def norm(key: str, *shape: int, end: str = ".weight") -> None:
+        tensor(f"{key}{end}", *shape, scale=0.2, offset=1.0)
         if m.get("norm_bias") and len(shape) == 1:
             tensor(f"{key}.bias", *shape, scale=0.1)
 
@@ -224,10 +265,19 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     for key, (low, high) in m.get("factors", {}).items():
         w.add_tensor(f"{key}.weight", np.linspace(low, high, hd // 2, dtype=np.float32))
     s = dim**-0.5
-    for i in range(m["layers"]):
+    for i in range(m["layers"] + extra):
         b = f"blk.{i}."
-        for key in m.get("pre", ["attn_norm", "ffn_norm"]) + (["post_attention_norm", "post_ffw_norm"] if m.get("post") else []):
+        mixed = experts and i >= m.get("lead", 0)
+        for key in m.get("pre", ["attn_norm", "ffn_norm"]):
             norm(f"{b}{key}", dim)
+        for key in ["post_attention_norm", "post_ffw_norm"] if m.get("post") else []:
+            norm(f"{b}{key}", dim, end=m.get("post_end", ".weight"))
+        if m.get("beside"):
+            norm(f"{b}ffn_norm_exps", dim)
+        if i >= m["layers"]:
+            tensor(f"{b}nextn.eh_proj.weight", dim, 2 * dim)
+            norm(f"{b}nextn.enorm", dim)
+            norm(f"{b}nextn.hnorm", dim)
         if m.get("late"):
             norm(f"{b}attn_sub_norm", inner)
             norm(f"{b}ffn_sub_norm", hidden)
@@ -242,20 +292,30 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             tensor(f"{b}attn_v.weight", kv_dim, dim, scale=s)
         if m.get("merged", m["arch"] == "phi3"):
             tensor(f"{b}ffn_up.weight", hidden * 2, dim, scale=s)
-        elif not experts:
+        elif not mixed or m.get("beside"):
+            # The network beside Arctic's experts is as wide as the vectors.
+            wide = dim if m.get("beside") else hidden
             if m.get("gate", True):
-                tensor(f"{b}ffn_gate.weight", hidden, dim, scale=s)
-            tensor(f"{b}ffn_up.weight", hidden, dim, scale=s)
+                tensor(f"{b}ffn_gate.weight", wide, dim, scale=s)
+            tensor(f"{b}ffn_up.weight", wide, dim, scale=s)
         tensor(f"{b}attn_output.weight", dim, inner, scale=s)
-        if experts:
+        if mixed:
             tensor(f"{b}ffn_gate_inp.weight", experts, dim, scale=s)
             tensor(f"{b}ffn_gate_exps.weight", experts, expert_hidden, dim, scale=s)
             tensor(f"{b}ffn_up_exps.weight", experts, expert_hidden, dim, scale=s)
             tensor(f"{b}ffn_down_exps.weight", experts, dim, expert_hidden, scale=s)
-        else:
-            tensor(f"{b}ffn_down.weight", dim, hidden, scale=s)
-        if m.get("shared"):
-            size = m["ints"]["expert_shared_feed_forward_length"]
+            if m.get("sinks"):
+                tensor(f"{b}attn_sinks.weight", heads)
+                tensor(f"{b}ffn_gate_inp.bias", experts, scale=0.3)
+                tensor(f"{b}ffn_gate_exps.bias", experts, expert_hidden, scale=3.0)
+                tensor(f"{b}ffn_up_exps.bias", experts, expert_hidden, scale=3.0)
+                tensor(f"{b}ffn_down_exps.bias", experts, dim, scale=0.3)
+            if "leaning" in m:
+                tensor(f"{b}exp_probs_b{m['leaning']}", experts, scale=0.1)
+        if not mixed or m.get("beside"):
+            tensor(f"{b}ffn_down.weight", dim, dim if m.get("beside") else hidden, scale=s)
+        if mixed and m.get("shared"):
+            size = m["shared"]
             if m["arch"] == "qwen2moe":
                 tensor(f"{b}ffn_gate_inp_shexp.weight", 1, dim, scale=s)
             tensor(f"{b}ffn_gate_shexp.weight", size, dim, scale=s)

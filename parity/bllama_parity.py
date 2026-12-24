@@ -1945,6 +1945,8 @@ def cache_script(rng: random.Random, n_ctx: int, full: bool, short: bool) -> lis
         if op == "shift":
             # Sometimes twice in a row, so that rotations add up before they are applied.
             for _ in range(rng.choice([1, 1, 2])):
+                if used < 2:
+                    break
                 keep = rng.randint(0, used - 2)
                 add("shift", keep, rng.randint(1, used - keep - 1))
         elif op == "truncate":

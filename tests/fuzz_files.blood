@@ -245,16 +245,22 @@ fn Draft.weights(mut d: Draft, mut t: std.Tape, name: str, cols: u64, rows: u64,
     d.tensor(mut t, name, cols, rows, kind)
 }
 
-const ARCHITECTURES: [str; 42] = [
+const ARCHITECTURES: [str; 56] = [
     "llama", "qwen2moe", "qwen3moe", "qwen2", "qwen3", "gemma", "gemma2", "gemma3", "phi3", "smollm3", "mistral3", "granite", "granitemoe",
     "minicpm", "arcee", "olmo2", "olmoe", "exaone4", "seed_oss", "hunyuan-moe", "qwen",
     "stablelm", "nemotron", "phi2", "falcon", "gptneox", "command-r", "cohere2", "olmo", "plamo", "gpt2", "starcoder", "codeshell", "glm4",
     "chatglm", "bitnet", "dbrx", "bloom", "mpt", "refact", "jais", "starcoder2",
+    "deepseek", "dots1", "glm4moe", "bailingmoe", "bailingmoe2", "ernie4_5-moe", "exaone-moe", "minimax-m2", "hy_v3", "arctic", "phimoe", "jais2",
+    "plamo3", "gpt-oss",
 ]
+
+/// Those with experts whose names don't end in "moe", and those that have a network for every token beside the experts.
+const EXPERTS: [str; 8] = ["gpt-oss", "dbrx", "deepseek", "dots1", "bailingmoe2", "minimax-m2", "hy_v3", "arctic"]
+const SHARES: [str; 10] = ["qwen2moe", "hunyuan-moe", "deepseek", "dots1", "glm4moe", "bailingmoe", "bailingmoe2", "ernie4_5-moe", "exaone-moe", "hy_v3"]
 
 /// Those whose layers have one norm for both parts, and those whose networks have no gate.
 const ONE_NORM: [str; 6] = ["phi2", "falcon", "command-r", "cohere2", "plamo", "stablelm"]
-const NO_GATE: [str; 11] = ["arcee", "nemotron", "starcoder2", "phi2", "falcon", "gptneox", "gpt2", "starcoder", "codeshell", "bloom", "mpt"]
+const NO_GATE: [str; 12] = ["arcee", "nemotron", "jais2", "starcoder2", "phi2", "falcon", "gptneox", "gpt2", "starcoder", "codeshell", "bloom", "mpt"]
 
 /// Adds the weights of a norm, and maybe what it adds.
 fn Draft.norm(mut d: Draft, mut t: std.Tape, name: str, len: u64, biased: bool) {
@@ -321,7 +327,7 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
     let experts: u64 = 0
     let expert_hidden = hidden
     let shares = false
-    if arch.ends_with("moe") || arch == "dbrx" || (arch == "llama" || arch == "granite") && t.pick(6) == 5 {
+    if arch.ends_with("moe") || EXPERTS.to_vec().contains(arch) || (arch == "llama" || arch == "granite") && t.pick(6) == 5 {
         experts = 2 + t.pick(8)
         let used = 1 + t.pick(experts)
         d.set_word(mut t, "$arch.expert_count", experts.to_u32())
@@ -330,7 +336,13 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
         if expert_hidden != hidden || arch != "llama" {
             d.set_word(mut t, "$arch.expert_feed_forward_length", expert_hidden.to_u32())
         }
-        shares = arch == "qwen2moe" || arch == "hunyuan-moe" || arch.starts_with("granite") && t.bool()
+        d.set_word(mut t, "$arch.expert_shared_count", 1)
+        let gating = 1 + t.pick(2).to_u32()
+        if t.pick(4) != 3 || arch == "bailingmoe2" { d.set_word(mut t, "$arch.expert_gating_func", gating) }
+        if t.bool() { d.set_float(mut t, "$arch.expert_weights_scale", 2.5) }
+        let evens = t.bool()
+        d.set_bool(mut t, "$arch.expert_weights_norm", evens)
+        shares = SHARES.to_vec().contains(arch) || arch.starts_with("granite") && t.bool()
         if shares { d.set_word(mut t, "$arch.expert_shared_feed_forward_length", hidden.to_u32()) }
     }
     if arch.starts_with("granite") || arch == "minicpm" {
@@ -340,13 +352,15 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
         }
     }
     if arch == "mistral3" && t.bool() { d.set_float(mut t, "$arch.attention.temperature_scale", 0.1) }
+    // The last layer isn't used then.
+    if t.pick(6) == 5 { d.set_word(mut t, "$arch.nextn_predict_layers", 1) }
     let parallel = t.bool()
     if arch == "gptneox" { d.set_bool(mut t, "$arch.use_parallel_residual", parallel) }
     if arch == "cohere2" || arch == "command-r" && t.bool() { d.set_float(mut t, "$arch.logit_scale", 0.25) }
     if arch == "dbrx" || (arch == "olmo" || arch == "mpt") && t.bool() { d.set_float(mut t, "$arch.attention.clamp_kqv", 0.5) }
     if (arch == "mpt" || arch == "jais") && t.bool() { d.set_float(mut t, "$arch.attention.max_alibi_bias", 8.0) }
     let window = 1 + t.pick(4).to_u32()
-    if arch == "cohere2" || t.pick(3) == 2 { d.set_word(mut t, "$arch.attention.sliding_window", window) }
+    if arch == "cohere2" || arch == "exaone-moe" || arch == "gpt-oss" || t.pick(3) == 2 { d.set_word(mut t, "$arch.attention.sliding_window", window) }
     if t.pick(4) == 3 {
         d.set_float(mut t, "$arch.attn_logit_softcapping", 50.0)
         d.set_float(mut t, "$arch.final_logit_softcapping", 30.0)
@@ -358,29 +372,34 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
     let centered = NO_GATE.to_vec().contains(arch) || arch == "dbrx" || arch == "jais"
     let norms_inputs = arch != "olmo2" && arch != "exaone4"
     let norms_queries = arch.starts_with("qwen3") || arch.starts_with("olmo") || arch == "gemma3" || arch == "exaone4" || arch == "hunyuan-moe"
-        || arch == "stablelm" && t.bool()
-    let norms_results = arch == "gemma2" || arch == "gemma3" || arch == "glm4" || !norms_inputs
+        || ["dots1", "bailingmoe2", "exaone-moe", "minimax-m2", "hy_v3", "plamo3"].to_vec().contains(arch) || (arch == "stablelm" || arch == "glm4moe") && t.bool()
+    let norms_results = arch == "gemma2" || arch == "gemma3" || arch == "glm4" || arch == "plamo3" || !norms_inputs
     let shifts = t.bool()
     if (arch == "gpt2" || arch == "starcoder" || arch == "mpt" && t.bool()) && ctx <= 2048 { d.weights(mut t, "position_embd.weight", dim, ctx.to_u64(), kinds) }
     if arch == "bloom" { d.norm(mut t, "token_embd_norm", dim, shifts) }
-    let (q_len, k_len) = if arch.starts_with("olmo") { (inner, kv_dim) } else { (head_dim, head_dim) }
+    let (q_len, k_len) = if arch.starts_with("olmo") || arch == "minimax-m2" { (inner, kv_dim) } else { (head_dim, head_dim) }
     d.weights(mut t, "token_embd.weight", dim, vocab, kinds)
     if t.pick(8) == 7 {
         for name in ["rope_freqs", "rope_factors_long", "rope_factors_short"] {
             if t.bool() { d.tensor(mut t, "$name.weight", turned / 2, 1, bllama.quant.F32) }
         }
     }
+    // Some layers may have only one network, whatever the architecture.
+    let lead = if t.bool() { t.pick(layers) } else { 0 }
     for l in 0..layers {
+        let mixed = experts > 0 && l >= lead
+        let beside = arch == "arctic"
+        if beside { d.norm(mut t, "blk.$l.ffn_norm_exps", dim, false) }
         if norms_inputs {
             d.norm(mut t, "blk.$l.attn_norm", dim, shifts)
-            let second = match arch { "seed_oss" => "post_attention_norm", "dbrx" => "attn_output_norm", "falcon" => "attn_norm_2", _ => "ffn_norm" }
+            let second = match arch { "seed_oss" | "glm4moe" | "gpt-oss" => "post_attention_norm", "dbrx" => "attn_output_norm", "falcon" => "attn_norm_2", _ => "ffn_norm" }
             if !ONE_NORM.to_vec().contains(arch) || t.pick(3) == 2 { d.norm(mut t, "blk.$l.$second", dim, shifts) }
         }
         if arch == "bitnet" {
             d.norm(mut t, "blk.$l.attn_sub_norm", inner, false)
             d.norm(mut t, "blk.$l.ffn_sub_norm", hidden, false)
         }
-        if (arch == "phi3" || arch == "qwen" || centered) && t.pick(8) != 7 {
+        if (arch == "phi3" || arch == "qwen" || arch == "plamo3" || arch == "bailingmoe2" || centered) && t.pick(8) != 7 {
             d.weights(mut t, "blk.$l.attn_qkv.weight", dim, inner + 2 * kv_dim, kinds)
             if arch == "qwen" { d.tensor(mut t, "blk.$l.attn_qkv.bias", inner + 2 * kv_dim, 1, bllama.quant.F32) }
         } else {
@@ -389,9 +408,20 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
             d.weights(mut t, "blk.$l.attn_v.weight", dim, kv_dim, kinds)
         }
         d.weights(mut t, "blk.$l.attn_output.weight", inner, dim, kinds)
-        if arch == "phi3" || arch == "glm4" || arch == "chatglm" {
+        if arch == "phi3" || arch == "glm4" || arch == "chatglm" || arch == "plamo3" {
             d.weights(mut t, "blk.$l.ffn_up.weight", dim, hidden * 2, kinds)
-        } else if experts > 0 {
+        } else if mixed {
+            if t.bool() { d.tensor(mut t, "blk.$l.exp_probs_b.bias", experts, 1, bllama.quant.F32) }
+            if arch == "gpt-oss" {
+                d.tensor(mut t, "blk.$l.ffn_gate_inp.bias", experts, 1, bllama.quant.F32)
+                for name in ["gate", "up"] { d.tensor(mut t, "blk.$l.ffn_${name}_exps.bias", expert_hidden, experts, bllama.quant.F32) }
+                d.tensor(mut t, "blk.$l.ffn_down_exps.bias", dim, experts, bllama.quant.F32)
+            }
+            if beside {
+                d.weights(mut t, "blk.$l.ffn_gate.weight", dim, dim, kinds)
+                d.weights(mut t, "blk.$l.ffn_up.weight", dim, dim, kinds)
+                d.weights(mut t, "blk.$l.ffn_down.weight", dim, dim, kinds)
+            }
             d.weights(mut t, "blk.$l.ffn_gate_inp.weight", dim, experts, kinds)
             for name in ["gate", "up", "down"] {
                 let kind = kinds[t.pick(kinds.len())]
@@ -408,7 +438,8 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
             if !NO_GATE.to_vec().contains(arch) { d.weights(mut t, "blk.$l.ffn_gate.weight", dim, hidden, kinds) }
             d.weights(mut t, "blk.$l.ffn_up.weight", dim, hidden, kinds)
         }
-        if experts == 0 { d.weights(mut t, "blk.$l.ffn_down.weight", hidden, dim, kinds) }
+        if !mixed { d.weights(mut t, "blk.$l.ffn_down.weight", hidden, dim, kinds) }
+        if arch == "gpt-oss" { d.tensor(mut t, "blk.$l.attn_sinks.weight", heads, 1, bllama.quant.F32) }
         if norms_queries {
             // StableLM has weights for each head.
             let apart = arch == "stablelm"

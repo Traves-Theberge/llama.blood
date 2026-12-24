@@ -41,6 +41,7 @@ struct Part {
     out: Vec<f32>,
     scores: Vec<f32>,
     heads: bllama.backend.Heads,
+    sinks: Vec<f32>,
     /// The first of the heads that have these keys and values.
     first: u64,
     reach: bllama.backend.Reach,
@@ -88,7 +89,7 @@ pub fn Crew.new(size: u64) -> Crew {
     for _i in 0..MAX_PARTS {
         parts.push_linear(std.sync.Mutex.new(Part {
             cache: bllama.backend.HeadCache { keys: [], values: [] }, q: [], out: [], scores: [],
-            heads: bllama.backend.Heads { count: 0, kv_count: 0, dim: 0, scale: 1.0, cap: 0.0, tilt: 0.0 }, first: 0,
+            heads: bllama.backend.Heads { count: 0, kv_count: 0, dim: 0, scale: 1.0, cap: 0.0, tilt: 0.0 }, sinks: [], first: 0,
             reach: bllama.backend.Reach { cells: 0, holes: [], gaps: [] },
         }))
     }
@@ -179,7 +180,7 @@ fn Crew.do_chunks(c: Crew, file: [u8], mut scratch: bllama.quant.Activations, la
         let kind = c.kind.load(.Relaxed)
         if kind == ATTENTION {
             c.parts[left - 1].with { mut p =>
-                bllama.backend.attend_shared(mut p.out, mut p.scores, p.q, p.cache, p.heads, p.first, p.reach)
+                bllama.backend.attend_shared(mut p.out, mut p.scores, p.q, p.cache, p.heads, p.sinks, p.first, p.reach)
             }
             let _ = c.finished.value.fetch_add(1, .Release)
             continue
@@ -241,7 +242,7 @@ pub fn Crew.multiply(
 /// `Group.attend` for a single token with the crew's help. Returns false, having done nothing, if that
 /// wouldn't be worth it or another conversation is using the crew.
 fn Crew.attend(
-    c: Crew, file: [u8], mut g: bllama.model.Group, m: bllama.model.Config, mut cache: [bllama.backend.HeadCache],
+    c: Crew, file: [u8], mut g: bllama.model.Group, w: bllama.model.Layer, m: bllama.model.Config, mut cache: [bllama.backend.HeadCache],
     r: bllama.backend.Reach,
 ) -> bool {
     let count = cache.len()
@@ -258,6 +259,8 @@ fn Crew.attend(
             p.out.reserve(width - p.out.len())
             while p.out.len() < width { p.out.push(0.0) }
             p.heads = m.shape()
+            p.sinks.clear()
+            for s in w.sinks { p.sinks.push(s) }
             p.first = h * (m.heads / count)
             p.reach.cells = r.cells
             p.reach.holes.clear()
@@ -337,7 +340,7 @@ pub layer Shared(crew: Crew): bllama.backend.ComputeBackend needs { std.tasks.Ta
         mut cache: [bllama.backend.HeadCache], reach: [bllama.backend.Reach],
     ) -> () {
         if groups.len() == 1 && groups[0].count == 1 {
-            if !crew.attend(file, mut groups[0], c, mut cache, reach[0]) { groups[0].attend(c, cache, reach) }
+            if !crew.attend(file, mut groups[0], w, c, mut cache, reach[0]) { groups[0].attend(w, c, cache, reach) }
             groups[0].finish(file, w, c) { mut out, mut scratch, m, x, _ => crew.multiply(mut out, mut scratch, file, m, x) }
             return
         }
@@ -349,7 +352,7 @@ pub layer Shared(crew: Crew): bllama.backend.ComputeBackend needs { std.tasks.Ta
         let turns = std.sync.Semaphore.new(crew.size)
         std.tasks.par_for_chunks_mut(mut groups, 1) { _, mut one =>
             turns.acquire(1)
-            one[0].attend(c, cache, reach)
+            one[0].attend(w, c, cache, reach)
             one[0].finish(file, w, c) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
             turns.release(1)
         }

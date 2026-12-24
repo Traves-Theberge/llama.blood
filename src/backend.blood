@@ -136,8 +136,8 @@ pub fn multiply(
 }
 
 /// Scaled dot-product attention of one layer. `q` and `out` hold one vector per token, and `reach`
-/// says which cells of the cache each token looks at.
-pub fn attend(mut out: [f32], q: [f32], cache: [HeadCache], heads: Heads, reach: [Reach]) {
+/// says which cells of the cache each token looks at. `sinks` has a score for each head, or nothing: see `bllama.model.Layer.sinks`.
+pub fn attend(mut out: [f32], q: [f32], cache: [HeadCache], heads: Heads, sinks: [f32], reach: [Reach]) {
     let dim = heads.count * heads.dim
     let shared = heads.count / heads.kv_count
     let queries = reach.len() * shared
@@ -148,19 +148,19 @@ pub fn attend(mut out: [f32], q: [f32], cache: [HeadCache], heads: Heads, reach:
         for i in 0..together {
             eight.token[i % QUERIES] = i / shared
             eight.at[i % QUERIES] = i / shared * dim + (h * shared + i % shared) * heads.dim
-            if i % QUERIES == QUERIES - 1 { eight.attend(mut out, q, cache[h], heads, reach) }
+            if i % QUERIES == QUERIES - 1 { eight.attend(mut out, q, cache[h], heads, sinks, reach) }
         }
         for i in together..queries {
             let k = i / shared
             let at = k * dim + (h * shared + i % shared) * heads.dim
             let end = at + heads.dim
-            attend_shared(mut out[at..end], mut scores, q[at..end], cache[h], heads, h * shared + i % shared, reach[k])
+            attend_shared(mut out[at..end], mut scores, q[at..end], cache[h], heads, sinks, h * shared + i % shared, reach[k])
         }
     }
 }
 
 /// Attention of one token for heads that share the keys and values of `cache`, of which `first` is the first.
-pub fn attend_shared(mut out: [f32], mut scores: Vec<f32>, q: [f32], cache: HeadCache, heads: Heads, first: u64, reach: Reach) {
+pub fn attend_shared(mut out: [f32], mut scores: Vec<f32>, q: [f32], cache: HeadCache, heads: Heads, sinks: [f32], first: u64, reach: Reach) {
     let cells = reach.cells
     scores.truncate(cells)
     scores.reserve(cells - scores.len())
@@ -169,7 +169,7 @@ pub fn attend_shared(mut out: [f32], mut scores: Vec<f32>, q: [f32], cache: Head
     for i in 0..out.len() / dim {
         attend_cells(
             mut out[i * dim..(i + 1) * dim], mut scores, q[i * dim..(i + 1) * dim],
-            cache.keys[0..cells * dim], cache.values[0..cells * dim], reach, heads, heads.slope(first + i))
+            cache.keys[0..cells * dim], cache.values[0..cells * dim], reach, heads, heads.slope(first + i), if sinks.is_empty() { .None } else { .Some(sinks[first + i]) })
     }
 }
 
@@ -329,7 +329,7 @@ pub fn gate_silu(mut gate: [f32], up: [f32]) {
 
 /// Attention for one head over `scores.len()` cache cells. `slope` is what a distance of 1 takes off its scores.
 fn attend_cells(
-    mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], reach: Reach, heads: Heads, slope: f32,
+    mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], reach: Reach, heads: Heads, slope: f32, sink: Option<f32>,
 ) {
     let n = q.len()
     for t in 0..scores.len() { scores[t] = dot(q, keys[t * n..(t + 1) * n]) }
@@ -337,7 +337,7 @@ fn attend_cells(
     for s in mut scores { s *= heads.scale }
     for t in 0..reach.gaps.len() { scores[t] = std.f32.fma(slope, reach.gaps[t], scores[t]) }
     for t in reach.holes { scores[t] = std.f32.NEG_INFINITY }
-    softmax(mut scores, true)
+    softmax_beside(mut scores, true, sink)
     mix(mut out, scores, values)
 }
 
@@ -390,8 +390,11 @@ fn sum_totals(v: [simd<f32, 8>; 32]) -> simd<f32, 8> {
 
 /// Turns scores into weights that add up to 1. `padded` says whether ggml's row goes on with ignored
 /// cells after `x`, as in its KV cache: it adds up 8 values at a time, but single ones at the end of a row.
-pub fn softmax(mut x: [f32], padded: bool) {
-    let max = std.f32.NEG_INFINITY
+pub fn softmax(mut x: [f32], padded: bool) { softmax_beside(mut x, padded, .None) }
+
+/// `softmax` as if `x` had one more score, `sink`, whose weight is left out.
+pub fn softmax_beside(mut x: [f32], padded: bool, sink: Option<f32>) {
+    let max = sink ?? std.f32.NEG_INFINITY
     for v in x { max = std.f32.max(max, v) }
     let sum: f64 = 0.0
     let start: u64 = 0
@@ -416,8 +419,18 @@ pub fn softmax(mut x: [f32], padded: bool) {
         }
         start += 8
     }
+    if sink is .Some(s) { sum += bllama.mathf.libm_exp(s - max).to_f64() }
     let scale = (1.0f64 / sum).to_f32()
     for v in mut x { v *= scale }
+}
+
+/// `gate_silu` as gpt-oss does it: neither goes beyond 7, and 1 is added to what the gates let through.
+pub fn gate_capped(mut gate: [f32], up: [f32]) {
+    for i in 0..gate.len() {
+        let x = std.f32.min(gate[i], 7.0)
+        let y = std.f32.min(std.f32.max(up[i], -7.0), 7.0)
+        gate[i] = x / (1.0f32 + bllama.mathf.libm_exp(1.702f32 * -x)) * (y + 1.0f32)
+    }
 }
 
 /// Dot product of two equally long slices.

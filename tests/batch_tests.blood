@@ -75,6 +75,12 @@ test "batches of models that center what they normalize, or tilt their scores" {
     }
 }
 
+test "batches of mixtures of experts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["deepseek", "dots1", "glm4moe", "ernie4_5-moe", "exaone-moe", "minimax-m2", "arctic", "phimoe", "plamo3", "gpt-oss"] { compare("arch/$name.gguf", 180, PARTS, true)? }
+    }
+}
+
 // Tiny random models, one per kind of attention.
 test "batches of other architectures" {
     provide { std.sys.Host, std.tasks.PoolTasks } {

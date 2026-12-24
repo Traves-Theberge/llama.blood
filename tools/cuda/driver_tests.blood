@@ -334,6 +334,17 @@ test "a GPU runs mixtures of experts like the CPU" {
     } }
 }
 
+test "a GPU runs experts in some layers like the CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
+        let .Some(cuda) = open() else { return }
+        provide { Nvidia(cuda) } {
+            for name in ["deepseek", "dots1", "glm4moe", "bailingmoe2", "ernie4_5-moe", "exaone-moe", "minimax-m2", "hy_v3", "arctic", "phimoe", "jais2", "plamo3", "gpt-oss"] {
+                compare_file("arch/$name.gguf", 645)?
+            }
+        }
+    } }
+}
+
 test "a GPU runs Llama's other relatives like the CPU" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
         let .Some(cuda) = open() else { return }

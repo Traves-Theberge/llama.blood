@@ -92,6 +92,16 @@ test "models whose scores depend on the distance" {
     provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["bloom", "mpt", "refact", "jais", "baichuan-tilted", "baichuan-still"] { arch(name)? } }
 }
 
+test "models with experts in some of their layers" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["deepseek", "dots1", "glm4moe", "glm4moe-plain", "bailingmoe", "bailingmoe2", "ernie4_5-moe", "exaone-moe", "minimax-m2", "hy_v3"] { arch(name)? }
+    }
+}
+
+test "models with experts beside a network, LongRoPE or windows" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["arctic", "phimoe", "gpt-oss", "jais2", "plamo3", "plamo3-plain"] { arch(name)? } }
+}
+
 fn arch(name: str) -> ()
 needs { std.sys.Env, std.sys.Fs, std.test.Asserts, bllama.backend.ComputeBackend }
 fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, bllama.model.ModelError } {

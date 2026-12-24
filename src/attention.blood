@@ -25,7 +25,7 @@ struct Eight {
 fn Eight.new() -> Eight { Eight { at: [0; 8], token: [0; 8], q: [], scores: [] } }
 
 /// `attend_cells` for each query. No score may have a cap.
-fn Eight.attend(mut e: Eight, mut out: [f32], q: [f32], cache: HeadCache, heads: Heads, reach: [Reach]) {
+fn Eight.attend(mut e: Eight, mut out: [f32], q: [f32], cache: HeadCache, heads: Heads, sinks: [f32], reach: [Reach]) {
     let dim = heads.dim
     let cells: u64 = 0
     for t in e.token { cells = std.num.max(cells, reach[t].cells) }
@@ -46,7 +46,9 @@ fn Eight.attend(mut e: Eight, mut out: [f32], q: [f32], cache: HeadCache, heads:
         for t in r.cells..cells { e.scores[t * QUERIES + i] = std.f32.NEG_INFINITY }
         for t in r.holes { e.scores[t * QUERIES + i] = std.f32.NEG_INFINITY }
     }
-    weigh_cells(mut e.scores)
+    let nothing: [f32; 8] = [std.f32.NEG_INFINITY; 8]
+    if !sinks.is_empty() { for i in 0..QUERIES { nothing[i] = sinks[e.at[i] / dim % heads.count] } }
+    weigh_cells(mut e.scores, nothing)
     mix_cells(mut out, e.at, e.scores, cache.values[0..cells * dim], dim)
 }
 
@@ -143,11 +145,12 @@ impl Width for Four {
     fn count(_w: Four) -> u64 { 4 }
 }
 
-/// `softmax` of each query's scores, as if their cells went on: ggml adds up 8 cells at a time.
+/// `softmax_beside` of each query's scores, as if their cells went on: ggml adds up 8 cells at a time. A `sinks` of minus infinity
+/// stands for none.
 @inline(never)
-fn weigh_cells(mut x: [f32]) {
+fn weigh_cells(mut x: [f32], sinks: [f32; 8]) {
     let cells = x.len() / QUERIES
-    let max = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+    let max = std.simd.f32x8.from_array(sinks)
     for t in 0..cells { max = std.simd.f32x8.max(max, std.simd.f32x8.load_slice(x, t * QUERIES)) }
     let zero = std.simd.f32x8.splat(0.0)
     let sums: [f64; 8] = [0.0; 8]
@@ -165,6 +168,8 @@ fn weigh_cells(mut x: [f32]) {
         for i in 0..QUERIES { sums[i] += group[i].to_f64() }
         start += 8
     }
+    let tops = max.to_array()
+    for i in 0..QUERIES { if sinks[i] != std.f32.NEG_INFINITY { sums[i] += bllama.mathf.libm_exp(sinks[i] - tops[i]).to_f64() } }
     let scale: [f32; 8] = [0.0; 8]
     for i in 0..QUERIES { scale[i] = (1.0f64 / sums[i]).to_f32() }
     let by = std.simd.f32x8.from_array(scale)
