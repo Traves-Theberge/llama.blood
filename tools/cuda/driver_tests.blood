@@ -330,7 +330,18 @@ test "a GPU runs other architectures like the CPU" {
 test "a GPU runs mixtures of experts like the CPU" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
         let .Some(cuda) = open() else { return }
-        provide { Nvidia(cuda) } { for name in ["arch/llama-moe.gguf", "arch/qwen2moe.gguf", "arch/qwen3moe.gguf"] { compare_file(name)? } }
+        provide { Nvidia(cuda) } { for name in ["arch/llama-moe.gguf", "arch/qwen2moe.gguf", "arch/qwen3moe.gguf", "arch/granitemoe.gguf", "arch/hunyuan-moe.gguf", "arch/olmoe.gguf"] { compare_file(name)? } }
+    } }
+}
+
+test "a GPU runs Llama's other relatives like the CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
+        let .Some(cuda) = open() else { return }
+        provide { Nvidia(cuda) } {
+            for name in ["smollm3", "mistral3", "granite", "granite-still", "minicpm", "arcee", "olmo2", "olmo2-window", "exaone4", "maincoder", "hunyuan-dense", "seed-oss", "qwen", "pangu"] {
+                compare_file("arch/$name.gguf")?
+            }
+        }
     } }
 }
 

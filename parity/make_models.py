@@ -19,7 +19,7 @@ from gguf import GGMLQuantizationType, GGUFReader, GGUFWriter
 VOCAB = 512
 SPECIAL = [b"<|endoftext|>", b"<|im_start|>", b"<|im_end|>"]
 
-BASE = {"dim": 48, "heads": 4, "kv": 2, "head_dim": 12, "hidden": 80, "layers": 3, "floats": {}, "ints": {}, "strs": {}}
+BASE = {"dim": 48, "heads": 4, "kv": 2, "head_dim": 12, "hidden": 80, "layers": 3, "floats": {}, "ints": {}, "strs": {}, "bools": {}}
 SWA = {"attention.sliding_window": 7}
 MODELS: dict[str, dict] = {
     "llama-bias": {"arch": "llama", "bias": "qkvogud"},
@@ -53,6 +53,40 @@ MODELS: dict[str, dict] = {
     "phi3-long": {"arch": "phi3", "fused": True, "own_output": True,
                   "factors": {"rope_factors_long": (1.0, 40.0), "rope_factors_short": (1.0, 2.0)},
                   "strs": {"rope.scaling.type": "longrope"}, "ints": {"rope.scaling.original_context_length": 128}},
+    "internlm2": {"arch": "internlm2", "own_output": True, "floats": {"rope.freq_base": 1000000.0}},
+    "xverse": {"arch": "xverse", "own_output": True},
+    # Only a Baichuan with 32 layers rotates anything.
+    "baichuan": {"arch": "baichuan", "own_output": True, "layers": 32},
+    "baichuan-still": {"arch": "baichuan", "own_output": True},
+    "qwen": {"arch": "qwen", "own_output": True, "kv": 4, "fused": True, "bias": "a"},
+    "maincoder": {"arch": "maincoder", "head_dim": 16, "qk_norm": True},
+    "exaone": {"arch": "exaone", "factors": {"rope_freqs": (1.0, 9.0)}},
+    "exaone4": {"arch": "exaone4", "pre": [], "post": True, "qk_norm": True},
+    # EXAONE 4 has a sliding window if it has 64 layers.
+    "exaone4-window": {"arch": "exaone4", "pre": [], "post": True, "qk_norm": True, "layers": 64, "ints": SWA},
+    "seed-oss": {"arch": "seed_oss", "head_dim": 16, "pre": ["attn_norm", "post_attention_norm"], "bias": "qkv", "own_output": True},
+    "smollm3": {"arch": "smollm3", "layers": 9, "floats": {"rope.freq_base": 5000000.0}},
+    "mistral3": {"arch": "mistral3", "head_dim": 16, "strs": {"rope.scaling.type": "yarn"}, "ints": {"rope.scaling.original_context_length": 16},
+                 "floats": {"rope.scaling.factor": 16.0, "rope.scaling.yarn_beta_fast": 24.0, "rope.scaling.yarn_beta_slow": 2.0,
+                            "rope.scaling.yarn_log_multiplier": 1.0, "attention.temperature_scale": 0.1, "rope.freq_base": 1000000.0}},
+    "mistral3-uneven": {"arch": "mistral3", "strs": {"rope.scaling.type": "yarn"}, "ints": {"rope.scaling.original_context_length": 64},
+                        "floats": {"rope.scaling.factor": 4.0, "rope.scaling.yarn_log_multiplier": 0.7}},
+    "granite": {"arch": "granite", "bias": "ogud", "floats": {"logit_scale": 8.0, "residual_scale": 0.22, "embedding_scale": 12.0, "attention.scale": 0.0625}},
+    "granite-still": {"arch": "granite", "floats": {"logit_scale": 3.0}, "bools": {"rope.scaling.finetuned": False}},
+    "granitemoe": {"arch": "granitemoe", "experts": (8, 3), "shared": True, "ints": {"expert_shared_feed_forward_length": 70},
+                   "floats": {"logit_scale": 6.0, "residual_scale": 0.22, "embedding_scale": 12.0, "attention.scale": 0.015625}},
+    "minicpm": {"arch": "minicpm"},
+    "arcee": {"arch": "arcee", "gate": False, "own_output": True},
+    "ernie": {"arch": "ernie4_5", "bias": "qkv", "head_dim": 16},
+    "olmo2": {"arch": "olmo2", "pre": [], "post": True, "qk_norm": True, "whole": True, "own_output": True, "floats": {"rope.freq_base": 500000.0}},
+    "olmo2-window": {"arch": "olmo2", "pre": [], "post": True, "qk_norm": True, "whole": True, "own_output": True, "layers": 5,
+                     "strs": {"rope.scaling.type": "yarn"}, "floats": {"rope.scaling.factor": 8.0},
+                     "ints": {**SWA, "rope.scaling.original_context_length": 32}, "windows": [True, False, True, True, False]},
+    "olmoe": {"arch": "olmoe", "kv": 4, "qk_norm": True, "whole": True, "own_output": True, "experts": (8, 3)},
+    "hunyuan-dense": {"arch": "hunyuan-dense", "head_dim": 16, "qk_norm": True, "floats": {"rope.scaling.alpha": 50.0}},
+    "hunyuan-moe": {"arch": "hunyuan-moe", "qk_norm": True, "experts": (8, 3), "shared": True,
+                    "ints": {"expert_feed_forward_length": 80, "expert_shared_feed_forward_length": 70}},
+    "pangu": {"arch": "pangu-embedded", "bias": "qkvo", "own_output": True},
 }
 
 KINDS = "Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q2_K Q3_K Q4_K Q5_K Q6_K IQ2_XXS IQ2_XS IQ3_XXS IQ1_S IQ4_NL IQ3_S IQ2_S IQ4_XS " \
@@ -82,7 +116,7 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     w.add_context_length(256)
     w.add_embedding_length(dim)
     w.add_block_count(m["layers"])
-    w.add_feed_forward_length(hidden)
+    w.add_feed_forward_length(hidden * 2 if m["arch"] == "qwen" else hidden)
     w.add_head_count(heads)
     w.add_head_count_kv(kv)
     w.add_layer_norm_rms_eps(1e-6)
@@ -96,6 +130,10 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         w.add_uint32(f"{m['arch']}.{key}", value)
     for key, value in m["strs"].items():
         w.add_string(f"{m['arch']}.{key}", value)
+    for key, value in m["bools"].items():
+        w.add_bool(f"{m['arch']}.{key}", value)
+    if m.get("windows"):
+        w.add_array(f"{m['arch']}.attention.sliding_window_pattern", m["windows"])
 
     experts, used = m.get("experts", (0, 0))
     if experts:
@@ -133,20 +171,25 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     s = dim**-0.5
     for i in range(m["layers"]):
         b = f"blk.{i}."
-        for key in ["attn_norm", "ffn_norm"] + (["post_attention_norm", "post_ffw_norm"] if m.get("post") else []):
+        for key in m.get("pre", ["attn_norm", "ffn_norm"]) + (["post_attention_norm", "post_ffw_norm"] if m.get("post") else []):
             tensor(f"{b}{key}.weight", dim, scale=0.2, offset=1.0)
         if m.get("qk_norm"):
-            tensor(f"{b}attn_q_norm.weight", hd, scale=0.2, offset=1.0)
-            tensor(f"{b}attn_k_norm.weight", hd, scale=0.2, offset=1.0)
+            tensor(f"{b}attn_q_norm.weight", inner if m.get("whole") else hd, scale=0.2, offset=1.0)
+            tensor(f"{b}attn_k_norm.weight", kv_dim if m.get("whole") else hd, scale=0.2, offset=1.0)
         if m.get("fused"):
             tensor(f"{b}attn_qkv.weight", inner + 2 * kv_dim, dim, scale=s)
-            tensor(f"{b}ffn_up.weight", hidden * 2, dim, scale=s)
+            if m["arch"] == "qwen":
+                tensor(f"{b}ffn_gate.weight", hidden, dim, scale=s)
+                tensor(f"{b}ffn_up.weight", hidden, dim, scale=s)
+            else:
+                tensor(f"{b}ffn_up.weight", hidden * 2, dim, scale=s)
         else:
             tensor(f"{b}attn_q.weight", inner, dim, scale=s)
             tensor(f"{b}attn_k.weight", kv_dim, dim, scale=s)
             tensor(f"{b}attn_v.weight", kv_dim, dim, scale=s)
             if not experts:
-                tensor(f"{b}ffn_gate.weight", hidden, dim, scale=s)
+                if m.get("gate", True):
+                    tensor(f"{b}ffn_gate.weight", hidden, dim, scale=s)
                 tensor(f"{b}ffn_up.weight", hidden, dim, scale=s)
         tensor(f"{b}attn_output.weight", dim, inner, scale=s)
         if experts:
@@ -158,12 +201,13 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             tensor(f"{b}ffn_down.weight", dim, hidden, scale=s)
         if m.get("shared"):
             size = m["ints"]["expert_shared_feed_forward_length"]
-            tensor(f"{b}ffn_gate_inp_shexp.weight", 1, dim, scale=s)
+            if m["arch"] == "qwen2moe":
+                tensor(f"{b}ffn_gate_inp_shexp.weight", 1, dim, scale=s)
             tensor(f"{b}ffn_gate_shexp.weight", size, dim, scale=s)
             tensor(f"{b}ffn_up_shexp.weight", size, dim, scale=s)
             tensor(f"{b}ffn_down_shexp.weight", dim, size, scale=s)
         sizes = {"q": ("attn_q", inner), "k": ("attn_k", kv_dim), "v": ("attn_v", kv_dim), "o": ("attn_output", dim),
-                 "g": ("ffn_gate", hidden), "u": ("ffn_up", hidden), "d": ("ffn_down", dim)}
+                 "g": ("ffn_gate", hidden), "u": ("ffn_up", hidden), "d": ("ffn_down", dim), "a": ("attn_qkv", inner + 2 * kv_dim)}
         for letter in m.get("bias", ""):
             tensor(f"{b}{sizes[letter][0]}.bias", sizes[letter][1], scale=0.3)
     if m.get("answers"):

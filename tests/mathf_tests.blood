@@ -59,6 +59,21 @@ test "libm functions match glibc" {
     }
 }
 
+test "logarithms of whole numbers" {
+    assert bllama.mathf.log_f64(1.0) == 0.0
+    // 0 to 36 halvings, whose logarithms are known, and sums of logarithms.
+    for i in 0..37u64 {
+        let wrong = bllama.mathf.log_f64((1u64 << i).to_f64()) - i.to_f64() * 0.6931471805599453
+        assert std.f64.abs(wrong) < 1e-14
+    }
+    for i in 2..200u64 {
+        let (x, y) = (i.to_f64(), (i + 1).to_f64())
+        assert std.f64.abs(bllama.mathf.log_f64(x * y) - bllama.mathf.log_f64(x) - bllama.mathf.log_f64(y)) < 1e-14
+    }
+    assert std.f64.abs(bllama.mathf.log_f64(10.0) - 2.302585092994046) < 1e-15
+    assert std.f64.abs(bllama.mathf.log_f64(3.0) - 1.0986122886681098) < 1e-15
+}
+
 test "exp8 gives the same bits as exp" {
     let x: [f32; 8] = [0.0; 8]
     for i in 0..20000u64 {

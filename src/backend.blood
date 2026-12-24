@@ -220,14 +220,18 @@ fn Rope.turned(r: Rope, angle: f32, pair: u64) -> f32 {
     std.f32.fma(scaled, 1.0f32 - mix, whole * mix)
 }
 
-/// Sets `yarn` and `magnitude` as llama.cpp does for a model trained with `original` positions.
-pub fn Rope.set_yarn(mut r: Rope, head_dim: u64, original: u64, fast: f32, slow: f32) {
+/// Sets `yarn` and `magnitude` as llama.cpp does for a model trained with `original` positions. `evens` is how much of the
+/// longer rotation the model makes up for on its own, or 0.
+pub fn Rope.set_yarn(mut r: Rope, head_dim: u64, original: u64, fast: f32, slow: f32, evens: f32) {
     let n = head_dim.to_f32()
     let low = std.f32.floor(corrected(n, original.to_f32(), fast, r.base))
     let high = std.f32.ceil(corrected(n, original.to_f32(), slow, r.base))
     r.yarn = .Some((std.f32.max(0.0, low), std.f32.min(n - 1.0, high)))
-    let grown = 0.1f32 * bllama.mathf.log(1.0f32 / r.scale) + 1.0f32
-    r.magnitude = (if 1.0f32 / r.scale <= 1.0 { 1.0f32 } else { grown }) * (1.0f32 / grown) * r.magnitude
+    let factor = 1.0f32 / r.scale
+    let grown = 0.1f32 * bllama.mathf.log(factor) + 1.0f32
+    let wanted = if factor <= 1.0 { 1.0f32 } else { grown }
+    if evens != 0.0 && factor > 1.0 { wanted /= 0.1f32 * evens * bllama.mathf.log(factor) + 1.0f32 }
+    r.magnitude = wanted * (1.0f32 / grown) * r.magnitude
 }
 
 /// The pair that makes `turns` turns in `original` positions.
@@ -261,6 +265,11 @@ pub fn gate_gelu(mut gate: [f32], up: [f32], table: [u16]) {
         // ggml doesn't multiply the zeros.
         gate[i] = if g <= -10.0 { y } else { y * up[i] }
     }
+}
+
+/// Squares what is positive and turns the rest into 0.
+pub fn square_positive(mut x: [f32]) {
+    for v in mut x { v = if v > 0.0 { v * v } else { 0.0 } }
 }
 
 /// `gate[i] = silu(gate[i]) * up[i]`.

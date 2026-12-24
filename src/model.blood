@@ -11,12 +11,13 @@ pub const BATCH: u64 = 512
 const GROUP: u64 = 32
 
 pub struct Layer {
-    attn_norm: gguf.Span,
+    /// What the queries, keys and values are made from is normalized with this, unless the model doesn't.
+    attn_norm: Option<gguf.Span>,
     q: bllama.weights.Matrix,
     k: bllama.weights.Matrix,
     v: bllama.weights.Matrix,
     attn_out: bllama.weights.Matrix,
-    ffn_norm: gguf.Span,
+    ffn_norm: Option<gguf.Span>,
     /// The feed-forward network. In a mixture of experts, it is the one that every token goes through.
     network: Option<Network>,
     experts: Option<Experts>,
@@ -31,11 +32,12 @@ pub struct Layer {
     v_bias: Option<gguf.Span>,
     attn_out_bias: Option<gguf.Span>,
     windowed: bool,
+    rotated: bool,
 }
 
 pub struct Network {
     hidden: u64,
-    gate: bllama.weights.Matrix,
+    gate: Option<bllama.weights.Matrix>,
     up: bllama.weights.Matrix,
     down: bllama.weights.Matrix,
     gate_bias: Option<gguf.Span>,
@@ -100,7 +102,20 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, l: u64) -> Layer fails { M
             bllama.weights.matrix(file, info, "blk.$l.attn_v.weight", dim, kv_dim)?,
         )
     }
-    if gguf.find_tensor(file, info, "blk.$l.attn_qkv.bias").is_some() { fail .Unsupported }
+    let (q_bias, k_bias, v_bias) = if fused && gguf.find_tensor(file, info, "blk.$l.attn_qkv.bias").is_some() {
+        let all = bllama.weights.norm(file, info, "blk.$l.attn_qkv.bias", c.inner() + kv_dim * 2)?
+        (
+            Option.Some(gguf.Span { offset: all.offset, len: c.inner() * 4 }),
+            Option.Some(gguf.Span { offset: all.offset + c.inner() * 4, len: kv_dim * 4 }),
+            Option.Some(gguf.Span { offset: all.offset + (c.inner() + kv_dim) * 4, len: kv_dim * 4 }),
+        )
+    } else {
+        (
+            bllama.weights.optional(file, info, "blk.$l.attn_q.bias", c.inner())?,
+            bllama.weights.optional(file, info, "blk.$l.attn_k.bias", kv_dim)?,
+            bllama.weights.optional(file, info, "blk.$l.attn_v.bias", kv_dim)?,
+        )
+    }
     let network: Option<Network> = .None
     let experts: Option<Experts> = .None
     if c.experts == 0 {
@@ -111,13 +126,13 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, l: u64) -> Layer fails { M
             gate: bllama.weights.stack(file, info, "blk.$l.ffn_gate_exps.weight", dim, c.expert_hidden, c.experts)?,
             up: bllama.weights.stack(file, info, "blk.$l.ffn_up_exps.weight", dim, c.expert_hidden, c.experts)?,
             down: bllama.weights.stack(file, info, "blk.$l.ffn_down_exps.weight", c.expert_hidden, dim, c.experts)?,
-            shared_router: if c.shared_hidden == 0 { .None }
-                else { .Some(bllama.weights.matrix(file, info, "blk.$l.ffn_gate_inp_shexp.weight", dim, 1)?) },
+            shared_router: if c.has_shared_router { .Some(bllama.weights.matrix(file, info, "blk.$l.ffn_gate_inp_shexp.weight", dim, 1)?) }
+                else { .None },
         })
         if c.shared_hidden != 0 {
             network = .Some(Network {
                 hidden: c.shared_hidden,
-                gate: bllama.weights.matrix(file, info, "blk.$l.ffn_gate_shexp.weight", dim, c.shared_hidden)?,
+                gate: .Some(bllama.weights.matrix(file, info, "blk.$l.ffn_gate_shexp.weight", dim, c.shared_hidden)?),
                 up: bllama.weights.matrix(file, info, "blk.$l.ffn_up_shexp.weight", dim, c.shared_hidden)?,
                 down: bllama.weights.matrix(file, info, "blk.$l.ffn_down_shexp.weight", c.shared_hidden, dim)?,
                 gate_bias: .None, up_bias: .None, down_bias: .None,
@@ -125,21 +140,23 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, l: u64) -> Layer fails { M
         }
     }
     let layer = Layer {
-        attn_norm: bllama.weights.norm(file, info, "blk.$l.attn_norm.weight", dim)?,
+        attn_norm: .None, ffn_norm: .None,
         q, k, v,
         attn_out: bllama.weights.matrix(file, info, "blk.$l.attn_output.weight", c.inner(), dim)?,
-        ffn_norm: bllama.weights.norm(file, info, "blk.$l.ffn_norm.weight", dim)?,
         network, experts,
         q_norm: .None, k_norm: .None, attn_post_norm: .None, ffn_post_norm: .None,
-        q_bias: bllama.weights.optional(file, info, "blk.$l.attn_q.bias", c.inner())?,
-        k_bias: bllama.weights.optional(file, info, "blk.$l.attn_k.bias", kv_dim)?,
-        v_bias: bllama.weights.optional(file, info, "blk.$l.attn_v.bias", kv_dim)?,
+        q_bias, k_bias, v_bias,
         attn_out_bias: bllama.weights.optional(file, info, "blk.$l.attn_output.bias", dim)?,
         windowed: c.windowed[l],
+        rotated: c.rotated[l],
+    }
+    if c.norms_inputs {
+        layer.attn_norm = .Some(bllama.weights.norm(file, info, "blk.$l.attn_norm.weight", dim)?)
+        layer.ffn_norm = .Some(bllama.weights.norm(file, info, "blk.$l.${c.ffn_norm_name}.weight", dim)?)
     }
     if c.norms_queries {
-        layer.q_norm = .Some(bllama.weights.norm(file, info, "blk.$l.attn_q_norm.weight", c.head_dim)?)
-        layer.k_norm = .Some(bllama.weights.norm(file, info, "blk.$l.attn_k_norm.weight", c.head_dim)?)
+        layer.q_norm = .Some(bllama.weights.norm(file, info, "blk.$l.attn_q_norm.weight", c.normed_together(c.inner()))?)
+        layer.k_norm = .Some(bllama.weights.norm(file, info, "blk.$l.attn_k_norm.weight", c.normed_together(kv_dim))?)
     }
     if c.norms_results {
         layer.attn_post_norm = .Some(bllama.weights.norm(file, info, "blk.$l.post_attention_norm.weight", dim)?)
@@ -152,12 +169,14 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, l: u64) -> Layer fails { M
 fn read_network(file: [u8], info: gguf.Info, c: Config, l: u64) -> Network fails { ModelError } {
     let dim = c.dim
     // Phi-3 stores the gate and up matrices as one.
-    let (gate, up) = if gguf.find_tensor(file, info, "blk.$l.ffn_gate.weight").is_none() {
+    let (gate, up): (Option<bllama.weights.Matrix>, bllama.weights.Matrix) = if c.squares {
+        (.None, bllama.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, c.hidden)?)
+    } else if gguf.find_tensor(file, info, "blk.$l.ffn_gate.weight").is_none() {
         let both = bllama.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, c.hidden * 2)?
-        (both.rows(0, c.hidden), both.rows(c.hidden, c.hidden))
+        (.Some(both.rows(0, c.hidden)), both.rows(c.hidden, c.hidden))
     } else {
         (
-            bllama.weights.matrix(file, info, "blk.$l.ffn_gate.weight", dim, c.hidden)?,
+            .Some(bllama.weights.matrix(file, info, "blk.$l.ffn_gate.weight", dim, c.hidden)?),
             bllama.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, c.hidden)?,
         )
     }
@@ -389,13 +408,14 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
 
 /// Multiplies the last matrix after a batch of one.
 fn Model.judge(m: Model, file: [u8], mut s: Session) needs { bllama.backend.ComputeBackend } {
-    s.groups[0].norm(bllama.weights.bytes(file, m.output_norm), m.config)
+    s.groups[0].norm(file, .Some(m.output_norm), m.config)
     bllama.backend.ComputeBackend.matmul(mut s.logits, mut s.groups[0].scratch, file, m.output, s.groups[0].normed, 1)
 }
 
 /// What comes after the last matrix.
 fn Model.finish(m: Model, file: [u8], mut logits: [f32]) {
     add_bias(mut logits, file, m.output_bias)
+    scale(mut logits, m.config.logit_scale)
     if m.config.logit_cap != 0.0 { bllama.backend.soften(mut logits, m.config.logit_cap) }
 }
 
@@ -448,10 +468,15 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     if !turns.is_empty() || !window_turns.is_empty() { s.edits += 1 }
     for h in 0..s.cache.len() {
         let windowed = c.windowed[h / c.kv_heads]
+        let w: view Layer = m.layers[h / c.kv_heads]
+        if !w.rotated { continue }
         let rope: view bllama.backend.Rope = if windowed { c.window_rope } else { s.rope }
         for turn in if windowed { window_turns } else { turns } {
-            bllama.backend.ComputeBackend.rope(
-                mut s.cache[h].keys.slice_mut(turn.from * c.head_dim, turn.to * c.head_dim), -turn.by.to_i64(), c.head_dim, rope)
+            let (from, to) = (turn.from * c.head_dim, turn.to * c.head_dim)
+            // Keys that were normalized after they were rotated: their lengths don't matter but the weights do.
+            if c.norms_turned { weigh_all(mut s.cache[h].keys.slice_mut(from, to), file, w.k_norm, c.head_dim, true) }
+            bllama.backend.ComputeBackend.rope(mut s.cache[h].keys.slice_mut(from, to), -turn.by.to_i64(), c.head_dim, rope)
+            if c.norms_turned { weigh_all(mut s.cache[h].keys.slice_mut(from, to), file, w.k_norm, c.head_dim, false) }
         }
     }
     let start = s.cells.len()
@@ -477,13 +502,14 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     for g in mut s.groups {
         if tokens.is_empty() {
             for i in 0..g.count * c.dim { g.x[i] = vectors[g.first * c.dim + i] }
+            if c.scales_vectors { scale(mut g.x, c.embedding_scale) }
             continue
         }
         for i in 0..g.count {
             let row = m.embedding.span.offset + tokens[g.first + i].to_u64() * row_bytes
             bllama.quant.decode_row(m.embedding.kind, file[row..row + row_bytes], mut g.x.slice_mut(i * c.dim, (i + 1) * c.dim))
         }
-        if c.embedding_scale != 1.0 { for v in mut g.x { v *= c.embedding_scale } }
+        scale(mut g.x, c.embedding_scale)
     }
 
     let batch = Batch {
@@ -517,8 +543,13 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     done > c.layers
 }
 
-/// Normalizes each vector of `x` into `normed`.
-fn Group.norm(mut g: Group, weights: [u8], c: Config) {
+/// Normalizes each vector of `x` into `normed`, or copies it if there are no weights.
+fn Group.norm(mut g: Group, file: [u8], weights: Option<gguf.Span>, c: Config) {
+    let .Some(span) = weights else {
+        for i in 0..g.count * c.dim { g.normed[i] = g.x[i] }
+        return
+    }
+    let weights = bllama.weights.bytes(file, span)
     for i in 0..g.count {
         bllama.backend.normalize(
             mut g.normed.slice_mut(i * c.dim, (i + 1) * c.dim), g.x[i * c.dim..(i + 1) * c.dim], weights, c.eps)
@@ -532,7 +563,7 @@ pub fn Group.project(
 ) {
     let n = g.count
     let kv_dim = c.kv_heads * c.head_dim
-    g.norm(bllama.weights.bytes(file, w.attn_norm), c)
+    g.norm(file, w.attn_norm, c)
     multiply(mut g.q, mut g.scratch, w.q, g.normed, n)
     multiply(mut g.k, mut g.scratch, w.k, g.normed, n)
     multiply(mut g.v, mut g.scratch, w.v, g.normed, n)
@@ -541,14 +572,39 @@ pub fn Group.project(
         add_bias(mut g.k.slice_mut(i * kv_dim, (i + 1) * kv_dim), file, w.k_bias)
         add_bias(mut g.v.slice_mut(i * kv_dim, (i + 1) * kv_dim), file, w.v_bias)
     }
-    normalize_all(mut g.q, file, w.q_norm, c.eps, c.head_dim)
-    normalize_all(mut g.k, file, w.k_norm, c.eps, c.head_dim)
-    for i in 0..n {
-        let pos = (start + g.first + i).to_i64()
-        bllama.backend.rotate(mut g.q.slice_mut(i * c.inner(), (i + 1) * c.inner()), pos, c.head_dim, rope)
-        bllama.backend.rotate(mut g.k.slice_mut(i * kv_dim, (i + 1) * kv_dim), pos, c.head_dim, rope)
+    if !c.norms_turned { g.norm_queries(file, w, c) }
+    if w.rotated {
+        for i in 0..n {
+            let pos = (start + g.first + i).to_i64()
+            bllama.backend.rotate(mut g.q.slice_mut(i * c.inner(), (i + 1) * c.inner()), pos, c.head_dim, rope)
+            bllama.backend.rotate(mut g.k.slice_mut(i * kv_dim, (i + 1) * kv_dim), pos, c.head_dim, rope)
+        }
     }
-    if c.query_scale != 1.0 { for v in mut g.q { v *= c.query_scale } }
+    if c.norms_turned { g.norm_queries(file, w, c) }
+    scale(mut g.q, c.query_scale)
+    if c.warmth != 0.0 {
+        for i in 0..n { scale(mut g.q.slice_mut(i * c.inner(), (i + 1) * c.inner()), c.warmth_at(start + g.first + i)) }
+    }
+}
+
+/// Normalizes the queries and keys, if the model does.
+fn Group.norm_queries(mut g: Group, file: [u8], w: Layer, c: Config) {
+    normalize_all(mut g.q, file, w.q_norm, c.eps, c.normed_together(c.inner()))
+    normalize_all(mut g.k, file, w.k_norm, c.eps, c.normed_together(c.kv_heads * c.head_dim))
+}
+
+fn scale(mut x: [f32], by: f32) {
+    if by != 1.0 { for v in mut x { v *= by } }
+}
+
+/// Multiplies every `len` values of `x` by the weights, or divides them.
+fn weigh_all(mut x: [f32], file: [u8], weights: Option<gguf.Span>, len: u64, divides: bool) {
+    let .Some(span) = weights else { return }
+    let w = bllama.weights.bytes(file, span)
+    for i in 0..x.len() {
+        let by = bllama.quant.f32_le(w, i % len * 4)
+        x[i] = if divides { x[i] / by } else { x[i] * by }
+    }
 }
 
 /// Adds a vector from the file, if the model has it.
@@ -579,25 +635,26 @@ pub fn Group.finish(
     multiply(mut g.projected, mut g.scratch, w.attn_out, g.attn, n)
     for i in 0..n { add_bias(mut g.projected.slice_mut(i * c.dim, (i + 1) * c.dim), file, w.attn_out_bias) }
     normalize_all(mut g.projected, file, w.attn_post_norm, c.eps, c.dim)
+    scale(mut g.projected, c.result_scale)
     for i in 0..n * c.dim { g.x[i] += g.projected[i] }
 
-    g.norm(bllama.weights.bytes(file, w.ffn_norm), c)
+    g.norm(file, w.ffn_norm, c)
     if w.network is .Some(network) { g.feed(file, network, c, multiply) }
     if w.experts is .Some(experts) {
-        if experts.shared_router is .Some(router) {
-            resize(mut g.mixture.odds, n)
-            multiply(mut g.mixture.odds, mut g.scratch, router, g.normed, n)
+        if w.network.is_some() {
             resize(mut g.mixture.shared, n * c.dim)
-            for i in 0..n {
-                let score = g.mixture.odds[i]
-                let share = share_of(score)
-                for d in i * c.dim..(i + 1) * c.dim { g.mixture.shared[d] = g.projected[d] * share }
+            if experts.shared_router is .Some(router) {
+                resize(mut g.mixture.odds, n)
+                multiply(mut g.mixture.odds, mut g.scratch, router, g.normed, n)
+                for i in 0..n { scale(mut g.projected.slice_mut(i * c.dim, (i + 1) * c.dim), share_of(g.mixture.odds[i])) }
             }
+            for i in 0..n * c.dim { g.mixture.shared[i] = g.projected[i] }
         }
         g.consult(file, experts, c, multiply)
-        if experts.shared_router.is_some() { for i in 0..n * c.dim { g.projected[i] += g.mixture.shared[i] } }
+        if w.network.is_some() { for i in 0..n * c.dim { g.projected[i] += g.mixture.shared[i] } }
     }
     normalize_all(mut g.projected, file, w.ffn_post_norm, c.eps, c.dim)
+    scale(mut g.projected, c.result_scale)
     for i in 0..n * c.dim { g.x[i] += g.projected[i] }
 }
 
@@ -608,14 +665,20 @@ fn Group.feed(
 ) {
     let n = g.count
     resize(mut g.gate, n * w.hidden)
-    resize(mut g.up, n * w.hidden)
-    multiply(mut g.gate, mut g.scratch, w.gate, g.normed, n)
-    multiply(mut g.up, mut g.scratch, w.up, g.normed, n)
-    for i in 0..n {
-        add_bias(mut g.gate.slice_mut(i * w.hidden, (i + 1) * w.hidden), file, w.gate_bias)
-        add_bias(mut g.up.slice_mut(i * w.hidden, (i + 1) * w.hidden), file, w.up_bias)
+    if w.gate is .Some(gate) {
+        resize(mut g.up, n * w.hidden)
+        multiply(mut g.gate, mut g.scratch, gate, g.normed, n)
+        multiply(mut g.up, mut g.scratch, w.up, g.normed, n)
+        for i in 0..n {
+            add_bias(mut g.gate.slice_mut(i * w.hidden, (i + 1) * w.hidden), file, w.gate_bias)
+            add_bias(mut g.up.slice_mut(i * w.hidden, (i + 1) * w.hidden), file, w.up_bias)
+        }
+        g.open_gates(n, w.hidden, c)
+    } else {
+        multiply(mut g.gate, mut g.scratch, w.up, g.normed, n)
+        for i in 0..n { add_bias(mut g.gate.slice_mut(i * w.hidden, (i + 1) * w.hidden), file, w.up_bias) }
+        bllama.backend.square_positive(mut g.gate)
     }
-    g.open_gates(n, w.hidden, c)
     multiply(mut g.projected, mut g.scratch, w.down, g.gate, n)
     for i in 0..n { add_bias(mut g.projected.slice_mut(i * c.dim, (i + 1) * c.dim), file, w.down_bias) }
 }

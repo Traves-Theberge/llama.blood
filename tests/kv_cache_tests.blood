@@ -56,6 +56,24 @@ test "Phi-3" {
     provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["phi3", "phi3-short", "phi3-long"] { arch(name)? } }
 }
 
+test "OLMo, EXAONE and others that normalize results" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["olmo2", "olmo2-window", "olmoe", "exaone4", "exaone4-window", "seed-oss"] { arch(name)? }
+    }
+}
+
+test "models that normalize keys after rotating them" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["maincoder", "hunyuan-dense", "hunyuan-moe"] { arch(name)? } }
+}
+
+test "models that scale what they add" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["granite", "granite-still", "granitemoe", "minicpm", "mistral3"] { arch(name)? } }
+}
+
+test "models that rotate only some layers, and other relatives of Llama" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["smollm3", "arcee", "baichuan", "qwen", "pangu"] { arch(name)? } }
+}
+
 fn arch(name: str) -> ()
 needs { std.sys.Env, std.sys.Fs, std.test.Asserts, bllama.backend.ComputeBackend }
 fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, bllama.model.ModelError } {

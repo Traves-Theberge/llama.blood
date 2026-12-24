@@ -11,17 +11,31 @@ const MAX_TENSORS: u64 = 8192
 /// llama.cpp's limit.
 const MAX_EXPERTS: u64 = 512
 
-/// Architectures besides `llama`. Unlike it, all of them rotate each value together with the one half a
-/// head further on.
-const SPLIT: [str; 8] = ["qwen2", "qwen2moe", "qwen3", "qwen3moe", "gemma", "gemma2", "gemma3", "phi3"]
+/// Architectures that rotate neighbouring values together, as Llama does.
+const PAIRED: [str; 12] = [
+    "llama", "internlm2", "xverse", "baichuan", "maincoder", "smollm3", "mistral3", "granite", "granitemoe", "minicpm", "arcee", "ernie4_5",
+]
 
-fn is_split(arch: str) -> bool {
-    for name in SPLIT { if name == arch { return true } }
+/// Architectures that rotate each value together with the one half a head further on.
+const SPLIT: [str; 17] = [
+    "qwen", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "gemma", "gemma2", "gemma3", "phi3", "exaone", "exaone4", "seed_oss", "olmo2", "olmoe",
+    "hunyuan-dense", "hunyuan-moe", "pangu-embedded",
+]
+
+/// Architectures whose layers always have several networks, and those that may have them.
+const ALWAYS_EXPERTS: [str; 4] = ["qwen2moe", "qwen3moe", "olmoe", "hunyuan-moe"]
+const MAYBE_EXPERTS: [str; 5] = ["llama", "mistral3", "granite", "granitemoe", "minicpm"]
+
+/// Architectures that normalize each layer's queries and keys.
+const NORMS_QUERIES: [str; 9] = ["qwen3", "qwen3moe", "gemma3", "maincoder", "exaone4", "olmo2", "olmoe", "hunyuan-dense", "hunyuan-moe"]
+
+fn is_in(names: [str], arch: str) -> bool {
+    for name in names { if name == arch { return true } }
     false
 }
 
 /// Whether `Model.load` knows the architecture.
-pub fn is_known(arch: str) -> bool { arch == "llama" || is_split(arch) }
+pub fn is_known(arch: str) -> bool { is_in(PAIRED, arch) || is_in(SPLIT, arch) }
 
 pub struct Config {
     pub dim: u64,
@@ -34,6 +48,8 @@ pub struct Config {
     pub shared_hidden: u64,
     /// Whether the weights of the chosen experts are scaled to add up to 1.
     pub evens_experts: bool,
+    /// Whether each token has its own share of what the network for every token says.
+    pub has_shared_router: bool,
     pub layers: u64,
     pub heads: u64,
     pub kv_heads: u64,
@@ -41,8 +57,12 @@ pub struct Config {
     pub vocab: u64,
     pub train_ctx: u64,
     pub eps: f32,
-    /// What embeddings are multiplied by, unless 1.
+    /// What embeddings are multiplied by, unless 1, and whether vectors that stand for something else than text are too.
     pub embedding_scale: f32,
+    pub scales_vectors: bool,
+    /// What a layer's two results and the logits are multiplied by, unless 1.
+    pub result_scale: f32,
+    pub logit_scale: f32,
     /// What queries are multiplied by before attention, unless 1.
     pub query_scale: f32,
     /// What attention scores are multiplied by.
@@ -50,14 +70,27 @@ pub struct Config {
     /// Limits for attention scores and logits, which `tanh` approaches smoothly, or 0 for none.
     pub score_cap: f32,
     pub logit_cap: f32,
-    /// Whether a layer's queries and keys, or its two results, are normalized as well.
-    pub norms_queries: bool,
+    /// Whether what a layer's two parts read is normalized, and whether their results are.
+    pub norms_inputs: bool,
+    /// What files call the norm of what the feed-forward network reads.
+    pub ffn_norm_name: str,
     pub norms_results: bool,
+    /// Whether queries and keys are normalized as well, if so whether it is after they are rotated, and whether it is all heads together.
+    pub norms_queries: bool,
+    pub norms_turned: bool,
+    pub norms_heads_together: bool,
+    /// Whether networks have no gate, but square what is positive.
+    pub squares: bool,
     /// `bllama.backend.gelu_table` for models that use it, otherwise empty, which means SiLU.
     pub gelu: Vec<u16>,
+    /// Mistral 3 multiplies queries by more, the more times `warm_every` tokens came before, unless this is 0.
+    pub warmth: f32,
+    pub warm_every: u64,
     /// Layers for which `windowed` is true only see this many positions, counting the token itself.
     pub window: u64,
     pub windowed: Vec<bool>,
+    /// Layers for which this is false don't rotate anything.
+    pub rotated: Vec<bool>,
     /// The rotation of ordinary layers and of windowed ones.
     pub rope: bllama.backend.Rope,
     pub window_rope: bllama.backend.Rope,
@@ -72,6 +105,15 @@ pub fn Config.inner(c: Config) -> u64 { c.heads * c.head_dim }
 
 pub fn Config.shape(c: Config) -> bllama.backend.Heads {
     bllama.backend.Heads { count: c.heads, kv_count: c.kv_heads, dim: c.head_dim, scale: c.score_scale, cap: c.score_cap }
+}
+
+/// How many values of a token's queries or keys, of which there are `all`, are normalized together.
+pub fn Config.normed_together(c: Config, all: u64) -> u64 { if c.norms_heads_together { all } else { c.head_dim } }
+
+/// What Mistral 3 multiplies the queries of the token at `pos` by.
+pub fn Config.warmth_at(c: Config, pos: u64) -> f32 {
+    let times = std.f32.floor(pos.to_f32() / c.warm_every.to_f32()).to_f64() + 1.0
+    (bllama.mathf.log_f64(times) * c.warmth.to_f64() + 1.0).to_f32()
 }
 
 /// Bytes a KV cache of `ctx` tokens takes. Every size is at most 2^20 and `read_config` limits their
@@ -99,6 +141,32 @@ fn Keys.has(k: Keys, file: [u8], key: str) -> bool { gguf.find_kv(file, k.name(k
 
 fn Keys.float(k: Keys, file: [u8], key: str, default: f32) -> f32 { gguf.get_f32(file, k.name(key)) ?? default }
 
+/// A factor, where 0 stands for `default`.
+fn Keys.factor(k: Keys, file: [u8], key: str, default: f32) -> f32 {
+    let x = k.float(file, key, 0.0)
+    if x == 0.0 { default } else { x }
+}
+
+/// Which layers have a sliding window: those that the file lists, or all but the last of each `every`.
+fn Keys.windowed(k: Keys, file: [u8], layers: u64, every: u32) -> Vec<bool> fails { ModelError } {
+    let name = k.name("attention.sliding_window_pattern")
+    let windowed: Vec<bool> = []
+    if gguf.get_array_info(file, name) is .Some(list) {
+        if list.count != layers { fail .Unsupported }
+        for l in 0..layers {
+            windowed.push(match list.elem_type {
+                .Bool => file[list.data_offset + l] != 0,
+                .Uint32 | .Int32 => bllama.quant.u32_le(file, list.data_offset + l * 4) != 0,
+                _ => fail .Unsupported,
+            })
+        }
+        return windowed
+    }
+    let every = (gguf.get_u32(file, name) ?? every).to_u64()
+    for l in 0..layers { windowed.push(every == 0 || l % every < every - 1) }
+    windowed
+}
+
 fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
     if info.tensor_count > MAX_TENSORS { fail .Unsupported }
     let arch = (gguf.get_str(file, "general.architecture") ?? "")
@@ -113,6 +181,11 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
     let layers = k.size(file, "block_count")?
     // Every layer has tensors of its own, so this bounds what is allocated for each layer.
     if layers > info.tensor_count { fail .MissingTensor }
+    // Layers that guess further tokens, and parts that need pictures of several depths or how late a transcript is.
+    if (gguf.get_u32(file, k.name("nextn_predict_layers")) ?? 0) != 0 || k.has(file, "deepstack_mapping")
+        || gguf.find_tensor(file, info, "blk.0.ffn_norm_ada_down.weight").is_some() { fail .Unsupported }
+    // The largest Baichuan has no rotations but scores that depend on the distance.
+    if arch == "baichuan" && layers == 40 { fail .Unsupported }
     let head_dim = if k.has(file, "attention.key_length") { k.size(file, "attention.key_length")? } else { dim / heads }
     // Otherwise every head would be cut short.
     if head_dim == 0 || (!k.has(file, "attention.key_length") && dim % heads != 0) { fail .Unsupported }
@@ -132,29 +205,39 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
     let root = 1.0f32 / std.f32.sqrt((if largest { dim / heads } else { head_dim }).to_f32())
     let scales_queries = gemma || arch == "phi3"
 
-    let window = if arch == "gemma2" { k.size_or(file, "attention.sliding_window", 4096)? }
-        else if arch == "gemma3" { (gguf.get_u32(file, k.name("attention.sliding_window")) ?? 0).to_u64() }
+    // Only the largest EXAONE 4 has a window, and it only rotates those layers.
+    let window = if arch == "gemma2" || (arch == "exaone4" && layers == 64) { k.size_or(file, "attention.sliding_window", 4096)? }
+        else if arch == "gemma3" || arch == "olmo2" { (gguf.get_u32(file, k.name("attention.sliding_window")) ?? 0).to_u64() }
         else { 0 }
-    let windowed: Vec<bool> = []
-    let every: u64 = if arch == "gemma2" { 2 } else { 6 }
-    let pattern = k.name("attention.sliding_window_pattern")
-    if window != 0 && gguf.get_array_info(file, pattern).is_some() { fail .Unsupported }
-    let every = (gguf.get_u32(file, pattern) ?? every.to_u32()).to_u64()
-    for l in 0..layers { windowed.push(window != 0 && (every == 0 || l % every < every - 1)) }
+    if window > MAX_SIZE { fail .Unsupported }
+    let windowed = if window == 0 { Vec.filled(layers, false) }
+        else { k.windowed(file, layers, if arch == "gemma2" { 2 } else if arch == "gemma3" { 6 } else { 4 })? }
+    let turns = match arch {
+        "granite" => gguf.get_bool(file, k.name("rope.scaling.finetuned")) ?? true,
+        "baichuan" => layers == 32,
+        _ => true,
+    }
+    let rotated: Vec<bool> = []
+    for l in 0..layers {
+        rotated.push(if arch == "smollm3" { l % 4 != 3 } else if arch == "exaone4" && window != 0 { windowed[l] } else { turns })
+    }
 
     let hidden = k.size(file, "feed_forward_length")?
+    // The first Qwen's files say how large its gates and what they let through are together.
+    if arch == "qwen" { hidden /= 2 }
+    if hidden == 0 { fail .Unsupported }
     let experts = (gguf.get_u32(file, k.name("expert_count")) ?? 0).to_u64()
     let experts_used: u64 = 0
     let expert_hidden: u64 = 0
     if experts != 0 {
-        if arch != "llama" && !arch.ends_with("moe") { fail .Unsupported }
+        if !is_in(ALWAYS_EXPERTS, arch) && !is_in(MAYBE_EXPERTS, arch) { fail .Unsupported }
         experts_used = k.size(file, "expert_used_count")?
         // ggml interleaves only stacks of several matrices, so one expert would be rounded differently.
         if experts == 1 || experts > MAX_EXPERTS || experts_used > experts { fail .Unsupported }
         if (gguf.get_u32(file, k.name("expert_group_count")) ?? 0) > 1 { fail .Unsupported }
-        expert_hidden = if arch == "llama" { hidden }
+        expert_hidden = if !arch.starts_with("qwen") { hidden }
             else { k.size_or(file, "expert_feed_forward_length", std.num.max(hidden / experts_used, 1))? }
-    } else if arch.ends_with("moe") {
+    } else if is_in(ALWAYS_EXPERTS, arch) {
         fail .Unsupported
     }
 
@@ -163,17 +246,42 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
     let window_rope = rope.clone()
     window_rope.base = k.float(file, "rope.freq_base_swa", if arch == "gemma3" { 10000.0 } else { rope.base })
     if arch == "gemma3" { window_rope.scale = 1.0 }
+    if arch == "olmo2" { window_rope = bllama.backend.Rope { base: rope.base, scale: 1.0, magnitude: 1.0, split: true, yarn: .None, factors: [] } }
+    if arch == "exaone4" { window_rope.base = rope.base }
     if !(window_rope.base > 0.0) { fail .Unsupported }
 
-    let long_factors = factors(file, info, "rope_factors_long.weight", head_dim)?
+    // llama.cpp loads Pangu's factors but doesn't use them.
+    let long_factors = if arch == "pangu-embedded" { [] } else { factors(file, info, "rope_factors_long.weight", head_dim)? }
+    let shared_hidden: u64 = 0
+    if experts != 0 {
+        if arch == "qwen2moe" || arch == "hunyuan-moe" { shared_hidden = k.size_or(file, "expert_shared_feed_forward_length", hidden)? }
+        if arch.starts_with("granite") && (gguf.get_u32(file, k.name("expert_shared_feed_forward_length")) ?? 0) != 0 {
+            shared_hidden = k.size(file, "expert_shared_feed_forward_length")?
+        }
+    }
+    let warmth = if arch == "mistral3" { k.float(file, "attention.temperature_scale", 0.0) } else { 0.0 }
+
+    // Granite and the first MiniCPM scale nearly everything.
+    let minicpm = arch == "minicpm"
+    let scaled = minicpm || arch.starts_with("granite")
+    let embedding_scale = if gemma { std.f32.sqrt(dim.to_f32()) } else if scaled { k.float(file, "embedding_scale", if minicpm { 12.0 } else { 0.0 }) } else { 1.0 }
+    if scaled && embedding_scale == 0.0 { embedding_scale = 1.0 }
+    let result_scale = if scaled { k.float(file, "residual_scale", if minicpm { 1.4f32 / std.f32.sqrt(layers.to_f32()) } else { 0.0 }) } else { 1.0 }
+    if result_scale == 0.0 { result_scale = 1.0 }
+    let logit_scale = 1.0f32
+    if scaled {
+        if !minicpm && !k.has(file, "logit_scale") { fail .MissingKey }
+        logit_scale = 1.0f32 / k.float(file, "logit_scale", 256.0f32 / dim.to_f32())
+    }
     Config {
         dim,
         hidden,
         experts,
         experts_used,
         expert_hidden,
-        shared_hidden: if arch == "qwen2moe" { k.size_or(file, "expert_shared_feed_forward_length", hidden)? } else { 0 },
-        evens_experts: arch != "qwen2moe",
+        shared_hidden,
+        has_shared_router: arch == "qwen2moe",
+        evens_experts: arch != "qwen2moe" && arch != "olmoe",
         layers,
         heads,
         kv_heads,
@@ -181,18 +289,29 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
         vocab,
         train_ctx,
         eps,
-        embedding_scale: if gemma { std.f32.sqrt(dim.to_f32()) } else { 1.0 },
+        embedding_scale,
+        scales_vectors: scaled,
+        result_scale,
+        logit_scale,
         query_scale: if scales_queries { root } else { 1.0 },
-        score_scale: if scales_queries { 1.0 } else { root },
+        score_scale: if scales_queries { 1.0 } else if arch.starts_with("granite") { k.factor(file, "attention.scale", root) } else { root },
         score_cap: if arch == "gemma2" { k.float(file, "attn_logit_softcapping", 50.0) } else { 0.0 },
         logit_cap: if arch == "gemma2" { k.float(file, "final_logit_softcapping", 30.0) }
             else if arch == "gemma3" { k.float(file, "final_logit_softcapping", 0.0) }
             else { 0.0 },
-        norms_queries: arch == "qwen3" || arch == "qwen3moe" || arch == "gemma3",
-        norms_results: arch == "gemma2" || arch == "gemma3",
+        norms_inputs: arch != "olmo2" && arch != "exaone4",
+        ffn_norm_name: if arch == "seed_oss" { "post_attention_norm" } else { "ffn_norm" },
+        norms_results: is_in(["gemma2", "gemma3", "olmo2", "exaone4"], arch),
+        norms_queries: is_in(NORMS_QUERIES, arch),
+        norms_turned: is_in(["maincoder", "hunyuan-dense", "hunyuan-moe"], arch),
+        norms_heads_together: arch.starts_with("olmo"),
+        squares: arch == "arcee",
         gelu: if gemma { bllama.backend.gelu_table() } else { [] },
+        warmth,
+        warm_every: k.size_or(file, "rope.scaling.original_context_length", train_ctx)?,
         window,
         windowed,
+        rotated,
         rope,
         window_rope,
         long_factors,
@@ -203,25 +322,28 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
 fn read_rope(file: [u8], info: gguf.Info, k: Keys, head_dim: u64, train_ctx: u64) -> bllama.backend.Rope fails { ModelError } {
     let base = k.float(file, "rope.freq_base", 10000.0)
     if !(base > 0.0) { fail .Unsupported }
+    let stretch = k.float(file, "rope.scaling.alpha", 0.0)
+    if k.arch == "hunyuan-dense" && stretch > 0.0 { base *= bllama.mathf.pow(stretch, head_dim.to_f32() / (head_dim.to_f32() - 2.0)) }
     let kind = (gguf.get_str(file, k.name("rope.scaling.type")) ?? "linear")
     let factor = k.float(file, "rope.scaling.factor", k.float(file, "rope.scale_linear", 0.0))
     if !(factor >= 0.0) { fail .Unsupported }
     let scale = if kind == "none" || factor == 0.0 { 1.0f32 } else { 1.0f32 / factor }
     let magnitude = k.float(file, "rope.scaling.attn_factor", 1.0)
     let rope = bllama.backend.Rope {
-        base, scale, magnitude, split: is_split(k.arch), yarn: .None,
+        base, scale, magnitude, split: is_in(SPLIT, k.arch), yarn: .None,
         factors: factors(file, info, "rope_freqs.weight", head_dim)?,
     }
-    if rope.factors.is_empty() { rope.factors = factors(file, info, "rope_factors_short.weight", head_dim)? }
+    if k.arch == "pangu-embedded" { rope.factors.clear() }
+    else if rope.factors.is_empty() { rope.factors = factors(file, info, "rope_factors_short.weight", head_dim)? }
     if kind == "yarn" {
-        // Rarer settings that change every rotation.
-        if k.has(file, "rope.scaling.yarn_log_multiplier") || k.has(file, "rope.scaling.yarn_ext_factor")
-            || k.has(file, "rope.scaling.yarn_attn_factor") { fail .Unsupported }
+        // llama.cpp reads the rest for few architectures and has the usual values for the others.
+        let own = k.arch == "mistral3"
         let original = k.size_or(file, "rope.scaling.original_context_length", train_ctx)?
-        let fast = k.float(file, "rope.scaling.yarn_beta_fast", 32.0)
-        let slow = k.float(file, "rope.scaling.yarn_beta_slow", 1.0)
-        if !(fast > 0.0) || !(slow > 0.0) || base == 1.0 { fail .Unsupported }
-        rope.set_yarn(head_dim, original, fast, slow)
+        let fast = if own { k.float(file, "rope.scaling.yarn_beta_fast", 32.0) } else { 32.0 }
+        let slow = if own { k.float(file, "rope.scaling.yarn_beta_slow", 1.0) } else { 1.0 }
+        let evens = if own { k.float(file, "rope.scaling.yarn_log_multiplier", 0.0) } else { 0.0 }
+        if !(fast > 0.0) || !(slow > 0.0) || !(evens >= 0.0) || base == 1.0 { fail .Unsupported }
+        rope.set_yarn(head_dim, original, fast, slow, evens)
     } else if kind != "none" && kind != "linear" && kind != "longrope" {
         fail .Unsupported
     }

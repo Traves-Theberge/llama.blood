@@ -296,6 +296,25 @@ pub fn log(x: f32) -> f32 {
     std.f64.fma(y, r2, base + r).to_f32()
 }
 
+/// The logarithm of a number from 1 on, to within a few units in the last place. Unlike the others, it isn't glibc's to the bit.
+pub fn log_f64(x: f64) -> f64 {
+    let halvings = 0.0f64
+    let x = x
+    while x > 1.5 {
+        x *= 0.5
+        halvings += 1.0
+    }
+    // 2 atanh(s), where s is between -1/7 and 1/5.
+    let s = (x - 1.0) / (x + 1.0)
+    let sum = 0.0f64
+    let k = 23.0f64
+    while k > 0.0 {
+        sum = sum * (s * s) + 1.0 / k
+        k -= 2.0
+    }
+    halvings * 0.6931471805599453 + 2.0 * s * sum
+}
+
 /// Bit for bit what glibc's `log2f` returns.
 pub fn log2(x: f32) -> f32 {
     if x == 0.0 { return std.f32.NEG_INFINITY }

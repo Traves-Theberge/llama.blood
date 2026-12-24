@@ -5,7 +5,7 @@ namespace bllama.ptx
 
 /// Every program of this file.
 pub fn layers() -> str {
-    "${measure()}${square()}${measure_long()}${normalize()}${add_vector()}${scale()}${rotate()}${store()}${score()}${score_tile()}${peak()}${weigh()}${total()}${mix()}${mix_tile()}${powers()}${gate("gate_silu", 4, silu())}${gate("gate_gelu", 4, gelu())}"
+    "${measure()}${square()}${measure_long()}${normalize()}${add_vector()}${scale()}${square_positive()}${rotate()}${store()}${score()}${score_tile()}${peak()}${weigh()}${total()}${mix()}${mix_tile()}${powers()}${gate("gate_silu", 4, silu())}${gate("gate_gelu", 4, gelu())}"
 }
 
 /// `%f<to> = exp(%f<x>)` for 32-bit numbers, like `bllama.mathf.exp`. Changes `%f100` to `%f112` and `%r190` to `%r193`.
@@ -107,6 +107,13 @@ fn add_vector() -> str {
 fn scale() -> str {
     let b = "${place("%r1", "1")}${address("%d20", "%d0", "%r20", "4")}mov.b32 %f1, %r2;\nld.global.f32 %f0, [%d20];\nmul.rn.f32 %f0, %f0, %f1;\nst.global.f32 [%d20], %f0;\n"
     kernel("scale", 3, b)
+}
+
+/// `square_positive(x, count)`: see `bllama.backend.square_positive`.
+fn square_positive() -> str {
+    let b = "${place("%r1", "1")}${address("%d20", "%d0", "%r20", "4")}ld.global.f32 %f0, [%d20];\nmul.rn.f32 %f1, %f0, %f0;\nsetp.gt.f32 %p3, %f0, 0f00000000;\n"
+    b.push("selp.f32 %f0, %f1, 0f00000000, %p3;\nst.global.f32 [%d20], %f0;\n")
+    kernel("square_positive", 2, b)
 }
 
 /// `rotate(x, turns, vectors, pairs in each, pairs in a head, near, far)`: see `bllama.backend.rotate`. `turns` has a head for

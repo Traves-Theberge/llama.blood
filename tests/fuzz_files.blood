@@ -245,7 +245,10 @@ fn Draft.weights(mut d: Draft, mut t: std.Tape, name: str, cols: u64, rows: u64,
     d.tensor(mut t, name, cols, rows, kind)
 }
 
-const ARCHITECTURES: [str; 9] = ["llama", "qwen2moe", "qwen3moe", "qwen2", "qwen3", "gemma", "gemma2", "gemma3", "phi3"]
+const ARCHITECTURES: [str; 21] = [
+    "llama", "qwen2moe", "qwen3moe", "qwen2", "qwen3", "gemma", "gemma2", "gemma3", "phi3", "smollm3", "mistral3", "granite", "granitemoe",
+    "minicpm", "arcee", "olmo2", "olmoe", "exaone4", "seed_oss", "hunyuan-moe", "qwen",
+]
 
 /// Adds the settings and weights of a tiny model.
 fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
@@ -285,7 +288,7 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
     d.set_word(mut t, "$arch.embedding_length", dim.to_u32())
     d.set_word(mut t, "$arch.attention.head_count", heads.to_u32())
     if kv_heads != heads || t.bool() { d.set_word(mut t, "$arch.attention.head_count_kv", kv_heads.to_u32()) }
-    d.set_word(mut t, "$arch.feed_forward_length", hidden.to_u32())
+    d.set_word(mut t, "$arch.feed_forward_length", (if arch == "qwen" { hidden * 2 } else { hidden }).to_u32())
     d.set_word(mut t, "$arch.block_count", layers.to_u32())
     let ctx = [8u32, 1u32, 2048u32, 1048576u32][t.pick(4)]
     d.set_word(mut t, "$arch.context_length", ctx)
@@ -303,17 +306,26 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
     }
     let experts: u64 = 0
     let expert_hidden = hidden
-    if arch.ends_with("moe") || arch == "llama" && t.pick(6) == 5 {
+    let shares = false
+    if arch.ends_with("moe") || (arch == "llama" || arch == "granite") && t.pick(6) == 5 {
         experts = 2 + t.pick(8)
         let used = 1 + t.pick(experts)
         d.set_word(mut t, "$arch.expert_count", experts.to_u32())
         d.set_word(mut t, "$arch.expert_used_count", used.to_u32())
-        if size < 36 && t.bool() { expert_hidden = 1 + t.pick(12) }
+        if arch.starts_with("qwen") && size < 36 && t.bool() { expert_hidden = 1 + t.pick(12) }
         if expert_hidden != hidden || arch != "llama" {
             d.set_word(mut t, "$arch.expert_feed_forward_length", expert_hidden.to_u32())
         }
-        if arch == "qwen2moe" { d.set_word(mut t, "$arch.expert_shared_feed_forward_length", hidden.to_u32()) }
+        shares = arch == "qwen2moe" || arch == "hunyuan-moe" || arch.starts_with("granite") && t.bool()
+        if shares { d.set_word(mut t, "$arch.expert_shared_feed_forward_length", hidden.to_u32()) }
     }
+    if arch.starts_with("granite") || arch == "minicpm" {
+        for name in ["logit_scale", "residual_scale", "embedding_scale", "attention.scale"] {
+            let by = [0.25f32, 12.0f32, 0.0f32][t.pick(3)]
+            if t.pick(6) != 5 { d.set_float(mut t, "$arch.$name", by) }
+        }
+    }
+    if arch == "mistral3" && t.bool() { d.set_float(mut t, "$arch.attention.temperature_scale", 0.1) }
     let window = 1 + t.pick(4).to_u32()
     if t.pick(3) == 2 { d.set_word(mut t, "$arch.attention.sliding_window", window) }
     if t.pick(4) == 3 {
@@ -324,8 +336,10 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
     let inner = heads * head_dim
     let kv_dim = kv_heads * head_dim
     let biases = t.pick(4) == 3
-    let norms_queries = arch.starts_with("qwen3") || arch == "gemma3"
-    let norms_results = arch == "gemma2" || arch == "gemma3"
+    let norms_inputs = arch != "olmo2" && arch != "exaone4"
+    let norms_queries = arch.starts_with("qwen3") || arch.starts_with("olmo") || arch == "gemma3" || arch == "exaone4" || arch == "hunyuan-moe"
+    let norms_results = arch == "gemma2" || arch == "gemma3" || !norms_inputs
+    let (q_len, k_len) = if arch.starts_with("olmo") { (inner, kv_dim) } else { (head_dim, head_dim) }
     d.weights(mut t, "token_embd.weight", dim, vocab, kinds)
     if t.pick(8) == 7 {
         for name in ["rope_freqs", "rope_factors_long", "rope_factors_short"] {
@@ -333,16 +347,19 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
         }
     }
     for l in 0..layers {
-        d.tensor(mut t, "blk.$l.attn_norm.weight", dim, 1, bllama.quant.F32)
-        if arch == "phi3" && t.pick(8) != 7 {
+        if norms_inputs {
+            d.tensor(mut t, "blk.$l.attn_norm.weight", dim, 1, bllama.quant.F32)
+            d.tensor(mut t, if arch == "seed_oss" { "blk.$l.post_attention_norm.weight" } else { "blk.$l.ffn_norm.weight" }, dim, 1, bllama.quant.F32)
+        }
+        if (arch == "phi3" || arch == "qwen") && t.pick(8) != 7 {
             d.weights(mut t, "blk.$l.attn_qkv.weight", dim, inner + 2 * kv_dim, kinds)
+            if arch == "qwen" { d.tensor(mut t, "blk.$l.attn_qkv.bias", inner + 2 * kv_dim, 1, bllama.quant.F32) }
         } else {
             d.weights(mut t, "blk.$l.attn_q.weight", dim, inner, kinds)
             d.weights(mut t, "blk.$l.attn_k.weight", dim, kv_dim, kinds)
             d.weights(mut t, "blk.$l.attn_v.weight", dim, kv_dim, kinds)
         }
         d.weights(mut t, "blk.$l.attn_output.weight", inner, dim, kinds)
-        d.tensor(mut t, "blk.$l.ffn_norm.weight", dim, 1, bllama.quant.F32)
         if arch == "phi3" {
             d.weights(mut t, "blk.$l.ffn_up.weight", dim, hidden * 2, kinds)
         } else if experts > 0 {
@@ -352,20 +369,20 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
                 let (cols, rows) = if name == "down" { (expert_hidden, dim) } else { (dim, expert_hidden) }
                 d.stack(mut t, "blk.$l.ffn_${name}_exps.weight", cols, rows, experts, kind)
             }
-            if arch == "qwen2moe" {
-                d.weights(mut t, "blk.$l.ffn_gate_inp_shexp.weight", dim, 1, kinds)
+            if shares {
+                if arch == "qwen2moe" { d.weights(mut t, "blk.$l.ffn_gate_inp_shexp.weight", dim, 1, kinds) }
                 d.weights(mut t, "blk.$l.ffn_gate_shexp.weight", dim, hidden, kinds)
                 d.weights(mut t, "blk.$l.ffn_up_shexp.weight", dim, hidden, kinds)
                 d.weights(mut t, "blk.$l.ffn_down_shexp.weight", hidden, dim, kinds)
             }
         } else {
-            d.weights(mut t, "blk.$l.ffn_gate.weight", dim, hidden, kinds)
+            if arch != "arcee" { d.weights(mut t, "blk.$l.ffn_gate.weight", dim, hidden, kinds) }
             d.weights(mut t, "blk.$l.ffn_up.weight", dim, hidden, kinds)
         }
         if experts == 0 { d.weights(mut t, "blk.$l.ffn_down.weight", hidden, dim, kinds) }
         if norms_queries {
-            d.tensor(mut t, "blk.$l.attn_q_norm.weight", head_dim, 1, bllama.quant.F32)
-            d.tensor(mut t, "blk.$l.attn_k_norm.weight", head_dim, 1, bllama.quant.F32)
+            d.tensor(mut t, "blk.$l.attn_q_norm.weight", q_len, 1, bllama.quant.F32)
+            d.tensor(mut t, "blk.$l.attn_k_norm.weight", k_len, 1, bllama.quant.F32)
         }
         if norms_results {
             d.tensor(mut t, "blk.$l.post_attention_norm.weight", dim, 1, bllama.quant.F32)

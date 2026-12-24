@@ -16,7 +16,7 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         m.run(file, mut s, tokens[start..end], [], false)?
         for g in mut s.groups {
             if !all && start + g.first + g.count < tokens.len() { continue }
-            g.norm(bllama.weights.bytes(file, m.output_norm), m.config)
+            g.norm(file, .Some(m.output_norm), m.config)
             for i in (if all { 0u64 } else { g.count - 1 })..g.count { for v in g.normed[i * dim..(i + 1) * dim] { out.push(v) } }
         }
         start = end
