@@ -121,6 +121,11 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - Passed 2026-12-24: Llama 4 past the end of its first chunk, with 13,116 tokens of prompt and 200 generated: identical logits
   - Fuzzing: 160,000 random and damaged model files are read or refused without a crash (`tests/fuzz_gguf.blood`)
   - Refused: `llama-embed` files whose tokens see only earlier ones, `llama4` with a window of 0, and `grovemoe` with fewer helpers than experts for each token. llama.cpp crashes on the last two. No full-size model was tried
+- [x] **10 architectures with layers that keep a state:** `mamba`, `mamba2`, `jamba`, `falcon-h1`, `granitehybrid`, `nemotron_h`, `nemotron_h_moe`, `plamo2`, `lfm2` and `lfm2moe`. They bring Mamba's and Mamba 2's scans and LFM2's convolutions (`src/scan.blood`), alone or between layers with attention
+  - Passed 2026-12-24: `parity-suite --tier exact` on all 231 models, on the CPU and with `--gpu-layers 999`, where these 10 had no layers on the GPU: they run on the CPU only. All 217 tests and 13 GPU tests pass, and WebAssembly gives the same tokens for 3 models
+  - Fuzzing: 160,000 random and damaged model files are read or refused without a crash (`tests/fuzz_gguf.blood`)
+  - A state can't go back, so a prompt that differs from the last one is read again from its start, where `llama-server` has checkpoints. The scans use one thread
+  - Refused: files without a bias for the convolution, on which llama.cpp crashes, Nemotron-H with different experts for each layer, and LFM2 for embeddings. No full-size model was tried, and PLaMo 2's own tokenizer isn't supported yet
 - [x] **Tokenizers:** `bert` (WordPiece) and `t5` (unigrams, with SentencePiece's rules for normalizing text)
   - Passed 2026-12-24: 356 texts have the same tokens as in llama.cpp, with and without special ones, for the vocabularies of BGE and of XLM-RoBERTa (Nomic Embed 2). `text-suite --only tokens` finds the same tokens for 601,140 more: random ones, and every token on its own and between other words
 - [x] **Mixture-of-experts models:** `qwen2moe`, `qwen3moe` and Mixtral's form of `llama`

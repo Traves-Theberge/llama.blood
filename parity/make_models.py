@@ -318,6 +318,40 @@ MODELS: dict[str, dict] = {
     # Its tokens 4 to 8195 stand for parts of pictures.
     "chameleon": {"arch": "chameleon", "vocab": 8256, "qk_norm": True, "apart": True, "apart_bias": True, "own_output": True},
     "chameleon-swin": {"arch": "chameleon", "vocab": 8256, "qk_norm": True, "apart": True, "bools": {"swin_norm": True}},
+    # `scan`: the kernel's size, values that go through the scan, numbers in the state of each, the size of what makes the steps or the
+    # number of heads, and the number of groups, or 0 for the first Mamba. `only` means that there are no other layers.
+    "mamba": {"arch": "mamba", "only": True, "scan": (4, 96, 16, 5, 0)},
+    "mamba-levels": {"arch": "mamba", "only": True, "scan": (3, 96, 7, 4, 0), "own_output": True, "bools": {"ssm.dt_b_c_rms": True}},
+    "mamba-q8": {"arch": "mamba", "only": True, "dim": 64, "scan": (4, 128, 16, 32, 0), "own_output": True, "kind": GGMLQuantizationType.Q8_0},
+    "mamba2": {"arch": "mamba2", "only": True, "scan": (4, 96, 40, 8, 1)},
+    "mamba2-groups": {"arch": "mamba2", "only": True, "scan": (5, 72, 16, 6, 3), "own_output": True},
+    "jamba": {"arch": "jamba", "scan": (4, 96, 16, 5, 0), "sizes": [(4, 0, 80), (4, 2, 80), (4, 0, 80), (4, 2, 80)]},
+    "jamba-moe": {"arch": "jamba", "scan": (4, 96, 6, 3, 0), "sizes": [(4, 2, 80), (4, 0, 80), (4, 0, 80), (4, 2, 80)], "experts": (8, 2), "every": 2},
+    "falcon-h1": {"arch": "falcon-h1", "head_dim": 16, "scan": (4, 72, 33, 6, 1), "pre": ["attn_norm"], "bare_norm": True, "scan_norm": False, "own_output": True},
+    "falcon-h1-norm": {"arch": "falcon-h1", "scan": (4, 80, 16, 4, 2), "pre": ["attn_norm"], "bare_norm": True, "bias": "gud"},
+    "granite-hybrid": {"arch": "granitehybrid", "scan": (4, 96, 64, 8, 1), "sizes": [(4, 0, 80), (4, 2, 80), (4, 0, 80)], "experts": (8, 3), "shared": 70,
+                       "ints": {"expert_shared_feed_forward_length": 70},
+                       "floats": {"logit_scale": 3.0, "residual_scale": 0.22, "embedding_scale": 12.0, "attention.scale": 0.0625}, "bools": {"rope.scaling.finetuned": False}},
+    # Every layer has one part: a scan, attention or a network.
+    "nemotron-h": {"arch": "nemotron_h", "scan": (4, 72, 16, 6, 2), "sizes": [(4, 0, 0), (4, 0, 80), (4, 2, 0), (4, 0, 96), (4, 0, 0), (4, 0, 80)], "pre": ["attn_norm"], "gate": False,
+                   "bias": "", "own_output": True, "floats": {"attention.layer_norm_epsilon": 1e-5}},
+    "nemotron-h-moe": {"arch": "nemotron_h_moe", "scan": (4, 96, 40, 8, 1), "sizes": [(4, 0, 0), (4, 0, 80), (4, 2, 0), (4, 0, 80), (4, 2, 0)], "pre": ["attn_norm"], "gate": False,
+                       "experts": (8, 3), "shared": 70, "leaning": ".bias", "extra": 1, "head_dim": 16,
+                       "ints": {"expert_feed_forward_length": 36, "expert_shared_feed_forward_length": 70, "expert_shared_count": 1},
+                       "floats": {"attention.layer_norm_epsilon": 1e-5, "expert_weights_scale": 2.5}, "bools": {"expert_weights_norm": True}},
+    "nemotron-h-narrow": {"arch": "nemotron_h_moe", "scan": (4, 96, 16, 8, 1), "sizes": [(4, 2, 0), (4, 0, 80), (4, 0, 0), (4, 0, 80)], "pre": ["attn_norm"], "gate": False,
+                          "experts": (8, 3), "shared": 70, "leaning": ".bias", "narrow": 24,
+                          "ints": {"expert_feed_forward_length": 36, "expert_shared_feed_forward_length": 70, "moe_latent_size": 24}, "floats": {"attention.layer_norm_epsilon": 1e-5}},
+    "plamo2": {"arch": "plamo2", "scan": (4, 96, 16, 6, 0), "sizes": [(4, 0, 80), (4, 2, 80), (4, 0, 80), (4, 1, 80)], "fused": True, "merged": True, "post": True, "post_end": "",
+               "qk_norm": True, "apart": True},
+    "plamo2-wide": {"arch": "plamo2", "scan": (4, 80, 40, 4, 0), "sizes": [(4, 2, 80), (4, 0, 80), (4, 0, 80)], "head_dim": 16, "own_output": True, "fused": True, "merged": True,
+                    "post": True, "post_end": "", "qk_norm": True, "apart": True},
+    "lfm2": {"arch": "lfm2", "short": 3, "sizes": [(4, 0, 80), (4, 0, 80), (4, 2, 80), (4, 0, 80)], "qk_norm": True, "last_norm": "token_embd_norm", "floats": {"rope.freq_base": 1000000.0}},
+    "lfm2-window": {"arch": "lfm2", "short": 6, "sizes": [(4, 2, 80), (4, 0, 80), (4, 4, 80)], "qk_norm": True, "last_norm": "token_embd_norm", "own_output": True,
+                    "ints": {"attention.sliding_window": 7}},
+    "lfm2moe": {"arch": "lfm2moe", "short": 3, "sizes": [(4, 0, 80), (4, 2, 80), (4, 0, 80), (4, 2, 80)], "qk_norm": True, "last_norm": "token_embd_norm", "experts": (8, 3), "lead": 1,
+                "leaning": ".bias", "ints": {"leading_dense_block_count": 1, "expert_feed_forward_length": 36, "expert_gating_func": 2}},
+    "granite-hybrid-plain": {"arch": "granitehybrid", "scan": (4, 96, 16, 8, 2), "sizes": [(4, 2, 80), (4, 0, 80), (4, 0, 80)]},
     "grovemoe": {"arch": "grovemoe", "head_dim": 16, "qk_norm": True, "experts": (12, 3), "helpers": (4, 24),
                  "ints": {"expert_feed_forward_length": 36, "expert_chunk_feed_forward_length": 24, "experts_per_group": 3}, "floats": {"expert_group_scale": 0.05}},
     "mimo2": {"arch": "mimo2", "head_dim": 16, "value_dim": 12, "own_output": True, "layers": 5, "extra": 1, "experts": (8, 3), "lead": 1, "leaning": ".bias", "sinks": "only",
@@ -352,6 +386,8 @@ def quantize(kind: GGMLQuantizationType, values: np.ndarray) -> np.ndarray:
 
 def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     m = {**BASE, **spec}
+    if m.get("only"):
+        m |= {"heads": 0, "kv": 0, "hidden": 0}
     rng = np.random.default_rng(sum(name.encode()))
     w = GGUFWriter(path, m["arch"])
     dim, heads, kv, hd, hidden = m["dim"], m["heads"], m["kv"], m["head_dim"], m["hidden"]
@@ -376,6 +412,11 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         w.add_feed_forward_length(hidden * 2 if m["arch"] == "qwen" else hidden)
         w.add_head_count(heads)
         w.add_head_count_kv(kv)
+    if m.get("short"):
+        w.add_uint32(f"{m['arch']}.shortconv.l_cache", m["short"])
+    if m.get("scan"):
+        for key, value in zip(("conv_kernel", "inner_size", "state_size", "time_step_rank", "group_count"), m["scan"]):
+            w.add_uint32(f"{m['arch']}.ssm.{key}", value)
     if m.get("curves"):
         w.add_xielu_alpha_n([0.3 + 0.2 * i for i in range(m["layers"])])
         w.add_xielu_alpha_p([0.5 - 0.3 * i for i in range(m["layers"])])
@@ -394,10 +435,10 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             w.add_uint32(f"{m['arch']}.attention.value_length_mla", unpacked)
         w.add_key_length(rank + m["turned"] if m.get("absorbed") else hd)
         w.add_value_length(rank if m.get("absorbed") else unpacked)
-    elif hd * heads != dim:
+    elif hd * heads != dim and heads:
         w.add_key_length(hd)
         w.add_value_length(vd)
-    if hd * heads != dim or m.get("turned"):
+    if hd * heads != dim and heads or m.get("turned"):
         w.add_rope_dimension_count(m.get("turned", hd))
     for key, value in m["floats"].items():
         w.add_float32(f"{m['arch']}.{key}", value)
@@ -478,15 +519,57 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     s = dim**-0.5
     for i in range(m["layers"] + extra):
         b = f"blk.{i}."
-        mixed = experts and i >= m.get("lead", 0) and (i + 1) % m.get("every", 1) == 0
+        mixed = experts and (sizes is None or sizes[i][2] or i >= m["layers"]) and i >= m.get("lead", 0) and (i + 1) % m.get("every", 1) == 0
         reads = m.get("narrow", dim)
         strong = 40 if m.get("strong") else 1
         if sizes:
             heads, kv, hidden = sizes[i]
             inner, kv_dim = heads * hd, kv * hd
         for key in m.get("pre", ["attn_norm", "ffn_norm"]):
-            if (i or not m.get("starts_plain") or key != "attn_norm") and (heads or key != "attn_norm") and (hidden or key != "ffn_norm"):
+            if (i or not m.get("starts_plain") or key != "attn_norm") and (heads or key != "attn_norm" or m.get("only")) and (hidden or key != "ffn_norm"):
                 norm(f"{b}{key}", dim)
+        if m.get("bare_norm"):
+            norm(f"{b}ffn_norm", dim, end="")
+        if m.get("short") and not kv:
+            tensor(f"{b}shortconv.in_proj.weight", 3 * dim, dim, scale=s)
+            tensor(f"{b}shortconv.conv.weight", dim, m["short"], scale=0.6)
+            tensor(f"{b}shortconv.out_proj.weight", dim, dim, scale=s)
+        if m.get("scan") and m["arch"] == "plamo2" and not kv:
+            kernel, through, state, steps, _ = m["scan"]
+            short = max(64, dim // 16)
+            tensor(f"{b}ssm_in.weight", 2 * through, dim, scale=s)
+            tensor(f"{b}ssm_conv1d.weight", through, kernel, scale=0.6)
+            tensor(f"{b}ssm_x.weight", short + 2 * state, through, scale=through**-0.5)
+            tensor(f"{b}ssm_dt.weight", steps, short, scale=short**-0.5)
+            tensor(f"{b}ssm_dt.bias", steps, scale=1.5, offset=-2.0)
+            w.add_tensor(f"{b}ssm_a", -np.exp(rng.standard_normal(steps)).astype(np.float32))
+            tensor(f"{b}ssm_d", steps)
+            for key, size in (("dt", short), ("b", state), ("c", state)):
+                norm(f"{b}ssm_{key}_norm", size, end="")
+            tensor(f"{b}ssm_out.weight", dim, through, scale=through**-0.5)
+        elif m.get("scan") and (not kv and not (hidden and m["arch"].startswith("nemotron")) or m["arch"] == "falcon-h1"):
+            kernel, through, state, steps, groups = m["scan"]
+            wide = through + 2 * groups * state
+            paces = steps if groups else through
+            tensor(f"{b}ssm_in.weight", through + wide + steps if groups else 2 * through, dim, scale=s)
+            values = (rng.standard_normal((wide, kernel)) * 0.6).astype(np.float32)
+            w.add_tensor(f"{b}ssm_conv1d.weight", values)
+            tensor(f"{b}ssm_conv1d.bias", wide, scale=0.2)
+            if not groups:
+                tensor(f"{b}ssm_x.weight", steps + 2 * state, through, scale=through**-0.5)
+                tensor(f"{b}ssm_dt.weight", through, steps, scale=steps**-0.5)
+            tensor(f"{b}ssm_dt.bias", paces, scale=1.5, offset=-2.0)
+            values = -np.exp(rng.standard_normal((paces, 1 if groups else state))).astype(np.float32)
+            w.add_tensor(f"{b}ssm_a", values)
+            tensor_shape = (steps, 1) if groups else (through,)
+            w.add_tensor(f"{b}ssm_d", rng.standard_normal(tensor_shape).astype(np.float32))
+            if m["arch"] == "jamba":
+                norm(f"{b}ssm_dt_norm", steps)
+                norm(f"{b}ssm_b_norm", state)
+                norm(f"{b}ssm_c_norm", state)
+            if groups and m.get("scan_norm", True):
+                w.add_tensor(f"{b}ssm_norm.weight", (rng.standard_normal((groups, through // groups)) * 0.2 + 1).astype(np.float32))
+            tensor(f"{b}ssm_out.weight", dim, through, scale=through**-0.5)
         post = m.get("post", [])
         for key in ["post_attention_norm", "post_ffw_norm"] if post is True else post:
             norm(f"{b}{key}", dim, end=m.get("post_end", ".weight"))
@@ -496,12 +579,14 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             tensor(f"{b}nextn.eh_proj.weight", dim, 2 * dim)
             norm(f"{b}nextn.enorm", dim)
             norm(f"{b}nextn.hnorm", dim)
-            if m["arch"] == "mellum":
+            if m["arch"] == "mellum" or m["arch"].startswith("nemotron"):
                 norm(f"{b}nextn.shared_head_norm", dim)
+            if m["arch"].startswith("nemotron"):
+                norm(f"{b}post_attention_norm", dim)
         if m.get("late"):
             norm(f"{b}attn_sub_norm", inner)
             norm(f"{b}ffn_sub_norm", hidden)
-        if m.get("qk_norm"):
+        if m.get("qk_norm") and kv:
             for key, count in (("attn_q_norm", heads), ("attn_k_norm", kv)):
                 norm(f"{b}{key}", *((count, hd) if m.get("apart") else (count * hd,) if m.get("whole") else (hd,)))
                 if m.get("apart_bias"):
@@ -535,7 +620,7 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             tensor(f"{b}vis_gate.weight", hidden, dim, scale=s)
             tensor(f"{b}vis_up.weight", hidden, dim, scale=s)
             tensor(f"{b}vis_down.weight", dim, hidden, scale=s)
-        if m.get("merged", m["arch"] == "phi3"):
+        if hidden and m.get("merged", m["arch"] == "phi3"):
             tensor(f"{b}ffn_up.weight", hidden * 2, dim, scale=s)
         elif hidden and (not mixed or m.get("beside") or m.get("keeps")):
             # The network beside Arctic's experts is as wide as the vectors.
@@ -543,7 +628,7 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             if m.get("gate", True):
                 tensor(f"{b}ffn_gate.weight", wide, dim, scale=s)
             tensor(f"{b}ffn_up.weight", wide, dim, scale=s)
-        if heads:
+        if heads and (kv or not (m.get("scan") or m.get("short"))):
             tensor(f"{b}attn_output.weight", dim, heads * (unpacked if rank else vd) if kv else dim, scale=s)
         if m.get("doors"):
             tensor(f"{b}attn_gate.weight", heads if m["doors"] == "heads" else inner, dim, scale=s)
@@ -583,7 +668,7 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             size = m["shared"]
             if m["arch"] == "qwen2moe":
                 tensor(f"{b}ffn_gate_inp_shexp.weight", 1, dim, scale=s)
-            if not m.get("shared_joined"):
+            if not m.get("shared_joined") and m.get("gate", True):
                 tensor(f"{b}ffn_gate_shexp.weight", size, dim, scale=s)
             tensor(f"{b}ffn_up_shexp.weight", size * (2 if m.get("shared_joined") else 1), dim, scale=s)
             tensor(f"{b}ffn_down_shexp.weight", dim, size, scale=s)

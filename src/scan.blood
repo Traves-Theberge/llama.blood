@@ -1,0 +1,367 @@
+/// Layers that read a text in order and keep a state of a fixed size instead of keys and values: Mamba, Mamba 2 and LFM2's convolutions.
+///
+/// Follows `build_mamba_layer` and `build_mamba2_layer` in llama.cpp's `src/models/mamba-base.cpp`, `build_plamo2_mamba_layer` in its
+/// `plamo2.cpp` and `build_lfm_shortconv` in its `lfm-base.cpp`, and `ggml_compute_forward_ssm_conv_f32`
+/// and `ggml_compute_forward_ssm_scan_f32` in its `ops.cpp`. Which products are fused with a sum is how its compiler turns out.
+namespace bllama.model
+
+/// What a layer does with the last few tokens it has read.
+@derive(Copy, Eq, Show)
+pub enum Blend {
+    /// Mamba: every value has a step of its own, and its state's numbers fade at different speeds.
+    Mamba,
+    /// Mamba 2: values share steps, and what goes in and out of their states goes through the convolution too.
+    Mamba2,
+    /// PLaMo 2: Mamba, but with shared steps.
+    Plamo,
+    /// LFM2: only the convolution.
+    Convolution,
+}
+
+/// The sizes of these layers.
+@derive(Copy)
+pub struct Scan {
+    kind: Blend,
+    /// How many tokens the convolution reads at a time.
+    kernel: u64,
+    /// Values of each token that go through the scan.
+    inner: u64,
+    /// Numbers in the state of each value, or 0 without a scan.
+    state: u64,
+    /// The size of the vector that the steps are made from, or 0 if they don't come from one.
+    rank: u64,
+    /// How many heads the values have. Each has one step.
+    heads: u64,
+    /// How many sets of input and output weights the heads of Mamba 2 share, or 0 for others.
+    groups: u64,
+    /// Whether what the weights and steps are made from is normalized without weights.
+    levels: bool,
+}
+
+/// Values of each token that go through the convolution.
+fn Scan.wide(s: Scan) -> u64 { s.inner + 2 * s.groups * s.state }
+
+/// Values that a layer's first matrix makes for each token.
+fn Scan.rows(s: Scan) -> u64 {
+    match s.kind {
+        .Mamba | .Plamo => 2 * s.inner,
+        .Mamba2 => s.inner + s.wide() + s.heads,
+        .Convolution => 3 * s.inner,
+    }
+}
+
+/// Values that a layer carries for its convolution, and all that it carries.
+fn Scan.recent(s: Scan) -> u64 { (s.kernel - 1) * s.wide() }
+fn Scan.carried(s: Scan) -> u64 { s.recent() + s.inner * s.state }
+
+/// The weights of one such layer.
+pub struct Scanner {
+    input: bllama.weights.Matrix,
+    output: bllama.weights.Matrix,
+    /// The convolution's weights for the oldest token it reads, then for the next one, and what is added.
+    kernel: Vec<f32>,
+    kernel_bias: Vec<f32>,
+    /// Make the input and output weights and the steps, which come from `input` in Mamba 2.
+    mixer: Option<bllama.weights.Matrix>,
+    steps: Option<bllama.weights.Matrix>,
+    step_bias: Vec<f32>,
+    /// How fast states fade, and how much of each value goes past the scan.
+    fade: Vec<f32>,
+    pass: Vec<f32>,
+    /// For what the steps, the input weights and the output weights are made from, if they are normalized with weights.
+    levels: Option<[gguf.Span; 3]>,
+    /// For the result of each of Mamba 2's groups.
+    norm: Option<gguf.Span>,
+}
+
+/// What a layer keeps from the tokens so far.
+pub struct Carried {
+    /// What the convolution still has to read, for each token in turn.
+    recent: Vec<f32>,
+    state: Vec<f32>,
+}
+
+fn Carried.new(s: Scan) -> Carried { Carried { recent: zeros(s.recent()), state: zeros(s.inner * s.state) } }
+
+fn Carried.clear(mut c: Carried) {
+    for v in mut c.recent { v = 0.0 }
+    for v in mut c.state { v = 0.0 }
+}
+
+pub fn Carried.values(c: Carried) -> u64 { c.recent.len() + c.state.len() }
+
+/// Reads the sizes from the file, if the architecture has such layers.
+fn read_scan(file: [u8], k: Keys, arch: str, dim: u64) -> Option<Scan> fails { ModelError } {
+    if !is_in(SCANS, arch) { return .None }
+    if arch.starts_with("lfm2") {
+        let kernel = k.size(file, "shortconv.l_cache")?
+        if kernel < 2 || kernel * dim > MAX_SIZE * 64 { fail .Unsupported }
+        return .Some(Scan { kind: .Convolution, kernel, inner: dim, state: 0, rank: 0, heads: 1, groups: 0, levels: false })
+    }
+    let kind: Blend = if arch == "mamba" || arch == "jamba" { .Mamba } else if arch == "plamo2" { .Plamo } else { .Mamba2 }
+    let inner = k.size(file, "ssm.inner_size")?
+    let rank = k.size(file, "ssm.time_step_rank")?
+    let s = Scan {
+        kind,
+        kernel: k.size(file, "ssm.conv_kernel")?,
+        inner,
+        state: k.size(file, "ssm.state_size")?,
+        // llama.cpp doesn't ask PLaMo's files.
+        rank: match kind { .Mamba => rank, .Plamo => std.num.max(64, dim / 16), _ => 0 },
+        heads: if kind == .Mamba { inner } else { rank },
+        groups: if kind == .Mamba2 { k.size(file, "ssm.group_count")? } else { 0 },
+        levels: arch == "mamba" && (gguf.get_bool(file, k.name("ssm.dt_b_c_rms")) ?? false),
+    }
+    if s.kernel > MAX_SIZE || s.inner > MAX_SIZE || s.state > MAX_SIZE || s.heads > MAX_SIZE || s.rank > MAX_SIZE || s.groups > MAX_SIZE { fail .Unsupported }
+    if s.groups * s.state > MAX_SIZE || s.kernel * s.wide() > MAX_SIZE * 64 || s.inner * s.state > MAX_SIZE * 64 { fail .Unsupported }
+    // llama.cpp refuses other files or ends with a failed assertion.
+    if is_in(["mamba", "jamba", "granitehybrid"], arch) && s.inner != 2 * dim { fail .Unsupported }
+    if s.inner % s.heads != 0 || kind == .Mamba2 && (s.inner % s.groups != 0 || s.heads % s.groups != 0) { fail .Unsupported }
+    if kind == .Plamo && gguf.get_u32(file, k.name("ssm.group_count")) != .Some(0) { fail .Unsupported }
+    .Some(s)
+}
+
+/// The weights of the file's layer `l`.
+fn read_scanner(file: [u8], info: gguf.Info, c: Config, s: Scan, l: u64) -> Scanner fails { ModelError } {
+    let wide = s.wide()
+    let short = s.kind == .Convolution
+    let rows = read_numbers(file, .Some(bllama.weights.norms(file, info, if short { "blk.$l.shortconv.conv.weight" } else { "blk.$l.ssm_conv1d.weight" }, s.kernel, wide)?))
+    let kernel: Vec<f32> = Vec.with_capacity(rows.len())
+    for t in 0..s.kernel { for i in 0..wide { kernel.push(rows[i * s.kernel + t]) } }
+    if short {
+        return Scanner {
+            input: bllama.weights.matrix(file, info, "blk.$l.shortconv.in_proj.weight", c.dim, s.rows())?,
+            output: bllama.weights.matrix(file, info, "blk.$l.shortconv.out_proj.weight", s.inner, c.dim)?,
+            kernel, kernel_bias: [], mixer: .None, steps: .None, step_bias: [], fade: [], pass: [], levels: .None, norm: .None,
+        }
+    }
+    let plamo = s.kind == .Plamo
+    // llama.cpp may load a model of another kind without it, but then crashes.
+    let bias: Option<gguf.Span> = if plamo { .None } else { .Some(bllama.weights.norm(file, info, "blk.$l.ssm_conv1d.bias", wide)?) }
+    let levels: Option<[gguf.Span; 3]> = .None
+    if c.levels_scans {
+        let end = if plamo { "" } else { ".weight" }
+        levels = .Some([
+            bllama.weights.norm(file, info, "blk.$l.ssm_dt_norm$end", s.rank)?,
+            bllama.weights.norm(file, info, "blk.$l.ssm_b_norm$end", s.state)?,
+            bllama.weights.norm(file, info, "blk.$l.ssm_c_norm$end", s.state)?,
+        ])
+    }
+    let norm: Option<gguf.Span> = .None
+    if s.kind == .Mamba2 && !(c.scan_may_lack_norm && gguf.find_tensor(file, info, "blk.$l.ssm_norm.weight").is_none()) {
+        norm = .Some(bllama.weights.norms(file, info, "blk.$l.ssm_norm.weight", s.inner / s.groups, s.groups)?)
+    }
+    let made: Option<bllama.weights.Matrix> = .None
+    let paced: Option<bllama.weights.Matrix> = .None
+    if s.kind != .Mamba2 {
+        made = .Some(bllama.weights.matrix(file, info, "blk.$l.ssm_x.weight", s.inner, s.rank + 2 * s.state)?)
+        paced = .Some(bllama.weights.matrix(file, info, "blk.$l.ssm_dt.weight", s.rank, s.heads)?)
+    }
+    Scanner {
+        input: bllama.weights.matrix(file, info, "blk.$l.ssm_in.weight", c.dim, s.rows())?,
+        output: bllama.weights.matrix(file, info, "blk.$l.ssm_out.weight", s.inner, c.dim)?,
+        kernel,
+        kernel_bias: read_numbers(file, bias),
+        mixer: made,
+        steps: paced,
+        step_bias: read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$l.ssm_dt.bias", s.heads)?)),
+        fade: read_numbers(file, .Some(match s.kind {
+            .Mamba => bllama.weights.norms(file, info, "blk.$l.ssm_a", s.state, s.heads)?,
+            .Mamba2 => bllama.weights.norms(file, info, "blk.$l.ssm_a", 1, s.heads)?,
+            _ => bllama.weights.norm(file, info, "blk.$l.ssm_a", s.heads)?,
+        })),
+        pass: read_numbers(file, .Some(if s.kind == .Mamba2 { bllama.weights.norms(file, info, "blk.$l.ssm_d", 1, s.heads)? } else { bllama.weights.norm(file, info, "blk.$l.ssm_d", s.heads)? })),
+        levels,
+        norm,
+    }
+}
+
+/// The convolution over the values in `lines`, which has those of `kernel - 1` tokens before the batch's first.
+fn convolve(lines: [f32], n: u64, w: Scanner, s: Scan) -> Vec<f32> {
+    let wide = s.wide()
+    let out = zeros(n * wide)
+    // llama.cpp's compiler takes 4 or 8 products at a time and fuses only the rest.
+    let whole = s.kernel / 4 * 4
+    for i in 0..n {
+        for t in 0..s.kernel {
+            let from = (i + t) * wide
+            if t < whole { for d in 0..wide { out[i * wide + d] = out[i * wide + d] + lines[from + d] * w.kernel[t * wide + d] } }
+            else { for d in 0..wide { out[i * wide + d] = std.f32.fma(lines[from + d], w.kernel[t * wide + d], out[i * wide + d]) } }
+        }
+        if !w.kernel_bias.is_empty() { for d in 0..wide { out[i * wide + d] += w.kernel_bias[d] } }
+    }
+    out
+}
+
+/// Moves one value's state on by a token whose value times the step is `x`, and returns what it gives.
+fn advance(mut state: [f32], fade: f32, input: [f32], x: f32, output: [f32]) -> f32 {
+    let whole = state.len() / 32 * 32
+    let (fades, xs) = (std.simd.f32x8.splat(fade), std.simd.f32x8.splat(x))
+    let sums: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    let i: u64 = 0
+    while i < whole {
+        for k in 0..4u64 {
+            let at = i + k * 8
+            let next = bllama.fma.x8(std.simd.f32x8.load_slice(state, at), fades, std.simd.f32x8.mul(std.simd.f32x8.load_slice(input, at), xs))
+            sums[k] = bllama.fma.x8(next, std.simd.f32x8.load_slice(output, at), sums[k])
+            let values = std.simd.f32x8.to_array(next)
+            for j in 0..8u64 { state[at + j] = values[j] }
+        }
+        i += 32
+    }
+    let total = if whole == 0 { 0.0f32 } else { bllama.quant.sum_vectors(sums[0], sums[1], sums[2], sums[3]) }
+    for j in whole..state.len() {
+        state[j] = std.f32.fma(state[j], fade, input[j] * x)
+        total = std.f32.fma(state[j], output[j], total)
+    }
+    total
+}
+
+/// `advance` for Mamba, whose states fade at a speed of their own.
+fn advance_each(mut state: [f32], fade: [f32], step: f32, input: [f32], x: f32, output: [f32]) -> f32 {
+    let total: f32 = 0.0
+    for j in 0..state.len() {
+        state[j] = std.f32.fma(state[j], bllama.mathf.libm_exp(step * fade[j]), input[j] * x)
+        total = std.f32.fma(state[j], output[j], total)
+    }
+    total
+}
+
+/// Runs a batch through a layer's convolution and lets a part of the result through. See `scan_batch`.
+fn blend_batch(mut groups: [Group], mut carried: Carried, w: Scanner, s: Scan) {
+    let n: u64 = 0
+    for g in groups { n += g.count }
+    let (size, before) = (s.inner, s.recent())
+    let lines: Vec<f32> = Vec.with_capacity(before + n * size)
+    for v in carried.recent { lines.push(v) }
+    for g in groups {
+        for i in 0..g.count {
+            let row = g.mixed[i * 3 * size..(i + 1) * 3 * size]
+            for d in 0..size { lines.push(row[d] * row[2 * size + d]) }
+        }
+    }
+    for i in 0..before { carried.recent[i] = lines[n * size + i] }
+    let made = convolve(lines, n, w, s)
+    for g in mut groups {
+        let out: Vec<f32> = Vec.with_capacity(g.count * size)
+        for i in 0..g.count { for d in 0..size { out.push(g.mixed[(i * 3 + 1) * size + d] * made[(g.first + i) * size + d]) } }
+        g.mixed = out
+    }
+}
+
+/// Runs a batch through a layer's scan: from what `Scanner.input` made, in each group's `mixed`, to what `Scanner.output` reads.
+fn scan_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Scanner, s: Scan, c: Config)
+needs { bllama.backend.ComputeBackend } {
+    if s.kind == .Convolution {
+        blend_batch(mut groups, mut carried, w, s)
+        return
+    }
+    let n: u64 = 0
+    for g in groups { n += g.count }
+    let (wide, rows, heads) = (s.wide(), s.rows(), s.heads)
+    let size = s.inner / heads
+    let before = s.recent()
+    // The values for the scan, what decides how much of the result to let through, and Mamba 2's steps.
+    let lines: Vec<f32> = Vec.with_capacity(before + n * wide)
+    for v in carried.recent { lines.push(v) }
+    let gate: Vec<f32> = Vec.with_capacity(n * s.inner)
+    let steps: Vec<f32> = Vec.with_capacity(n * heads)
+    for g in groups {
+        for i in 0..g.count {
+            let row = g.mixed[i * rows..(i + 1) * rows]
+            match s.kind {
+                .Plamo => for h in 0..heads {
+                    for v in row[2 * h * size..(2 * h + 1) * size] { gate.push(v) }
+                    for v in row[(2 * h + 1) * size..(2 * h + 2) * size] { lines.push(v) }
+                },
+                .Mamba2 => {
+                    for v in row[0..s.inner] { gate.push(v) }
+                    for v in row[s.inner..s.inner + wide] { lines.push(v) }
+                    for v in row[s.inner + wide..rows] { steps.push(v) }
+                },
+                _ => {
+                    for v in row[0..s.inner] { lines.push(v) }
+                    for v in row[s.inner..rows] { gate.push(v) }
+                },
+            }
+        }
+    }
+    for i in 0..before { carried.recent[i] = lines[n * wide + i] }
+    let x = convolve(lines, n, w, s)
+    let ones = Vec.filled(std.num.max(wide, s.inner), 1.0f32)
+    for i in 0..n { bllama.backend.gate_silu(mut x.slice_mut(i * wide, (i + 1) * wide), ones[0..wide]) }
+
+    // Input weights, then output weights, for each token's groups.
+    let each = std.num.max(s.groups, 1) * s.state
+    let weights: Vec<f32> = Vec.with_capacity(n * 2 * each)
+    if w.mixer is .Some(mixer) && w.steps is .Some(pace) {
+        let scratch: Vec<bllama.quant.Activations> = []
+        let long = s.rank + 2 * s.state
+        let made = zeros(n * long)
+        bllama.backend.ComputeBackend.matmul(mut made, mut scratch, file, mixer, x, n)
+        let short: Vec<f32> = Vec.with_capacity(n * s.rank)
+        for i in 0..n {
+            let row = made[i * long..(i + 1) * long]
+            // PLaMo's come last.
+            let at = if s.kind == .Plamo { 2 * s.state } else { 0 }
+            for v in row[at..at + s.rank] { short.push(v) }
+            let from = if s.kind == .Plamo { 0 } else { s.rank }
+            for v in row[from..from + 2 * s.state] { weights.push(v) }
+        }
+        let plain = Vec.filled(std.num.max(s.rank, s.state) * 4, 0u8)
+        for i in 0..plain.len() / 4 {
+            plain[i * 4 + 2] = 0x80
+            plain[i * 4 + 3] = 0x3F
+        }
+        if s.levels || w.levels.is_some() {
+            for i in 0..n {
+                let (a, b, d) = if w.levels is .Some(l) { (bllama.weights.bytes(file, l[0]), bllama.weights.bytes(file, l[1]), bllama.weights.bytes(file, l[2])) }
+                    else { (plain[0..s.rank * 4], plain[0..s.state * 4], plain[0..s.state * 4]) }
+                bllama.backend.normalize_in_place(mut short.slice_mut(i * s.rank, (i + 1) * s.rank), a, c.eps)
+                bllama.backend.normalize_in_place(mut weights.slice_mut(2 * i * s.state, (2 * i + 1) * s.state), b, c.eps)
+                bllama.backend.normalize_in_place(mut weights.slice_mut((2 * i + 1) * s.state, (2 * i + 2) * s.state), d, c.eps)
+            }
+        }
+        steps = zeros(n * heads)
+        bllama.backend.ComputeBackend.matmul(mut steps, mut scratch, file, pace, short, n)
+    } else {
+        for i in 0..n { for v in x[i * wide + s.inner..(i + 1) * wide] { weights.push(v) } }
+    }
+    for i in 0..n { for h in 0..heads { steps[i * heads + h] += w.step_bias[h] } }
+
+    let out = zeros(n * s.inner)
+    for i in 0..n {
+        for h in 0..heads {
+            let t = steps[i * heads + h]
+            let step = if t > 20.0 { t } else { bllama.mathf.log(1.0f32 + bllama.mathf.libm_exp(t)) }
+            let group = if s.groups == 0 { 0 } else { h / (heads / s.groups) }
+            let from = 2 * i * each + group * s.state
+            let (input, output) = (weights[from..from + s.state], weights[from + each..from + each + s.state])
+            let fade = if s.kind == .Mamba { 0.0f32 } else { bllama.mathf.libm_exp(step * w.fade[h]) }
+            for d in h * size..(h + 1) * size {
+                let value = x[i * wide + d]
+                let y = if s.kind == .Mamba { advance_each(mut carried.state.slice_mut(d * s.state, (d + 1) * s.state), w.fade[d * s.state..(d + 1) * s.state], step, input, value * step, output) }
+                    else { advance(mut carried.state.slice_mut(d * s.state, (d + 1) * s.state), fade, input, value * step, output) }
+                out[i * s.inner + d] = y + value * w.pass[h]
+            }
+        }
+        // ggml rounds the last few values of each vector differently, and here every head has a vector.
+        let part = if s.kind == .Mamba { s.inner } else { size }
+        for p in 0..s.inner / part {
+            let (a, b) = (i * s.inner + p * part, i * s.inner + (p + 1) * part)
+            bllama.backend.gate_silu(mut gate.slice_mut(a, b), out[a..b])
+        }
+        if w.norm is .Some(span) {
+            let all = bllama.weights.bytes(file, span)
+            let len = s.inner / s.groups
+            for p in 0..s.groups {
+                let a = i * s.inner + p * len
+                bllama.backend.normalize_in_place(mut gate.slice_mut(a, a + len), all[p * len * 4..(p + 1) * len * 4], c.eps)
+            }
+        }
+    }
+    for g in mut groups {
+        resize(mut g.mixed, g.count * s.inner)
+        for i in 0..g.count * s.inner { g.mixed[i] = gate[g.first * s.inner + i] }
+    }
+}

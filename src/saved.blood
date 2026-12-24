@@ -1,11 +1,15 @@
 /// Saved sessions as bytes, for files.
 namespace bllama.model
 
-/// Adds the keys and values of every head to `out`.
+/// Adds the keys and values of every head to `out`, and what layers with a state carry.
 pub fn Saved.push_to(s: Saved, mut out: std.bytes.Bytes) {
     for h in s.cache {
         for v in h.keys { out.push_u32_le(v.to_bits()) }
         for v in h.values { out.push_u32_le(v.to_bits()) }
+    }
+    for c in s.carried {
+        for v in c.recent { out.push_u32_le(v.to_bits()) }
+        for v in c.state { out.push_u32_le(v.to_bits()) }
     }
 }
 
@@ -14,7 +18,9 @@ pub fn Saved.read(c: Config, tokens: u64, bytes: [u8]) -> Option<Saved> {
     let heads: u64 = 0
     for s in c.sizes { heads += s.kv_heads }
     let size = try { tokens.checked_mul((c.head_dim + c.value_dim) * 4)?.checked_mul(heads)? } catch { std.Overflow { .. } => return .None }
-    if size != bytes.len() { return .None }
+    let states: u64 = 0
+    if c.scan is .Some(scan) { for s in c.sizes { if s.scans { states += scan.carried() * 4 } } }
+    if states > bytes.len() || size != bytes.len() - states { return .None }
     let cache: Vec<bllama.backend.HeadCache> = Vec.with_capacity(heads)
     let (keys, all) = (tokens * c.head_dim * 4, tokens * (c.head_dim + c.value_dim) * 4)
     let start: u64 = 0
@@ -26,7 +32,15 @@ pub fn Saved.read(c: Config, tokens: u64, bytes: [u8]) -> Option<Saved> {
             start += size.1
         }
     }
-    .Some(Saved { tokens, cache })
+    let carried: Vec<Carried> = []
+    if c.scan is .Some(scan) {
+        for s in c.sizes {
+            let (recent, all) = if s.scans { (scan.recent() * 4, scan.carried() * 4) } else { (0u64, 0u64) }
+            carried.push(Carried { recent: floats(bytes[start..start + recent]), state: floats(bytes[start + recent..start + all]) })
+            start += all
+        }
+    }
+    .Some(Saved { tokens, cache, carried })
 }
 
 fn floats(bytes: [u8]) -> Vec<f32> {

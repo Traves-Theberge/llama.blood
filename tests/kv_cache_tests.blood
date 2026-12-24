@@ -159,6 +159,21 @@ test "Llama 4, Chameleon, MiMo 2 and others" {
     }
 }
 
+// These can't take tokens out of their states, so the references forget them all instead.
+test "Mamba, Mamba 2 and models that have such layers beside attention" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in [
+            "mamba", "mamba-levels", "mamba-q8", "mamba2", "mamba2-groups", "jamba", "jamba-moe", "falcon-h1", "falcon-h1-norm", "granite-hybrid", "granite-hybrid-plain",
+        ] { arch(name)? }
+    }
+}
+
+test "Nemotron-H, PLaMo 2 and LFM2" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["nemotron-h", "nemotron-h-moe", "nemotron-h-narrow", "plamo2", "plamo2-wide", "lfm2", "lfm2-window", "lfm2moe"] { arch(name)? }
+    }
+}
+
 fn arch(name: str) -> ()
 needs { std.sys.Env, std.sys.Fs, std.test.Asserts, bllama.backend.ComputeBackend }
 fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, bllama.model.ModelError } {
@@ -175,9 +190,9 @@ fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, b
         if run.model != name { continue }
         let file = bllama.testing_tests.model(run.model)?
         let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
-        // llama.cpp refuses to shift only these.
+        // llama.cpp refuses to shift only these and those that keep a state.
         let parts = ["arch/qwen2vl", "arch/qwen3vl", "arch/paddleocr", "arch/hunyuan-vl", "arch/glm4-vision"]
-        let still = name.starts_with("arch/step35") || model.config.sees_all
+        let still = name.starts_with("arch/step35") || model.config.sees_all || model.config.scan.is_some()
         for part in parts { if name.starts_with(part) && name != "arch/hunyuan-vl-plain.gguf" { still = true } }
         assert model.config.shifts != still
         let s = bllama.model.Session.new(model.config, run.ctx)

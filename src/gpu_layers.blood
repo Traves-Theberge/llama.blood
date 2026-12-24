@@ -798,7 +798,7 @@ pub fn Card.run(
     rope: bllama.backend.Rope, batch: bllama.model.Batch, mut logits: [f32],
 ) -> u64 needs { Accelerator } {
     // The kernels round like llama.cpp does for one token at a time.
-    if m.config.sees_all { return 0 }
+    if m.config.sees_all || m.config.scan.is_some() { return 0 }
     let b = card.take()
     let ctx = groups_of_32(batch.ctx)
     if b.model == 0 { b.model = m.id }

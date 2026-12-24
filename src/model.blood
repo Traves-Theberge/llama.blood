@@ -46,6 +46,7 @@ pub struct Layer {
     experts: Option<Experts>,
     /// Those that read what `experts` say. See `Config.helper_hidden`.
     helpers: Option<Experts>,
+    scanner: Option<Scanner>,
     /// Vectors that only some models have: norms for each head's queries and keys and for the results
     /// of attention and the feed-forward network, then what is added after each matrix.
     q_norm: Option<Norm>,
@@ -203,7 +204,7 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
         positions,
         embedding_norm: if arch == "bloom" || arch == "talkie" || arch == "modern-bert" || config.norms_sums { .Some(read_norm(file, info, config, "token_embd_norm", dim)?) } else { .None },
         embedding_bias: kinds,
-        output_norm: if config.norms_sums { .None } else { .Some(read_norm(file, info, config, if arch == "neo-bert" { "enc.output_norm" } else { "output_norm" }, dim)?) },
+        output_norm: if config.norms_sums { .None } else { .Some(read_norm(file, info, config, if arch == "neo-bert" { "enc.output_norm" } else if arch.starts_with("lfm2") { "token_embd_norm" } else { "output_norm" }, dim)?) },
         output: if !config.guesses { bllama.weights.NOTHING } else if tied { embedding } else { bllama.weights.matrix(file, info, "output.weight", dim, config.vocab)? },
         output_bias: if config.adds_all { bllama.weights.optional(file, info, "output.bias", config.vocab)? } else { .None },
         refiner: Refiner.load(file, info, config)?,
@@ -329,8 +330,8 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
     let network: Option<Network> = .None
     let experts: Option<Experts> = .None
     let helpers: Option<Experts> = .None
-    let has_experts = c.experts != 0 && (!c.mixes_layers || gguf.find_tensor(file, info, "blk.$l.ffn_gate_inp.weight").is_some())
-    if !has_experts || c.consults_early || c.keeps_network && gguf.find_tensor(file, info, "blk.$l.ffn_up.weight").is_some() { network = .Some(read_network(file, info, c, l, size.hidden)?) }
+    let has_experts = c.experts != 0 && size.hidden != 0 && (!c.mixes_layers || gguf.find_tensor(file, info, "blk.$l.ffn_gate_inp.weight").is_some())
+    if !has_experts && size.hidden != 0 || c.consults_early || c.keeps_network && gguf.find_tensor(file, info, "blk.$l.ffn_up.weight").is_some() { network = .Some(read_network(file, info, c, l, size.hidden)?) }
     if has_experts {
         // Hunyuan 3's files leave out the end of the name.
         let span = bllama.weights.optional(file, info, "blk.$l.exp_probs_b.bias", c.experts)?
@@ -381,19 +382,20 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         }
         if c.shared_hidden != 0 {
             // Granite's newer files have the gate and what it lets through in one matrix.
-            let (gate, up) = if gguf.find_tensor(file, info, "blk.$l.ffn_gate_shexp.weight").is_none() && c.biases_experts != c.has_sinks {
+            let (gate, up): (Option<bllama.weights.Matrix>, bllama.weights.Matrix) = if !c.gated {
+                (.None, bllama.weights.matrix(file, info, "blk.$l.ffn_up_shexp.weight", dim, c.shared_hidden)?)
+            } else if gguf.find_tensor(file, info, "blk.$l.ffn_gate_shexp.weight").is_none() && c.biases_experts != c.has_sinks {
                 let both = bllama.weights.matrix(file, info, "blk.$l.ffn_up_shexp.weight", dim, c.shared_hidden * 2)?
-                (both.rows(0, c.shared_hidden), both.rows(c.shared_hidden, c.shared_hidden))
+                (.Some(both.rows(0, c.shared_hidden)), both.rows(c.shared_hidden, c.shared_hidden))
             } else {
                 (
-                    bllama.weights.matrix(file, info, "blk.$l.ffn_gate_shexp.weight", dim, c.shared_hidden)?,
+                    .Some(bllama.weights.matrix(file, info, "blk.$l.ffn_gate_shexp.weight", dim, c.shared_hidden)?),
                     bllama.weights.matrix(file, info, "blk.$l.ffn_up_shexp.weight", dim, c.shared_hidden)?,
                 )
             }
             network = .Some(Network {
                 hidden: c.shared_hidden,
-                gate: .Some(gate),
-                up,
+                gate, up,
                 down: bllama.weights.matrix(file, info, "blk.$l.ffn_down_shexp.weight", c.shared_hidden, dim)?,
                 gate_bias: .None, up_bias: .None, down_bias: .None, late_norm: .None, curve: .None, limit: 0.0,
             })
@@ -409,11 +411,12 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         },
         attn_gate: if c.gates_attention { .Some(read_gate(file, info, c, l, size.heads, inner)?) } else { .None },
         network, experts, helpers,
+        scanner: if size.scans && c.scan is .Some(s) { .Some(read_scanner(file, info, c, s, l)?) } else { .None },
         q_norm: .None, k_norm: .None, attn_late_norm: .None, attn_post_norm: .None, ffn_post_norm: .None,
         sum_norm: .None, again_norm: .None,
         q_bias, k_bias, v_bias,
         // llama.cpp doesn't add this in layers that only multiply.
-        attn_out_bias: if look == .Attends && c.adds_all { bllama.weights.optional(file, info, "blk.$l.attn_output.bias", dim)? } else { .None },
+        attn_out_bias: if look == .Attends && c.adds_all && !(size.scans && size.heads != 0) { bllama.weights.optional(file, info, "blk.$l.attn_output.bias", dim)? } else { .None },
         sinks: read_numbers(file, if c.has_sinks && !(c.may_lack_sinks && gguf.find_tensor(file, info, "blk.$l.attn_sinks.weight").is_none()) {
             .Some(bllama.weights.norm(file, info, "blk.$l.attn_sinks.weight", size.heads)?)
         } else { .None }),
@@ -426,8 +429,12 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
     if c.norms_inputs {
         // ModernBERT's first layer has none.
         let plain = l == 0 && !c.guesses && gguf.find_tensor(file, info, "blk.0.attn_norm.weight").is_none()
-        if look != .Skips && !plain { layer.attn_norm = .Some(read_norm(file, info, c, "blk.$l.attn_norm", dim)?) }
-        if c.flow == .InTurn || gguf.find_tensor(file, info, "blk.$l.${c.ffn_norm_name}.weight").is_some() {
+        if (look != .Skips || size.scans) && !plain { layer.attn_norm = .Some(read_norm(file, info, c, "blk.$l.attn_norm", dim)?) }
+        if size.hidden == 0 { return layer }
+        // Falcon-H1's files leave out the end of the name.
+        if size.scans && gguf.find_tensor(file, info, "blk.$l.ffn_norm").is_some() {
+            layer.ffn_norm = .Some(Norm { weights: .Some(bllama.weights.norm(file, info, "blk.$l.ffn_norm", dim)?), bias: .None, centers: false, eps: c.eps })
+        } else if c.flow == .InTurn || gguf.find_tensor(file, info, "blk.$l.${c.ffn_norm_name}.weight").is_some() {
             layer.ffn_norm = .Some(read_norm(file, info, c, "blk.$l.${c.ffn_norm_name}", dim)?)
         }
         // The larger Falcons have a norm of its own for attention.
@@ -436,7 +443,7 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
             layer.attn_norm = .Some(read_norm(file, info, c, "blk.$l.attn_norm_2", dim)?)
         }
     }
-    if c.norms_queries {
+    if c.norms_queries && !(size.scans && look != .Attends) {
         layer.q_norm = .Some(read_heads_norm(file, info, c, "blk.$l.attn_q_norm", size.heads)?)
         layer.k_norm = .Some(read_heads_norm(file, info, c, "blk.$l.attn_k_norm", size.kv_heads)?)
     }
@@ -524,6 +531,8 @@ pub struct Session {
     priv window_cells: bllama.window.Cells,
     /// By layer, then head. Layers with fewer heads than others have empty ones at the end.
     priv cache: Vec<bllama.backend.HeadCache>,
+    /// By layer, for those that keep a state. Others have nothing in it.
+    priv carried: Vec<Carried>,
     priv groups: Vec<Group>,
     /// The rotation of ordinary layers, which can depend on `ctx`.
     priv rope: bllama.backend.Rope,
@@ -562,6 +571,8 @@ pub struct Group {
     v: Vec<f32>,
     attn: Vec<f32>,
     projected: Vec<f32>,
+    /// What a layer's scan reads, then what it gives.
+    mixed: Vec<f32>,
     /// What attention adds, while the network of a parallel layer runs.
     aside: Vec<f32>,
     gate: Vec<f32>,
@@ -584,6 +595,8 @@ struct Mixture {
     results: Vec<f32>,
     /// What the network that every token goes through adds.
     shared: Vec<f32>,
+    /// What the experts read, if that is shorter than the model's vectors.
+    narrowed: Vec<f32>,
 }
 
 pub fn Session.new(c: Config, ctx: u64) -> Session {
@@ -594,6 +607,8 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
             cache.push(bllama.backend.HeadCache { keys: zeros(cells * c.head_dim), values: zeros(cells * c.value_dim) })
         }
     }
+    let carried: Vec<Carried> = []
+    if c.scan is .Some(scan) { for s in c.sizes { carried.push(if s.scans { Carried.new(scan) } else { Carried { recent: [], state: [] } }) } }
     Session {
         pos: 0,
         ctx,
@@ -601,6 +616,7 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
         cells: bllama.kv.Cells.new(ctx),
         window_cells: if c.chunks { bllama.window.Cells.in_chunks(ctx, c.window) } else { bllama.window.Cells.new(if c.window == 0 { 0 } else { ctx }, c.window) },
         cache,
+        carried,
         groups: [],
         rope: c.rope_for(ctx),
         id: std.sync.next_unique_id(),
@@ -612,12 +628,18 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
 pub fn Session.clear(mut s: Session) {
     s.cells.clear()
     s.window_cells.clear()
+    for c in mut s.carried { c.clear() }
     s.pos = 0
 }
 
 /// Keeps only the first `len` tokens, to continue from a shared prefix. `logits` keeps its old
-/// values until the next `forward`, so to get them back, keep one token less and run it again.
+/// values until the next `forward`, so to get them back, keep one token less and run it again. Forgets every token if some would have to
+/// be taken out of a layer's state, which is impossible.
 pub fn Session.truncate(mut s: Session, len: u64) {
+    if len < s.pos && !s.carried.is_empty() {
+        s.clear()
+        return
+    }
     s.window_cells.remove(len, s.cells.len())
     s.cells.truncate(len)
     s.pos = s.cells.len()
@@ -626,17 +648,22 @@ pub fn Session.truncate(mut s: Session, len: u64) {
 /// Drops the `discard` tokens after the first `keep` and moves the rest down, making room without
 /// running them again. `bllama.kv` has llama.cpp's rules for choosing both numbers.
 pub fn Session.shift(mut s: Session, keep: u64, discard: u64) {
+    if !s.carried.is_empty() {
+        s.clear()
+        return
+    }
     s.window_cells.shift(s.cells.len(), keep, discard)
     s.cells.shift(keep, discard)
     s.pos = s.cells.len()
 }
 
 /// The first tokens of a session, without the room for more.
-pub struct Saved { priv tokens: u64, priv cache: Vec<bllama.backend.HeadCache> }
+pub struct Saved { priv tokens: u64, priv cache: Vec<bllama.backend.HeadCache>, priv carried: Vec<Carried> }
 
 pub fn Saved.bytes(s: Saved) -> u64 {
     let all: u64 = 0
     for h in s.cache { all += (h.keys.len() + h.values.len()) * 4 }
+    for c in s.carried { all += c.values() * 4 }
     all
 }
 
@@ -644,18 +671,21 @@ pub fn Saved.bytes(s: Saved) -> u64 {
 pub fn Session.saved_bytes(s: Session, tokens: u64) -> u64 {
     let all: u64 = 0
     for h in s.cache { all += (h.keys.len() + h.values.len()) / s.ctx * tokens * 4 }
+    for c in s.carried { all += c.values() * 4 }
     all
 }
 
-/// Copies the first `tokens` tokens. That isn't possible if a context shift or a sliding window has moved them.
+/// Copies the first `tokens` tokens. That isn't possible if a context shift or a sliding window has moved them, or if a layer's state has
+/// more tokens in it.
 pub fn Session.save(s: Session, tokens: u64) -> Option<Saved> {
+    if !s.carried.is_empty() && tokens != s.pos { return .None }
     if !s.cells.starts_with(tokens) || !s.window_cells.is_unused() && !s.window_cells.starts_with(tokens) { return .None }
     let cache: Vec<bllama.backend.HeadCache> = Vec.with_capacity(s.cache.len())
     for h in s.cache {
         let (keys, values) = (h.keys.len() / s.ctx * tokens, h.values.len() / s.ctx * tokens)
         cache.push(bllama.backend.HeadCache { keys: h.keys[0..keys].to_vec(), values: h.values[0..values].to_vec() })
     }
-    .Some(Saved { tokens, cache })
+    .Some(Saved { tokens, cache, carried: s.carried.clone() })
 }
 
 /// Goes back to what `save` copied from a session of the same model and size.
@@ -667,13 +697,15 @@ pub fn Session.restore(mut s: Session, saved: Saved) {
         for j in 0..from.keys.len() { s.cache[i].keys[j] = from.keys[j] }
         for j in 0..from.values.len() { s.cache[i].values[j] = from.values[j] }
     }
+    s.carried = saved.carried.clone()
     s.pos = saved.tokens
     s.edits += 1
 }
 
 /// Whether the first `len` tokens can be continued after `truncate`. With a sliding window, tokens
-/// that had left the window may be gone.
+/// that had left the window may be gone, and a layer's state can't go back.
 pub fn Session.can_continue(s: Session, len: u64) -> bool {
+    if !s.carried.is_empty() && len != s.pos { return len == 0 }
     s.window_cells.is_unused() || s.window_cells.can_continue(len)
 }
 
@@ -697,8 +729,8 @@ fn Session.divide(mut s: Session, c: Config, n: u64) {
     s.groups.reserve(groups - s.groups.len())
     while s.groups.len() < groups {
         s.groups.push(Group {
-            first: 0, count: 0, x: [], start: [], normed: [], q: [], k: [], v: [], attn: [], projected: [], aside: [], gate: [], up: [], scratch: [],
-            mixture: Mixture { odds: [], picks: [], weights: [], inputs: [], outputs: [], results: [], shared: [] },
+            first: 0, count: 0, x: [], start: [], normed: [], q: [], k: [], v: [], attn: [], projected: [], mixed: [], aside: [], gate: [], up: [], scratch: [],
+            mixture: Mixture { odds: [], picks: [], weights: [], inputs: [], outputs: [], results: [], shared: [], narrowed: [] },
         })
     }
     for i in 0..groups {
@@ -897,6 +929,7 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
                 }
             }
         }
+        if w.scanner is .Some(scanner) && c.scan is .Some(scan) { scan_batch(mut s.groups, mut s.carried[l], file, scanner, scan, c) }
         bllama.backend.ComputeBackend.finish(mut s.groups, file, w, c, mut s.cache.slice_mut(base, base + w.kv_heads), sight.reach)
     }
     s.pos = s.cells.len()
@@ -929,6 +962,10 @@ pub fn Group.project(
     let kv_dim = w.kv_heads * c.head_dim
     let inner = w.inner(c)
     g.norm(file, w.attn_norm, c)
+    if w.scanner is .Some(scanner) && c.scan is .Some(scan) {
+        resize(mut g.mixed, n * scan.rows())
+        multiply(mut g.mixed, mut g.scratch, scanner.input, g.normed, n)
+    }
     if w.look != .Attends { return }
     resize(mut g.q, n * inner)
     resize(mut g.k, n * kv_dim)
@@ -1085,7 +1122,11 @@ fn normalize_all(mut x: [f32], file: [u8], norm: Option<Norm>, c: Config, len: u
         }
     } else if norm.weights is .Some(span) {
         let w = bllama.weights.bytes(file, span)
-        for i in 0..x.len() / len { bllama.backend.normalize_in_place(mut x[i * len..(i + 1) * len], w, norm.eps) }
+        // There may be different weights for each head here too.
+        for i in 0..x.len() / len {
+            let from = i * len * 4 % w.len()
+            bllama.backend.normalize_in_place(mut x[i * len..(i + 1) * len], w[from..from + len * 4], norm.eps)
+        }
     } else if !c.ones.is_empty() {
         for i in 0..x.len() / len { bllama.backend.normalize_in_place(mut x[i * len..(i + 1) * len], c.ones, norm.eps) }
     }
@@ -1128,8 +1169,16 @@ pub fn Group.finish(
         multiply(mut g.projected, mut g.scratch, w.attn_out, g.attn, n)
     } else if w.look == .Multiplies {
         multiply(mut g.projected, mut g.scratch, w.attn_out, g.normed, n)
+    } else if w.scanner is .Some(scanner) {
+        multiply(mut g.projected, mut g.scratch, scanner.output, g.mixed, n)
     } else {
         for v in mut g.projected { v = 0.0 }
+    }
+    // Falcon-H1's layers do both.
+    if w.look == .Attends && w.scanner is .Some(scanner) {
+        resize(mut g.up, n * c.dim)
+        multiply(mut g.up, mut g.scratch, scanner.output, g.mixed, n)
+        for i in 0..n * c.dim { g.projected[i] += g.up[i] }
     }
     for i in 0..n { add_bias(mut g.projected.slice_mut(i * c.dim, (i + 1) * c.dim), file, w.attn_out_bias) }
     normalize_all(mut g.projected, file, w.attn_post_norm, c, c.dim)
@@ -1156,6 +1205,7 @@ pub fn Group.finish(
         for i in 0..n * c.dim { g.aside[i] = g.projected[i] }
     }
 
+    if w.network.is_none() && w.experts.is_none() { return }
     // Otherwise `normed` still has what attention read.
     if c.reads_result { for i in 0..n * c.dim { g.normed[i] = g.projected[i] } }
     else if c.flow == .InTurn || w.ffn_norm.is_some() { g.norm(file, w.ffn_norm, c) }
@@ -1270,8 +1320,8 @@ fn Group.mix(
     let used = g.mixture.picks.len() / n
     let wide = if c.narrow == 0 { c.dim } else { c.narrow }
     if w.shrink is .Some(shrink) {
-        resize(mut g.mixture.shared, n * wide)
-        multiply(mut g.mixture.shared, mut g.scratch, shrink, g.normed, n)
+        resize(mut g.mixture.narrowed, n * wide)
+        multiply(mut g.mixture.narrowed, mut g.scratch, shrink, g.normed, n)
     }
     resize(mut g.mixture.results, n * used * wide)
     for x in 0..experts {
@@ -1282,7 +1332,7 @@ fn Group.mix(
             picked.push(p)
             let from = p / used * wide
             let by = if c.weighs_inputs { g.mixture.weights[p] } else { 1.0f32 }
-            for d in from..from + wide { g.mixture.inputs.push((if c.narrow == 0 { g.normed[d] } else { g.mixture.shared[d] }) * by) }
+            for d in from..from + wide { g.mixture.inputs.push((if c.narrow == 0 { g.normed[d] } else { g.mixture.narrowed[d] }) * by) }
         }
         let count = picked.len()
         if count == 0 { continue }
@@ -1299,7 +1349,7 @@ fn Group.mix(
         if c.gated { g.open_gates(count, hidden, c, w.limit) }
         else {
             for i in 0..count * hidden { g.gate[i] = g.up[i] }
-            bllama.backend.gelu(mut g.gate, c.gelu)
+            if c.gelu.is_empty() { bllama.backend.square_positive(mut g.gate) } else { bllama.backend.gelu(mut g.gate, c.gelu) }
         }
         let scales: Vec<f32> = []
         if c.levels_experts { for k in 0..count { scales.push(bllama.backend.level(mut g.gate.slice_mut(k * hidden, (k + 1) * hidden))) } }

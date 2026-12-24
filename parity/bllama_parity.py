@@ -1971,6 +1971,10 @@ SEES_ALL = {"dream", "llada", "llada-moe", "rnd1"}
 ENCODES = {"bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3", "neo-bert", "modern-bert", "eurobert", "gemma-embedding", "llama-embed"}
 
 
+# Architectures with layers that keep a state instead of keys and values. It can't go back, so that all tokens must be forgotten instead.
+CARRIES = {"mamba", "mamba2", "jamba", "falcon-h1", "granitehybrid", "nemotron_h", "nemotron_h_moe", "plamo2", "lfm2", "lfm2moe"}
+
+
 def architecture(model: str) -> str:
     """`general.architecture` of a file that may have tensors of types that `parse_gguf_bytes` doesn't know."""
     key = b"general.architecture"
@@ -2017,7 +2021,10 @@ def cmd_dump_cache(args: argparse.Namespace) -> int:
             metadata = parse_gguf_bytes(Path(model).read_bytes())["metadata"]
             counts = metadata.get(f"{metadata['general.architecture']}.attention.head_count_kv")
             shifts = not isinstance(counts, list) or 0 not in counts
+        carries = llm.metadata["general.architecture"] in CARRIES
         for op, a, b in cache_script(rng, llm.n_ctx(), full=index == 0, short=short):
+            if op in ("shift", "truncate") and carries:
+                op, a, b = "clear", 0, 0
             if op == "shift" and not shifts:
                 op, b = "truncate", 0
             if op == "truncate":
