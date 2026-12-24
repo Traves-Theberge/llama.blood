@@ -4,16 +4,16 @@ The aim is more speed in pure Blood, with logits that stay **bit-identical** to 
 
 ## Where we are
 
-Share of llama.cpp's speed, from the `bench-suite` record for `a66a9cc` (stories15M and stories110M, AMD Ryzen AI 7 350):
+Share of llama.cpp's speed, from the `bench-suite` record for `eb80d40` (stories15M and stories110M, AMD Ryzen AI 7 350):
 
 | Work | 1 thread | 8 threads |
 | :--- | :--- | :--- |
-| Generation, empty context | 94–115% | 90–102% |
-| Generation, 512 tokens of context | 89–113% | 90–101% |
-| Prompt, empty context | 56–69% | 51–78% |
-| Prompt, 512 tokens of context | 47–66% | 51–75% |
+| Generation, empty context | 83–113% | 88–113% |
+| Generation, 512 tokens of context | 80–115% | 87–102% |
+| Prompt, empty context | 85–112% | 83–98% |
+| Prompt, 512 tokens of context | 88–115% | 91–113% |
 
-Generation is about level, so this plan is about **prompts**. Their time on 1 thread goes to:
+Generation is about level, so this plan is about **prompts**. At `a66a9cc`, their time on 1 thread went to:
 
 | stories110M Q4_K_M | Share | stories15M F32 | Share |
 | :--- | :--- | :--- | :--- |
