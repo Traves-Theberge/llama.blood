@@ -1,0 +1,757 @@
+/// JPEG files: baseline and progressive, with the same pixels as stb_image gives on x86.
+///
+/// Damaged files matter too. Where stb_image carries on with what it has, so does this; where it gives up,
+/// so does this.
+namespace bllama.image
+
+/// How many bits the table of short codes looks at.
+const SHORT: u64 = 9
+const NO_MARKER: u64 = 0xFF
+/// Where each coefficient belongs in its block. Damaged files can count past the end.
+const ZIGZAG: [u8; 80] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
+]
+
+/// A Huffman table. All zeros until the file defines it.
+struct Codes {
+    /// The number of the symbol that starts with these bits, or 255 if its code is longer.
+    fast: [u8; 512],
+    /// For symbols that stand for a small coefficient: its value, the zeros before it, and the bits it takes in all.
+    small: [i16; 512],
+    values: [u8; 256],
+    sizes: [u8; 257],
+    /// One more than the last code of each length, moved up to 16 bits.
+    ends: [u32; 18],
+    /// What to add to a code of each length to get its symbol's number.
+    offsets: [i64; 17],
+}
+
+fn Codes.none() -> Codes {
+    Codes { fast: [0; 512], small: [0; 512], values: [0; 256], sizes: [0; 257], ends: [0; 18], offsets: [0; 17] }
+}
+
+/// Builds the table from how many codes there are of each length.
+fn Codes.build(counts: [u64; 16]) -> Codes fails { ImageError } {
+    let c = Codes.none()
+    let total: u64 = 0
+    for i in 0..16u64 {
+        for _ in 0..counts[i] {
+            c.sizes[total] = (i + 1).to_u8()
+            total += 1
+        }
+    }
+    let codes: Vec<u64> = Vec.with_capacity(total)
+    let code: u64 = 0
+    for length in 1..17u64 {
+        c.offsets[length] = codes.len().to_i64() - code.to_i64()
+        if c.sizes[codes.len()].to_u64() == length {
+            while c.sizes[codes.len()].to_u64() == length {
+                codes.push(code)
+                code += 1
+            }
+            if code > 1u64 << length { fail damaged("code lengths") }
+        }
+        c.ends[length] = (code << 16 - length).to_u32()
+        code <<= 1
+    }
+    c.ends[17] = 0xFFFFFFFF
+    c.fast = [255; 512]
+    for i in 0..total {
+        let size = c.sizes[i].to_u64()
+        if size > SHORT { continue }
+        let first = codes[i] << SHORT - size
+        for j in first..first + (1u64 << SHORT - size) { c.fast[j] = i.to_u8() }
+    }
+    c
+}
+
+/// Fills in `small`, once the symbols are known.
+fn Codes.find_small(mut c: Codes) {
+    for i in 0..512u64 {
+        let symbol = c.fast[i].to_u64()
+        if symbol == 255 { continue }
+        let (run, bits, size) = (c.values[symbol].to_i64() >> 4, c.values[symbol].to_u64() & 15, c.sizes[symbol].to_u64())
+        if bits == 0 || size + bits > SHORT { continue }
+        let value = ((i << size & 511) >> SHORT - bits).to_i64()
+        if value < bit(bits - 1) { value -= bit(bits) - 1 }
+        if value >= -128 && value <= 127 { c.small[i] = (value * 256 + run * 16 + (size + bits).to_i64()).to_i16() }
+    }
+}
+
+@inline
+fn bit(n: u64) -> i64 { (1u64 << n).to_i64() }
+
+/// The bits of a scan, which end at a marker.
+struct Scan { s: Source, buffer: u32, bits: u64, marker: u64, ended: bool }
+
+fn Scan.fill(mut r: Scan) {
+    loop {
+        let b = if r.ended { 0 } else { r.s.byte() }
+        if b == 0xFF {
+            let next = r.s.byte()
+            while next == 0xFF { next = r.s.byte() }
+            if next != 0 {
+                r.marker = next
+                r.ended = true
+                return
+            }
+        }
+        r.buffer |= b.to_u32() << (24 - r.bits).to_u32()
+        r.bits += 8
+        if r.bits > 24 { return }
+    }
+}
+
+@inline
+fn Scan.drop(mut r: Scan, n: u64) {
+    r.buffer = (r.buffer.to_u64() << n & 0xFFFFFFFF).to_u32()
+    r.bits -= n
+}
+
+fn Scan.symbol(mut r: Scan, c: Codes) -> u64 fails { ImageError } {
+    if r.bits < 16 { r.fill() }
+    let short = c.fast[(r.buffer >> 23).to_u64()].to_u64()
+    if short < 255 {
+        let size = c.sizes[short].to_u64()
+        if size > r.bits { fail damaged("code") }
+        r.drop(size)
+        return c.values[short].to_u64()
+    }
+    let top = r.buffer >> 16
+    let length = SHORT + 1
+    while top >= c.ends[length] { length += 1 }
+    if length == 17 || length > r.bits { fail damaged("code") }
+    let at = (r.buffer.to_u64() >> 32 - length).to_i64() + c.offsets[length]
+    if at < 0 || at >= 256 { fail damaged("code") }
+    r.drop(length)
+    c.values[at.to_u64()].to_u64()
+}
+
+/// The next `n` bits, or zero if the scan ends before them.
+fn Scan.take(mut r: Scan, n: u64) -> u64 {
+    if r.bits < n { r.fill() }
+    if r.bits < n { return 0 }
+    let v = r.buffer.to_u64() >> 32 - n
+    r.drop(n)
+    v
+}
+
+/// A number of `n` bits: those that start with a zero are negative.
+fn Scan.number(mut r: Scan, n: u64) -> i64 {
+    if r.bits < n { r.fill() }
+    if r.bits < n { return 0 }
+    let v = r.take(n).to_i64()
+    if v >= bit(n - 1) { v } else { v - bit(n) + 1 }
+}
+
+/// One of the picture's colours.
+struct Part {
+    id: u64,
+    /// Blocks in each unit of the picture, across and down.
+    across: u64, down: u64,
+    divisors: u64, dc: u64, ac: u64,
+    /// The last block's average, which the next one's is relative to.
+    average: i64,
+    width: u64, height: u64,
+    /// The samples, with the unused ones at the end of rows that whole units have.
+    stride: u64, samples: Vec<u8>,
+    /// The coefficients, if later scans will add to them.
+    blocks: Vec<i16>,
+}
+
+struct Jpeg {
+    r: Scan,
+    dc: Vec<Codes>, ac: Vec<Codes>, divisors: Vec<[i64; 64]>,
+    width: u64, height: u64, parts: Vec<Part>, progressive: bool,
+    /// The largest `across` and `down`, and how many units the picture has.
+    across: u64, down: u64, units_x: u64, units_y: u64,
+    /// Units between restarts, or 0.
+    interval: u64, todo: u64,
+    /// What the current scan has: which parts, which coefficients, and which of their bits.
+    order: Vec<u64>, first: u64, last: u64, high: u64, low: u64,
+    /// Blocks that have nothing more in this scan.
+    skip: u64,
+    jfif: bool, transform: std.Option<u64>, rgb: bool,
+}
+
+/// Any number of 0xFF bytes may come before a marker.
+fn is_jpeg(d: [u8]) -> bool {
+    let at: u64 = 0
+    while at < d.len() && d[at] == 0xFF { at += 1 }
+    at > 0 && at < d.len() && d[at] == 0xD8
+}
+
+fn read_jpeg(d: [u8]) -> Picture fails { ImageError } {
+    let j = Jpeg {
+        r: Scan { s: Source { d, at: 0 }, buffer: 0, bits: 0, marker: NO_MARKER, ended: false },
+        dc: [Codes.none(), Codes.none(), Codes.none(), Codes.none()], ac: [Codes.none(), Codes.none(), Codes.none(), Codes.none()],
+        divisors: [[0; 64], [0; 64], [0; 64], [0; 64]],
+        width: 0, height: 0, parts: [], progressive: false, across: 1, down: 1, units_x: 0, units_y: 0,
+        interval: 0, todo: 0, order: [], first: 0, last: 0, high: 0, low: 0, skip: 0,
+        jfif: false, transform: .None, rgb: false,
+    }
+    let _ = j.r.next_marker()
+    let m = j.r.next_marker()
+    while m != 0xC0 && m != 0xC1 && m != 0xC2 {
+        j.read_segment(m)?
+        m = j.r.next_marker()
+        while m == NO_MARKER {
+            if j.r.s.left() == 0 { fail damaged("no frame") }
+            m = j.r.next_marker()
+        }
+    }
+    j.progressive = m == 0xC2
+    j.read_frame()?
+
+    m = j.r.next_marker()
+    while m != 0xD9 {
+        if m == 0xDA {
+            j.start_scan()?
+            j.read_scan()?
+            if j.r.marker == NO_MARKER { j.r.marker = j.r.skip_junk() }
+            m = j.r.next_marker()
+            if is_restart(m) { m = j.r.next_marker() }
+        } else if m == 0xDC {
+            let length = j.r.s.be16()
+            if j.r.s.be16() != j.height || length != 4 { fail damaged("height") }
+            m = j.r.next_marker()
+        } else {
+            j.read_segment(m)?
+            m = j.r.next_marker()
+        }
+    }
+    if j.progressive { j.finish() }
+    j.to_picture()
+}
+
+fn is_restart(marker: u64) -> bool { marker >= 0xD0 && marker <= 0xD7 }
+
+/// The marker that ended the scan, or the one that comes next.
+fn Scan.next_marker(mut r: Scan) -> u64 {
+    if r.marker != NO_MARKER {
+        let m = r.marker
+        r.marker = NO_MARKER
+        return m
+    }
+    if r.s.byte() != 0xFF { return NO_MARKER }
+    let m = r.s.byte()
+    while m == 0xFF { m = r.s.byte() }
+    m
+}
+
+/// Finds the next marker after a scan that didn't end at one.
+fn Scan.skip_junk(mut r: Scan) -> u64 {
+    while r.s.left() > 0 {
+        let b = r.s.byte()
+        while b == 0xFF {
+            if r.s.left() == 0 { return NO_MARKER }
+            b = r.s.byte()
+            if b != 0 && b != 0xFF { return b }
+        }
+    }
+    NO_MARKER
+}
+
+/// A segment that isn't a frame or a scan.
+fn Jpeg.read_segment(mut j: Jpeg, marker: u64) fails { ImageError } {
+    if marker == 0xDD {
+        if j.r.s.be16() != 4 { fail damaged("restart length") }
+        j.interval = j.r.s.be16()
+        return
+    }
+    let length = j.r.s.be16().to_i64() - 2
+    if marker == 0xDB {
+        while length > 0 {
+            let kind = j.r.s.byte()
+            let (wide, table) = (kind >> 4, kind & 15)
+            if wide > 1 || table > 3 { fail damaged("divisors") }
+            for i in 0..64u64 {
+                j.divisors[table][ZIGZAG[i].to_u64()] = (if wide == 1 { j.r.s.be16() } else { j.r.s.byte() }).to_i64()
+            }
+            length -= if wide == 1 { 129 } else { 65 }
+        }
+        if length != 0 { fail damaged("divisors length") }
+    } else if marker == 0xC4 {
+        while length > 0 {
+            let kind = j.r.s.byte()
+            let (class, table) = (kind >> 4, kind & 15)
+            if class > 1 || table > 3 { fail damaged("codes") }
+            let counts: [u64; 16] = [0; 16]
+            let total: u64 = 0
+            for i in 0..16u64 {
+                counts[i] = j.r.s.byte()
+                total += counts[i]
+            }
+            if total > 256 { fail damaged("codes") }
+            let codes = Codes.build(counts)?
+            for i in 0..total { codes.values[i] = j.r.s.byte().to_u8() }
+            if class == 0 {
+                j.dc[table] = codes
+            } else {
+                codes.find_small()
+                j.ac[table] = codes
+            }
+            length -= 17 + total.to_i64()
+        }
+        if length != 0 { fail damaged("codes length") }
+    } else if marker >= 0xE0 && marker <= 0xEF || marker == 0xFE {
+        if length < 0 { fail damaged("segment length") }
+        let left = length.to_u64()
+        if marker == 0xE0 && left >= 5 {
+            // "JFIF"
+            if j.r.s.has([0x4A, 0x46, 0x49, 0x46, 0]) { j.jfif = true }
+            left -= 5
+        } else if marker == 0xEE && left >= 12 {
+            // "Adobe"
+            let adobe = j.r.s.has([0x41, 0x64, 0x6F, 0x62, 0x65, 0])
+            left -= 6
+            if adobe {
+                j.r.s.skip(5)
+                j.transform = .Some(j.r.s.byte())
+                left -= 6
+            }
+        }
+        j.r.s.skip(left)
+    } else {
+        fail damaged("unknown segment")
+    }
+}
+
+/// Reads as many bytes as `text` has, and says whether they are the same.
+fn Source.has(mut s: Source, text: [u8]) -> bool {
+    let same = true
+    for b in text { if s.byte() != b.to_u64() { same = false } }
+    same
+}
+
+fn Jpeg.read_frame(mut j: Jpeg) fails { ImageError } {
+    let length = j.r.s.be16()
+    if length < 11 { fail damaged("frame length") }
+    if j.r.s.byte() != 8 { fail damaged("bits per sample") }
+    j.height = j.r.s.be16()
+    j.width = j.r.s.be16()
+    if j.height == 0 || j.width == 0 { fail damaged("no pixels") }
+    let count = j.r.s.byte()
+    if count != 1 && count != 3 && count != 4 { fail damaged("number of colours") }
+    if length != 8 + 3 * count { fail damaged("frame length") }
+    let named: u64 = 0
+    // "RGB"
+    let letters: [u64; 3] = [0x52, 0x47, 0x42]
+    for i in 0..count {
+        let id = j.r.s.byte()
+        if count == 3 && id == letters[i] { named += 1 }
+        let shape = j.r.s.byte()
+        let (across, down) = (shape >> 4, shape & 15)
+        if across == 0 || across > 4 || down == 0 || down > 4 { fail damaged("colour size") }
+        let divisors = j.r.s.byte()
+        if divisors > 3 { fail damaged("divisors") }
+        j.across = std.num.max(j.across, across)
+        j.down = std.num.max(j.down, down)
+        j.parts.push(Part { id, across, down, divisors, dc: 0, ac: 0, average: 0, width: 0, height: 0, stride: 0, samples: [], blocks: [] })
+    }
+    j.rgb = named == 3
+    for p in j.parts { if j.across % p.across != 0 || j.down % p.down != 0 { fail damaged("colour size") } }
+    j.units_x = (j.width + j.across * 8 - 1) / (j.across * 8)
+    j.units_y = (j.height + j.down * 8 - 1) / (j.down * 8)
+    let bytes = j.width * j.height * 3
+    for p in j.parts { bytes += j.units_x * p.across * j.units_y * p.down * (if j.progressive { 192 } else { 64 }) }
+    if bytes > MOST_BYTES { fail .TooLarge }
+    for p in mut j.parts {
+        p.width = (j.width * p.across + j.across - 1) / j.across
+        p.height = (j.height * p.down + j.down - 1) / j.down
+        p.stride = j.units_x * p.across * 8
+        let size = p.stride * j.units_y * p.down * 8
+        p.samples = std.Vec.filled(size, 0u8)
+        if j.progressive { p.blocks = std.Vec.filled(size, 0i16) }
+    }
+}
+
+fn Jpeg.start_scan(mut j: Jpeg) fails { ImageError } {
+    let length = j.r.s.be16()
+    let count = j.r.s.byte()
+    if count < 1 || count > j.parts.len() || length != 6 + 2 * count { fail damaged("scan length") }
+    j.order.clear()
+    for _ in 0..count {
+        let id = j.r.s.byte()
+        let tables = j.r.s.byte()
+        let which: u64 = 0
+        while which < j.parts.len() && j.parts[which].id != id { which += 1 }
+        if which == j.parts.len() || tables >> 4 > 3 || tables & 15 > 3 { fail damaged("scan") }
+        j.parts[which].dc = tables >> 4
+        j.parts[which].ac = tables & 15
+        j.order.push(which)
+    }
+    j.first = j.r.s.byte()
+    j.last = j.r.s.byte()
+    let bits = j.r.s.byte()
+    j.high = bits >> 4
+    j.low = bits & 15
+    if j.progressive {
+        if j.first > 63 || j.last > 63 || j.first > j.last || j.high > 13 || j.low > 13 { fail damaged("scan") }
+    } else if j.first != 0 || bits != 0 {
+        fail damaged("scan")
+    }
+}
+
+/// Starts afresh, as after a restart marker.
+fn Jpeg.reset(mut j: Jpeg) {
+    j.r.bits = 0
+    j.r.buffer = 0
+    j.r.ended = false
+    j.r.marker = NO_MARKER
+    for p in mut j.parts { p.average = 0 }
+    j.todo = if j.interval > 0 { j.interval } else { 0x7FFFFFFF }
+    j.skip = 0
+}
+
+fn Jpeg.read_scan(mut j: Jpeg) fails { ImageError } {
+    j.reset()
+    if j.order.len() == 1 {
+        // Only the blocks that the picture needs, row by row.
+        let n = j.order[0]
+        let (across, down) = ((j.parts[n].width + 7) / 8, (j.parts[n].height + 7) / 8)
+        for y in 0..down {
+            for x in 0..across {
+                if !j.progressive {
+                    j.read_block(n, x, y)?
+                } else if !j.r.ended {
+                    if j.first == 0 { j.read_average(n, x, y)? } else { j.read_detail(n, x, y)? }
+                }
+                if j.at_end() { return }
+            }
+        }
+        return
+    }
+    for unit_y in 0..j.units_y {
+        for unit_x in 0..j.units_x {
+            for k in 0..j.order.len() {
+                let n = j.order[k]
+                let (across, down) = (j.parts[n].across, j.parts[n].down)
+                for y in 0..down {
+                    for x in 0..across {
+                        let (block_x, block_y) = (unit_x * across + x, unit_y * down + y)
+                        if j.progressive { j.read_average(n, block_x, block_y)? } else { j.read_block(n, block_x, block_y)? }
+                    }
+                }
+            }
+            if j.at_end() { return }
+        }
+    }
+}
+
+/// Counts a unit. True if a restart is due, but isn't there.
+fn Jpeg.at_end(mut j: Jpeg) -> bool {
+    j.todo -= 1
+    if j.todo > 0 { return false }
+    if j.r.bits < 24 { j.r.fill() }
+    if !is_restart(j.r.marker) { return true }
+    j.reset()
+    false
+}
+
+/// The low 16 bits, as C's `short` keeps them.
+@inline
+fn short(x: i64) -> i16 { ((x + 32768 & 65535) - 32768).to_i16() }
+
+/// Reads how a block's average differs from the last block's, and returns it times `scale`.
+fn Jpeg.next_average(mut j: Jpeg, n: u64, scale: i64) -> i16 fails { ImageError } {
+    if j.r.bits < 16 { j.r.fill() }
+    let bits = j.r.symbol(j.dc[j.parts[n].dc])?
+    if bits > 15 { fail damaged("average") }
+    if bits > 0 { j.parts[n].average += j.r.number(bits) }
+    let average = j.parts[n].average * scale
+    if average < -32768 || average > 32767 { fail damaged("average") }
+    average.to_i16()
+}
+
+/// A whole block, turned into samples.
+fn Jpeg.read_block(mut j: Jpeg, n: u64, x: u64, y: u64) fails { ImageError } {
+    let table = j.parts[n].divisors
+    let block: [i16; 64] = [0; 64]
+    block[0] = j.next_average(n, j.divisors[table][0])?
+    let k: u64 = 1
+    while k < 64 {
+        let (run, value, end) = next_detail(mut j.r, j.ac[j.parts[n].ac])?
+        if end > 0 { break }
+        k += run
+        if run < 16 {
+            let to = ZIGZAG[k].to_u64()
+            block[to] = short(value * j.divisors[table][to])
+            k += 1
+        }
+    }
+    j.parts[n].draw(block, x, y)
+}
+
+/// The next coefficient after an average: the zeros before it, and its value. A run of 16 has no value.
+/// If the block has no more, the third number is 1 or higher: how many blocks end here, in progressive files.
+fn next_detail(mut r: Scan, codes: Codes) -> (u64, i64, u64) fails { ImageError } {
+    if r.bits < 16 { r.fill() }
+    let small = codes.small[(r.buffer >> 23).to_u64()].to_i64()
+    if small != 0 {
+        let size = (small & 15).to_u64()
+        if size > r.bits { fail damaged("code") }
+        r.drop(size)
+        return ((small >> 4 & 15).to_u64(), small >> 8, 0)
+    }
+    let symbol = r.symbol(codes)?
+    let (run, bits) = (symbol >> 4, symbol & 15)
+    if bits > 0 { return (run, r.number(bits), 0) }
+    if run == 15 { return (16, 0, 0) }
+    (0, 0, run + 1)
+}
+
+fn Part.block(p: Part, x: u64, y: u64) -> u64 { (y * (p.stride / 8) + x) * 64 }
+
+/// Progressive: a block's average, or one more bit of it.
+fn Jpeg.read_average(mut j: Jpeg, n: u64, x: u64, y: u64) fails { ImageError } {
+    if j.last != 0 { fail damaged("scan") }
+    if j.r.bits < 16 { j.r.fill() }
+    let at = j.parts[n].block(x, y)
+    if j.high == 0 {
+        j.parts[n].blocks[at] = j.next_average(n, bit(j.low))?
+    } else if j.r.take(1) == 1 {
+        j.parts[n].blocks[at] = short(j.parts[n].blocks[at].to_i64() + bit(j.low))
+    }
+}
+
+/// Progressive: some of a block's other coefficients, or one more bit of them.
+fn Jpeg.read_detail(mut j: Jpeg, n: u64, x: u64, y: u64) fails { ImageError } {
+    let (at, table) = (j.parts[n].block(x, y), j.parts[n].ac)
+    if j.high > 0 {
+        let (skip, first, last, new) = (j.skip, j.first, j.last, bit(j.low))
+        refine(mut j.r, j.ac[table], mut j.parts[n], at, mut skip, first, last, new)?
+        j.skip = skip
+        return
+    }
+    if j.skip > 0 {
+        j.skip -= 1
+        return
+    }
+    let k = j.first
+    while k <= j.last {
+        let (run, value, end) = next_detail(mut j.r, j.ac[table])?
+        if end > 0 {
+            // `end` - 1 is how many bits the number of blocks has after its first.
+            j.skip = (1u64 << end - 1) - 1
+            if end > 1 { j.skip += j.r.take(end - 1) }
+            return
+        }
+        k += run
+        if run < 16 {
+            j.parts[n].blocks[at + ZIGZAG[k].to_u64()] = short(value * bit(j.low))
+            k += 1
+        }
+    }
+}
+
+/// Reads another bit for each coefficient of the block at `start` that isn't zero, and puts new ones between them.
+fn refine(mut r: Scan, codes: Codes, mut p: Part, start: u64, mut skip: u64, first: u64, last: u64, new: i64) fails { ImageError } {
+    if skip > 0 {
+        skip -= 1
+        for k in first..last + 1 {
+            let at = start + ZIGZAG[k].to_u64()
+            if p.blocks[at] != 0 { p.blocks[at] = refined(mut r, p.blocks[at], new) }
+        }
+        return
+    }
+    let k = first
+    while k <= last {
+        let symbol = r.symbol(codes)?
+        let (run, value) = (symbol >> 4, 0i64)
+        if symbol & 15 == 0 {
+            if run < 15 {
+                skip = (1u64 << run) - 1
+                if run > 0 { skip += r.take(run) }
+                // Past every coefficient that is left.
+                run = 64
+            }
+        } else {
+            if symbol & 15 != 1 { fail damaged("code") }
+            value = if r.take(1) == 1 { new } else { -new }
+        }
+        while k <= last {
+            let at = start + ZIGZAG[k].to_u64()
+            k += 1
+            if p.blocks[at] != 0 {
+                p.blocks[at] = refined(mut r, p.blocks[at], new)
+            } else {
+                if run == 0 {
+                    p.blocks[at] = short(value)
+                    break
+                }
+                run -= 1
+            }
+        }
+    }
+}
+
+fn refined(mut r: Scan, old: i16, new: i64) -> i16 {
+    let v = old.to_i64()
+    if r.take(1) == 0 || v & new != 0 { return old }
+    short(if v > 0 { v + new } else { v - new })
+}
+
+/// Turns a progressive picture's coefficients into samples.
+fn Jpeg.finish(mut j: Jpeg) {
+    for p in mut j.parts {
+        for y in 0..(p.height + 7) / 8 {
+            for x in 0..(p.width + 7) / 8 {
+                let at = p.block(x, y)
+                let block: [i16; 64] = [0; 64]
+                for i in 0..64u64 { block[i] = short(p.blocks[at + i].to_i64() * j.divisors[p.divisors][i]) }
+                p.draw(block, x, y)
+            }
+        }
+    }
+}
+
+/// Turns the coefficients of the block at `x`, `y` into its samples.
+fn Part.draw(mut p: Part, block: [i16; 64], x: u64, y: u64) { to_samples(block, mut p.samples[(y * p.stride + x) * 8..], p.stride) }
+
+/// The inverse cosine transform, down the columns and then along the rows.
+fn to_samples(block: [i16; 64], mut out: [u8], stride: u64) {
+    let v: [i32; 64] = [0; 64]
+    for i in 0..64u64 { v[i] = block[i].to_i32() }
+    for x in 0..8u64 { transform(mut v, x, 8, 512, 10) }
+    // The bias also moves the samples from around 0 to around 128.
+    for y in 0..8u64 {
+        transform(mut v, y * 8, 1, 16842752, 17)
+        for x in 0..8u64 { out[y * stride + x] = byte(v[y * 8 + x]) }
+    }
+}
+
+@inline
+fn byte(x: i32) -> u8 { std.num.clamp(x, 0, 255).to_u8() }
+
+/// One dimension of it, for the 8 numbers from `at` that are `step` apart. Sums wrap at 16 bits and results
+/// stop there, as in stb_image's SSE2 version: other versions differ for blocks that no encoder makes.
+@inline
+fn transform(mut v: [i32; 64], at: u64, step: u64, bias: i32, shift: i32) {
+    let (s0, s1, s2, s3) = (v[at], v[at + step], v[at + 2 * step], v[at + 3 * step])
+    let (s4, s5, s6, s7) = (v[at + 4 * step], v[at + 5 * step], v[at + 6 * step], v[at + 7 * step])
+    let (sum, difference) = (wrapped(s0 + s4) * 4096 + bias, wrapped(s0 - s4) * 4096 + bias)
+    let (e2, e3) = (s2 * 2217 - s6 * 5350, s2 * 5352 + s6 * 2217)
+    let (a0, a1, a2, a3) = (sum + e3, difference + e2, difference - e2, sum - e3)
+    let (outer, inner) = (wrapped(s1 + s7), wrapped(s3 + s5))
+    let (o4, o5) = (outer * 1131 + inner * 4816, outer * 4816 - inner * 5681)
+    let b3 = o4 - s7 * 6811 - s3 * 8034
+    let b2 = o5 + s5 * 6813 - s1 * 1597
+    let b1 = o5 - s7 * 8034 + s3 * 4552
+    let b0 = o4 - s5 * 1597 + s1 * 4552
+    v[at] = limited(a0 + b0 >> shift)
+    v[at + step] = limited(a1 + b1 >> shift)
+    v[at + 2 * step] = limited(a2 + b2 >> shift)
+    v[at + 3 * step] = limited(a3 + b3 >> shift)
+    v[at + 4 * step] = limited(a3 - b3 >> shift)
+    v[at + 5 * step] = limited(a2 - b2 >> shift)
+    v[at + 6 * step] = limited(a1 - b1 >> shift)
+    v[at + 7 * step] = limited(a0 - b0 >> shift)
+}
+
+@inline
+fn wrapped(x: i32) -> i32 { (x + 32768 & 65535) - 32768 }
+
+@inline
+fn limited(x: i32) -> i32 { std.num.clamp(x, -32768, 32767) }
+
+/// Brings every colour to the picture's size, and turns them into red, green and blue.
+fn Jpeg.to_picture(j: Jpeg) -> Picture {
+    let rgb: Vec<u8> = std.Vec.filled(j.width * j.height * 3, 0u8)
+    let count = j.parts.len()
+    let lines: Vec<Vec<u8>> = []
+    for _ in 0..count { lines.push(std.Vec.filled(j.width + 3, 0u8)) }
+    let adobe = j.transform.unwrap_or(9)
+    let plain = count == 3 && (j.rgb || adobe == 0 && !j.jfif)
+    for y in 0..j.height {
+        for k in 0..count { j.stretch(j.parts[k], y, mut lines[k]) }
+        let row = y * j.width * 3
+        for x in 0..j.width {
+            let first = lines[0][x]
+            let (r, g, b) = if count == 1 {
+                (first, first, first)
+            } else if plain || count == 4 && adobe == 0 {
+                (first, lines[1][x], lines[2][x])
+            } else {
+                from_ycc(first, lines[1][x], lines[2][x])
+            }
+            if count == 4 && adobe <= 2 && adobe != 1 {
+                // Printing colours: the fourth is black, and the others are inverted if they were YCC.
+                let black = lines[3][x]
+                let turned: u8 = if adobe == 2 { 255 } else { 0 }
+                r = times(r ^ turned, black)
+                g = times(g ^ turned, black)
+                b = times(b ^ turned, black)
+            }
+            rgb[row + x * 3] = r
+            rgb[row + x * 3 + 1] = g
+            rgb[row + x * 3 + 2] = b
+        }
+    }
+    Picture { width: j.width, height: j.height, rgb }
+}
+
+/// `a * b / 255`, rounded.
+fn times(a: u8, b: u8) -> u8 {
+    let t = a.to_u32() * b.to_u32() + 128
+    (t + (t >> 8) >> 8).to_u8()
+}
+
+@inline
+fn from_ycc(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
+    let (level, blue, red) = ((y.to_i32() << 20) + 524288, cb.to_i32() - 128, cr.to_i32() - 128)
+    let green = level - red * 748800 + (blue * -360960 & -65536)
+    (byte(level + red * 1470208 >> 20), byte(green >> 20), byte(level + blue * 1858048 >> 20))
+}
+
+/// Row `y` of the picture from a part that may have fewer rows and columns.
+fn Jpeg.stretch(j: Jpeg, p: Part, y: u64, mut out: [u8]) {
+    let (across, down) = (j.across / p.across, j.down / p.down)
+    let width = (j.width + across - 1) / across
+    // The row that `y` is in, and the nearest one on its other side.
+    let from = y / down
+    let below = (y % down) >= down / 2
+    let other = if below { from + 1 } else if from > 0 { from - 1 } else { 0 }
+    let near = p.samples[std.num.min(from, p.height - 1) * p.stride..]
+    let far = p.samples[std.num.min(other, p.height - 1) * p.stride..]
+    if across == 1 && down == 2 {
+        for x in 0..width { out[x] = (near[x].to_u32() * 3 + far[x].to_u32() + 2 >> 2).to_u8() }
+    } else if across == 2 && down == 1 {
+        stretch_across(near, width, mut out)
+    } else if across == 2 && down == 2 {
+        stretch_both(near, far, width, mut out)
+    } else {
+        for x in 0..width { for i in 0..across { if x * across + i < out.len() { out[x * across + i] = near[x] } } }
+    }
+}
+
+fn stretch_across(d: [u8], width: u64, mut out: [u8]) {
+    out[0] = d[0]
+    if width == 1 {
+        out[1] = d[0]
+        return
+    }
+    out[1] = (d[0].to_u32() * 3 + d[1].to_u32() + 2 >> 2).to_u8()
+    for x in 1..width - 1 {
+        let n = d[x].to_u32() * 3 + 2
+        out[x * 2] = (n + d[x - 1].to_u32() >> 2).to_u8()
+        out[x * 2 + 1] = (n + d[x + 1].to_u32() >> 2).to_u8()
+    }
+    // stb_image weighs these two the other way around.
+    out[width * 2 - 2] = (d[width - 2].to_u32() * 3 + d[width - 1].to_u32() + 2 >> 2).to_u8()
+    out[width * 2 - 1] = d[width - 1]
+}
+
+fn stretch_both(near: [u8], far: [u8], width: u64, mut out: [u8]) {
+    let last = near[0].to_u32() * 3 + far[0].to_u32()
+    out[0] = (last + 2 >> 2).to_u8()
+    for x in 1..width {
+        let next = near[x].to_u32() * 3 + far[x].to_u32()
+        out[x * 2 - 1] = (last * 3 + next + 8 >> 4).to_u8()
+        out[x * 2] = (next * 3 + last + 8 >> 4).to_u8()
+        last = next
+    }
+    out[width * 2 - 1] = (last + 2 >> 2).to_u8()
+}

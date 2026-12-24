@@ -1,0 +1,171 @@
+/// Changing the size of pictures as Pillow does, in whole numbers, and cutting them into tiles.
+namespace bllama.image
+
+/// How to weigh the pixels around a point: with a cubic curve, or Lanczos's windowed sine.
+@derive(Copy, Eq, Show)
+pub enum Filter { Cubic, Lanczos }
+
+/// Bits after the point in a weight. A sum of weighted bytes fits in 32 bits.
+const WEIGHT_BITS: i32 = 22
+/// Half of 1, to round with.
+const HALF: i32 = 2097152
+/// The largest side that a picture may get.
+const MOST_SIDE: u64 = 65536
+
+fn Filter.reach(f: Filter) -> f64 { if f == .Cubic { 2.0 } else { 3.0 } }
+
+/// The weight of a pixel at distance `x` from the point.
+fn Filter.at(f: Filter, x: f64) -> f64 {
+    if f == .Lanczos { return if x >= -3.0 && x < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 } }
+    let d = std.f64.abs(x)
+    if d < 1.0 { return (1.5 * d - 2.5) * d * d + 1.0 }
+    if d < 2.0 { return (((d - 5.0) * d + 8.0) * d - 4.0) * -0.5 }
+    0.0
+}
+
+fn sinc(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    let turned = x * 3.141592653589793
+    std.f64.sin(turned) / turned
+}
+
+/// For each new pixel of a row or column, the first old one that it is made of, and the weights from there.
+struct Weights { first: Vec<u64>, count: Vec<u64>, most: u64, all: Vec<i32> }
+
+fn Weights.new(old: u64, new: u64, filter: Filter) -> Weights {
+    let scale = old.to_f64() / new.to_f64()
+    let spread = std.f64.max(scale, 1.0)
+    let reach = filter.reach() * spread
+    let most = std.f64.ceil(reach).to_u64() * 2 + 1
+    let w = Weights { first: Vec.with_capacity(new), count: Vec.with_capacity(new), most, all: Vec.with_capacity(new * most) }
+    let row: Vec<f64> = Vec.with_capacity(most)
+    for i in 0..new {
+        let centre = (i.to_f64() + 0.5) * scale
+        let from = centre - reach + 0.5
+        let first: u64 = if from <= 0.0 { 0 } else { from.to_u64() }
+        let count = std.num.min((centre + reach + 0.5).to_u64(), old) - first
+        row.clear()
+        let sum: f64 = 0.0
+        for x in 0..count {
+            let v = filter.at(((x + first).to_f64() - centre + 0.5) * (1.0 / spread))
+            row.push(v)
+            sum += v
+        }
+        for x in 0..most {
+            let v = if x >= count { 0.0 } else if sum != 0.0 { row[x] / sum } else { row[x] }
+            w.all.push((v * 4194304.0 + (if v < 0.0 { -0.5 } else { 0.5 })).to_i32())
+        }
+        w.first.push(first)
+        w.count.push(count)
+    }
+    w
+}
+
+/// Adds up a row's or column's weighted bytes, and rounds.
+@inline
+fn rounded(sum: i32) -> u8 { std.num.clamp(sum >> WEIGHT_BITS, 0, 255).to_u8() }
+
+/// The picture at another size, without keeping its proportions.
+pub fn Picture.resized(p: Picture, width: u64, height: u64, filter: Filter) -> Picture fails { ImageError } {
+    if width == 0 || height == 0 || width > MOST_SIDE || height > MOST_SIDE || width * height * 3 > MOST_BYTES { fail .TooLarge }
+    if width * p.height * 3 > MOST_BYTES { fail .TooLarge }
+    if width == p.width { return p.with_height(height, filter) }
+    let wide = p.with_width(width, filter)
+    if height == p.height { wide } else { wide.with_height(height, filter) }
+}
+
+fn Picture.with_width(p: Picture, width: u64, filter: Filter) -> Picture {
+    let w = Weights.new(p.width, width, filter)
+    let rgb: Vec<u8> = Vec.with_capacity(width * p.height * 3)
+    for y in 0..p.height {
+        let row = p.rgb[y * p.width * 3..(y + 1) * p.width * 3]
+        for x in 0..width {
+            let weights = w.all[x * w.most..x * w.most + w.count[x]]
+            let near = row[w.first[x] * 3..(w.first[x] + w.count[x]) * 3]
+            let sum: [i32; 3] = [HALF; 3]
+            for i in 0..weights.len() { for c in 0..3u64 { sum[c] += near[i * 3 + c].to_i32() * weights[i] } }
+            for c in 0..3u64 { rgb.push(rounded(sum[c])) }
+        }
+    }
+    Picture { width, height: p.height, rgb }
+}
+
+fn Picture.with_height(p: Picture, height: u64, filter: Filter) -> Picture {
+    if height == p.height { return Picture { width: p.width, height, rgb: p.rgb.clone() } }
+    let w = Weights.new(p.height, height, filter)
+    let size = p.width * 3
+    let rgb: Vec<u8> = Vec.with_capacity(size * height)
+    let sums: Vec<i32> = std.Vec.filled(size, 0i32)
+    for y in 0..height {
+        for s in mut sums { s = HALF }
+        for i in 0..w.count[y] {
+            let row = p.rgb[(w.first[y] + i) * size..(w.first[y] + i + 1) * size]
+            let weight = w.all[y * w.most + i]
+            for x in 0..size { sums[x] += row[x].to_i32() * weight }
+        }
+        for s in sums { rgb.push(rounded(s)) }
+    }
+    Picture { width: p.width, height, rgb }
+}
+
+/// The picture in the middle of a black one of this size, as large as fits. Its proportions stay.
+pub fn Picture.fitted(p: Picture, width: u64, height: u64, filter: Filter) -> Picture fails { ImageError } {
+    if width == 0 || height == 0 || width > MOST_SIDE || height > MOST_SIDE || width * height * 3 > MOST_BYTES { fail .TooLarge }
+    if p.width == width && p.height == height { return p.resized(width, height, filter)? }
+    let scale = std.f32.min(width.to_f32() / p.width.to_f32(), height.to_f32() / p.height.to_f32())
+    let inner = p.resized(
+        std.num.min(std.f32.ceil(p.width.to_f32() * scale).to_u64(), width),
+        std.num.min(std.f32.ceil(p.height.to_f32() * scale).to_u64(), height), filter)?
+    let rgb: Vec<u8> = std.Vec.filled(width * height * 3, 0u8)
+    let (left, top) = ((width - inner.width) / 2, (height - inner.height) / 2)
+    for y in 0..inner.height {
+        let to = ((top + y) * width + left) * 3
+        for i in 0..inner.width * 3 { rgb[to + i] = inner.rgb[y * inner.width * 3 + i] }
+    }
+    Picture { width, height, rgb }
+}
+
+/// The part of the picture whose top left corner is at `x`, `y`.
+pub fn Picture.cut(p: Picture, x: u64, y: u64, width: u64, height: u64) -> Picture {
+    let rgb: Vec<u8> = Vec.with_capacity(width * height * 3)
+    for r in y..y + height { for i in (r * p.width + x) * 3..(r * p.width + x + width) * 3 { rgb.push(p.rgb[i]) } }
+    Picture { width, height, rgb }
+}
+
+/// A picture in square tiles, row by row, and the whole picture made as small as one tile.
+pub struct Tiles { pub across: u64, pub down: u64, pub overview: Picture, pub tiles: Vec<Picture> }
+
+/// Cuts a picture into tiles of `side` pixels, like Idefics 3 and SmolVLM. `longest` is what to stretch the
+/// longer side to first, or 0 for files that don't say, which use the nearest whole number of tiles.
+pub fn Picture.tiled(p: Picture, side: u64, longest: u64) -> Tiles fails { ImageError } {
+    let (width, height) = if longest > 0 { p.stretched(longest) } else { (whole(p.width, side), whole(p.height, side)) }
+    let (across, down) = ((width + side - 1) / side, (height + side - 1) / side)
+    let (large, overview) = if longest > 0 {
+        let large = p.resized(width, height, .Lanczos)?.resized(across * side, down * side, .Lanczos)?
+        let small = large.resized(side, side, .Lanczos)?
+        (large, small)
+    } else {
+        (p.fitted(width, height, .Cubic)?, p.resized(side, side, .Cubic)?)
+    }
+    let tiles: Vec<Picture> = []
+    for y in 0..down { for x in 0..across { tiles.push(large.cut(x * side, y * side, side, side)) } }
+    Tiles { across, down, overview, tiles }
+}
+
+/// The size with a longer side of `longest`, and the other side even.
+fn Picture.stretched(p: Picture, longest: u64) -> (u64, u64) {
+    let proportion = p.width.to_f64() / p.height.to_f64()
+    let n = longest.to_f64()
+    if p.width >= p.height {
+        let height = (n / proportion).to_u64()
+        (longest, height + height % 2)
+    } else {
+        let width = (n * proportion).to_u64()
+        (width + width % 2, longest)
+    }
+}
+
+/// The multiple of `side` nearest to `size`, but not 0.
+fn whole(size: u64, side: u64) -> u64 {
+    std.num.max(std.f32.round(size.to_f32() / side.to_f32()).to_u64() * side, side)
+}

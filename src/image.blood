@@ -1,0 +1,51 @@
+/// Pictures from files, with the same pixels as llama.cpp gets from stb_image.
+///
+/// A file is not trusted: every length in it is checked against the bytes that are there, and a picture's
+/// size against `MOST_BYTES`, before anything is read or allocated.
+namespace bllama.image
+
+@derive(Show)
+pub enum ImageError {
+    /// Not a kind of picture that bllama reads.
+    Unknown,
+    Damaged { why: str },
+    TooLarge,
+}
+
+/// Red, green and blue for each pixel, row by row from the top.
+pub struct Picture { pub width: u64, pub height: u64, pub rgb: Vec<u8> }
+
+/// The most bytes that a picture may take while it is read, and the longest side: stb_image's limits.
+const MOST_BYTES: u64 = 1073741824
+const LONGEST_SIDE: u64 = 16777216
+
+pub fn read(d: [u8]) -> Picture fails { ImageError } {
+    if is_png(d) { return read_png(d)? }
+    if is_jpeg(d) { return read_jpeg(d)? }
+    fail .Unknown
+}
+
+fn damaged(why: str) -> ImageError { .Damaged { why: why.clone() } }
+
+/// Bytes read in order. As in stb_image, there are only zeros after the end.
+struct Source { d: [u8], at: u64 }
+
+fn Source.byte(mut s: Source) -> u64 {
+    if s.at >= s.d.len() { return 0 }
+    s.at += 1
+    s.d[s.at - 1].to_u64()
+}
+
+fn Source.be16(mut s: Source) -> u64 {
+    let high = s.byte()
+    high << 8 | s.byte()
+}
+
+fn Source.be32(mut s: Source) -> u64 {
+    let high = s.be16()
+    high << 16 | s.be16()
+}
+
+fn Source.left(s: Source) -> u64 { s.d.len() - s.at }
+
+fn Source.skip(mut s: Source, n: u64) { s.at += std.num.min(n, s.left()) }
