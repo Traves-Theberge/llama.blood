@@ -90,7 +90,7 @@ pub fn Crew.new(size: u64) -> Crew {
         parts.push_linear(std.sync.Mutex.new(Part {
             cache: bllama.backend.HeadCache { keys: [], values: [] }, q: [], out: [], scores: [],
             heads: bllama.backend.Heads { count: 0, kv_count: 0, dim: 0, value_dim: 0, scale: 1.0, cap: 0.0, squeeze: 1.0, tilt: 0.0 }, sinks: [], first: 0,
-            reach: bllama.backend.Reach { cells: 0, holes: [], gaps: [] },
+            reach: bllama.backend.Reach { cells: 0, holes: [], gaps: [], spot: .None },
         }))
     }
     Crew {
@@ -266,6 +266,7 @@ fn Crew.attend(
             p.reach.cells = r.cells
             p.reach.holes.clear()
             for t in r.holes { p.reach.holes.push(t) }
+            p.reach.spot = r.spot
             p.reach.gaps.clear()
             for gap in r.gaps { p.reach.gaps.push(gap) }
         }

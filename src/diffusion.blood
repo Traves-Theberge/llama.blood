@@ -62,7 +62,7 @@ pub fn generate(
     m: bllama.model.Model, file: [u8], t: bllama.tokenizer.Tokenizer, plan: Plan, prompt: [u32], watch: |[u32], u64| -> (),
 ) -> Vec<u32> needs { bllama.backend.ComputeBackend } fails { PlanError } {
     let .Some(mask) = mask(file) else { fail .NotForThis }
-    if !m.config.sees_all || mask.to_u64() >= m.config.vocab { fail .NotForThis }
+    if !m.config.sees_all || !m.config.guesses || mask.to_u64() >= m.config.vocab { fail .NotForThis }
     if prompt.is_empty() || prompt.len() >= plan.length { fail .BadLength }
     let blocks = if plan.block == 0 { 1 } else { plan.length / plan.block }
     if plan.steps == 0 || plan.block != 0 && (plan.length % plan.block != 0 || plan.steps % blocks != 0) { fail .BadBlocks }

@@ -1967,20 +1967,42 @@ def cache_script(rng: random.Random, n_ctx: int, full: bool, short: bool) -> lis
 # Architectures in which every token sees the whole text, so that there is no next token.
 SEES_ALL = {"dream", "llada", "llada-moe", "rnd1"}
 
+# Architectures without logits, for which the vector of each token takes their place.
+ENCODES = {"bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3", "neo-bert", "modern-bert", "eurobert", "gemma-embedding"}
+
+
+def architecture(model: str) -> str:
+    """`general.architecture` of a file that may have tensors of types that `parse_gguf_bytes` doesn't know."""
+    key = b"general.architecture"
+    with open(model, "rb") as f:
+        start = f.read(1 << 20)
+    at = start.index(struct.pack("<Q", len(key)) + key) + 8 + len(key)
+    kind, size = struct.unpack_from("<IQ", start, at)
+    if kind != 8:
+        raise ValueError("general.architecture isn't text")
+    return start[at + 12 : at + 12 + size].decode()
+
+
+def open_whole(model: str, n_ctx: int) -> Any:
+    """The model with full precision for keys and values, set up for `read_whole` if it needs that."""
+    from llama_cpp import Llama  # type: ignore
+
+    more = {"embedding": True, "pooling_type": 0} if architecture(model) in ENCODES else {}
+    return Llama(model_path=model, n_ctx=n_ctx, logits_all=True, type_k=0, type_v=0, verbose=False, **more)
+
 
 def cmd_dump_cache(args: argparse.Namespace) -> int:
     """Run context shifts, truncations and clears in llama.cpp and record a hash of the logits after each."""
     import llama_cpp  # type: ignore
-    from llama_cpp import Llama  # type: ignore
 
     runs = []
     for index, model in enumerate(args.model):
         rng = random.Random(args.seed + index)
         short = args.short and Path(model).stat().st_size > 100_000_000
-        llm = Llama(model_path=model, n_ctx=256, logits_all=True, type_k=0, type_v=0, verbose=False)
+        llm = open_whole(model, 256)
         memory = llama_cpp.llama_get_memory(llm.ctx)
         steps = []
-        if llm.metadata["general.architecture"] in SEES_ALL:
+        if llm.metadata["general.architecture"] in SEES_ALL | ENCODES:
             for count in (1, 2, 3, 33, 100, 256):
                 tokens = [rng.randrange(llm.n_vocab()) for _ in range(count)]
                 digest = hashlib.sha256(read_whole(llm, tokens).astype("<f4").tobytes())
@@ -2083,7 +2105,7 @@ SUITE_PROMPTS = [
 
 
 def read_whole(llm: Any, tokens: list[int]) -> Any:
-    """The logits of every token of a text evaluated as one batch. llama-cpp-python can't do it for models without a cache."""
+    """The logits, or the vectors if there are none, of every token of a text evaluated as one batch. llama-cpp-python can't do it for models without a cache."""
     import llama_cpp  # type: ignore
     import numpy as np  # type: ignore
 
@@ -2095,7 +2117,10 @@ def read_whole(llm: Any, tokens: list[int]) -> Any:
     if llama_cpp.llama_decode(llm.ctx, batch) != 0:
         raise ValueError("llama_decode failed")
     llama_cpp.llama_batch_free(batch)
-    logits = np.ctypeslib.as_array(llama_cpp.llama_get_logits(llm.ctx), shape=(len(tokens), llm.n_vocab()))
+    if llm.metadata["general.architecture"] in ENCODES:
+        logits = np.ctypeslib.as_array(llama_cpp.llama_get_embeddings(llm.ctx), shape=(len(tokens), llm.n_embd()))
+    else:
+        logits = np.ctypeslib.as_array(llama_cpp.llama_get_logits(llm.ctx), shape=(len(tokens), llm.n_vocab()))
     return np.array(logits, dtype=np.float32)
 
 
@@ -2117,13 +2142,10 @@ def whole_text_jobs(llm: Any, max_tokens: int) -> tuple[list[dict[str, Any]], li
 def cmd_parity_suite(args: argparse.Namespace) -> int:
     """Teacher-force llama.cpp's greedy tokens through bllama and compare logits at every step."""
     import numpy as np  # type: ignore
-    from llama_cpp import Llama  # type: ignore
 
-    llm = Llama(
-        model_path=args.model, n_ctx=args.n_ctx, logits_all=True, type_k=0, type_v=0, verbose=False
-    )
+    llm = open_whole(args.model, args.n_ctx)
     jobs, refs = [], []
-    whole = llm.metadata["general.architecture"] in SEES_ALL
+    whole = llm.metadata["general.architecture"] in SEES_ALL | ENCODES
     if whole:
         jobs, refs = whole_text_jobs(llm, args.max_tokens)
     for prompt in [] if whole else SUITE_PROMPTS:

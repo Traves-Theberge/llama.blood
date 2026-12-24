@@ -21,6 +21,9 @@ SPECIAL = [b"<|endoftext|>", b"<|im_start|>", b"<|im_end|>"]
 
 BASE = {"dim": 48, "heads": 4, "kv": 2, "head_dim": 12, "hidden": 80, "layers": 3, "floats": {}, "ints": {}, "strs": {}, "bools": {}}
 SWA = {"attention.sliding_window": 7}
+SEES_BOTH = {"attention.causal": False}
+SUMS = {"kv": 4, "centers": True, "norm_bias": True, "embedding_norm": True, "kinds": 2, "pre": [], "post": ["attn_output_norm", "layer_output_norm"], "norms": False,
+        "bools": SEES_BOTH}
 MODELS: dict[str, dict] = {
     "llama-bias": {"arch": "llama", "bias": "qkvogud"},
     "llama-headdim": {"arch": "llama", "head_dim": 16, "hidden": 77, "own_output": True},
@@ -271,6 +274,27 @@ MODELS: dict[str, dict] = {
     "llada": {"arch": "llada", "head_dim": 16, "own_output": True, "bias": "ogud", "factors": {"rope_freqs": (1.0, 8.0)}},
     "llada-moe": {"arch": "llada-moe", "own_output": True, "qk_norm": True, "experts": (8, 3), "ints": {"expert_feed_forward_length": 36}},
     "rnd1": {"arch": "rnd1", "head_dim": 16, "qk_norm": True, "experts": (8, 3), "ints": {"expert_feed_forward_length": 36}},
+    # These have no logits, only a vector for each token. The first ones normalize sums instead of what a layer's parts read.
+    "bert": {"arch": "bert", **SUMS, "gate": False, "bias": "qkvoud", "positions": True},
+    "bert-rank": {"arch": "bert", **SUMS, "gate": False, "bias": "qkvoud", "positions": True, "judge": ("cls.weight", "cls.bias", "cls.output.weight", "cls.output.bias"),
+                  "ints": {"pooling_type": 4}},
+    "nomic-bert": {"arch": "nomic-bert", **SUMS, "ints": {"pooling_type": 1}},
+    "nomic-bert-moe": {"arch": "nomic-bert-moe", **SUMS, "gate": False, "bias": "qkvo", "layers": 4, "experts": (8, 3), "every": 2, "ints": {"moe_every_n_layers": 2, "pooling_type": 1}},
+    "jina-bert-v2": {"arch": "jina-bert-v2", **SUMS, "bias": "qkvoud", "heads": 6, "kv": 6, "head_dim": 8, "ints": {"pooling_type": 1}},
+    "jina-bert-v2-joined": {"arch": "jina-bert-v2", **SUMS, "post": ["attn_output_norm", "attn_norm_2", "layer_output_norm"], "merged": True, "bias": "qkvoud", "qk_norm": True,
+                            "whole": True, "judge": ("cls.weight", "cls.bias"), "ints": {"pooling_type": 4}},
+    "jina-bert-v2-plain": {"arch": "jina-bert-v2", **SUMS, "gate": False, "bias": "qkvoud"},
+    "jina-bert-v3": {"arch": "jina-bert-v3", **SUMS, "gate": False, "bias": "qkvoud", "ints": {"pooling_type": 1}},
+    "neo-bert": {"arch": "neo-bert", "fused": True, "kv": 4, "merged": True, "last_norm": "enc.output_norm", "bools": SEES_BOTH, "ints": {"pooling_type": 2}},
+    "modern-bert": {"arch": "modern-bert", "centers": True, "fused": True, "kv": 4, "merged": True, "embedding_norm": True, "starts_plain": True, "bools": SEES_BOTH,
+                    "layers": 7, "ints": {"attention.sliding_window": 9, "pooling_type": 1}, "floats": {"rope.freq_base": 160000.0}},
+    "modern-bert-f16": {"arch": "modern-bert", "centers": True, "fused": True, "kv": 4, "merged": True, "embedding_norm": True, "bools": SEES_BOTH, "strs": {"hidden_activation": "gelu_new"},
+                        "kind": GGMLQuantizationType.F16},
+    "modern-bert-rank": {"arch": "modern-bert", "centers": True, "fused": True, "kv": 4, "merged": True, "embedding_norm": True, "bools": SEES_BOTH, "strs": {"hidden_activation": "silu"},
+                         "judge": ("cls.weight", "cls.norm.weight", "cls.output.weight", "cls.output.bias"), "ints": {"pooling_type": 4}},
+    "eurobert": {"arch": "eurobert", "bools": SEES_BOTH, "ints": {"pooling_type": 3}},
+    "gemma-embedding": {"arch": "gemma-embedding", "head_dim": 16, "kv": 1, "post": True, "qk_norm": True, "layers": 7, "ints": {"attention.sliding_window": 8, "pooling_type": 1},
+                        "floats": {"rope.freq_base": 1000000.0}, "refines": 72},
     "smallthinker-plain": {"arch": "smallthinker", "own_output": True, "experts": (8, 3), "ints": {"expert_feed_forward_length": 36, "expert_gating_func": 1}},
 }
 
@@ -397,7 +421,22 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     if m.get("embedding_norm"):
         norm("token_embd_norm", dim)
     if m.get("norms", True):
-        norm("output_norm", dim)
+        norm(m.get("last_norm", "output_norm"), dim)
+    if m.get("kinds"):
+        w.add_token_type_count(m["kinds"])
+        w.add_tensor("token_types.weight", (rng.standard_normal((m["kinds"], dim)) * 0.5).astype(np.float32))
+    for key in m.get("judge", ()):
+        # The last matrix has one row, and the first one too if it is alone.
+        rows = 1 if "output" in key or len(m["judge"]) == 2 else dim
+        if key == "cls.norm.weight":
+            norm("cls.norm", rows)
+        else:
+            tensor(key, *((rows,) if key.endswith("bias") else (rows, dim)), scale=0.1)
+    if m.get("refines"):
+        for number, (rows, cols) in {2: (m["refines"], dim), 3: (dim, m["refines"])}.items():
+            w.add_uint32(f"{m['arch']}.dense_{number}_feat_in", cols)
+            w.add_uint32(f"{m['arch']}.dense_{number}_feat_out", rows)
+            tensor(f"dense_{number}.weight", rows, cols, scale=cols**-0.5)
     for key, (low, high) in m.get("factors", {}).items():
         w.add_tensor(f"{key}.weight", np.linspace(low, high, m.get("turned", hd) // 2, dtype=np.float32))
     s = dim**-0.5
@@ -410,7 +449,7 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             heads, kv, hidden = sizes[i]
             inner, kv_dim = heads * hd, kv * hd
         for key in m.get("pre", ["attn_norm", "ffn_norm"]):
-            if (heads or key != "attn_norm") and (hidden or key != "ffn_norm"):
+            if (i or not m.get("starts_plain") or key != "attn_norm") and (heads or key != "attn_norm") and (hidden or key != "ffn_norm"):
                 norm(f"{b}{key}", dim)
         post = m.get("post", [])
         for key in ["post_attention_norm", "post_ffw_norm"] if post is True else post:
@@ -474,7 +513,8 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             if m.get("joined"):
                 tensor(f"{b}ffn_gate_up_exps.weight", experts, expert_hidden * 2, reads, scale=s * strong)
             else:
-                tensor(f"{b}ffn_gate_exps.weight", experts, expert_hidden, reads, scale=s * strong)
+                if m.get("gate", True):
+                    tensor(f"{b}ffn_gate_exps.weight", experts, expert_hidden, reads, scale=s * strong)
                 tensor(f"{b}ffn_up_exps.weight", experts, expert_hidden, reads, scale=s * strong)
             tensor(f"{b}ffn_down_exps.weight", experts, reads, expert_hidden, scale=s / strong**2)
             if reads != dim:
@@ -499,7 +539,7 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             tensor(f"{b}ffn_up_shexp.weight", size * (2 if m.get("shared_joined") else 1), dim, scale=s)
             tensor(f"{b}ffn_down_shexp.weight", dim, size, scale=s)
         biased = {"q": ("attn_q", inner), "k": ("attn_k", kv_dim), "v": ("attn_v", kv_dim), "o": ("attn_output", dim),
-                  "g": ("ffn_gate", hidden), "u": ("ffn_up", hidden), "d": ("ffn_down", dim), "a": ("attn_qkv", inner + 2 * kv_dim)}
+                  "g": ("ffn_gate", hidden), "u": ("ffn_up", hidden * (2 if m.get("merged") and m.get("kinds") else 1)), "d": ("ffn_down", dim), "a": ("attn_qkv", inner + 2 * kv_dim)}
         for letter in m.get("bias", ""):
             tensor(f"{b}{biased[letter][0]}.bias", biased[letter][1], scale=0.3)
     if m.get("answers"):

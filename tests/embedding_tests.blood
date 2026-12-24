@@ -59,7 +59,8 @@ test "every kind of pooling is made from the states of the tokens" {
         for d in 0..mean[0].len() {
             let sum = 0.0f64
             for v in each { sum += v[d].to_f64() }
-            assert (sum / each.len().to_f64()).to_f32() == mean[0][d]
+            // Added as `f32`s, which rounds differently.
+            assert close((sum / each.len().to_f64()).to_f32(), mean[0][d])
         }
         // Without a scoring matrix the score is the first number of the state.
         e.embedder.pooling = .Rank

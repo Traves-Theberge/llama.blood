@@ -210,7 +210,8 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
     let n = prompt.len()
     let how = e.embedder.pooling
     // llama-server can run a prompt in parts only if just its last token counts. It keeps a cell free for a reply then.
-    if (how == .Last || how == .Rank) && n >= e.ctx { fail .Failed { why: too_long(n, e.ctx) } }
+    let whole = e.model.config.sees_all
+    if (how == .Last || how == .Rank) && !whole && n >= e.ctx { fail .Failed { why: too_long(n, e.ctx) } }
     if n > e.ctx {
         let why = too_long(n, e.ctx)
         why.message = "input ($n tokens) is larger than the max context size (${e.ctx} tokens). skipping"
@@ -218,35 +219,30 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
     }
     let dim = e.model.config.dim
     let out: Vec<Vec<f32>> = []
-    let sums: Vec<f64> = []
+    let every: Vec<f32> = []
+    let averages = how == .Mean || how == .Rank && e.embedder.judge.averages
+    let takes_first = how == .First || how == .Rank && whole
     let last: Vec<f32> = []
     s.empty()
     let at: u64 = 0
     while at < n {
         if patience.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
-        let end = std.num.min(at + bllama.model.BATCH, n)
-        let all = how == .Each || how == .Mean || how == .First && at == 0
+        let end = if whole { n } else { std.num.min(at + bllama.model.BATCH, n) }
+        let all = how == .Each || averages || takes_first && at == 0
         let states = e.model.states(e.file, mut s.session, prompt[at..end], all) catch { why => fail unrunnable(why) }
-        match how {
-            .Each => for i in 0..end - at { out.push(states[i * dim..(i + 1) * dim].to_vec()) },
-            .Mean => {
-                if at == 0 { for _d in 0..dim { sums.push(0.0) } }
-                for i in 0..states.len() { sums[i % dim] += states[i].to_f64() }
-            },
-            .First => if at == 0 { last = states[0..dim].to_vec() },
-            .Last | .Rank => last = states,
-        }
+        if how == .Each { states = e.model.refiner.refine(e.file, e.model.config, states) }
+        if how == .Each { for i in 0..end - at { out.push(states[i * dim..(i + 1) * dim].to_vec()) } }
+        else if averages { for v in states { every.push(v) } }
+        else if !takes_first { last = states }
+        else if at == 0 { last = states[0..dim].to_vec() }
         at = end
     }
     s.empty()
+    if averages { last = bllama.model.average(every, dim) }
     match how {
         .Each => {},
-        .Mean => {
-            for x in sums { last.push((x / n.to_f64()).to_f32()) }
-            out.push(normalized(last, normalize))
-        },
-        .First | .Last => out.push(normalized(last, normalize)),
-        .Rank => out.push([e.embedder.judge.score(e.file, last)]),
+        .Mean | .First | .Last => out.push(normalized(e.model.refiner.refine(e.file, e.model.config, last), normalize)),
+        .Rank => out.push([e.embedder.judge.score(e.file, e.model.config, last)]),
     }
     out
 }

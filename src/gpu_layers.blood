@@ -273,7 +273,7 @@ fn Board.settle(mut b: Board, file: [u8], m: bllama.model.Model, card: Card, ctx
         b.leanings.push(if m.layers[l].experts is .Some(e) { e.leaning.clone() } else { [] })
     }
     if b.layers.len() == c.layers && bllama.ptx.block_size(m.output.kind).is_some() {
-        let placed = try { (b.place_norm(file, .Some(m.output_norm))?, b.place(file, m.output, c.vocab)?) }
+        let placed = try { (b.place_norm(file, m.output_norm)?, b.place(file, m.output, c.vocab)?) }
         if placed is .Ok(output) { b.output = .Some(output) }
     }
     Accelerator.release(held)

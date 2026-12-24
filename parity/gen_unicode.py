@@ -56,12 +56,15 @@ pub fn lower(c: u32) -> u32 {
 
 /// The letter that a code point with accents starts with, or itself.
 pub fn base(c: u32) -> u32 {
+    // No letter before À has an accent.
+    if c < 0xC0 { return c }
     let run = below(BASE, c.to_u64(), 42)
     if c.to_u64() < run >> 42 || c.to_u64() > (run >> 21 & MASK) { c } else { (run & MASK).to_u32() }
 }
 
 /// Where a mark goes among others after the same letter; 0 for what isn't a mark.
 fn order(c: u32) -> u64 {
+    if c < 0x300 { return 0 }
     let run = below(ORDERS, c.to_u64(), 29)
     if c.to_u64() < run >> 29 || c.to_u64() > (run >> 8 & MASK) { 0 } else { run & 255 }
 }
@@ -73,6 +76,10 @@ fn decompose(c: u32, mut out: Vec<u32>) {
         out.push(0x1100 + i / 588)
         out.push(0x1161 + i % 588 / 28)
         if i % 28 != 0 { out.push(0x11A7 + i % 28) }
+        return
+    }
+    if c < 0xC0 {
+        out.push(c)
         return
     }
     let row = below(PARTS, c.to_u64(), 42)
@@ -88,6 +95,7 @@ fn decompose(c: u32, mut out: Vec<u32>) {
 fn compose(a: u32, b: u32) -> u32 {
     if a >= 0x1100 && a < 0x1100 + 19 && b >= 0x1161 && b < 0x1161 + 21 { return 0xAC00 + ((a - 0x1100) * 21 + b - 0x1161) * 28 }
     if a >= 0xAC00 && a < 0xAC00 + 11172 && (a - 0xAC00) % 28 == 0 && b > 0x11A7 && b < 0x11A7 + 28 { return a + b - 0x11A7 }
+    if b < 0x300 { return 0 }
     let pair = a.to_u64() << 21 | b.to_u64()
     let row = below(WHOLES, pair, 21)
     if row >> 21 == pair { (row & MASK).to_u32() } else { 0 }

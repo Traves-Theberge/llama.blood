@@ -136,6 +136,15 @@ test "models that read a whole text at once" {
     }
 }
 
+test "BERT and other models that only make vectors" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in [
+            "bert", "bert-rank", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v2-joined", "jina-bert-v2-plain", "jina-bert-v3",
+            "neo-bert", "modern-bert", "modern-bert-f16", "modern-bert-rank", "eurobert", "gemma-embedding",
+        ] { arch(name)? }
+    }
+}
+
 fn arch(name: str) -> ()
 needs { std.sys.Env, std.sys.Fs, std.test.Asserts, bllama.backend.ComputeBackend }
 fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, bllama.model.ModelError } {

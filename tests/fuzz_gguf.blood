@@ -188,11 +188,20 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
             let text: Vec<u32> = []
             for _k in 0..1 + t.pick(ctx + 1) { text.push(if t.pick(16) == 15 { t.draw<u32>() } else { t.pick(model.config.vocab).to_u32() }) }
             let result = try {
-                let logits = model.read(file, mut session, text)?
-                assert logits.len() == text.len() * model.config.vocab
+                let made = model.read(file, mut session, text)?
+                assert made.len() == text.len() * (if model.config.guesses { model.config.vocab } else { model.config.dim })
                 "ok"
             } catch { e => "$e" }
             seen.add("read: $result")
+        }
+        if !model.config.guesses {
+            let result = try {
+                let judge = bllama.model.Judge.load(file, info, model.config)?
+                let states = model.states(file, mut session, [0], true)?
+                let _score = judge.score(file, model.config, bllama.model.average(states, model.config.dim))
+                "ok"
+            } catch { e => "$e" }
+            seen.add("judge: $result")
         }
         let refused = try {
             model.forward(file, mut session, 0)?
@@ -229,15 +238,18 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
 @derive(Copy, Eq, Show)
 enum Source { Noise, Damaged, Mistakes, Valid }
 
-/// Runs one case.
-fn run_case(mut t: std.Tape, mut seen: Tally, source: Source)
+/// Bytes of the largest files that the `shrink` tests use: the VM hasn't enough memory for every model.
+const SMALL: u64 = 32768
+
+/// Runs one case, unless its file has more than `most` bytes.
+fn run_case(mut t: std.Tape, mut seen: Tally, source: Source, most: u64)
 needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
     if source == .Noise {
         let file = if t.pick(4) == 3 { t.bytes(256) } else { bllama.fuzz_files.word_salad(mut t) }
         use_file(mut t, mut seen, file)
         return
     }
-    let vocab = [bllama.fuzz_files.Vocab.None, bllama.fuzz_files.Vocab.Bpe, bllama.fuzz_files.Vocab.SentencePiece][t.pick(3)]
+    let vocab = [bllama.fuzz_files.Vocab.None, bllama.fuzz_files.Vocab.Bpe, bllama.fuzz_files.Vocab.SentencePiece, bllama.fuzz_files.Vocab.WordPiece, bllama.fuzz_files.Vocab.Unigram][t.pick(5)]
     let with_model = vocab == .None || t.pick(3) == 0
     let mistakes = bllama.fuzz_files.Mistakes { format: 0, meaning: 0 }
     if source == .Mistakes {
@@ -248,6 +260,7 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
     }
     let file = bllama.fuzz_files.build(mut t, mistakes, vocab, with_model)
     if source == .Damaged { bllama.fuzz_files.damage(mut t, mut file) }
+    if file.len() > most { return }
     use_file(mut t, mut seen, file)
 }
 
@@ -274,7 +287,7 @@ fails { std.Malformed, std.Overflow } {
         if trace || i % block == 0 { std.sys.Stdio.eprintln("$source seeds from $seed") }
         let started = std.perf.now_ns()
         let t = std.tape.fresh(seed)
-        run_case(mut t, mut seen, source)
+        run_case(mut t, mut seen, source, std.u64.MAX)
         let took = std.perf.now_ns() - started
         if took > slowest {
             slowest = took
@@ -323,6 +336,7 @@ test "fuzz: valid" {
         let seen = fuzz(.Valid, 4000)?
         reached(seen, [
             "tokenizer: llama", "tokenizer: gpt2", "forward: ok", "forward: ModelError.ContextFull", "forward: ModelError.UnknownToken",
+            "tokenizer: bert", "tokenizer: t5", "judge: ok", "model: bert", "model: nomic-bert-moe", "model: jina-bert-v2", "model: neo-bert", "model: modern-bert",
             "read: ok", "read: ModelError.ContextFull", "read: ModelError.UnknownToken",
             "chat: ok", "chat: unknown template", "sample: ok", "server: ok",
         ])
@@ -423,27 +437,27 @@ test "every shorter copy of a file is rejected" {
 test "shrink: noise" (seed: u64, mut t: std.Tape) {
     provide { bllama.backend.SingleThread, NoMeter } {
         let seen = Tally { counts: Map.new() }
-        run_case(mut t, mut seen, .Noise)
+        run_case(mut t, mut seen, .Noise, SMALL)
     }
 }
 
 test "shrink: damaged" (seed: u64, mut t: std.Tape) {
     provide { bllama.backend.SingleThread, NoMeter } {
         let seen = Tally { counts: Map.new() }
-        run_case(mut t, mut seen, .Damaged)
+        run_case(mut t, mut seen, .Damaged, SMALL)
     }
 }
 
 test "shrink: mistakes" (seed: u64, mut t: std.Tape) {
     provide { bllama.backend.SingleThread, NoMeter } {
         let seen = Tally { counts: Map.new() }
-        run_case(mut t, mut seen, .Mistakes)
+        run_case(mut t, mut seen, .Mistakes, SMALL)
     }
 }
 
 test "shrink: valid" (seed: u64, mut t: std.Tape) {
     provide { bllama.backend.SingleThread, NoMeter } {
         let seen = Tally { counts: Map.new() }
-        run_case(mut t, mut seen, .Valid)
+        run_case(mut t, mut seen, .Valid, SMALL)
     }
 }

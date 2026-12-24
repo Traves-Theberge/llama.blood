@@ -82,7 +82,11 @@ pub struct HeadCache { pub keys: Vec<f32>, pub values: Vec<f32> }
 
 /// A token attends to the first `cells` cache cells, except `holes`. For models whose scores depend on the distance, `gaps` has the
 /// distance to each cell as a negative number.
-pub struct Reach { pub cells: u64, pub holes: Vec<u64>, pub gaps: Vec<f32> }
+pub struct Reach { pub cells: u64, pub holes: Vec<u64>, pub gaps: Vec<f32>, pub spot: Option<Spot> }
+
+/// Where a token is among others that see it, which is instead of `gaps`, and how far away the ones that it sees may be.
+@derive(Copy)
+pub struct Spot { pub at: u64, pub near: u64 }
 
 /// Bytes of rows that `multiply` works on at a time.
 const ROWS_IN_CACHE: u64 = 12288
@@ -386,6 +390,12 @@ pub fn gate_gelu(mut gate: [f32], up: [f32], table: [u16]) {
     }
 }
 
+/// `gate_gelu` without a table.
+pub fn gate_exact_gelu(mut gate: [f32], up: [f32]) { for i in 0..gate.len() { gate[i] = exact_gelu(gate[i]) * up[i] } }
+
+/// ggml's `ggml_vec_gelu_erf_f32` for one value.
+pub fn exact_gelu(x: f32) -> f32 { 0.5f32 * x * (1.0f32 + bllama.mathf.erf(x * 0.70710678118654752440)) }
+
 /// Squares what is positive and turns the rest into 0.
 pub fn square_positive(mut x: [f32]) {
     for v in mut x { v = if v > 0.0 { v * v } else { 0.0 } }
@@ -420,6 +430,13 @@ fn weigh(mut scores: [f32], reach: Reach, heads: Heads, slope: f32, sink: Option
     if heads.cap != 0.0 { soften(mut scores, heads.squeeze, heads.cap) }
     for s in mut scores { s *= heads.scale }
     for t in 0..reach.gaps.len() { scores[t] = std.f32.fma(slope, reach.gaps[t], scores[t]) }
+    if reach.spot is .Some(spot) {
+        for t in 0..scores.len() {
+            let away = if t > spot.at { t - spot.at } else { spot.at - t }
+            if away > spot.near { scores[t] = std.f32.NEG_INFINITY }
+            else if heads.tilt != 0.0 { scores[t] = std.f32.fma(slope, -away.to_f32(), scores[t]) }
+        }
+    }
     for t in reach.holes { scores[t] = std.f32.NEG_INFINITY }
     softmax_beside(mut scores, true, sink)
 }
