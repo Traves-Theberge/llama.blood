@@ -86,17 +86,15 @@ pub fn exp(x: f32) -> f32 {
     std.f32.fma(s2, j, s2) * s1
 }
 
-/// `exp` of 8 values, with the same bits.
-pub fn exp8(x: [f32; 8]) -> [f32; 8] {
-    let most: f32 = 0.0
-    for v in x { most = if std.f32.abs(v) <= most { most } else { std.f32.abs(v) } }
-    let out: [f32; 8] = [0.0; 8]
+/// `exp` of 8 values, with the same bits. Minus infinity is common, so it gives its 0 without `exp_far`.
+@inline(always)
+pub fn exp_x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0)
+    let none = x == std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+    let v = std.simd.f32x8.select(none, zero, x)
     // Beyond this, or for NaN, some lane may need `exp`'s last steps.
-    if !(most < 87.0) {
-        for k in 0..8u64 { out[k] = exp(x[k]) }
-        return out
-    }
-    let v = std.simd.f32x8.from_array(x)
+    let near = (v < std.simd.f32x8.splat(87.0)) & (v > std.simd.f32x8.splat(-87.0))
+    if !std.simd.boolx8.all(near) { return exp_far(x) }
     let shifter = std.simd.f32x8.splat(12582912.0)
     let z = bllama.fma.x8(v, std.simd.f32x8.splat(1.44269502), shifter)
     let n = std.simd.f32x8.sub(shifter, z)
@@ -109,8 +107,19 @@ pub fn exp8(x: [f32; 8]) -> [f32; 8] {
     let high = bllama.fma.x8(std.simd.f32x8.splat(0.00824739039), b, std.simd.f32x8.splat(0.0418997668))
     let low = bllama.fma.x8(std.simd.f32x8.splat(0.166683957), b, std.simd.f32x8.splat(0.499991268))
     let j = bllama.fma.x8(bllama.fma.x8(high, u, low), u, std.simd.f32x8.mul(std.simd.f32x8.splat(0.999999404), b))
-    bllama.fma.x8(k, j, k).to_array()
+    std.simd.f32x8.select(none, zero, bllama.fma.x8(k, j, k))
 }
+
+/// `exp_x8` when some value needs `exp`'s last steps.
+@cold
+fn exp_far(x: simd<f32, 8>) -> simd<f32, 8> {
+    let v = x.to_array()
+    for k in 0..8u64 { v[k] = exp(v[k]) }
+    std.simd.f32x8.from_array(v)
+}
+
+/// `exp_x8` for an array.
+pub fn exp8(x: [f32; 8]) -> [f32; 8] { exp_x8(std.simd.f32x8.from_array(x)).to_array() }
 
 /// `tanhf` of a finite value, correctly rounded like glibc's. Compared for every F32 from 2^-31 to 22.
 pub fn tanh(x: f32) -> f32 {

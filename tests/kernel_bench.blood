@@ -81,6 +81,26 @@ pub fn bench_attention(mut b: std.perf.Bencher) -> u64 {
     out[0].to_bits().to_u64()
 }
 
+/// Attention of a 32-token batch with one head over 256 cells.
+fn run_attention(mut b: std.perf.Bencher, dim: u64) -> u64 {
+    let q: Vec<f32> = []
+    for i in 0..32 * dim { q.push((i * 13 % 101).to_f32() / 50.0 - 1.0) }
+    let keys: Vec<f32> = []
+    for i in 0..256 * dim { keys.push((i * 31 % 103).to_f32() / 50.0 - 1.0) }
+    let cache = [bllama.backend.HeadCache { keys: keys.clone(), values: keys }]
+    let out: Vec<f32> = q.clone()
+    let heads = bllama.backend.Heads { count: 1, kv_count: 1, dim, scale: 0.125, cap: 0.0 }
+    let reach: Vec<bllama.backend.Reach> = []
+    for i in 0..32u64 { reach.push(bllama.backend.Reach { cells: 225 + i, holes: [] }) }
+    while b.step() { bllama.backend.attend(mut out, q, cache, heads, reach) }
+    let sum: u64 = 0
+    for v in out { sum = sum.wrapping_mul(31).wrapping_add(v.to_bits().to_u64()) }
+    sum
+}
+
+pub fn bench_batch_attention_48(mut b: std.perf.Bencher) -> u64 { run_attention(mut b, 48) }
+pub fn bench_batch_attention_64(mut b: std.perf.Bencher) -> u64 { run_attention(mut b, 64) }
+
 /// The softmax in it.
 pub fn bench_softmax(mut b: std.perf.Bencher) -> u64 {
     let x: Vec<f32> = []

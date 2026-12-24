@@ -1,0 +1,221 @@
+/// Attention for 8 queries at once: Checklist Item #12.
+///
+/// The queries of a batch look at the same keys and values, so lane `i` of every vector here belongs to
+/// query `i`. Each lane adds in the order of `attend_cells`, which is ggml's, so all results have the same bits.
+namespace bllama.backend
+
+/// How many queries go together.
+const QUERIES: u64 = 8
+
+/// Dimensions that `mix_cells` works on at once, each with a running total.
+const MIX_DIMS: u64 = 8
+
+/// 8 queries of one token group for the same keys and values, and scratch space.
+struct Eight {
+    /// Where each query and its result start.
+    at: [u64; 8],
+    /// Which `Reach` each query has.
+    token: [u64; 8],
+    /// The first value of each query, then the second of each, and so on.
+    q: Vec<f32>,
+    /// A score, later a weight, of the first cell for each query, then of the second, and so on.
+    scores: Vec<f32>,
+}
+
+fn Eight.new() -> Eight { Eight { at: [0; 8], token: [0; 8], q: [], scores: [] } }
+
+/// `attend_cells` for each query. No score may have a cap.
+fn Eight.attend(mut e: Eight, mut out: [f32], q: [f32], cache: HeadCache, heads: Heads, reach: [Reach]) {
+    let dim = heads.dim
+    let cells: u64 = 0
+    for t in e.token { cells = std.num.max(cells, reach[t].cells) }
+    e.q.clear()
+    e.q.reserve(dim * QUERIES)
+    for d in 0..dim { for at in e.at { e.q.push(q[at + d]) } }
+    let wanted = cells * QUERIES
+    e.scores.truncate(wanted)
+    e.scores.reserve(wanted - e.scores.len())
+    while e.scores.len() < wanted { e.scores.push(0.0) }
+
+    score_cells(mut e.scores, e.q, cache.keys[0..cells * dim], heads.scale)
+    // The batch's later tokens reach further than its earlier ones.
+    for i in 0..QUERIES {
+        let r: view Reach = reach[e.token[i]]
+        for t in r.cells..cells { e.scores[t * QUERIES + i] = std.f32.NEG_INFINITY }
+        for t in r.holes { e.scores[t * QUERIES + i] = std.f32.NEG_INFINITY }
+    }
+    weigh_cells(mut e.scores)
+    mix_cells(mut out, e.at, e.scores, cache.values[0..cells * dim], dim)
+}
+
+/// Sets the 8 scaled scores of every cell.
+fn score_cells(mut scores: [f32], q: [f32], keys: [f32], scale: f32) {
+    let cells = scores.len() / QUERIES
+    let row = keys.len() / cells * 4
+    let fours = cells / 4
+    for t in 0..fours { score_some(mut scores[t * 4 * QUERIES..(t + 1) * 4 * QUERIES], q, keys[t * row..(t + 1) * row], scale, Four {}) }
+    let done = fours * 4
+    if done < cells { score_some(mut scores[done * QUERIES..cells * QUERIES], q, keys[fours * row..], scale, One {}) }
+}
+
+/// `score_cells` for a few cells at a time, so that each part of the queries is read once for all of them.
+/// The totals that `dot` keeps in 32 lanes are 32 vectors here, added up in the order of `sum_totals`.
+@inline(never)
+fn score_some<W: Width>(mut scores: [f32], q: [f32], keys: [f32], scale: f32, width: W) {
+    let n = width.count()
+    let dim = q.len() / QUERIES
+    let whole = dim / 32 * 32
+    let by = std.simd.f32x8.splat(scale)
+    let zero = std.simd.f32x8.splat(0.0)
+    for part in 0..scores.len() / (n * QUERIES) {
+        let some = keys[part * n * dim..(part + 1) * n * dim]
+        let total: [simd<f32, 8>; 4] = [zero; 4]
+        if whole != 0 {
+            let s0 = add_lanes(q, some, dim, 0, width)
+            let s4 = add_lanes(q, some, dim, 4, width)
+            let s1 = add_lanes(q, some, dim, 1, width)
+            let s5 = add_lanes(q, some, dim, 5, width)
+            for c in 0..n { total[c] = std.simd.f32x8.add(std.simd.f32x8.add(s0[c], s4[c]), std.simd.f32x8.add(s1[c], s5[c])) }
+            let s2 = add_lanes(q, some, dim, 2, width)
+            let s6 = add_lanes(q, some, dim, 6, width)
+            let s3 = add_lanes(q, some, dim, 3, width)
+            let s7 = add_lanes(q, some, dim, 7, width)
+            for c in 0..n {
+                let right = std.simd.f32x8.add(std.simd.f32x8.add(s2[c], s6[c]), std.simd.f32x8.add(s3[c], s7[c]))
+                total[c] = std.simd.f32x8.add(total[c], right)
+            }
+        }
+        for j in whole..dim {
+            let a = std.simd.f32x8.load_slice(q, j * QUERIES)
+            for c in 0..n {
+                let b = std.simd.f32x8.splat(some[c * dim + j])
+                // As in `bllama.quant.add_last`.
+                total[c] = if j < dim / 4 * 4 { std.simd.f32x8.add(total[c], std.simd.f32x8.mul(a, b)) } else { bllama.fma.x8(a, b, total[c]) }
+            }
+        }
+        for c in 0..n { std.simd.f32x8.store_slice(std.simd.f32x8.mul(total[c], by), mut scores, (part * n + c) * QUERIES) }
+    }
+}
+
+/// The sum of lanes `j`, `j + 16`, `j + 8` and `j + 24` of each cell.
+@inline(always)
+fn add_lanes<W: Width>(q: [f32], keys: [f32], dim: u64, j: u64, width: W) -> [simd<f32, 8>; 4] {
+    let a = add_two(q, keys, dim, j, width)
+    let b = add_two(q, keys, dim, j + 8, width)
+    for c in 0..width.count() { a[c] = std.simd.f32x8.add(a[c], b[c]) }
+    a
+}
+
+@inline(always)
+fn add_two<W: Width>(q: [f32], keys: [f32], dim: u64, j: u64, width: W) -> [simd<f32, 8>; 4] {
+    let n = width.count()
+    let zero = std.simd.f32x8.splat(0.0)
+    let low: [simd<f32, 8>; 4] = [zero; 4]
+    let high: [simd<f32, 8>; 4] = [zero; 4]
+    let i = j
+    while i + 16 < dim / 32 * 32 {
+        let a = std.simd.f32x8.load_slice(q, i * QUERIES)
+        for c in 0..n { low[c] = bllama.fma.x8(a, std.simd.f32x8.splat(keys[c * dim + i]), low[c]) }
+        let b = std.simd.f32x8.load_slice(q, (i + 16) * QUERIES)
+        for c in 0..n { high[c] = bllama.fma.x8(b, std.simd.f32x8.splat(keys[c * dim + i + 16]), high[c]) }
+        i += 32
+    }
+    for c in 0..n { low[c] = std.simd.f32x8.add(low[c], high[c]) }
+    low
+}
+
+/// How many cells a kernel works on, as a type. See `bllama.quant.Width`.
+trait Width { fn count(w: Self) -> u64 }
+
+@derive(Copy)
+struct One {}
+@derive(Copy)
+struct Four {}
+
+impl Width for One {
+    @inline(always)
+    fn count(_w: One) -> u64 { 1 }
+}
+impl Width for Four {
+    @inline(always)
+    fn count(_w: Four) -> u64 { 4 }
+}
+
+/// `softmax` of each query's scores, as if their cells went on: ggml adds up 8 cells at a time.
+@inline(never)
+fn weigh_cells(mut x: [f32]) {
+    let cells = x.len() / QUERIES
+    let max = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+    for t in 0..cells { max = std.simd.f32x8.max(max, std.simd.f32x8.load_slice(x, t * QUERIES)) }
+    let zero = std.simd.f32x8.splat(0.0)
+    let sums: [f64; 8] = [0.0; 8]
+    let start: u64 = 0
+    while start < cells {
+        let v: [simd<f32, 8>; 8] = [zero; 8]
+        for k in 0..std.num.min(8u64, cells - start) {
+            let at = (start + k) * QUERIES
+            v[k] = bllama.mathf.exp_x8(std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, at), max))
+            std.simd.f32x8.store_slice(v[k], mut x, at)
+        }
+        let left = std.simd.f32x8.add(std.simd.f32x8.add(v[0], v[4]), std.simd.f32x8.add(v[2], v[6]))
+        let right = std.simd.f32x8.add(std.simd.f32x8.add(v[1], v[5]), std.simd.f32x8.add(v[3], v[7]))
+        let group = std.simd.f32x8.add(left, right).to_array()
+        for i in 0..QUERIES { sums[i] += group[i].to_f64() }
+        start += 8
+    }
+    let scale: [f32; 8] = [0.0; 8]
+    for i in 0..QUERIES { scale[i] = (1.0f64 / sums[i]).to_f32() }
+    let by = std.simd.f32x8.from_array(scale)
+    for t in 0..cells {
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(x, t * QUERIES), by), mut x, t * QUERIES)
+    }
+}
+
+/// `mix` for each query: its result starts at its place in `at`.
+@inline(never)
+fn mix_cells(mut out: [f32], at: [u64; 8], weights: [f32], values: [f32], dim: u64) {
+    let start: u64 = 0
+    while start < dim {
+        let width = std.num.min(MIX_DIMS, dim - start)
+        let totals: [simd<f32, 8>; 256] = [std.simd.f32x8.splat(0.0); 256]
+        for lane in 0..32u64 {
+            let acc = if width == MIX_DIMS { mix_lane(weights, values, dim, start, lane) }
+                else { mix_last(weights, values, dim, start, lane) }
+            for d in 0..MIX_DIMS { totals[d * 32 + lane] = acc[d] }
+        }
+        for d in 0..width {
+            let v: [simd<f32, 8>; 32] = [totals[0]; 32]
+            for lane in 0..32u64 { v[lane] = totals[d * 32 + lane] }
+            let eight = sum_totals(v).to_array()
+            for i in 0..QUERIES { out[at[i] + start + d] = eight[i] }
+        }
+        start += width
+    }
+}
+
+/// One of ggml's 32 running totals, which takes every 32nd cell, for the `MIX_DIMS` dimensions from `start` on.
+@inline(always)
+fn mix_lane(weights: [f32], values: [f32], dim: u64, start: u64, lane: u64) -> [simd<f32, 8>; 8] {
+    let acc: [simd<f32, 8>; 8] = [std.simd.f32x8.splat(0.0); 8]
+    let t = lane
+    while t < weights.len() / QUERIES {
+        let w = std.simd.f32x8.load_slice(weights, t * QUERIES)
+        let row = values[t * dim + start..t * dim + start + MIX_DIMS]
+        for d in 0..MIX_DIMS { acc[d] = bllama.fma.x8(w, std.simd.f32x8.splat(row[d]), acc[d]) }
+        t += 32
+    }
+    acc
+}
+
+/// `mix_lane` for the fewer dimensions that remain at the end.
+fn mix_last(weights: [f32], values: [f32], dim: u64, start: u64, lane: u64) -> [simd<f32, 8>; 8] {
+    let acc: [simd<f32, 8>; 8] = [std.simd.f32x8.splat(0.0); 8]
+    let t = lane
+    while t < weights.len() / QUERIES {
+        let w = std.simd.f32x8.load_slice(weights, t * QUERIES)
+        let row = values[t * dim + start..(t + 1) * dim]
+        for d in 0..row.len() { acc[d] = bllama.fma.x8(w, std.simd.f32x8.splat(row[d]), acc[d]) }
+        t += 32
+    }
+    acc
+}

@@ -88,11 +88,21 @@ pub fn multiply(
 /// says which cells of the cache each token looks at.
 pub fn attend(mut out: [f32], q: [f32], cache: [HeadCache], heads: Heads, reach: [Reach]) {
     let dim = heads.count * heads.dim
+    let shared = heads.count / heads.kv_count
+    let queries = reach.len() * shared
+    let together = if heads.cap == 0.0 { queries / QUERIES * QUERIES } else { 0 }
+    let eight = Eight.new()
     let scores: Vec<f32> = []
-    for k in 0..reach.len() {
-        for h in 0..heads.kv_count {
-            let at = k * dim + h * dim / heads.kv_count
-            let end = at + dim / heads.kv_count
+    for h in 0..heads.kv_count {
+        for i in 0..together {
+            eight.token[i % QUERIES] = i / shared
+            eight.at[i % QUERIES] = i / shared * dim + (h * shared + i % shared) * heads.dim
+            if i % QUERIES == QUERIES - 1 { eight.attend(mut out, q, cache[h], heads, reach) }
+        }
+        for i in together..queries {
+            let k = i / shared
+            let at = k * dim + (h * shared + i % shared) * heads.dim
+            let end = at + heads.dim
             attend_shared(mut out[at..end], mut scores, q[at..end], cache[h], heads, reach[k].cells, reach[k].holes)
         }
     }
