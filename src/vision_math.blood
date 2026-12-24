@@ -1,0 +1,215 @@
+/// The products of a vision model. Unlike with text, llama.cpp computes all of a picture's vectors together
+/// there, with other kernels, which round differently: each result has one running total of 8 lanes.
+namespace bllama.vision
+
+/// Rows of weights and vectors that `products` works on together.
+const ROWS: u64 = 4
+const VECTORS: u64 = 3
+/// Cells that attention looks at before it rounds its weights again, and before it goes on to the next ones.
+const CELLS: u64 = 64
+
+/// Dot products of `ROWS` rows of weights, which follow each other in `w`, with `count` vectors in `x`:
+/// first all rows with the first vector, then all with the second.
+@inline(never)
+fn products(w: [f32], x: [f32], count: u64) -> [f32; 12] {
+    let cols = x.len() / count
+    let s: [simd<f32, 8>; 12] = [std.simd.f32x8.splat(0.0); 12]
+    let whole = cols / 8 * 8
+    let i: u64 = 0
+    if count == VECTORS {
+        let (w0, w1, w2, w3) = (w[0..cols], w[cols..cols * 2], w[cols * 2..cols * 3], w[cols * 3..cols * 4])
+        let (x0, x1, x2) = (x[0..cols], x[cols..cols * 2], x[cols * 2..cols * 3])
+        let (a0, a1, a2, a3) = (s[0], s[0], s[0], s[0])
+        let (b0, b1, b2, b3) = (s[0], s[0], s[0], s[0])
+        let (c0, c1, c2, c3) = (s[0], s[0], s[0], s[0])
+        while i < whole {
+            let (u, v, t) = (std.simd.f32x8.load_slice(x0, i), std.simd.f32x8.load_slice(x1, i), std.simd.f32x8.load_slice(x2, i))
+            let r = std.simd.f32x8.load_slice(w0, i)
+            a0 = bllama.fma.x8(r, u, a0)
+            b0 = bllama.fma.x8(r, v, b0)
+            c0 = bllama.fma.x8(r, t, c0)
+            r = std.simd.f32x8.load_slice(w1, i)
+            a1 = bllama.fma.x8(r, u, a1)
+            b1 = bllama.fma.x8(r, v, b1)
+            c1 = bllama.fma.x8(r, t, c1)
+            r = std.simd.f32x8.load_slice(w2, i)
+            a2 = bllama.fma.x8(r, u, a2)
+            b2 = bllama.fma.x8(r, v, b2)
+            c2 = bllama.fma.x8(r, t, c2)
+            r = std.simd.f32x8.load_slice(w3, i)
+            a3 = bllama.fma.x8(r, u, a3)
+            b3 = bllama.fma.x8(r, v, b3)
+            c3 = bllama.fma.x8(r, t, c3)
+            i += 8
+        }
+        s = [a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3]
+    } else {
+        while i < whole {
+            for k in 0..count {
+                let v = std.simd.f32x8.load_slice(x, k * cols + i)
+                for r in 0..ROWS { s[k * ROWS + r] = bllama.fma.x8(std.simd.f32x8.load_slice(w, r * cols + i), v, s[k * ROWS + r]) }
+            }
+            i += 8
+        }
+    }
+    let out: [f32; 12] = [0.0; 12]
+    for k in 0..count {
+        for r in 0..ROWS {
+            let total = s[k * ROWS + r].to_array()
+            for j in whole..cols { total[j - whole] = std.f32.fma(w[r * cols + j], x[k * cols + j], total[j - whole]) }
+            out[k * ROWS + r] = bllama.mathf.sum8(total)
+        }
+    }
+    out
+}
+
+/// Every vector in `x` times every row of `w`. Each of `x`'s vectors has `cols` values.
+fn multiply_single(mut out: [f32], w: [f32], x: [f32], cols: u64) {
+    let (rows, count) = (w.len() / cols, x.len() / cols)
+    let r: u64 = 0
+    while r < rows {
+        let four = w[r * cols..(r + ROWS) * cols]
+        let k: u64 = 0
+        while k < count {
+            let n = std.num.min(VECTORS, count - k)
+            let results = products(four, x[k * cols..(k + n) * cols], n)
+            for i in 0..n * ROWS { out[(k + i / ROWS) * rows + r + i % ROWS] = results[i] }
+            k += n
+        }
+        r += ROWS
+    }
+}
+
+/// Adds to each of the `ROWS` rows of `out` the rows of `b`, weighted by a row of `a`. `width` is a multiple of 8.
+@inline(never)
+fn add_weighted(mut out: [f32], a: [f32], b: [f32], width: u64) {
+    let depth = b.len() / width
+    let (a0, a1, a2, a3) = (a[0..depth], a[depth..depth * 2], a[depth * 2..depth * 3], a[depth * 3..depth * 4])
+    let j: u64 = 0
+    while j + 16 <= width {
+        let s: [simd<f32, 8>; 8] = [std.simd.f32x8.splat(0.0); 8]
+        for r in 0..ROWS {
+            s[r * 2] = std.simd.f32x8.load_slice(out, r * width + j)
+            s[r * 2 + 1] = std.simd.f32x8.load_slice(out, r * width + j + 8)
+        }
+        let (s0, s1, s2, s3, s4, s5, s6, s7) = (s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7])
+        for k in 0..depth {
+            let (low, high) = (std.simd.f32x8.load_slice(b, k * width + j), std.simd.f32x8.load_slice(b, k * width + j + 8))
+            let v = std.simd.f32x8.splat(a0[k])
+            s0 = bllama.fma.x8(low, v, s0)
+            s1 = bllama.fma.x8(high, v, s1)
+            v = std.simd.f32x8.splat(a1[k])
+            s2 = bllama.fma.x8(low, v, s2)
+            s3 = bllama.fma.x8(high, v, s3)
+            v = std.simd.f32x8.splat(a2[k])
+            s4 = bllama.fma.x8(low, v, s4)
+            s5 = bllama.fma.x8(high, v, s5)
+            v = std.simd.f32x8.splat(a3[k])
+            s6 = bllama.fma.x8(low, v, s6)
+            s7 = bllama.fma.x8(high, v, s7)
+        }
+        s = [s0, s1, s2, s3, s4, s5, s6, s7]
+        for r in 0..ROWS {
+            std.simd.f32x8.store_slice(s[r * 2], mut out, r * width + j)
+            std.simd.f32x8.store_slice(s[r * 2 + 1], mut out, r * width + j + 8)
+        }
+        j += 16
+    }
+    while j < width {
+        for r in 0..ROWS {
+            let s = std.simd.f32x8.load_slice(out, r * width + j)
+            for k in 0..depth { s = bllama.fma.x8(std.simd.f32x8.load_slice(b, k * width + j), std.simd.f32x8.splat(a[r * depth + k]), s) }
+            std.simd.f32x8.store_slice(s, mut out, r * width + j)
+        }
+        j += 8
+    }
+}
+
+/// The keys and values of one attention head, in groups of `CELLS`. The keys are turned around: first the
+/// first number of every cell in the group, then the second. What is missing in the last group is zero.
+struct Head { cells: u64, keys: Vec<f32>, values: Vec<f32> }
+
+/// Takes head `h`'s part of all keys and values. ggml rounds them to F16.
+fn Head.new(k: [f32], v: [f32], h: u64, dim: u64, width: u64) -> Head {
+    let cells = k.len() / width
+    let groups = (cells + CELLS - 1) / CELLS
+    let head = Head { cells, keys: std.Vec.filled(groups * CELLS * dim, 0.0f32), values: std.Vec.filled(groups * CELLS * dim, 0.0f32) }
+    for c in 0..cells {
+        for i in 0..dim {
+            head.keys[(c / CELLS * dim + i) * CELLS + c % CELLS] = k[c * width + h * dim + i].to_f16().to_f32()
+            head.values[c * dim + i] = v[c * width + h * dim + i].to_f16().to_f32()
+        }
+    }
+    head
+}
+
+/// Attention of `ROWS` queries over all of a head's cells.
+fn Head.attend(head: Head, mut out: [f32], q: [f32], dim: u64, scale: f32) {
+    for v in mut out { v = 0.0 }
+    let largest: [f32; 4] = [std.f32.NEG_INFINITY; 4]
+    let sums: [f32; 4] = [0.0; 4]
+    let group: u64 = 0
+    while group * CELLS < head.cells {
+        let scores: [f32; 256] = [0.0; 256]
+        add_weighted(mut scores, q, head.keys[group * CELLS * dim..(group + 1) * CELLS * dim], CELLS)
+        let cells = std.num.min(CELLS, head.cells - group * CELLS)
+        for r in 0..ROWS {
+            for c in 0..CELLS {
+                scores[r * CELLS + c] = if c < cells { scores[r * CELLS + c] * scale } else { std.f32.NEG_INFINITY }
+            }
+            let most = largest[r]
+            for c in 0..cells { most = std.f32.max(most, scores[r * CELLS + c]) }
+            if most > largest[r] {
+                // What was added up so far was relative to a smaller maximum.
+                let less = bllama.mathf.libm_exp(largest[r] - most)
+                for i in 0..dim { out[r * dim + i] *= less }
+                sums[r] *= less
+                largest[r] = most
+            }
+            let sum: f64 = 0.0
+            let start = r * CELLS
+            while start < (r + 1) * CELLS {
+                let weights = bllama.mathf.exp_x8(std.simd.f32x8.sub(std.simd.f32x8.load_slice(scores, start), std.simd.f32x8.splat(most)))
+                std.simd.f32x8.store_slice(weights, mut scores, start)
+                sum += bllama.mathf.sum8(weights.to_array()).to_f64()
+                start += 8
+            }
+            sums[r] = (sums[r].to_f64() + sum).to_f32()
+        }
+        add_weighted(mut out, scores, head.values[group * CELLS * dim..(group + 1) * CELLS * dim], dim)
+        group += 1
+    }
+    for r in 0..ROWS {
+        let share = 1.0f32 / sums[r]
+        for i in 0..dim { out[r * dim + i] *= share }
+    }
+}
+
+/// Moves `x`'s mean to 0 and its variance to 1, and then scales and shifts it.
+fn normalize(mut x: [f32], scale: [f32], shift: [f32], eps: f32) {
+    let sum: f64 = 0.0
+    for v in x { sum += v.to_f64() }
+    let mean = sum.to_f32() / x.len().to_f32()
+    let squares: f64 = 0.0
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        let v = std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, i), std.simd.f32x8.splat(mean))
+        std.simd.f32x8.store_slice(v, mut x, i)
+        squares += bllama.mathf.sum8(std.simd.f32x8.mul(v, v).to_array()).to_f64()
+        i += 8
+    }
+    while i < x.len() {
+        x[i] -= mean
+        squares += (x[i] * x[i]).to_f64()
+        i += 1
+    }
+    let factor = 1.0f32 / std.f32.sqrt((squares / x.len().to_f64()).to_f32() + eps)
+    for j in 0..x.len() { x[j] = x[j] * factor * scale[j] + shift[j] }
+}
+
+/// GELU, from ggml's table.
+fn gelu(mut x: [f32], table: [u16]) {
+    for v in mut x {
+        if v <= -10.0 { v = 0.0 } else if v < 10.0 { v = std.f16.from_bits(table[v.to_f16().to_bits().to_u64()]).to_f32() }
+    }
+}

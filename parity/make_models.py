@@ -176,12 +176,52 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     w.close()
 
 
+def write_vision(path: Path, dim: int, rng: np.random.Generator) -> None:
+    """A tiny vision model of the kind that SmolVLM has, for a text model of size `dim`. The kernels, biases and norms are F32."""
+    side, patch, width, heads, hidden, layers, merge = 96, 8, 40, 5, 52, 2, 3
+    w = GGUFWriter(path, "clip")
+    w.add_type("mmproj")
+    w.add_bool("clip.has_vision_encoder", True)
+    w.add_bool("clip.use_gelu", True)
+    w.add_string("clip.projector_type", "idefics3")
+    for key, value in {"image_size": side, "patch_size": patch, "embedding_length": width, "feed_forward_length": hidden, "block_count": layers,
+                       "attention.head_count": heads, "projection_dim": dim, "projector.scale_factor": merge}.items():
+        w.add_uint32(f"clip.vision.{key}", value)
+    w.add_float32("clip.vision.attention.layer_norm_epsilon", 1e-6)
+    w.add_array("clip.vision.image_mean", [0.5, 0.45, 0.4])
+    w.add_array("clip.vision.image_std", [0.5, 0.25, 0.3])
+
+    def tensor(key: str, *shape: int, scale: float = 1.0, offset: float = 0.0, kind: type = np.float32) -> None:
+        w.add_tensor(key, (rng.standard_normal(shape) * scale + offset).astype(kind))
+
+    tensor("v.patch_embd.weight", width, 3, patch, patch, scale=0.05)
+    tensor("v.patch_embd.bias", width, scale=0.1)
+    tensor("v.position_embd.weight", (side // patch) ** 2, width, scale=0.3)
+    tensor("v.post_ln.weight", width, scale=0.2, offset=1.0)
+    tensor("v.post_ln.bias", width, scale=0.1)
+    for i in range(layers):
+        for key in ("ln1", "ln2"):
+            tensor(f"v.blk.{i}.{key}.weight", width, scale=0.2, offset=1.0)
+            tensor(f"v.blk.{i}.{key}.bias", width, scale=0.1)
+        # Files call the first of the last two "down".
+        for key, rows, cols in (("attn_q", width, width), ("attn_k", width, width), ("attn_v", width, width), ("attn_out", width, width),
+                                ("ffn_down", hidden, width), ("ffn_up", width, hidden)):
+            tensor(f"v.blk.{i}.{key}.weight", rows, cols, scale=1.5 * cols**-0.5, kind=np.float16 if i else np.float32)
+            tensor(f"v.blk.{i}.{key}.bias", rows, scale=0.1)
+    tensor("mm.model.fc.weight", dim, width * merge**2, scale=0.05)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
 def main() -> int:
     vocab, out = GGUFReader(sys.argv[1]), Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
     for name, spec in MODELS.items():
         write(out / f"{name}.gguf", name, spec, vocab)
         print(name, (out / f"{name}.gguf").stat().st_size)
+    write_vision(out / "vision.gguf", MODELS["llama-bias"].get("dim", BASE["dim"]), np.random.default_rng(5))
     if len(sys.argv) > 3:
         out = Path(sys.argv[3])
         out.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,89 @@
+/// Prompts with pictures in them.
+///
+/// Follows `mtmd_tokenizer` in llama.cpp's `tools/mtmd/mtmd.cpp`.
+namespace bllama.vision
+
+/// Marks the place in a prompt that a tile's vectors take. No vocabulary has tokens this high.
+const PLACE: u32 = 0x80000000
+
+/// Whether this stands for one of a picture's vectors instead of a token.
+pub fn is_place(id: u32) -> bool { id >= PLACE }
+
+/// A tile, and where its vectors start in the prompt.
+pub struct Media { pub at: u64, pub tile: bllama.image.Picture }
+
+/// A prompt whose pictures are cut into tiles. Each place of a tile holds a part of the picture's hash, so two
+/// prompts that start with the same numbers also start with the same pictures.
+pub struct Prompt { pub tokens: Vec<u32>, pub media: Vec<Media> }
+
+/// Whether a picture's vector goes at `i`. Requests may have invalid tokens that look like places.
+pub fn Prompt.has_place(p: Prompt, i: u64) -> bool {
+    if !is_place(p.tokens[i]) { return false }
+    let first = i
+    while first > 0 && is_place(p.tokens[first - 1]) { first -= 1 }
+    for m in p.media { if m.at == first { return true } }
+    false
+}
+
+@derive(Show)
+pub enum PromptError {
+    /// `number` is how many places the text has for pictures.
+    WrongNumber { number: u64 },
+    /// The text model's vocabulary lacks a token that goes around pictures.
+    MissingToken { text: str },
+    Unreadable { why: bllama.image.ImageError },
+}
+
+/// The tokens around tiles.
+pub struct Frame { priv blank: u32, priv fake: u32, priv whole: u32, priv line: u32 }
+
+pub fn Frame.find(t: bllama.tokenizer.Tokenizer) -> Frame fails { PromptError } {
+    Frame {
+        blank: find(t, "\n\n")?, fake: find(t, "<fake_token_around_image>")?, whole: find(t, "<global-img>")?, line: find(t, "\n")?,
+    }
+}
+
+/// The first token that is written like this.
+fn find(t: bllama.tokenizer.Tokenizer, text: str) -> u32 fails { PromptError } {
+    let bytes = std.bytes.of_str(text)
+    for id in 0..t.count() { if t.full_text(id.to_u32()) == bytes { return id.to_u32() } }
+    fail .MissingToken { text: text.clone() }
+}
+
+/// Splits up `text`, in which each `marker` is the place of the next one of `files`.
+pub fn Encoder.prompt(e: Encoder, t: bllama.tokenizer.Tokenizer, f: Frame, text: str, marker: str, files: [Vec<u8>]) -> Prompt fails { PromptError } {
+    let parts = text.split(marker)
+    if parts.len() != files.len() + 1 { fail .WrongNumber { number: parts.len() - 1 } }
+    let p = Prompt { tokens: [], media: [] }
+    if t.add_bos { p.tokens.push(t.bos) }
+    for i in 0..parts.len() {
+        if i > 0 { e.push_picture(mut p, t, f, files[i - 1])? }
+        for id in t.encode_part(parts[i], true) { p.tokens.push(id) }
+    }
+    if t.add_eos { p.tokens.push(t.eos) }
+    p
+}
+
+fn Encoder.push_picture(e: Encoder, mut p: Prompt, t: bllama.tokenizer.Tokenizer, f: Frame, file: [u8]) fails { PromptError } {
+    let picture = bllama.image.read(file) catch { why => fail .Unreadable { why } }
+    let tiles = picture.tiled(e.side, e.longest) catch { why => fail .Unreadable { why } }
+    let hash = std.crypto.sha256(file)
+    for i in 0..tiles.tiles.len() {
+        let (x, y) = (i % tiles.across, i / tiles.across)
+        if x == 0 && y > 0 { p.tokens.push(f.line) }
+        for id in t.encode_part("<fake_token_around_image><row_${y + 1}_col_${x + 1}>", true) { p.tokens.push(id) }
+        e.push_tile(mut p, hash, tiles.tiles[i])
+    }
+    for id in [f.blank, f.fake, f.whole] { p.tokens.push(id) }
+    e.push_tile(mut p, hash, tiles.overview)
+    p.tokens.push(f.fake)
+}
+
+fn Encoder.push_tile(e: Encoder, mut p: Prompt, hash: [u8], tile: bllama.image.Picture) {
+    p.media.push(Media { at: p.tokens.len(), tile: tile.clone() })
+    for i in 0..e.vectors() {
+        let word: u32 = 0
+        for b in hash[i % 8 * 4..(i % 8 + 1) * 4] { word = word << 8 | b.to_u32() }
+        p.tokens.push(word | PLACE)
+    }
+}

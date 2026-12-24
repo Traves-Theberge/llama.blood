@@ -1,0 +1,79 @@
+/// Development tool: what bllama makes of pictures, for `parity/vision_suite.py` to compare with llama.cpp.
+namespace vision_tool
+
+@derive(cli.Command)
+struct Args {
+    @cli.Command(positional: true, help: "pixels, tiles, encode or prompt")
+    mode: str,
+    @cli.Command(positional: true, help: "File with one picture's path per line")
+    pictures: str,
+    @cli.Command(positional: true, help: "Where to write the results")
+    out: str,
+    @cli.Command(positional: true, default: "", help: "Except for pixels, the vision model")
+    mmproj: str,
+    @cli.Command(positional: true, default: "", help: "For prompt, the text model")
+    model: str,
+    @cli.Command(default: "<__media__>", help: "For prompt, a text with <__media__> in place of the picture")
+    text: str,
+    @cli.Command(default: "8", help: "Threads")
+    threads: u32,
+}
+
+pub fn main() -> ()
+fails { cli.Usage, std.sys.IoError, std.Malformed, bllama.image.ImageError, bllama.model.ModelError, bllama.loader.LoadError, bllama.vision.PromptError, bllama.tokenizer.TokenizerError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = cli.parse<Args>(std.os.args())?
+        let paths = std.sys.Fs.read_text(a.pictures)?
+        let out: Vec<u8> = []
+        if a.mode == "pixels" { for path in paths.lines() { write_pixels(mut out, std.sys.Fs.read(path)?) } } else {
+            let file = std.sys.Fs.read(a.mmproj)?
+            let encoder = bllama.vision.Encoder.load(file, bllama.loader.open_vision(file)?, a.threads.to_u64())?
+            for path in paths.lines() {
+                let picture = std.sys.Fs.read(path)?
+                if a.mode == "prompt" {
+                    write_prompt(mut out, encoder, std.sys.Fs.read(a.model)?, a.text, [picture])?
+                    continue
+                }
+                let tiles = bllama.image.read(picture)?.tiled(encoder.side, encoder.longest)?
+                for tile in tiles.tiles { write_tile(mut out, encoder, file, tile, a.mode) }
+                write_tile(mut out, encoder, file, tiles.overview, a.mode)
+            }
+        }
+        std.sys.Fs.write(a.out, out)?
+    }
+}
+
+/// A picture's width and height as little-endian U32 and then its pixels, or two zeros if it can't be read.
+fn write_pixels(mut out: Vec<u8>, bytes: [u8]) {
+    let .Ok(picture) = try bllama.image.read(bytes) else { return out.push_u64_le(0) }
+    out.push_u32_le(picture.width.to_u32())
+    out.push_u32_le(picture.height.to_u32())
+    out.push_bytes(picture.rgb)
+}
+
+/// A tile's pixels, or the vectors for it as little-endian F32.
+fn write_tile(mut out: Vec<u8>, encoder: bllama.vision.Encoder, file: [u8], tile: bllama.image.Picture, mode: str) needs { std.tasks.Tasks } {
+    if mode == "tiles" { return out.push_bytes(tile.rgb) }
+    for v in encoder.encode(file, tile) { out.push_u32_le(v.to_bits()) }
+}
+
+/// Each piece of a prompt on its own line, like ref_vision's chunks.txt.
+fn write_prompt(mut out: Vec<u8>, encoder: bllama.vision.Encoder, model: [u8], text: str, files: [Vec<u8>])
+fails { bllama.vision.PromptError, bllama.tokenizer.TokenizerError } {
+    let t = bllama.tokenizer.Tokenizer.load(model)?
+    let p = encoder.prompt(t, bllama.vision.Frame.find(t)?, text, "<__media__>", files)?
+    let start: u64 = 0
+    for m in p.media {
+        write_tokens(mut out, p.tokens[start..m.at])
+        out.push_str("image ${encoder.vectors()}\n")
+        start = m.at + encoder.vectors()
+    }
+    write_tokens(mut out, p.tokens[start..])
+}
+
+fn write_tokens(mut out: Vec<u8>, ids: [u32]) {
+    if ids.is_empty() { return }
+    out.push_str("text")
+    for id in ids { out.push_str(" $id") }
+    out.push_str("\n")
+}

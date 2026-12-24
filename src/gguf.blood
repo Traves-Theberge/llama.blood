@@ -12,10 +12,22 @@ pub enum LoadError {
 /// Validates `file` with ggml's strict layout rules and returns its header.
 /// Only GGUF v3 files with an architecture that `bllama.model` knows are accepted.
 pub fn open(file: [u8]) -> gguf.Info fails { LoadError } {
+    let info = checked(file)?
+    let arch = gguf.get_str(file, "general.architecture") ?? ""
+    if !bllama.model.is_known(arch) { fail .UnsupportedArch }
+    info
+}
+
+/// Like `open`, for a file with a vision model.
+pub fn open_vision(file: [u8]) -> gguf.Info fails { LoadError } {
+    let info = checked(file)?
+    if (gguf.get_str(file, "general.architecture") ?? "") != "clip" { fail .UnsupportedArch }
+    info
+}
+
+fn checked(file: [u8]) -> gguf.Info fails { LoadError } {
     let info = gguf.inspect_strict(file, file.len())
     if !info.is_ok() { fail .Invalid { status: info.status } }
     if info.version != 3 { fail .UnsupportedVersion { version: info.version } }
-    let arch = gguf.get_str(file, "general.architecture") ?? ""
-    if !bllama.model.is_known(arch) { fail .UnsupportedArch }
     info
 }
