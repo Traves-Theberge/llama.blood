@@ -54,6 +54,10 @@ pub struct Request {
     pub time: i64,
     /// Whether to continue from what the last prompt shares with this one.
     pub reuse: bool,
+    /// Whether the thinking may be ended while the reply is being made.
+    pub control: bool,
+    /// The slot to use, if the request asks for one.
+    pub slot: std.Option<u64>,
     /// For context shifts: how many tokens to keep, and to drop. See `bllama.kv.server_shift`.
     pub keep: i64,
     pub discard: i64,
@@ -356,7 +360,7 @@ fn string(values: bllama.json.Json, key: str) -> str fails { ApiError } {
 pub fn Request.read(values: bllama.json.Json, seed: u32, most: u64, reasoning: ReasoningFormat) -> Request fails { ApiError } {
     let verbose = flag(values, "verbose", false)?
     let r = Request {
-        stream: false, include_usage: false, timings: false, progress: false, replies: 1, stops: [], max_tokens: .None, indent: 0, time: -1, reuse: true, keep: 0, discard: 0,
+        stream: false, include_usage: false, timings: false, progress: false, replies: 1, stops: [], max_tokens: .None, indent: 0, time: -1, reuse: true, control: false, slot: .None, keep: 0, discard: 0,
         odds: 0, odds_after: false, settings: bllama.sampler.Settings.standard(), chain: bllama.sampler.Chain.standard(), biases: [], grammar: [], verbose, report: Report.new(reasoning),
     }
     r.timings = flag(values, "timings_per_token", false)?
@@ -364,6 +368,8 @@ pub fn Request.read(values: bllama.json.Json, seed: u32, most: u64, reasoning: R
     let more = object_of(values, "stream_options")
     r.include_usage = flag(more, "include_usage", false)?
     r.reuse = flag(values, "cache_prompt", true)?
+    let slot = number_or(values, "id_slot", -1)
+    if slot >= 0 { r.slot = .Some(slot.to_u64()) }
     r.report.tokens = flag(values, "return_tokens", false)?
     r.progress = flag(values, "return_progress", false)? && r.stream
     let _ping = whole(values, ["sse_ping_interval"], -1, MAX_I32, 30)?
@@ -618,6 +624,7 @@ fn Engine.settle(e: Engine, c: Chat, seed: u32) -> Settled fails { ApiError } {
     r.grammar = grammar
     r.biases = read_biases(c.values, t)?
     r.report.ignore_end = flag_or(c.values, "ignore_eos", false)
+    r.control = flag_or(c.values, "reasoning_control", false)
     let budget = read_budget(c.values, t, c.format.lazy)?
     for text in c.format.stops { r.stops.push(text.clone()) }
     Settled { request: r, shown, starts, budget, prefill }

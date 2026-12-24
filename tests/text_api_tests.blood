@@ -132,7 +132,9 @@ test "filling in the middle asks with the text around it" {
 test "a slot tells what it did, and only while it is busy how far it is" {
     let s = bllama.server.Seat.new(1)
     assert s.json(256) == r#"{"id":1,"n_ctx":256,"speculative":false,"is_processing":false}"#
-    s.take(5, .Some(8), "{}")
+    let r = bllama.server.Request.read(.Object([]), 0, 1, .Mixed)?
+    r.max_tokens = .Some(8)
+    s.take(5, "chatcmpl-a", r, "{}")
     assert s.busy && s.json(256) == r#"{"id":1,"n_ctx":256,"speculative":false,"is_processing":true,"id_task":5,"n_prompt_tokens":0,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":0,"params":{},"next_token":[{"has_next_token":true,"has_new_line":false,"n_remain":8,"n_decoded":0}]}"#
     let e = bllama.server.Ending.start(1)
     e.prompt_tokens = 10
@@ -144,4 +146,17 @@ test "a slot tells what it did, and only while it is busy how far it is" {
     s.leave(12)
     assert !s.busy && s.json(256).contains(r#""n_prompt_tokens":12,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":0,"#)
     assert s.json(256).contains(r#""has_next_token":false,"has_new_line":false,"n_remain":-1,"n_decoded":0}]"#)
+}
+
+test "a request to end the thinking finds the reply by its ID" {
+    let seats: Vec<bllama.server.Seat> = [bllama.server.Seat.new(0), bllama.server.Seat.new(1)]
+    let r = bllama.server.Request.read(.Object([]), 0, 1, .Mixed)?
+    seats[0].take(1, "chatcmpl-a", r, "{}")
+    r.control = true
+    seats[1].take(2, "chatcmpl-b", r, "{}")
+    assert bllama.server.hurry(mut seats, "chatcmpl-a").contains("reasoning control not enabled for this completion")
+    assert !seats[1].must_hurry() && bllama.server.hurry(mut seats, "chatcmpl-b") == r#"{"success":true}"#
+    assert seats[1].must_hurry() && !seats[1].must_hurry() && !seats[0].must_hurry()
+    seats[1].leave(3)
+    assert bllama.server.hurry(mut seats, "chatcmpl-b").contains("no active completion for this id")
 }

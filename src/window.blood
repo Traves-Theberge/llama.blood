@@ -30,6 +30,17 @@ pub fn Cells.clear(mut c: Cells) {
     c.moved = false
 }
 
+/// Whether the first `n` positions are in the first cells, in order, with keys that owe no rotation.
+pub fn Cells.starts_with(c: Cells, n: u64) -> bool { bllama.kv.in_order(c.cells, n) }
+
+/// Forgets every position and takes the first `n`, whose keys and values are in the first cells.
+pub fn Cells.fill(mut c: Cells, n: u64) {
+    c.clear()
+    for i in 0..n { c.cells[i].pos = .Some(i) }
+    c.head = n
+    c.used = n
+}
+
 /// Whether the model has no sliding window.
 pub fn Cells.is_unused(c: Cells) -> bool { c.cells.is_empty() }
 

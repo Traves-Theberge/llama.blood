@@ -260,6 +260,45 @@ pub fn Session.shift(mut s: Session, keep: u64, discard: u64) {
     s.pos = s.cells.len()
 }
 
+/// The first tokens of a session, without the room for more.
+pub struct Saved { priv tokens: u64, priv cache: Vec<bllama.backend.HeadCache> }
+
+pub fn Saved.bytes(s: Saved) -> u64 {
+    let all: u64 = 0
+    for h in s.cache { all += (h.keys.len() + h.values.len()) * 4 }
+    all
+}
+
+/// The size of what `save` would return.
+pub fn Session.saved_bytes(s: Session, tokens: u64) -> u64 {
+    let all: u64 = 0
+    for h in s.cache { all += (h.keys.len() + h.values.len()) / s.ctx * tokens * 4 }
+    all
+}
+
+/// Copies the first `tokens` tokens. That isn't possible if a context shift or a sliding window has moved them.
+pub fn Session.save(s: Session, tokens: u64) -> Option<Saved> {
+    if !s.cells.starts_with(tokens) || !s.window_cells.is_unused() && !s.window_cells.starts_with(tokens) { return .None }
+    let cache: Vec<bllama.backend.HeadCache> = Vec.with_capacity(s.cache.len())
+    for h in s.cache {
+        let (keys, values) = (h.keys.len() / s.ctx * tokens, h.values.len() / s.ctx * tokens)
+        cache.push(bllama.backend.HeadCache { keys: h.keys[0..keys].to_vec(), values: h.values[0..values].to_vec() })
+    }
+    .Some(Saved { tokens, cache })
+}
+
+/// Goes back to what `save` copied from a session of the same model and size.
+pub fn Session.restore(mut s: Session, saved: Saved) {
+    s.cells.fill(saved.tokens)
+    if !s.window_cells.is_unused() { s.window_cells.fill(saved.tokens) }
+    for i in 0..s.cache.len() {
+        let from: view bllama.backend.HeadCache = saved.cache[i]
+        for j in 0..from.keys.len() { s.cache[i].keys[j] = from.keys[j] }
+        for j in 0..from.values.len() { s.cache[i].values[j] = from.values[j] }
+    }
+    s.pos = saved.tokens
+}
+
 /// Whether the first `len` tokens can be continued after `truncate`. With a sliding window, tokens
 /// that had left the window may be gone.
 pub fn Session.can_continue(s: Session, len: u64) -> bool {

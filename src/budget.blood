@@ -66,6 +66,13 @@ fn Budget.force(mut b: Budget) {
     b.at = 0
 }
 
+/// Ends the reasoning now, if there is any.
+pub fn Budget.finish(mut b: Budget) {
+    if b.state != .Counting { return }
+    b.ends.seen.clear()
+    b.force()
+}
+
 /// Goes on past a token, whose text is `piece`.
 pub fn Budget.accept(mut b: Budget, id: u32, piece: [u8]) {
     match b.state {

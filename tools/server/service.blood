@@ -48,7 +48,11 @@ const NO_DECISIONS: u32 = 1700
 const MAX_SEND: u64 = 65536
 
 @derive(Copy)
-struct Options { port: u16, slots: u64, queue: u64, timeout_ns: u64, max_body: u64 }
+struct Options {
+    port: u16, slots: u64, queue: u64, timeout_ns: u64, max_body: u64,
+    /// See `bllama.server.Rack`.
+    room: bllama.server.Room, likeness: f32,
+}
 
 /// A request in progress, and the part of its stream that has not been sent.
 struct Call { id: u64, out: std.bytes.Bytes, finished: bool }
@@ -67,32 +71,29 @@ struct Job { id: u64, work: bllama.server.Work, reply: bllama.server.Reply, dead
 struct Desk {
     calls: std.sync.Mutex<Calls>,
     jobs: std.sync.Channel<Job>,
-    /// One slot for each request that may compute at the same time.
-    slots: std.sync.Channel<bllama.server.Slot>,
-    /// Holds one item, which a request needs before it takes several slots. Two that each have some would wait forever.
-    several: std.sync.Channel<bool>,
+    /// The slots that no request uses.
+    rack: std.sync.Mutex<bllama.server.Rack>,
+    /// Gets an item when slots are given back, for a request that waits for some.
+    room: std.sync.Channel<bool>,
     /// What each slot does, for `/slots`.
     seats: std.sync.Mutex<Vec<bllama.server.Seat>>,
 }
 
 fn Desk.new(e: bllama.server.Engine, o: Options) -> Desk {
-    let slots: std.sync.Channel<bllama.server.Slot> = std.sync.Channel.new(o.slots)
-    for i in 0..o.slots { let _ = slots.try_send(bllama.server.Slot.new(e, i)) }
-    let several: std.sync.Channel<bool> = std.sync.Channel.new(1)
-    let _ = several.try_send(true)
+    let rack = std.sync.Mutex.new(bllama.server.Rack.new(e, o.slots, o.room, o.likeness))
     let calls = std.sync.Mutex.new(Calls { open: [], gone: [], stopping: false })
     let seats: Vec<bllama.server.Seat> = []
     for i in 0..o.slots { seats.push(bllama.server.Seat.new(i)) }
-    Desk { calls, jobs: std.sync.Channel.new(std.num.max(o.queue, 1)), slots, several, seats: std.sync.Mutex.new(seats) }
+    Desk { calls, jobs: std.sync.Channel.new(std.num.max(o.queue, 1)), rack, room: std.sync.Channel.new(1), seats: std.sync.Mutex.new(seats) }
 }
 
 fn Desk.release(move d: Desk) {
-    let Desk { calls, jobs, slots, several, seats } = move d
+    let Desk { calls, jobs, rack, room, seats } = move d
     let _ = calls.into_inner()
     let _ = seats.into_inner()
+    let _ = rack.into_inner()
     jobs.release()
-    slots.release()
-    several.release()
+    room.release()
 }
 
 fn Calls.find(c: Calls, id: u64) -> std.Option<u64> {
@@ -176,6 +177,8 @@ struct Caller {
     handle: view http.ServerHandle,
     id: u64,
     deadline: u64,
+    /// The ID that the client knows the reply by.
+    reply_id: str,
     /// Set for a stream, whose text is sent at once.
     stream: std.Option<bllama.server.Reply>,
     include_usage: bool,
@@ -185,7 +188,7 @@ struct Caller {
 }
 
 fn Caller.new(
-    d: Desk, handle: http.ServerHandle, id: u64, deadline: u64, work: bllama.server.Work, stream: std.Option<bllama.server.Reply>,
+    d: Desk, handle: http.ServerHandle, id: u64, deadline: u64, work: bllama.server.Work, reply: bllama.server.Reply, stream: bool,
 ) -> Caller from { d, handle } {
     let turns: Vec<bllama.turn.Turn> = []
     let odds: Vec<Vec<str>> = []
@@ -197,7 +200,10 @@ fn Caller.new(
             odds.push([])
         }
     }
-    Caller { desk: d, handle, id, deadline, stream: stream.clone(), include_usage: work.jobs[0].request.include_usage, turns, odds }
+    Caller {
+        desk: d, handle, id, deadline, reply_id: reply.id.clone(), stream: if stream { .Some(reply.clone()) } else { .None },
+        include_usage: work.jobs[0].request.include_usage, turns, odds,
+    }
 }
 
 impl bllama.server.Listener for Caller {
@@ -205,6 +211,7 @@ impl bllama.server.Listener for Caller {
         if !c.desk.wanted(c.id) { return .Some(.Cancelled) }
         if now >= c.deadline { .Some(.TimedOut) } else { .None }
     }
+    fn hurry(mut c: Caller, slot: u64) -> bool { c.desk.seats.with({ mut seats => seats[slot].must_hurry() }) }
     fn progress(mut c: Caller, index: u64, p: bllama.server.Progress, so_far: std.Option<bllama.server.Ending>) {
         if c.stream.clone() is .Some(reply) {
             let event = reply.progress_event(index, p, so_far, mut c.turns[index])
@@ -230,36 +237,28 @@ impl bllama.server.Listener for Caller {
 /// Waits for a free slot for each reply and generates with them.
 fn compute(e: bllama.server.Engine, work: bllama.server.Job, mut c: Caller) -> Vec<bllama.server.Finished>
 needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.GenerateError } {
-    let slots: Vec<bllama.server.Slot> = []
+    let slots = take_slots(c, work)?
     defer {
-        while (try slots.pop()).ok() is .Some(slot) {
-            c.desk.seats.with({ mut seats => seats[slot.id].leave(slot.session.pos) })
-            let _ = c.desk.slots.try_send(slot)
-        }
-    }
-    let count = work.request.replies
-    if count > 1 {
-        while c.desk.several.recv_timeout(SECOND / 50) is .Err(_) { check(c)? }
-        let taken = try { while slots.len() < count { slots.push(take_slot(c)?) } }
-        let _ = c.desk.several.try_send(true)
-        taken?
-    } else {
-        slots.push(take_slot(c)?)
+        c.desk.seats.with({ mut seats => for i in 0..slots.len() { seats[slots[i].id].leave(slots[i].held()) } })
+        c.desk.rack.with({ mut rack => rack.give(std.mem.take(mut slots)) })
+        let _ = c.desk.room.try_send(true)
     }
     for i in 0..slots.len() {
         let settings = e.short_settings(work, i)
-        c.desk.seats.with({ mut seats => seats[slots[i].id].take(c.id, work.request.max_tokens, settings) })
+        c.desk.seats.with({ mut seats => seats[slots[i].id].take(c.id, c.reply_id, work.request, settings) })
     }
     e.generate(mut slots, work, mut c)?
 }
 
 fn check(c: Caller) needs { std.sys.Clock } fails { bllama.server.GenerateError } { if c.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } } }
 
-fn take_slot(c: Caller) -> bllama.server.Slot needs { std.sys.Clock } fails { bllama.server.GenerateError } {
+/// A request gets all of its slots at once. Two that each had some would wait forever.
+fn take_slots(c: Caller, work: bllama.server.Job) -> Vec<bllama.server.Slot> needs { std.sys.Clock } fails { bllama.server.GenerateError } {
     loop {
         check(c)?
+        if c.desk.rack.with({ mut rack => rack.take(work.prompt, work.request.replies, work.request.slot) }) is .Some(slots) { return slots }
         // Waits briefly, so that a client that leaves the queue is noticed.
-        if c.desk.slots.recv_timeout(SECOND / 50) is .Ok(slot) { return slot }
+        let _ = c.desk.room.recv_timeout(SECOND / 50)
     }
 }
 
@@ -276,7 +275,7 @@ needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } {
 fn decode(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle)
 needs { std.sys.Clock, bllama.backend.ComputeBackend } {
     while (try d.jobs.recv()).ok() is .Some(job) {
-        let caller = Caller.new(d, handle, job.id, job.deadline, job.work, .Some(job.reply.clone()))
+        let caller = Caller.new(d, handle, job.id, job.deadline, job.work, job.reply, true)
         let last = try {
             let jobs: view Vec<bllama.server.Job> = job.work.jobs
             for i in 0..jobs.len() {
@@ -311,14 +310,14 @@ needs { std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend } {
             let page = meta.route_id / 100 * 100
             match page {
                 CHAT | COMPLETION | TEXT | INFILL | MESSAGE | RESPONSE => generate(e, d, handle, page, meta.request_id, meta.start_ns + timeout_ns, req.body_bytes())?,
-                _ => .Reply(json(200, answer(e, page, req.body_bytes())?)),
+                _ => .Reply(json(200, answer(e, d, page, req.body_bytes())?)),
             }
         } catch { why => .Reply(refuse(why)) }
     }
 }
 
 /// The reply to a request that generates nothing.
-fn answer(e: bllama.server.Engine, page: u32, body: [u8]) -> str needs { std.sys.Clock } fails { bllama.server.ApiError } {
+fn answer(e: bllama.server.Engine, d: Desk, page: u32, body: [u8]) -> str needs { std.sys.Clock } fails { bllama.server.ApiError } {
     match page {
         TOKENIZE => e.tokenize(body)?,
         DETOKENIZE => e.detokenize(body)?,
@@ -327,7 +326,10 @@ fn answer(e: bllama.server.Engine, page: u32, body: [u8]) -> str needs { std.sys
         COUNT_MESSAGE => e.count_json(.Messages, body, bllama.strftime.Moment.now())?,
         COUNT_RESPONSE => e.count_json(.Responses, body, bllama.strftime.Moment.now())?,
         SET_ADAPTERS => bllama.server.set_adapters(body)?,
-        CONTROL => bllama.server.control(body)?,
+        CONTROL => {
+            let id = bllama.server.to_hurry(body)?
+            d.seats.with({ mut seats => bllama.server.hurry(mut seats, id) })
+        },
         // Streams aren't kept for clients that come back.
         NO_STREAMS => "[]",
         NO_PROPS => fail bllama.server.unsupported_page("/props"),
@@ -359,7 +361,7 @@ needs { std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend } fails { b
         if d.jobs.try_send(move job) is .Err(_) { fail bllama.server.unavailable("Too many requests are waiting") }
         return .Pull { head: http.ResponseHead.sse() }
     }
-    let caller = Caller.new(d, handle, id, deadline, work, .None)
+    let caller = Caller.new(d, handle, id, deadline, work, reply, false)
     let all: Vec<Vec<bllama.server.Finished>> = []
     for job in work.jobs { all.push(compute(e, job, mut caller) catch { why => fail failure(why) }) }
     // llama-server also notices this only after the prompts before it.

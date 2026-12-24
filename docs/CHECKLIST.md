@@ -90,7 +90,6 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
 - [x] **Server:** log probabilities, grammars and JSON schemas
   - Passed 2026-12-23: `parity/api_suite.py` finds all 180 replies of `bllama-server` identical to those of `llama-server` (SmolLM2-135M F16, `--no-jinja`), streamed and not, with their odds and errors. IDs, dates and measured times are not compared
   - Passed 2026-12-23: `text-suite` finds no difference from llama.cpp in 60,020 schemas, 122,751 JSON values and 7,506 grammars. Each grammar was followed for up to 12 tokens, comparing which of the 49,152 tokens it allows. llama.cpp did not finish 2 more grammars, which bllama refuses
-  - `llama-server` also keeps earlier conversations in memory (`--cache-ram`) and `bllama-server` does not. That changes speed and `cached_tokens`, not replies
 - [x] **Jinja templates:** the engine, and finding out what a template supports
   - Passed 2026-12-23: `text-suite` finds 216,893 of 216,900 renders identical to llama.cpp's, errors included: random templates and the ones in its `models/templates/`. llama.cpp didn't finish the other 7 (endless or out of memory), which bllama stops with an error. All 6,082 capability checks are the same
 - [x] **Server and CLI:** use the Jinja templates; tool calls and reasoning
@@ -105,4 +104,7 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - Passed 2026-12-23 against `llama-server`: `api_suite.py --set raw` (`/completion`, `/v1/completions`) 322 of 322 replies identical, `--set see` (`/tokenize`, `/detokenize`, `/apply-template`, `/props`, `/slots`, errors) 129 of 129, both with SmolLM2-135M F16, and `--set infill` 30 of 30 with Qwen2.5-0.5B Q4_K_M
   - Embeddings, reranking, audio, `/metrics` and saving slots to files give the errors that `llama-server` gives without the options for them
 - [x] **Server:** Anthropic's `/v1/messages` and OpenAI's `/v1/responses`
-  - 2026-12-23, `api_suite.py --set messages` (350 replies) and `--set responses` (392), SmolLM2-135M F16 with 2 slots: 306 and 360 are identical. In the other 76 the first difference is the number of cached tokens, because `llama-server` picks the slot most like the prompt and `bllama-server` takes any free one
+  - Passed 2026-12-23 against `llama-server`: `api_suite.py --set messages` (350 replies) and `--set responses` (392) are identical for SmolLM2-135M F16, Qwen3-0.6B Q8_0 and Qwen2.5-0.5B Q4_K_M, streamed and not: tools, thoughts, stop strings, token counts and errors
+- [x] **Server:** which slot a prompt gets, `--cache-ram`, and ending the thinking of a running reply
+  - Passed 2026-12-23: the two sets above ran with 2 slots, so their `cached_tokens` show that both servers pick the same ones. With `--cache-ram 8192` on both and SmolLM2, 741 of 742 are identical. The other one follows a prompt that is too long, which `llama-server` gives a slot before it refuses it; `bllama-server` refuses it first
+  - Conversations that come back from memory give the same replies (`tests/slot_tests.blood`, also for Gemma's sliding window)

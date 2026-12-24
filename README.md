@@ -85,6 +85,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 - **Reasoning:** thoughts arrive in `reasoning_content`. `reasoning_budget_tokens` limits them, and `chat_template_kwargs` can turn them off.
 - **Sampling:** all of llama.cpp's samplers, in the order that `samplers` gives.
 - **Several replies:** `n`, up to the number of slots that `--parallel` sets. `return_progress` tells how much of a long prompt has run.
+- **Many conversations:** a prompt gets the slot that already has most of it. Conversations that lose their slot stay in memory, up to `--cache-ram` MiB, and come back without running again.
 - **Not supported:** images and audio. Requests that need them get an error.
 
 ### In the browser

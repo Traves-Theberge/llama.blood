@@ -1,0 +1,158 @@
+/// Tests of which slot a prompt gets, and of conversations kept in memory.
+namespace bllama.slot_tests
+
+/// A small model without a chat template.
+const SMALL: str = "stories15M-q4_0.gguf"
+/// Its ordinary layers and those with a sliding window have caches of their own.
+const GEMMA: str = "gemma-3-270m-it-Q8_0.gguf"
+
+struct Quiet {}
+
+impl bllama.server.Listener for Quiet {
+    fn halt(_q: Quiet, _now: u64) -> std.Option<bllama.server.Halt> { .None }
+    fn hurry(mut _q: Quiet, _index: u64) -> bool { false }
+    fn progress(mut _q: Quiet, _index: u64, _p: bllama.server.Progress, _so_far: std.Option<bllama.server.Ending>) {}
+    fn text(mut _q: Quiet, _index: u64, _piece: bllama.server.Piece) fails { bllama.server.ApiError } {}
+    fn done(mut _q: Quiet, _index: u64, _e: bllama.server.Ending, _verbose: str) fails { bllama.server.ApiError } {}
+}
+
+/// Gives up after a few tokens.
+struct Leaver { left: u64 }
+
+impl bllama.server.Listener for Leaver {
+    fn halt(l: Leaver, _now: u64) -> std.Option<bllama.server.Halt> { if l.left == 0 { .Some(.Cancelled) } else { .None } }
+    fn hurry(mut _l: Leaver, _index: u64) -> bool { false }
+    fn progress(mut _l: Leaver, _index: u64, _p: bllama.server.Progress, _so_far: std.Option<bllama.server.Ending>) {}
+    fn text(mut l: Leaver, _index: u64, _piece: bllama.server.Piece) fails { bllama.server.ApiError } { if l.left > 0 { l.left -= 1 } }
+    fn done(mut _l: Leaver, _index: u64, _e: bllama.server.Ending, _verbose: str) fails { bllama.server.ApiError } {}
+}
+
+fn engine(name: str) -> bllama.server.Engine
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bllama.server.EngineError } {
+    bllama.server.Engine.load(bllama.testing_tests.model(name)?, name, 256, false, bllama.server.ChatOptions.standard(), bllama.strftime.Moment.now())?
+}
+
+fn job(e: bllama.server.Engine, prompt: str, more: str) -> bllama.server.Job fails { bllama.server.ApiError } {
+    let body = "{\"prompt\":${bllama.json.quoted(prompt)},\"temperature\":0,\"n_predict\":6$more}"
+    e.read_text(std.bytes.of_str(body), .Raw, 7, std.bytes.of_str("key"))?.jobs[0].clone()
+}
+
+fn take(mut r: bllama.server.Rack, prompt: [u32], count: u64, wanted: std.Option<u64>) -> Vec<bllama.server.Slot> fails { std.NotFound } {
+    let .Some(slots) = r.take(prompt, count, wanted) else { fail std.NotFound {} }
+    slots
+}
+
+/// What a request gets: the slot, how many tokens were cached, and the text.
+struct Served { slot: u64, cached: u64, text: str }
+
+fn serve(e: bllama.server.Engine, mut r: bllama.server.Rack, prompt: str, more: str) -> Served
+needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.ApiError, bllama.server.GenerateError, std.NotFound } {
+    let j = job(e, prompt, more)?
+    let slots = take(mut r, j.prompt, j.request.replies, j.request.slot)?
+    let id = slots[0].id
+    let quiet = Quiet {}
+    let done = e.generate(mut slots, j, mut quiet)?
+    r.give(slots)
+    Served { slot: id, cached: done[0].ending.cached, text: std.text.from_utf8_lossy(done[0].written.text) }
+}
+
+const CAT: str = "Once upon a time there was a cat who lived in a big red house near the sea."
+const DOG: str = "The dog ran quickly over the green hill to find his little blue ball again."
+const SUN: str = "Every morning Lily looked at the sun and asked her mother why it was so warm."
+
+test "a prompt gets the slot that has most of it, or else an empty one, or the one used longest ago" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        let e = engine(SMALL)?
+        let r = bllama.server.Rack.new(e, 2, .Nothing, 0.1)
+        let cat = serve(e, mut r, CAT, "")?
+        assert cat.slot == 0 && cat.cached == 0
+        // Nothing in common but the start: the empty slot.
+        assert serve(e, mut r, DOG, "")?.slot == 1
+        let again = serve(e, mut r, CAT, "")?
+        assert again.slot == 0 && again.cached > 10 && again.text == cat.text
+        // Now slot 1 was used the longest ago.
+        assert serve(e, mut r, SUN, "")?.slot == 1
+        assert serve(e, mut r, DOG, "")?.slot == 0
+        assert serve(e, mut r, DOG, ",\"id_slot\":1")?.slot == 1
+        // As in llama-server, a number too high starts again from 0.
+        assert serve(e, mut r, DOG, ",\"id_slot\":2")?.slot == 0
+
+        let taken = take(mut r, [1], 2, .None)?
+        assert r.take([1], 1, .None).is_none()
+        r.give(taken)
+        assert r.take([1], 3, .None).is_none()
+        let one = take(mut r, [1], 1, .Some(1))?
+        assert r.take([1], 1, .Some(1)).is_none() && r.take([1], 2, .None).is_none()
+        r.give(one)
+    }
+}
+
+/// Whether a conversation that lost its slot comes back as it was, when there is room to keep it.
+fn comes_back(name: str) -> bool
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bllama.backend.ComputeBackend }
+fails { std.sys.IoError, bllama.server.EngineError, bllama.server.ApiError, bllama.server.GenerateError, std.NotFound } {
+    let e = engine(name)?
+    let r = bllama.server.Rack.new(e, 1, .Bytes(1073741824), 0.1)
+    let bare = bllama.server.Rack.new(e, 1, .Nothing, 0.1)
+    let first = serve(e, mut r, CAT, "")?
+    let _ = serve(e, mut bare, CAT, "")?
+    let _ = serve(e, mut r, DOG, "")?
+    let _ = serve(e, mut bare, DOG, "")?
+    let kept = serve(e, mut r, "$CAT It", "")?
+    let fresh = serve(e, mut bare, "$CAT It", "")?
+    // The other one is still there too.
+    let dog = serve(e, mut r, "$DOG He", "")?
+    first.cached == 0 && kept.cached > 10 && fresh.cached < 5 && dog.cached > 10 && kept.text == fresh.text
+}
+
+test "a conversation that lost its slot comes back from memory with the same reply" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        assert comes_back(SMALL)?
+        assert comes_back(GEMMA)?
+    }
+}
+
+test "the oldest conversations go when there is no more room" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        let e = engine(SMALL)?
+        // Room for about two of them.
+        let one = serve_size(e)?
+        let r = bllama.server.Rack.new(e, 1, .Bytes(one * 5 / 2), 0.1)
+        for p in [CAT, DOG, SUN, "A tiny bird sang a new song for all of the people in the old town today."] { let _ = serve(e, mut r, p, "")? }
+        // The bird has the slot, the sun and the dog are kept.
+        assert serve(e, mut r, CAT, "")?.cached < 5
+        let r = bllama.server.Rack.new(e, 1, .Bytes(10), 0.1)
+        for p in [CAT, DOG] { let _ = serve(e, mut r, p, "")? }
+        assert serve(e, mut r, CAT, "")?.cached < 5
+    }
+}
+
+/// The bytes that the cat's conversation takes.
+fn serve_size(e: bllama.server.Engine) -> u64
+needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.ApiError, bllama.server.GenerateError, std.NotFound } {
+    let r = bllama.server.Rack.new(e, 1, .Nothing, 0.1)
+    let _ = serve(e, mut r, CAT, "")?
+    let slots = take(mut r, [1], 1, .None)?
+    let size = slots[0].session.saved_bytes(slots[0].held())
+    r.give(slots)
+    size
+}
+
+test "a request for several replies that is given up leaves nothing wrong behind" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        let e = engine(SMALL)?
+        e.chat.replies = 2
+        let slots: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 0), bllama.server.Slot.new(e, 1)]
+        let quiet = Quiet {}
+        // Slot 1 gets the dog, then a part of a reply to the cat.
+        let dog: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 1)]
+        let want = std.text.from_utf8_lossy(e.generate(mut dog, job(e, DOG, "")?, mut quiet)?[0].written.text)
+        slots[1] = dog[0].clone()
+        let leaver = Leaver { left: 4 }
+        let halted = (try e.generate(mut slots, job(e, CAT, ",\"n\":2")?, mut leaver)).is_err()
+        assert halted
+        let second: Vec<bllama.server.Slot> = [slots[1].clone()]
+        let done = e.generate(mut second, job(e, DOG, "")?, mut quiet)?
+        assert std.text.from_utf8_lossy(done[0].written.text) == want
+    }
+}

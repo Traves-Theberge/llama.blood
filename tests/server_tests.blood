@@ -154,12 +154,17 @@ test "errors have llama-server's shape" {
 }
 
 /// Collects a reply, and gives up after `patience` tokens.
-struct Collector { text: str, odds: Vec<str>, progress: Vec<u64>, pieces: u64, patience: u64 }
+struct Collector {
+    text: str, odds: Vec<str>, progress: Vec<u64>, pieces: u64, patience: u64,
+    /// After how many pieces the model must stop thinking.
+    thinking: u64,
+}
 
-fn collector(patience: u64) -> Collector { Collector { text: "", odds: [], progress: [], pieces: 0, patience } }
+fn collector(patience: u64) -> Collector { Collector { text: "", odds: [], progress: [], pieces: 0, patience, thinking: 1000 } }
 
 impl bllama.server.Listener for Collector {
     fn halt(l: Collector, _now: u64) -> std.Option<bllama.server.Halt> { if l.pieces >= l.patience { .Some(.Cancelled) } else { .None } }
+    fn hurry(mut l: Collector, _slot: u64) -> bool { l.pieces == l.thinking }
     fn progress(mut l: Collector, _reply: u64, p: bllama.server.Progress, _so_far: std.Option<bllama.server.Ending>) { l.progress.push(p.processed) }
     fn done(mut l: Collector, _reply: u64, _e: bllama.server.Ending, _verbose: str) fails { bllama.server.ApiError } {}
     fn text(mut l: Collector, _reply: u64, piece: bllama.server.Piece) fails { bllama.server.ApiError } {
@@ -225,6 +230,20 @@ test "generation obeys stop strings, limits and the listener" {
     }
 }
 
+test "the thinking can be ended from outside, if the request allows that" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        let e = engine("Qwen3-0.6B-Q8_0.gguf", 256, false)?
+        for (more, ends) in [(",\"reasoning_control\":true", true), ("", false)] {
+            let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 0)]
+            let r = read(e, "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"temperature\":0,\"max_tokens\":12$more}")?
+            let heard = collector(1000)
+            heard.thinking = 5
+            let _ = e.generate(mut s, r, mut heard)?
+            assert heard.text.starts_with("<think>") && heard.text.contains("</think>") == ends
+        }
+    }
+}
+
 test "a prompt that fills the context is refused, and a final assistant message is continued" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let e = engine(MODEL, 200, false)?
@@ -249,6 +268,7 @@ struct Choir { texts: Vec<str>, progress: Vec<(u64, u64)>, done: Vec<u64> }
 
 impl bllama.server.Listener for Choir {
     fn halt(_l: Choir, _now: u64) -> std.Option<bllama.server.Halt> { .None }
+    fn hurry(mut _l: Choir, _slot: u64) -> bool { false }
     fn progress(mut l: Choir, reply: u64, p: bllama.server.Progress, _so_far: std.Option<bllama.server.Ending>) { l.progress.push((reply, p.processed)) }
     fn done(mut l: Choir, reply: u64, _e: bllama.server.Ending, _verbose: str) fails { bllama.server.ApiError } { l.done.push(reply) }
     fn text(mut l: Choir, reply: u64, piece: bllama.server.Piece) fails { bllama.server.ApiError } {

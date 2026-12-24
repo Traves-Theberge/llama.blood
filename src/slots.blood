@@ -1,0 +1,211 @@
+/// Which session answers which prompt: the slots, and the conversations kept in memory after another prompt took theirs.
+///
+/// Follows `server_slot_sched` and `server_prompt_cache` in llama.cpp's `tools/server/server-slot-sched.cpp`. None of this
+/// changes a reply, only how much of a prompt must run again.
+namespace bllama.server
+
+/// A session and the tokens at its start that a later prompt can share.
+pub struct Slot {
+    pub id: u64,
+    pub session: bllama.model.Session,
+    priv tokens: Vec<u32>,
+    /// When it was last given back, counted in slots given back. 0 means never.
+    priv used: u64,
+}
+
+pub fn Slot.new(e: Engine, id: u64) -> Slot { Slot { id, session: bllama.model.Session.new(e.model.config, e.ctx), tokens: [], used: 0 } }
+
+/// Drops everything after the longest start shared with `prompt`, except that at least one token of
+/// `prompt` is left to run. Returns how many tokens stay.
+fn Slot.rewind(mut s: Slot, prompt: [u32], reuse: bool) -> u64 {
+    let n = if reuse { std.num.min(shared(s.tokens, prompt), prompt.len() - 1) } else { 0 }
+    if !s.session.can_continue(n) { n = 0 }
+    s.tokens.truncate(n)
+    s.session.truncate(n)
+    n
+}
+
+/// How many tokens a reply left behind that a later prompt could share.
+pub fn Slot.held(s: Slot) -> u64 { s.session.pos }
+
+/// Forgets the conversation.
+fn Slot.empty(mut s: Slot) {
+    s.tokens = []
+    s.session.clear()
+}
+
+/// How many tokens `a` and `b` have in common at the start.
+fn shared(a: [u32], b: [u32]) -> u64 {
+    let most = std.num.min(a.len(), b.len())
+    let n: u64 = 0
+    while n < most && a[n] == b[n] { n += 1 }
+    n
+}
+
+/// A conversation without a slot.
+struct Kept { tokens: Vec<u32>, state: bllama.model.Saved }
+
+/// How much memory the conversations without a slot may take.
+@derive(Copy, Eq, Show)
+pub enum Room { Nothing, Bytes { most: u64 }, Tokens { most: u64 } }
+
+/// Conversations that lost their slot, oldest first.
+pub struct Shelf { priv kept: Vec<Kept>, priv room: Room }
+
+pub fn Shelf.new(room: Room) -> Shelf { Shelf { kept: [], room } }
+
+fn Shelf.bytes(s: Shelf) -> u64 {
+    let all: u64 = 0
+    for k in s.kept { all += k.state.bytes() }
+    all
+}
+
+fn Shelf.tokens(s: Shelf) -> u64 {
+    let all: u64 = 0
+    for k in s.kept { all += k.tokens.len() }
+    all
+}
+
+/// Keeps a copy of the slot's conversation, unless one is kept that has all of it.
+pub fn Shelf.keep(mut s: Shelf, slot: Slot) {
+    if s.room == .Nothing || slot.tokens.is_empty() { return }
+    let n = slot.tokens.len()
+    for k in s.kept { if shared(k.tokens, slot.tokens) == n { return } }
+    if s.room is .Bytes(most) { if slot.session.saved_bytes(n) > most { return } }
+    let .Some(state) = slot.session.save(n) else { return }
+    s.kept.retain({ k => shared(k.tokens, slot.tokens) < k.tokens.len() })
+    s.kept.push(Kept { tokens: slot.tokens.clone(), state })
+    s.make_room()
+}
+
+fn Shelf.make_room(mut s: Shelf) {
+    while !s.kept.is_empty() {
+        let fits = match s.room {
+            .Nothing => false,
+            .Bytes { most } => s.bytes() <= most,
+            .Tokens { most } => s.tokens() <= most,
+        }
+        if fits { return }
+        let .Ok(_oldest) = try s.kept.remove(0) else { return }
+    }
+}
+
+/// Moves the kept conversation that is most like `prompt` into the slot, if it is more like it than the slot's own.
+pub fn Shelf.fetch(mut s: Shelf, mut slot: Slot, prompt: [u32]) {
+    let common = shared(slot.tokens, prompt).to_f32()
+    let of_prompt = prompt.len().to_f32()
+    let best_part = if slot.tokens.is_empty() { -1.0f32 } else { common / slot.tokens.len().to_f32() }
+    let best_like = common / of_prompt
+    let best: std.Option<u64> = .None
+    for i in 0..s.kept.len() {
+        let common = shared(s.kept[i].tokens, prompt).to_f32()
+        let part = common / s.kept[i].tokens.len().to_f32()
+        let like = common / of_prompt
+        // A long conversation isn't given up for a short start.
+        if part < 0.25 { continue }
+        if best_part < part && best_like < like {
+            best_part = part
+            best_like = like
+            best = .Some(i)
+        }
+    }
+    let .Some(i) = best else { return }
+    let .Ok(k) = try s.kept.remove(i) else { return }
+    slot.session.restore(k.state)
+    slot.tokens = k.tokens
+}
+
+/// The slots that no request uses, by ID, and the shelf.
+pub struct Rack {
+    priv free: Vec<Slot>,
+    priv count: u64,
+    /// How many slots were given back so far.
+    priv given: u64,
+    priv shelf: Shelf,
+    /// How much of a prompt a slot must have to be picked for that, from 0 to 1. With 0, slots are picked by age alone.
+    priv likeness: f32,
+}
+
+pub fn Rack.new(e: Engine, count: u64, room: Room, likeness: f32) -> Rack {
+    let free: Vec<Slot> = []
+    for i in 0..count { free.push(Slot.new(e, i)) }
+    Rack { free, count, given: 0, shelf: Shelf.new(room), likeness }
+}
+
+/// Takes `count` slots for a prompt, or none if that many aren't free. The first is the best one to run the prompt in.
+/// `wanted` is the slot that the request asked for.
+pub fn Rack.take(mut r: Rack, prompt: [u32], count: u64, wanted: std.Option<u64>) -> std.Option<Vec<Slot>> {
+    if r.free.len() < count { return .None }
+    let pick: std.Option<u64> = .None
+    if wanted is .Some(id) {
+        for i in 0..r.free.len() { if r.free[i].id == id % r.count { pick = .Some(i) } }
+        if pick.is_none() { return .None }
+    }
+    let store = false
+    let best = 0.0f32
+    if r.likeness != 0.0 {
+        for i in 0..r.free.len() {
+            let s: view Slot = r.free[i]
+            if wanted is .Some(id) { if s.id != id { continue } }
+            if s.tokens.is_empty() { continue }
+            let like = shared(s.tokens, prompt).to_f32() / prompt.len().to_f32()
+            if like > best && like > r.likeness {
+                best = like
+                pick = .Some(i)
+            }
+        }
+        // What would be lost is worth keeping.
+        if pick is .Some(i) { store = best * prompt.len().to_f32() / r.free[i].tokens.len().to_f32() < 0.5 }
+    }
+    if pick.is_none() {
+        pick = r.oldest()
+        store = true
+    }
+    let .Some(at) = pick else { return .None }
+    let .Ok(first) = try r.free.remove(at) else { return .None }
+    if store && r.shelf.room != .Nothing {
+        r.shelf.keep(first)
+        r.shelf.fetch(mut first, prompt)
+    }
+    let out: Vec<Slot> = [first]
+    while out.len() < count {
+        let .Some(i) = r.oldest() else { break }
+        let .Ok(more) = try r.free.remove(i) else { break }
+        r.shelf.keep(more)
+        out.push(more)
+    }
+    // So that they survive when a later prompt takes the slot.
+    for s in r.free { r.shelf.keep(s) }
+    .Some(out)
+}
+
+/// The free slot that is empty, or else was used the longest ago.
+fn Rack.oldest(r: Rack) -> std.Option<u64> {
+    let best: std.Option<u64> = .None
+    for i in 0..r.free.len() {
+        if best is .Some(b) {
+            let (s, t): (view Slot, view Slot) = (r.free[i], r.free[b])
+            let sooner = if s.tokens.is_empty() != t.tokens.is_empty() { s.tokens.is_empty() } else { s.used < t.used }
+            if !sooner { continue }
+        }
+        best = .Some(i)
+    }
+    best
+}
+
+/// Takes back slots that `take` gave. Only the first keeps its conversation; those of the other replies have the same start.
+pub fn Rack.give(mut r: Rack, move slots: Vec<Slot>) {
+    let first = true
+    for s in move slots {
+        if !first { s.empty() }
+        first = false
+        r.given += 1
+        s.used = r.given
+        let at = r.free.len()
+        r.free.push(s)
+        while at > 0 && r.free[at - 1].id > r.free[at].id {
+            r.free.swap(at - 1, at)
+            at -= 1
+        }
+    }
+}

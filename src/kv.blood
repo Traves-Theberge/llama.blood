@@ -61,6 +61,23 @@ pub fn Cells.place(mut c: Cells) -> Option<u64> {
     .Some(i)
 }
 
+/// Whether the first `n` tokens are in the first cells, in order, with keys that owe no rotation.
+pub fn Cells.starts_with(c: Cells, n: u64) -> bool { in_order(c.cells, n) }
+
+/// Forgets every token and takes `n` whose keys and values are in the first cells.
+pub fn Cells.fill(mut c: Cells, n: u64) {
+    c.clear()
+    for i in 0..n { c.cells[i].pos = .Some(i) }
+    c.used = n
+    c.end = n
+}
+
+pub fn in_order(cells: [Cell], n: u64) -> bool {
+    if n > cells.len() { return false }
+    for i in 0..n { if cells[i] != (Cell { pos: .Some(i), owed: 0 }) { return false } }
+    true
+}
+
 /// Keeps only the first `len` tokens.
 pub fn Cells.truncate(mut c: Cells, len: u64) { c.remove(len, c.used) }
 

@@ -18,6 +18,10 @@ struct Args {
     threads: u64,
     @cli.Command(help: "How many requests to generate at once", default: "1")
     parallel: u64,
+    @cli.Command(help: "Most memory in MiB for conversations whose slot another took; 0 keeps none, and -1 keeps as many tokens as one context", default: "8192")
+    cache_ram: i64,
+    @cli.Command(help: "How much of a prompt a slot must already have to be picked for that, from 0 to 1; 0 picks by age alone", default: "0.1")
+    slot_prompt_similarity: f64,
     @cli.Command(help: "How many more requests may wait", default: "16")
     queue: u64,
     @cli.Command(help: "Seconds until a request is given up", default: "600")
@@ -140,7 +144,13 @@ needs {
 } fails { std.sys.IoError, Failure } {
     if a.queue > 1024 { fail Failure { message: "--queue must be at most 1024" } }
     if a.timeout == 0 || a.timeout > 86400 { fail Failure { message: "--timeout must be from 1 to 86400" } }
-    let options = Options { port: a.port, slots: a.parallel, queue: a.queue, timeout_ns: a.timeout * SECOND, max_body: a.max_body }
+    if a.cache_ram < -1 || a.cache_ram > 2147483647 { fail Failure { message: "--cache-ram must be from -1 to 2147483647" } }
+    if !(a.slot_prompt_similarity >= 0.0 && a.slot_prompt_similarity <= 1.0) { fail Failure { message: "--slot-prompt-similarity must be from 0 to 1" } }
+    let room: bllama.server.Room = if a.cache_ram == 0 { .Nothing } else if a.cache_ram < 0 { .Tokens(engine.ctx) } else { .Bytes(a.cache_ram.to_u64() * 1048576) }
+    let options = Options {
+        port: a.port, slots: a.parallel, queue: a.queue, timeout_ns: a.timeout * SECOND, max_body: a.max_body,
+        room, likeness: a.slot_prompt_similarity.to_f32(),
+    }
     let (server, handle) = bind(options)?
     defer handle.release()
     std.sys.Stdio.eprintln("bllama-server: ${engine.name} is ready on http://127.0.0.1:${handle.port()}")

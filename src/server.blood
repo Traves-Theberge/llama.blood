@@ -334,6 +334,8 @@ fn Stop.name(s: Stop) -> str {
 pub trait Listener {
     /// Asked before every token. `now` is the time in nanoseconds.
     fn halt(l: Self, now: u64) -> std.Option<Halt>;
+    /// Asked before every token of the reply in `slot`: whether the model must stop thinking and answer.
+    fn hurry(mut l: Self, slot: u64) -> bool;
     /// Told how much of the prompt has run, if the request asked for that. `so_far` is set if it also asked for the speed.
     fn progress(mut l: Self, reply: u64, p: Progress, so_far: std.Option<Ending>);
     /// Takes the text of one of the replies that is ready after a token that ends a character. It is empty while it may
@@ -368,25 +370,6 @@ pub struct Ending {
 @derive(Show)
 pub enum GenerateError { Halted { why: Halt }, Failed { why: ApiError } }
 
-/// A session and the tokens at its start that a later prompt can share.
-pub struct Slot { pub id: u64, pub session: bllama.model.Session, priv tokens: Vec<u32> }
-
-pub fn Slot.new(e: Engine, id: u64) -> Slot { Slot { id, session: bllama.model.Session.new(e.model.config, e.ctx), tokens: [] } }
-
-/// Drops everything after the longest start shared with `prompt`, except that at least one token of
-/// `prompt` is left to run. Returns how many tokens stay.
-fn Slot.rewind(mut s: Slot, prompt: [u32], reuse: bool) -> u64 {
-    let n: u64 = 0
-    if reuse {
-        let most = std.num.min(s.tokens.len(), prompt.len() - 1)
-        while n < most && s.tokens[n] == prompt[n] { n += 1 }
-    }
-    if !s.session.can_continue(n) { n = 0 }
-    s.tokens.truncate(n)
-    s.session.truncate(n)
-    n
-}
-
 /// A reply in the making.
 struct Voice {
     sampler: bllama.sampler.Sampler,
@@ -418,8 +401,9 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
     let voices: Vec<Voice> = []
     for i in 0..r.replies {
         if i > 0 {
-            let session = slots[0].session.clone()
+            let (session, tokens) = (slots[0].session.clone(), slots[0].tokens.clone())
             slots[i].session = session
+            slots[i].tokens = tokens
             sampler.reseed(std.u32.wrapping_add(r.settings.seed, i.to_u32()))
         }
         end.slot = slots[i].id
@@ -444,7 +428,7 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
         }
     }
     // llama-server doesn't keep these either.
-    for i in 1..r.replies { let _ = slots[i].rewind([0], false) }
+    for i in 1..r.replies { slots[i].empty() }
     let out: Vec<Finished> = []
     for v in voices { out.push(Finished { ending: v.end, written: v.out.all.clone(), tokens: v.tokens.clone() }) }
     out
@@ -495,6 +479,12 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
 fn Engine.speak<L: Listener>(e: Engine, mut s: Slot, job: Job, reply: u64, mut v: Voice, prompt_end: u64, mut listener: L)
 needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
     let r: view Request = job.request
+    if r.control && listener.hurry(s.id) {
+        if std.mem.replace(mut v.sampler.budget, .None) is .Some(b) {
+            b.finish()
+            v.sampler.budget = .Some(b)
+        }
+    }
     let id = v.sampler.pick_allowed(e.tokenizer, s.session.logits) catch { why => fail .Failed { why: broken(why) } }
     v.end.generated += 1
     v.tokens.push(id)

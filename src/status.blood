@@ -75,11 +75,23 @@ pub fn set_adapters(body: [u8]) -> str fails { ApiError } {
     "{\"success\":true}"
 }
 
-/// The reply to `POST /v1/chat/completions/control`, which can only find that a request to end the thinking comes too late.
-pub fn control(body: [u8]) -> str fails { ApiError } {
+/// Which reply a request to `POST /v1/chat/completions/control` is about. All it can ask is to end the thinking.
+pub fn to_hurry(body: [u8]) -> str fails { ApiError } {
     let values = read_body(body)?
-    if text_or(values, "id", "").is_empty() { fail invalid("missing completion id") }
+    let id = text_or(values, "id", "")
+    if id.is_empty() { fail invalid("missing completion id") }
     if text_or(values, "action", "") != "reasoning_end" { fail invalid("unknown control action") }
+    id
+}
+
+/// Ends the thinking of the reply with this ID, and returns the answer to the request for that.
+pub fn hurry(mut seats: Vec<Seat>, id: str) -> str {
+    for i in 0..seats.len() {
+        if !seats[i].busy || seats[i].reply != id { continue }
+        if !seats[i].control { return "{\"success\":false,\"message\":\"reasoning control not enabled for this completion\"}" }
+        seats[i].hurried = true
+        return "{\"success\":true}"
+    }
     "{\"success\":false,\"message\":\"no active completion for this id\"}"
 }
 
@@ -129,15 +141,22 @@ pub struct Seat {
     most: std.Option<u64>,
     held: u64,
     so_far: Ending,
+    /// The ID of the reply, whether its thinking may be ended, and whether someone asked for that.
+    reply: str,
+    control: bool,
+    hurried: bool,
 }
 
-pub fn Seat.new(id: u64) -> Seat { Seat { id, busy: false, task: .None, most: .None, held: 0, so_far: Ending.start(0) } }
+pub fn Seat.new(id: u64) -> Seat { Seat { id, busy: false, task: .None, most: .None, held: 0, so_far: Ending.start(0), reply: "", control: false, hurried: false } }
 
-/// Starts on request `task`, which allows `most` tokens.
-pub fn Seat.take(mut s: Seat, task: u64, most: std.Option<u64>, settings: str) {
+/// Starts on request `task` for the reply with the ID `reply`.
+pub fn Seat.take(mut s: Seat, task: u64, reply: str, r: Request, settings: str) {
     s.busy = true
     s.task = .Some((task, settings.clone()))
-    s.most = most
+    s.most = r.max_tokens
+    s.reply = reply.clone()
+    s.control = r.control
+    s.hurried = false
     s.so_far = Ending.start(0)
 }
 
@@ -145,6 +164,9 @@ pub fn Seat.follow(mut s: Seat, so_far: Ending) {
     s.so_far = so_far
     s.held = so_far.prompt_tokens + so_far.generated
 }
+
+/// Whether the thinking must end now. Says so once.
+pub fn Seat.must_hurry(mut s: Seat) -> bool { std.mem.replace(mut s.hurried, false) }
 
 /// Is done, with `held` tokens left in the session.
 pub fn Seat.leave(mut s: Seat, held: u64) {
