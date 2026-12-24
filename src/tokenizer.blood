@@ -64,6 +64,8 @@ pub struct Tokenizer {
     priv add_bos: bool,
     priv add_eos: bool,
     priv add_space_prefix: bool,
+    /// Whether text made from tokens loses spaces that a tokenizer may have added.
+    priv clean_spaces: bool,
     /// Tokens that the model file says must never be picked.
     pub suppressed: Vec<u32>,
 }
@@ -170,6 +172,7 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
         add_bos: gguf.get_bool(file, "tokenizer.ggml.add_bos_token") ?? bos_by_default,
         add_eos: gguf.get_bool(file, "tokenizer.ggml.add_eos_token") ?? false,
         add_space_prefix: gguf.get_bool(file, "tokenizer.ggml.add_space_prefix") ?? !is_bpe,
+        clean_spaces: gguf.get_bool(file, "tokenizer.ggml.clean_spaces") ?? (is_bpe && bllama.bpe.cleans_spaces(gguf.get_str(file, "tokenizer.ggml.pre") ?? "")),
         suppressed,
     }
 }
@@ -468,6 +471,52 @@ fn Tokenizer.push_known(t: Tokenizer, id: u32, mut out: std.bytes.Bytes) {
         return
     }
     out.push_str(t.pieces[i].replace(SPACE, " "))
+}
+
+/// The text of `ids`, with the names of control tokens, as llama.cpp's `llama_detokenize` gives it.
+pub fn Tokenizer.text_of(t: Tokenizer, ids: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..ids.len() {
+        let piece = std.bytes.Bytes.new()
+        t.push_named_piece(ids[i], mut piece)
+        let from: u64 = if i == 0 && t.add_space_prefix && !piece.is_empty() && piece.byte(0) == ' ' { 1 } else { 0 }
+        out.push_bytes(piece.view_range(from, piece.len()))
+    }
+    if t.clean_spaces { without_added_spaces(out) } else { out }
+}
+
+/// Drops the space before `?!.,`, around an apostrophe on its own, and before `'s`, `'m`, `'re` and `'ve`, one after the
+/// other as llama.cpp does.
+pub fn without_added_spaces(text: [u8]) -> Vec<u8> {
+    let marks: Vec<u8> = []
+    for i in 0..text.len() {
+        let b = text[i]
+        if i > 0 && text[i - 1] == ' ' && (b == '?' || b == '!' || b == '.' || b == ',') { marks.truncate(marks.len() - 1) }
+        marks.push(b)
+    }
+    let quotes: Vec<u8> = []
+    let i: u64 = 0
+    while i < marks.len() {
+        let alone = i > 0 && marks[i] == '\'' && i + 1 < marks.len() && marks[i - 1] == ' ' && marks[i + 1] == ' '
+        if alone { quotes.truncate(quotes.len() - 1) }
+        quotes.push(marks[i])
+        i += 1
+        if alone {
+            // llama.cpp skips the next space by putting a zero in its place, which can't start another match.
+            marks[i] = 0
+            i += 1
+        }
+    }
+    let out: Vec<u8> = []
+    for i in 0..quotes.len() {
+        if i > 0 && quotes[i] == '\'' && quotes[i - 1] == ' ' && i + 1 < quotes.len() {
+            let next = quotes[i + 1]
+            let long = i + 2 < quotes.len() && quotes[i + 2] == 'e' && (next == 'r' || next == 'v')
+            if next == 's' || next == 'm' || long { out.truncate(out.len() - 1) }
+        }
+        out.push(quotes[i])
+    }
+    out
 }
 
 /// The text of a token, with the names of control tokens.

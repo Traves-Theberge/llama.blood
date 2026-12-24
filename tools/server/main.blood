@@ -32,7 +32,7 @@ struct Args {
     chat_template_file: str,
     @cli.Command(help: "JSON object with more variables for the chat template", default: "")
     chat_template_kwargs: str,
-    @cli.Command(help: "Where thoughts go: deepseek puts them in reasoning_content, none leaves them in the text", default: "deepseek")
+    @cli.Command(help: "Where thoughts go: none leaves them in the text; auto, deepseek and deepseek-legacy put them in reasoning_content", default: "deepseek")
     reasoning_format: str,
     @cli.Command(help: "Whether the model may think: on, off, or auto to follow the template", default: "auto")
     reasoning: str,
@@ -96,11 +96,10 @@ fn chat_options(a: Args) -> bllama.server.ChatOptions needs { std.sys.Fs } fails
     let o = bllama.server.ChatOptions.standard()
     o.jinja = !a.no_jinja
     o.template = if a.chat_template_file.is_empty() { a.chat_template.clone() } else { std.sys.Fs.read_text(a.chat_template_file) catch { _ => fail Failure { message: "cannot read the chat template" } } }
-    o.reasoning = match a.reasoning_format {
-        "none" => false,
-        "auto" | "deepseek" => true,
-        _ => fail Failure { message: "--reasoning-format must be none, auto or deepseek" },
+    let .Some(format) = bllama.server.ReasoningFormat.named(a.reasoning_format) else {
+        fail Failure { message: "--reasoning-format must be none, auto, deepseek or deepseek-legacy" }
     }
+    o.reasoning = format
     o.thinking = match a.reasoning {
         "on" => .Some(true),
         "off" => .Some(false),

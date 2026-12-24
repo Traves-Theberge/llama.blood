@@ -99,6 +99,12 @@ const STEP_NAMES: [(str, str, Step); 11] = [
     ("adaptive_p", "a", .Adaptive),
 ]
 
+/// llama.cpp's name for the step.
+pub fn Step.name(s: Step) -> str {
+    for (known, _, step) in STEP_NAMES { if step == s { return known.clone() } }
+    ""
+}
+
 /// The step that llama.cpp knows by `name`.
 pub fn step_named(name: str) -> std.Option<Step> {
     let lower = std.text.ascii_lower_str(name)

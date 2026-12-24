@@ -72,3 +72,22 @@ test "a split emoji is held back until it is complete" {
         assert stream.finish() == "\u{FFFD}"
     }
 }
+
+test "the splitter tells whether spaces are cleaned" {
+    for name in ["gpt-2", "phi-2", "starcoder", "refact", "codeshell", "llama-bpe", "llama3", "llama-v3", "falcon3"] {
+        assert bllama.bpe.splitter(name).is_some() && bllama.bpe.cleans_spaces(name)
+    }
+    for name in ["smollm", "command-r", "qwen2", "deepseek-r1-qwen"] {
+        assert bllama.bpe.splitter(name).is_some() && !bllama.bpe.cleans_spaces(name)
+    }
+}
+
+test "added spaces are dropped as llama.cpp does" {
+    // From `llama_detokenize` with `unparse_special` on a vocabulary with `clean_up_tokenization_spaces`.
+    for (text, want) in [
+        ("One , two ! three ? four .", "One, two! three? four."), ("a ' b", "a'b"), ("a ' ' b", "a'' b"), ("it 's I 'm we 're they 've he 'll", "it's I'm we're they've he 'll"),
+        (" ,", ","), ("a  ,", "a ,"), ("'s", "'s"), ("a '", "a '"), ("", ""),
+    ] {
+        assert std.text.from_utf8_lossy(bllama.tokenizer.without_added_spaces(std.bytes.of_str(text))) == want
+    }
+}

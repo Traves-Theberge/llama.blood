@@ -12,6 +12,7 @@ Other sets need other options on both servers:
   --set samplers  as above, but only needed for replies that don't stream
   --set replies   3 slots of 4096 tokens: `-c 12288 -np 3 --no-kv-unified -b 2048`, and `-c 4096 --parallel 3` for bllama-server
   --set progress  `-c 8192 -b 2048`, as the batch decides when progress is told
+  --set verbose   like chat
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -324,10 +326,48 @@ PROGRESS_CASES = [
     ]
 ] + [ask("Hi", return_progress=1), ask("Hi", return_progress=None, max_tokens=2), ask("Hi", return_progress=False, max_tokens=2)]
 
-SETS = {"plain": CASES, "chat": CHAT_CASES, "samplers": SAMPLER_CASES, "replies": REPLY_CASES, "progress": PROGRESS_CASES}
+# Everything that `__verbose` reports.
+VERBOSE_CASES = [{"verbose": True, **body} for body in [
+    say("Hi \u00e9", max_tokens=4), say("Hi", max_tokens=4, return_tokens=True), say("Hi", max_tokens=30, return_tokens=True),
+    say("Hi", max_tokens=4, stream_options={"include_usage": True}, timings_per_token=True),
+    say("Hi", max_tokens=8, logprobs=True, top_logprobs=2), say("Hi", max_tokens=8, n_probs=2, post_sampling_probs=True, seed=4, temperature=0.9),
+    say("Hi", max_tokens=30, stop=["help", "How can"], logprobs=True, top_logprobs=1), say("Hi", max_tokens=30, stop=["", "!"], return_tokens=True),
+    say("Count to five, one per line.", max_tokens=40), say("Count to five, one per line.", max_tokens=40, n_indent=2),
+    say(ASKED, tools=TOOLS, max_tokens=60), say(ASKED, tools=TOOLS, tool_choice="required", max_tokens=60), say(ASKED, tools=TOOLS, tool_choice="none", max_tokens=8),
+    say("Yes or no?", grammar='root ::= "yes" | "no"'), say("JSON.", response_format={"type": "json_object"}, max_tokens=20), say("JSON.", json_schema=PERSON, max_tokens=20),
+    say("Hi", max_tokens=3, reasoning_format="none"), say("Hi", max_tokens=3, reasoning_format="auto"), say("Hi", max_tokens=3, reasoning_format="deepseek-legacy"),
+    say("What is 2 + 3?", reasoning_budget_tokens=5, max_tokens=30), say("Hi", chat_template_kwargs={"enable_thinking": False}, max_tokens=5),
+    talk([{"role": "user", "content": "Count."}, {"role": "assistant", "content": "One , two ' three 's , 've"}], max_tokens=5),
+    say("Hi", max_tokens=3, logit_bias=[[5, -1.5], ["Hello", False], ["!", 2]], ignore_eos=True, seed=1), say("Hi", max_tokens=3, logit_bias={"7": 0.1}),
+    say("Hi", max_tokens=3, lora=[{"id": 2, "scale": 1}, {"id": 0, "scale": 0.3}, {}, {"id": 2, "scale": 0.5}], backend_sampling=True),
+    say("Hi", max_tokens=3, samplers=["top_k", "typ_p", "infill", "adaptive_p", "temp"], min_keep=2, adaptive_target=0.4, adaptive_decay=0.5, seed=2),
+    say("Hi", max_tokens=3, samplers=[], dry_sequence_breakers=["\n", "\u00e9", "\""], dry_base=0.5, dry_multiplier=0.7, dry_allowed_length=4, dry_penalty_last_n=9, seed=3),
+    say("Hi", max_tokens=3, temperature=0.123, dynatemp_range=0.3, dynatemp_exponent=1.7, top_k=-5, top_p=1.2, min_p=-1, typical_p=0.77, top_n_sigma=2.5, seed=77,
+        xtc_probability=0.1, xtc_threshold=0.3, repeat_last_n=12, repeat_penalty=1.1, presence_penalty=0.2, frequency_penalty=0.3, mirostat=7, mirostat_tau=4.5, mirostat_eta=0.2),
+    say("Hi", max_tokens=-1, stop=["!"], n_keep=-1, n_discard=3, t_max_predict_ms=100000), say("Hi"), say("Hi", max_tokens=0),
+    # Which of its fields to report.
+    *[say("Hi", max_tokens=4, response_fields=f) for f in (
+        [], ["content", "stop"], ["generation_settings/n_predict", "generation_settings/seed", "tokens_predicted"], ["prompt", "x", "a/b", "prompt/x", "", "/", "index/"],
+        ["generation_settings"], ["stop", "content", "stop"], ["timings/predicted_n", "timings"], ["generation_settings/samplers", "generation_settings/speculative.types"],
+        "content", ["content", 5], [5], None, {"a": "content"}, ["generation_settings/top_p", "generation_settings/temperature"])],
+    say("Hi", verbose=False, response_fields=["content"], max_tokens=2), say("Hi", verbose=None, max_tokens=2), say("Hi", verbose=1), say("Hi", max_tokens=2, return_tokens=1),
+]]
+
+SETS = {"plain": CASES, "chat": CHAT_CASES, "samplers": SAMPLER_CASES, "replies": REPLY_CASES, "progress": PROGRESS_CASES, "verbose": VERBOSE_CASES}
 
 # These differ from run to run or name the program.
 VOLATILE = ("id", "created", "model", "system_fingerprint")
+
+
+def renumbered(grammar: str) -> str:
+    """Numbers the `until-N` rules in the order they appear.
+
+    N counts the parts of llama.cpp's parser. It builds them inside expressions such as `a() + b()`, whose order is up to
+    the C++ compiler (GCC runs `b` first, Clang `a`), so N differs between builds of llama.cpp.
+    """
+    numbers: dict[str, int] = {}
+    text = re.sub(r"\buntil-(\d+)", lambda m: f"until-#{numbers.setdefault(m[1], len(numbers))}", grammar)
+    return "\n".join(sorted(text.split("\n")))
 
 
 def clean(reply: Any) -> Any:
@@ -335,6 +375,13 @@ def clean(reply: Any) -> Any:
         for key in VOLATILE:
             if key in reply and "choices" in reply:
                 reply[key] = type(reply[key]).__name__
+        if "__verbose" in reply:
+            # Its fields are compared in order.
+            about = clean(reply["__verbose"])
+            settings = about.get("generation_settings")
+            if isinstance(settings, dict) and "grammar" in settings:
+                settings["grammar"] = renumbered(settings["grammar"])
+            reply["__verbose"] = [[key, type(value).__name__ if key == "model" else value] for key, value in about.items()]
         if "timings" in reply:
             reply["timings"] = list(reply["timings"])
         if "prompt_progress" in reply:
@@ -384,7 +431,7 @@ def main() -> int:
     p.add_argument("--url", required=True)
     p.add_argument("--dump", help="Write the replies here as the reference")
     p.add_argument("--ref", help="Compare the replies with these")
-    p.add_argument("--set", choices=SETS, default="plain", help="The requests to send: formats and settings, chats with tools and thoughts, random samplers, several replies at once (needs 3 slots), or prompt progress")
+    p.add_argument("--set", choices=SETS, default="plain", help="The requests to send: formats and settings, chats with tools and thoughts, random samplers, several replies at once (needs 3 slots), prompt progress, or `verbose`")
     p.add_argument("--timeout", type=float, default=120)
     args = p.parse_args()
     replies = []

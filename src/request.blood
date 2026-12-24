@@ -10,8 +10,7 @@ const MAX_I32: i64 = 2147483647
 pub struct ChatOptions {
     /// Whether to run the template. Otherwise one of the formats built into llama.cpp is used.
     pub jinja: bool,
-    /// Whether the reasoning gets a field of its own.
-    pub reasoning: bool,
+    pub reasoning: ReasoningFormat,
     /// Whether the model may think; `None` leaves it to the template.
     pub thinking: std.Option<bool>,
     /// How many tokens the model may think for; -1 is no limit.
@@ -30,7 +29,7 @@ pub struct ChatOptions {
 
 pub fn ChatOptions.standard() -> ChatOptions {
     ChatOptions {
-        jinja: true, reasoning: true, thinking: .None, budget: -1, budget_message: "", prefill: true,
+        jinja: true, reasoning: .Deepseek, thinking: .None, budget: -1, budget_message: "", prefill: true,
         kwargs: .Object([bllama.json.Field { key: "preserve_reasoning", value: .Bool(true) }]), template: "", replies: 1,
     }
 }
@@ -68,6 +67,9 @@ pub struct Request {
     pub biases: Vec<(u32, f32)>,
     /// A grammar in GBNF that the reply must follow, or nothing.
     pub grammar: Vec<u8>,
+    /// Whether to tell how the reply was made, in `__verbose`.
+    pub verbose: bool,
+    pub report: Report,
 }
 
 /// What `read_chat` makes of a request: the parameters that are left, and what to do with the reply.
@@ -76,6 +78,7 @@ struct Chat {
     format: bllama.template.Format,
     /// Whether the prompt ends with the start of the reply.
     started: bool,
+    reasoning: ReasoningFormat,
 }
 
 fn told(e: bllama.template.ChatError) -> ApiError { if e.invalid { invalid(e.why) } else { internal(e.why) } }
@@ -229,8 +232,9 @@ fn Engine.read_chat(e: Engine, body: bllama.json.Json, now: bllama.strftime.Mome
     let (continuation, add_prompt) = continuation_of(body, r.messages, o.prefill)?
     r.continuation = continuation
     r.add_prompt = add_prompt
-    r.reasoning = o.reasoning
-    if body.get("reasoning_format") is .Some(given) { r.reasoning = keeps_reasoning(given)? }
+    let reasoning = o.reasoning
+    if body.get("reasoning_format") is .Some(given) { reasoning = reasoning_format_of(given)? }
+    r.reasoning = reasoning.is_apart()
     r.thinking = e.thinks
     if !r.tools.is_null() && r.choice != .None && body.has("grammar") { fail invalid("Cannot use custom grammar constraints with tools.") }
     r.kwargs = o.kwargs.clone()
@@ -259,19 +263,15 @@ fn Engine.read_chat(e: Engine, body: bllama.json.Json, now: bllama.strftime.Mome
         values.remove("grammar")
         values.remove("json_schema")
     }
-    Chat { values, format, started: continuation != .No && !echo }
+    Chat { values, format, started: continuation != .No && !echo, reasoning }
 }
 
 fn as_text(bytes: [u8]) -> bllama.json.Json { .Text(std.text.from_utf8_lossy(bytes)) }
 
-/// Whether a value of `reasoning_format` puts the reasoning in a field of its own.
-fn keeps_reasoning(given: bllama.json.Json) -> bool fails { ApiError } {
+fn reasoning_format_of(given: bllama.json.Json) -> ReasoningFormat fails { ApiError } {
     let .Text(name) = given else { fail invalid(mistyped("string", given)) }
-    match name {
-        "none" => false,
-        "auto" | "deepseek" | "deepseek-legacy" => true,
-        _ => fail internal("Unknown reasoning format: $name"),
-    }
+    let .Some(format) = ReasoningFormat.named(name) else { fail internal("Unknown reasoning format: $name") }
+    format
 }
 
 /// The prompt in one of llama.cpp's built-in formats.
@@ -352,22 +352,19 @@ fn string(values: bllama.json.Json, key: str) -> str fails { ApiError } {
     s.clone()
 }
 
-/// Fields that would change the reply in ways that bllama can't, unless they are off.
-const MISSING: [str; 1] = ["verbose"]
-
 /// Reads the parameters. `seed` is used unless they have one, and `most` is how many replies they can ask for.
-pub fn Request.read(values: bllama.json.Json, seed: u32, most: u64) -> Request fails { ApiError } {
-    for key in MISSING { if value_of(values, key) is .Some(v) { if !is_off(v) { fail bad_field(key, "bllama does not support this value") } } }
+pub fn Request.read(values: bllama.json.Json, seed: u32, most: u64, reasoning: ReasoningFormat) -> Request fails { ApiError } {
+    let verbose = flag(values, "verbose", false)?
     let r = Request {
         stream: false, include_usage: false, timings: false, progress: false, replies: 1, stops: [], max_tokens: .None, indent: 0, time: -1, reuse: true, keep: 0, discard: 0,
-        odds: 0, odds_after: false, settings: bllama.sampler.Settings.standard(), chain: bllama.sampler.Chain.standard(), biases: [], grammar: [],
+        odds: 0, odds_after: false, settings: bllama.sampler.Settings.standard(), chain: bllama.sampler.Chain.standard(), biases: [], grammar: [], verbose, report: Report.new(reasoning),
     }
     r.timings = flag(values, "timings_per_token", false)?
     r.stream = flag(values, "stream", false)?
     let more = object_of(values, "stream_options")
     r.include_usage = flag(more, "include_usage", false)?
     r.reuse = flag(values, "cache_prompt", true)?
-    let _tokens = flag(values, "return_tokens", false)?
+    r.report.tokens = flag(values, "return_tokens", false)?
     r.progress = flag(values, "return_progress", false)? && r.stream
     let _ping = whole(values, ["sse_ping_interval"], -1, MAX_I32, 30)?
     let limit = whole(values, ["n_predict", "max_completion_tokens", "max_tokens"], -1, MAX_I32, -1)?
@@ -378,6 +375,7 @@ pub fn Request.read(values: bllama.json.Json, seed: u32, most: u64) -> Request f
     r.replies = whole(values, ["n_cmpl", "n"], 1, most.to_i64(), 1)?.to_u64()
     let _chunk = whole(values, ["n_cache_reuse"], 0, MAX_I32, 0)?
     if value_of(values, "t_max_predict_ms") is .Some(v) { r.time = milliseconds(v)? }
+    r.report.fields = texts_of(values, "response_fields")
 
     let s = r.settings.clone()
     s.top_k = whole(values, ["top_k"], -MAX_I32 - 1, MAX_I32, s.top_k)?
@@ -411,16 +409,18 @@ pub fn Request.read(values: bllama.json.Json, seed: u32, most: u64) -> Request f
     }
     // The largest seed, which -1 becomes too, asks for a random one.
     let wanted = (whole(values, ["seed"], -MAX_I32 - 1, MAX_I32, -1)? & 0xffffffff).to_u32()
+    r.report.seed = wanted
     s.seed = if wanted == std.u32.MAX { seed } else { wanted }
     r.settings = s
     let odds = whole(values, ["n_probs", "logprobs"], -MAX_I32 - 1, MAX_I32, 0)?
     r.odds = std.num.max(odds, 0).to_u64()
     r.chain.min_keep = whole(values, ["min_keep"], 0, MAX_I32, 0)?.to_u64()
-    let _backend = flag(values, "backend_sampling", false)?
+    r.report.backend_sampling = flag(values, "backend_sampling", false)?
     r.odds_after = flag(values, "post_sampling_probs", false)?
     if value_of(values, "lora") is .Some(v) {
-        if !(v is .List(_)) { fail bad_field("lora", "Error: 'lora' must be an array of objects with 'id' and 'scale' fields") }
+        let .List(adapters) = v else { fail bad_field("lora", "Error: 'lora' must be an array of objects with 'id' and 'scale' fields") }
         // Like llama-server without adapters, this accepts any.
+        for a in adapters { r.report.lora.insert(number_or(a, "id", -1), scale_of(a)) }
     }
     if value_of(values, "dry_sequence_breakers") is .Some(v) { r.chain.breakers = breakers_of(v)? }
     r.stops = stops_of(values)?
@@ -476,17 +476,6 @@ fn breakers_of(v: bllama.json.Json) -> Vec<str> fails { ApiError } {
     out
 }
 
-/// Whether `v` switches a feature off: false, zero or empty.
-fn is_off(v: bllama.json.Json) -> bool {
-    match v {
-        .Bool { on } => !on,
-        .Int { n } => n == 0,
-        .Float { x } => x == 0.0,
-        .Text { s } => s.is_empty(),
-        _ => v.is_empty(),
-    }
-}
-
 fn stops_of(values: bllama.json.Json) -> Vec<Vec<u8>> fails { ApiError } {
     let out: Vec<Vec<u8>> = []
     let .Some(v) = value_of(values, "stop") else { return out }
@@ -529,7 +518,11 @@ fn read_biases(values: bllama.json.Json, t: bllama.tokenizer.Tokenizer) -> Vec<(
         },
         _ => {},
     }
-    if flag(values, "ignore_eos", false)? { for id in t.ends { out.push((id, std.f32.NEG_INFINITY)) } }
+    if flag(values, "ignore_eos", false)? {
+        let ends = t.ends.clone()
+        ends.sort_by({ a, b => a.cmp(b) })
+        for id in ends { out.push((id, std.f32.NEG_INFINITY)) }
+    }
     out
 }
 
@@ -587,10 +580,11 @@ pub fn Engine.read(e: Engine, body: [u8], seed: u32, key: [u8], now: bllama.strf
 
     let written: Vec<u8> = bllama.template.whole(c.format.prompt)
     let prompt = t.encode(std.text.from_utf8_lossy(written), true)
-    let r = Request.read(c.values, seed, e.chat.replies)?
+    let r = Request.read(c.values, seed, e.chat.replies, c.reasoning)?
     let (grammar, prefill) = grammar_of(c.values, c.format.grammar)?
     r.grammar = grammar
     r.biases = read_biases(c.values, t)?
+    r.report.ignore_end = flag_or(c.values, "ignore_eos", false)
     let budget = read_budget(c.values, t, c.format.lazy)?
     for text in c.format.stops { r.stops.push(text.clone()) }
 

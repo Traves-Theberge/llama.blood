@@ -299,7 +299,20 @@ pub struct Progress {
 }
 
 /// A complete reply, with all of its text.
-pub struct Finished { pub ending: Ending, pub written: bllama.turn.Written }
+pub struct Finished { pub ending: Ending, pub written: bllama.turn.Written, pub tokens: Vec<u32> }
+
+/// What ended a reply.
+@derive(Copy, Eq, Show)
+pub enum Stop { Model, Word, Limit }
+
+/// llama-server's name for it.
+fn Stop.name(s: Stop) -> str {
+    match s {
+        .Model => "eos",
+        .Word => "word",
+        .Limit => "limit",
+    }
+}
 
 /// Follows one generation from outside: it receives the text and can end the work early.
 pub trait Listener {
@@ -310,15 +323,22 @@ pub trait Listener {
     /// Takes the text of one of the replies that is ready after a token that ends a character. It is empty while it may
     /// be the start of a stop string.
     fn text(mut l: Self, reply: u64, piece: Piece) fails { ApiError };
-    /// Told that one of the replies is complete.
-    fn done(mut l: Self, reply: u64, e: Ending) fails { ApiError };
+    /// Told that one of the replies is complete. `verbose` is the value of `__verbose`, if a stream asked for it.
+    fn done(mut l: Self, reply: u64, e: Ending, verbose: str) fails { ApiError };
 }
 
 /// How a generation ended. Times are in nanoseconds.
 @derive(Copy)
 pub struct Ending {
-    /// Whether the model or a stop string ended it, rather than a limit.
-    pub natural: bool,
+    pub stop: Stop,
+    /// Which of the request's stop strings came up, even if a limit then ended the reply.
+    pub word: std.Option<u64>,
+    /// Whether the context was too small for the whole reply.
+    pub truncated: bool,
+    pub has_line_break: bool,
+    /// Which slot made the reply, and how many tokens it holds.
+    pub slot: u64,
+    pub held: u64,
     pub prompt_tokens: u64,
     /// How many of the prompt's tokens were still in the session.
     pub cached: u64,
@@ -333,9 +353,9 @@ pub struct Ending {
 pub enum GenerateError { Halted { why: Halt }, Failed { why: ApiError } }
 
 /// A session and the tokens at its start that a later prompt can share.
-pub struct Slot { pub session: bllama.model.Session, priv tokens: Vec<u32> }
+pub struct Slot { pub id: u64, pub session: bllama.model.Session, priv tokens: Vec<u32> }
 
-pub fn Slot.new(e: Engine) -> Slot { Slot { session: bllama.model.Session.new(e.model.config, e.ctx), tokens: [] } }
+pub fn Slot.new(e: Engine, id: u64) -> Slot { Slot { id, session: bllama.model.Session.new(e.model.config, e.ctx), tokens: [] } }
 
 /// Drops everything after the longest start shared with `prompt`, except that at least one token of
 /// `prompt` is left to run. Returns how many tokens stay.
@@ -356,7 +376,8 @@ struct Voice {
     sampler: bllama.sampler.Sampler,
     out: Output,
     end: Ending,
-    has_line_break: bool,
+    /// Every token, also those that add no text.
+    tokens: Vec<u32>,
     /// Whether old tokens were dropped. The others were computed at other positions, so later prompts can't share them.
     shifted: bool,
     open: bool,
@@ -376,9 +397,7 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
 
     let sampler = job.sampler.clone()
     for id in job.prompt { sampler.accept(id) }
-    let end = Ending {
-        natural: false, generated: 0, cached, prompt_tokens: job.prompt.len(), stop_tokens: 0, prompt_time: prompt_end - start, generation_time: 0,
-    }
+    let end = Ending { prompt_tokens: job.prompt.len(), prompt_time: prompt_end - start, ..Ending.start(cached) }
     let voices: Vec<Voice> = []
     for i in 0..r.replies {
         if i > 0 {
@@ -386,7 +405,8 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
             slots[i].session = session
             sampler.reseed(std.u32.wrapping_add(r.settings.seed, i.to_u32()))
         }
-        voices.push(Voice { sampler: sampler.clone(), out: Output.new(r.stops), end, has_line_break: false, shifted: false, open: true })
+        end.slot = slots[i].id
+        voices.push(Voice { sampler: sampler.clone(), out: Output.new(r.stops), end, tokens: [], shifted: false, open: true })
     }
     let left = r.replies
     while left > 0 {
@@ -399,7 +419,14 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
             }
             e.speak(mut slots[i], job, i, mut voices[i], prompt_end, mut listener)?
             if !voices[i].open {
-                listener.done(i, voices[i].end) catch { why => fail .Failed { why } }
+                voices[i].end.held = slots[i].session.pos
+                let end = voices[i].end
+                let verbose = if r.verbose && r.stream {
+                    e.verbose_json(job, i, Finished { ending: end, written: bllama.turn.Written.new(), tokens: [] }, [])
+                } else {
+                    ""
+                }
+                listener.done(i, end, verbose) catch { why => fail .Failed { why } }
                 left -= 1
             }
         }
@@ -407,7 +434,7 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
     // llama-server doesn't keep these either.
     for i in 1..r.replies { let _ = slots[i].rewind([0], false) }
     let out: Vec<Finished> = []
-    for v in voices { out.push(Finished { ending: v.end, written: v.out.all.clone() }) }
+    for v in voices { out.push(Finished { ending: v.end, written: v.out.all.clone(), tokens: v.tokens.clone() }) }
     out
 }
 
@@ -421,9 +448,7 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
     loop {
         if r.progress && (at - cached) % PROGRESS_STEP == 0 {
             let time = std.sys.Clock.now() - start
-            let so_far = Ending {
-                natural: false, generated: 0, cached, prompt_tokens: at, stop_tokens: 0, prompt_time: if at == cached { 0 } else { time }, generation_time: 0,
-            }
+            let so_far = Ending { prompt_tokens: at, prompt_time: if at == cached { 0 } else { time }, ..Ending.start(cached) }
             listener.progress(0, Progress { total: prompt.len(), cached, processed: at, time }, if r.timings { .Some(so_far) } else { .None })
         }
         if at + 1 >= prompt.len() { break }
@@ -443,6 +468,7 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
     let r: view Request = job.request
     let id = v.sampler.pick_allowed(e.tokenizer, s.session.logits) catch { why => fail .Failed { why: broken(why) } }
     v.end.generated += 1
+    v.tokens.push(id)
     v.end.generation_time = std.sys.Clock.now() - prompt_end
     let last = e.tokenizer.is_end(id)
     let piece = std.bytes.Bytes.new()
@@ -461,7 +487,8 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
         }
         if v.out.found is .Some(stop) {
             v.open = false
-            v.end.natural = true
+            v.end.stop = .Word
+            for i in 0..r.stops.len() { if v.end.word.is_none() && r.stops[i] == stop { v.end.word = .Some(i) } }
             v.end.stop_tokens = e.tokenizer.encode_part(std.text.from_utf8_lossy(stop), false).len()
         }
         let timings: std.Option<Ending> = if r.timings || !v.open { .Some(v.end) } else { .None }
@@ -469,29 +496,31 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
     }
     if !e.shift && s.session.pos + 1 >= e.ctx {
         v.open = false
-        v.end.natural = false
+        v.end.stop = .Limit
+        v.end.truncated = true
     }
     if v.open && r.max_tokens is .Some(most) && v.end.generated >= most { v.open = false }
-    if v.has_line_break && r.indent > 0 && v.out.breaks_indent(r.indent) {
+    if v.end.has_line_break && r.indent > 0 && v.out.breaks_indent(r.indent) {
         v.open = false
-        v.end.natural = false
+        v.end.stop = .Limit
     }
     if breaks_line {
-        v.has_line_break = true
+        v.end.has_line_break = true
         if r.time > 0 && v.end.generation_time.to_f64() / 1000000.0 > r.time.to_f64() {
             v.open = false
-            v.end.natural = false
+            v.end.stop = .Limit
         }
     }
     if last {
         v.open = false
-        v.end.natural = true
+        v.end.stop = .Model
     }
     if !v.open { return }
     if bllama.kv.server_shift(s.session.pos, e.ctx, job.prompt.len(), r.keep, r.discard, e.tokenizer.add_bos) is .Some(shift) {
         s.session.shift(shift.keep, shift.discard)
         s.tokens.truncate(shift.keep)
         v.shifted = true
+        v.end.truncated = true
     }
     e.step(mut s, id, listener)?
     if v.shifted { s.tokens.truncate(s.tokens.len() - 1) }
@@ -513,6 +542,14 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
     s.tokens.push(id)
 }
 
+/// The state of a reply before its first token.
+fn Ending.start(cached: u64) -> Ending {
+    Ending {
+        stop: .Limit, word: .None, truncated: false, has_line_break: false, slot: 0, held: 0,
+        prompt_tokens: 0, cached, generated: 0, stop_tokens: 0, prompt_time: 0, generation_time: 0,
+    }
+}
+
 fn unrunnable(why: bllama.model.ModelError) -> GenerateError { .Failed { why: internal("Cannot run the model: $why") } }
 
 /// What every part of one reply repeats.
@@ -523,7 +560,7 @@ pub fn Reply.new(model: str, created: u64, random: [u8]) -> Reply {
     Reply { id: "chatcmpl-${bllama.turn.letters(random)}", created, model: model.clone() }
 }
 
-fn finish_reason(e: Ending, t: bllama.turn.Turn) -> str { if !e.natural { "length" } else if t.reply.calls.is_empty() { "stop" } else { "tool_calls" } }
+fn finish_reason(e: Ending, t: bllama.turn.Turn) -> str { if e.stop == .Limit { "length" } else if t.reply.calls.is_empty() { "stop" } else { "tool_calls" } }
 
 fn usage(e: Ending) -> str {
     "{\"completion_tokens\":${e.generated},\"prompt_tokens\":${e.prompt_tokens},\"total_tokens\":${e.generated + e.prompt_tokens},\"prompt_tokens_details\":{\"cached_tokens\":${e.cached}}}"
@@ -543,9 +580,14 @@ fn pace(name: str, count: u64, free: u64, time: u64) -> str {
     "\"${name}_n\":$count,\"${name}_ms\":${bllama.json.number(ms)},\"${name}_per_token_ms\":${bllama.json.number(per_token)},\"${name}_per_second\":${bllama.json.number(per_second)}"
 }
 
+/// The odds without those of the stop string that ended the reply.
+pub fn Ending.kept_odds(e: Ending, odds: [str]) -> [str] from { odds } { odds[0..odds.len() - std.num.min(odds.len(), e.stop_tokens)] }
+
+fn verbose_field(value: str) -> str { if value.is_empty() { "" } else { ",\"__verbose\":$value" } }
+
 /// The answer to a request that does not stream. `turns` are as new, and `odds` has one entry for each token of a reply, if
-/// any.
-pub fn Reply.completion_json(r: Reply, mut turns: Vec<bllama.turn.Turn>, all: [Finished], odds: [Vec<str>]) -> str fails { ApiError } {
+/// any. `verbose` is the value of `__verbose`, or nothing.
+pub fn Reply.completion_json(r: Reply, mut turns: Vec<bllama.turn.Turn>, all: [Finished], odds: [Vec<str>], verbose: str) -> str fails { ApiError } {
     let choices = ""
     let end = all[0].ending
     end.generated = 0
@@ -555,14 +597,14 @@ pub fn Reply.completion_json(r: Reply, mut turns: Vec<bllama.turn.Turn>, all: [F
         if i > 0 { choices.push(",") }
         choices.push("{\"finish_reason\":\"${finish_reason(e, turns[i])}\",\"index\":$i,")
         choices.push("\"message\":${turns[i].message(all[i].written.text)}")
-        let count = odds[i].len() - std.num.min(odds[i].len(), e.stop_tokens)
-        if count > 0 { choices.push(",\"logprobs\":{\"content\":[${std.text.join(odds[i][0..count].to_vec(), ",")}]}") }
+        let kept = e.kept_odds(odds[i])
+        if !kept.is_empty() { choices.push(",\"logprobs\":{\"content\":${list_of(kept.to_vec())}}") }
         choices.push("}")
         end.generated += e.generated
     }
     let out = "{\"choices\":[$choices],\"created\":${r.created},"
     out.push("\"model\":${bllama.json.quoted(r.model)},\"system_fingerprint\":\"$FINGERPRINT\",\"object\":\"chat.completion\",")
-    out.push("\"usage\":${usage(end)},\"id\":\"${r.id}\",\"timings\":${timings(all[0].ending)}}")
+    out.push("\"usage\":${usage(end)},\"id\":\"${r.id}\"${verbose_field(verbose)},\"timings\":${timings(all[0].ending)}}")
     out
 }
 
@@ -596,17 +638,21 @@ pub fn Reply.events(r: Reply, index: u64, p: Piece, mut turn: bllama.turn.Turn) 
     out
 }
 
-/// Everything after the last token of the reply at `index`.
-pub fn Reply.last_events(r: Reply, index: u64, e: Ending, mut t: bllama.turn.Turn, include_usage: bool) -> str fails { ApiError } {
+/// Everything after the last token of the reply at `index`. The first event has `verbose` as its `__verbose`, if there is any.
+pub fn Reply.last_events(r: Reply, index: u64, e: Ending, mut t: bllama.turn.Turn, include_usage: bool, verbose: str) -> str fails { ApiError } {
     let changes = t.add(bllama.turn.Written.new(), true) catch { why => fail told(why) }
     let done = "{\"finish_reason\":\"${finish_reason(e, t)}\",\"index\":$index,\"delta\":{}}"
     let times = ",\"timings\":${timings(e)}"
     let out = ""
-    for c in changes { out.push(r.chunk("{\"finish_reason\":null,\"index\":$index,\"delta\":${c.json()}}", "")) }
+    let about = verbose_field(verbose)
+    for c in changes {
+        out.push(r.chunk("{\"finish_reason\":null,\"index\":$index,\"delta\":${c.json()}}", about))
+        about = ""
+    }
     out.push(if include_usage {
-        "${r.chunk(done, "")}${r.chunk("", ",\"usage\":${usage(e)}$times")}"
+        "${r.chunk(done, about)}${r.chunk("", ",\"usage\":${usage(e)}$times")}"
     } else {
-        r.chunk(done, times)
+        r.chunk(done, "$times$about")
     })
     out
 }

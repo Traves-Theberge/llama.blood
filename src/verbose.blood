@@ -1,0 +1,175 @@
+/// The `__verbose` field of a reply: everything llama-server knows about how the reply was made.
+///
+/// Follows `task_params::to_json` and `server_task_result_cmpl_final::to_json_non_oaicompat` in llama.cpp's
+/// `tools/server/server-task.cpp`.
+namespace bllama.server
+
+/// What only `__verbose` reports.
+pub struct Report {
+    /// Names of the fields to report, where `a/b` is field `b` of `a`; empty reports all of them.
+    pub fields: Vec<str>,
+    /// Whether to list the tokens of the reply.
+    pub tokens: bool,
+    /// The seed as the request gave it. The largest one asks for a random seed.
+    pub seed: u32,
+    pub ignore_end: bool,
+    pub backend_sampling: bool,
+    /// ID and scale of each adapter.
+    pub lora: Map<i64, f32>,
+    pub reasoning: ReasoningFormat,
+}
+
+/// Where the reasoning goes.
+@derive(Copy, Eq, Show)
+pub enum ReasoningFormat { Mixed, Auto, Deepseek, DeepseekLegacy }
+
+const REASONING_NAMES: [(str, ReasoningFormat); 4] = [
+    ("none", .Mixed), ("auto", .Auto), ("deepseek", .Deepseek), ("deepseek-legacy", .DeepseekLegacy),
+]
+
+pub fn ReasoningFormat.named(name: str) -> std.Option<ReasoningFormat> {
+    for (known, format) in REASONING_NAMES { if name == known { return .Some(format) } }
+    .None
+}
+
+fn ReasoningFormat.name(f: ReasoningFormat) -> str {
+    for (known, format) in REASONING_NAMES { if format == f { return known.clone() } }
+    ""
+}
+
+/// Whether the reasoning gets a field of its own.
+fn ReasoningFormat.is_apart(f: ReasoningFormat) -> bool { f != .Mixed }
+
+fn Report.new(reasoning: ReasoningFormat) -> Report {
+    Report { fields: [], tokens: false, seed: 0, ignore_end: false, backend_sampling: false, lora: Map.new(), reasoning }
+}
+
+/// A list of texts. One with anything else in it counts as missing.
+fn texts_of(values: bllama.json.Json, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if value_of(values, key) is .Some(.List(items)) {
+        for item in items {
+            let .Text(s) = item else { return [] }
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+fn scale_of(adapter: bllama.json.Json) -> f32 {
+    match value_of(adapter, "scale") ?? .Null {
+        .Int { n } => n.to_f32(),
+        .Big { n } => n.to_f32(),
+        .Float { x } => x.to_f32(),
+        .Bool { on } => if on { 1.0 } else { 0.0 },
+        _ => 0.0,
+    }
+}
+
+fn real(x: f32) -> str { bllama.json.number(x.to_f64()) }
+
+fn list_of(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+fn quoted_list(items: [str]) -> str {
+    let out: Vec<str> = []
+    for s in items { out.push(bllama.json.quoted(s)) }
+    list_of(out)
+}
+
+fn quoted_bytes(text: [u8]) -> str { bllama.json.quoted(std.text.from_utf8_lossy(text)) }
+
+/// The settings of the reply at `index`.
+fn Engine.settings_json(e: Engine, job: Job, index: u64) -> str {
+    let r: view Request = job.request
+    let s: view bllama.sampler.Settings = r.settings
+    let c: view bllama.sampler.Chain = r.chain
+    let f: view bllama.template.Format = job.turn.format
+    let seed = if r.report.seed == std.u32.MAX { std.u32.MAX } else { std.u32.wrapping_add(r.report.seed, index.to_u32()) }
+
+    let stops: Vec<str> = []
+    for text in r.stops { stops.push(quoted_bytes(text)) }
+    let biases: Vec<str> = []
+    for (id, bias) in r.biases { biases.push("{\"bias\":${real(bias)},\"token\":$id}") }
+    let shown = job.shown.clone()
+    shown.sort_by({ a, b => a.cmp(b) })
+    let preserved: Vec<str> = []
+    for i in 0..shown.len() { if i == 0 || shown[i] != shown[i - 1] { preserved.push("${shown[i]}") } }
+    let steps: Vec<str> = []
+    for step in c.steps { steps.push(bllama.json.quoted(step.name())) }
+    let ids = r.report.lora.keys()
+    ids.sort_by({ a, b => a.cmp(b) })
+    let lora: Vec<str> = []
+    for id in ids { lora.push("{\"id\":$id,\"scale\":${real(r.report.lora.lookup(id) ?? 0.0)}}") }
+    let most = if r.max_tokens is .Some(n) { "$n" } else { "-1" }
+    let in_content = r.stream && r.report.reasoning == .DeepseekLegacy
+
+    let out = "{\"seed\":$seed,\"temperature\":${real(s.temp)},\"dynatemp_range\":${real(s.dynatemp_range)},"
+    out.push("\"dynatemp_exponent\":${real(s.dynatemp_exponent)},\"top_k\":${s.top_k},\"top_p\":${real(s.top_p)},")
+    out.push("\"min_p\":${real(s.min_p)},\"top_n_sigma\":${real(s.top_n_sigma)},\"xtc_probability\":${real(s.xtc_probability)},")
+    out.push("\"xtc_threshold\":${real(s.xtc_threshold)},\"typical_p\":${real(s.typical_p)},\"repeat_last_n\":${s.repeat_last_n},")
+    out.push("\"repeat_penalty\":${real(s.repeat_penalty)},\"presence_penalty\":${real(s.presence_penalty)},")
+    out.push("\"frequency_penalty\":${real(s.frequency_penalty)},\"dry_multiplier\":${real(s.dry_multiplier)},")
+    out.push("\"dry_base\":${real(s.dry_base)},\"dry_allowed_length\":${s.dry_allowed_length},\"dry_penalty_last_n\":${s.dry_last_n},")
+    out.push("\"dry_sequence_breakers\":${quoted_list(c.breakers)},\"mirostat\":${s.mirostat},\"mirostat_tau\":${real(s.mirostat_tau)},")
+    out.push("\"mirostat_eta\":${real(s.mirostat_eta)},\"adaptive_target\":${real(c.adaptive_target)},")
+    out.push("\"adaptive_decay\":${real(c.adaptive_decay)},\"stop\":${list_of(stops)},\"max_tokens\":$most,\"n_predict\":$most,")
+    out.push("\"n_keep\":${r.keep},\"n_discard\":${r.discard},\"ignore_eos\":${r.report.ignore_end},\"stream\":${r.stream},")
+    out.push("\"logit_bias\":${list_of(biases)},\"n_probs\":${r.odds},\"min_keep\":${c.min_keep},\"grammar\":${quoted_bytes(r.grammar)},")
+    out.push("\"grammar_lazy\":${f.lazy},\"grammar_triggers\":${e.triggers_json(f.triggers)},\"preserved_tokens\":${list_of(preserved)},")
+    out.push("\"chat_format\":\"${if e.chat.jinja { f.style.name() } else { "Content-only" }}\",")
+    out.push("\"reasoning_format\":\"${r.report.reasoning.name()}\",\"reasoning_in_content\":$in_content,")
+    out.push("\"generation_prompt\":${quoted_bytes(f.opening)},\"samplers\":${list_of(steps)},\"speculative.types\":\"none\",")
+    out.push("\"timings_per_token\":${r.timings},\"post_sampling_probs\":${r.odds_after},")
+    out.push("\"backend_sampling\":${r.report.backend_sampling},\"lora\":${list_of(lora)}}")
+    out
+}
+
+/// What starts a lazy grammar. llama.cpp numbers the kinds: 0 is a token, 1 a word and 2 a pattern.
+fn Engine.triggers_json(e: Engine, triggers: [bllama.template.Trigger]) -> str {
+    let out: Vec<str> = []
+    for t in triggers {
+        out.push(match t {
+            .Word { text } => {
+                let ids = e.tokenizer.encode_part(std.text.from_utf8_lossy(text), true)
+                if ids.len() == 1 {
+                    "{\"type\":0,\"value\":${quoted_bytes(text)},\"token\":${ids[0]}}"
+                } else {
+                    "{\"type\":1,\"value\":${quoted_bytes(text)}}"
+                }
+            },
+            .Pattern { text } => "{\"type\":2,\"value\":${bllama.json.quoted(text)}}",
+        })
+    }
+    list_of(out)
+}
+
+/// The value of `__verbose` for the reply at `index`. Of a stream, `done` has no text and no tokens, because those were
+/// sent already. `odds` has one entry for each token to report, if any.
+pub fn Engine.verbose_json(e: Engine, job: Job, index: u64, done: Finished, odds: [str]) -> str {
+    let end = done.ending
+    let tokens: Vec<str> = []
+    if job.request.report.tokens { for id in done.tokens { tokens.push("$id") } }
+    let word = if end.word is .Some(i) { quoted_bytes(job.request.stops[i]) } else { "\"\"" }
+    let out = "{\"index\":$index,\"content\":${quoted_bytes(done.written.text)},\"tokens\":${list_of(tokens)},\"id_slot\":${end.slot},\"stop\":true,"
+    out.push("\"model\":${bllama.json.quoted(e.name)},\"tokens_predicted\":${end.generated},\"tokens_evaluated\":${end.prompt_tokens},")
+    out.push("\"generation_settings\":${e.settings_json(job, index)},\"prompt\":${quoted_bytes(e.tokenizer.text_of(job.prompt))},")
+    out.push("\"has_new_line\":${end.has_line_break},\"truncated\":${end.truncated},\"stop_type\":\"${end.stop.name()}\",")
+    out.push("\"stopping_word\":$word,\"tokens_cached\":${end.held},\"timings\":${timings(end)}")
+    if !odds.is_empty() { out.push(",\"completion_probabilities\":${list_of(odds.to_vec())}") }
+    out.push("}")
+    if job.request.report.fields.is_empty() { out } else { picked(out, job.request.report.fields) }
+}
+
+/// Only the fields at `paths` of an object, each under its whole path.
+fn picked(object: str, paths: [str]) -> str {
+    let all = bllama.json.Json.parse(object) catch { bllama.json.Bad => return object.clone() }
+    let out: bllama.json.Json = .Object([])
+    for path in paths {
+        let at: std.Option<bllama.json.Json> = .Some(all.clone())
+        for key in path.split("/") {
+            at = if at is .Some(inside) { if inside.get(key) is .Some(v) { .Some(v.to_owned()) } else { .None } } else { .None }
+        }
+        if at is .Some(value) { out.set(path, value) }
+    }
+    out.dump()
+}

@@ -48,7 +48,7 @@ struct Desk {
 
 fn Desk.new(e: bllama.server.Engine, o: Options) -> Desk {
     let slots: std.sync.Channel<bllama.server.Slot> = std.sync.Channel.new(o.slots)
-    for _i in 0..o.slots { let _ = slots.try_send(bllama.server.Slot.new(e)) }
+    for i in 0..o.slots { let _ = slots.try_send(bllama.server.Slot.new(e, i)) }
     let several: std.sync.Channel<bool> = std.sync.Channel.new(1)
     let _ = several.try_send(true)
     let calls = std.sync.Mutex.new(Calls { open: [], gone: [], stopping: false })
@@ -168,9 +168,9 @@ impl bllama.server.Listener for Caller {
             c.odds[index].push(piece.odds.clone())
         }
     }
-    fn done(mut c: Caller, index: u64, e: bllama.server.Ending) fails { bllama.server.ApiError } {
+    fn done(mut c: Caller, index: u64, e: bllama.server.Ending, verbose: str) fails { bllama.server.ApiError } {
         if c.stream.clone() is .Some(reply) {
-            c.desk.append(c.handle, c.id, reply.last_events(index, e, mut c.turns[index], c.include_usage)?, false)
+            c.desk.append(c.handle, c.id, reply.last_events(index, e, mut c.turns[index], c.include_usage, verbose)?, false)
         }
     }
 }
@@ -261,7 +261,8 @@ needs { std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend } fails { b
     }
     let caller = Caller.new(d, handle, id, deadline, work, .None)
     let all = compute(e, work, mut caller) catch { why => fail failure(why) }
-    .Reply(json(200, reply.completion_json(mut caller.turns, all, caller.odds)?))
+    let verbose = if work.request.verbose { e.verbose_json(work, 0, all[0], all[0].ending.kept_odds(caller.odds[0])) } else { "" }
+    .Reply(json(200, reply.completion_json(mut caller.turns, all, caller.odds, verbose)?))
 }
 
 /// Seconds since 1970.
