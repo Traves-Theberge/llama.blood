@@ -32,6 +32,8 @@ MODELS: dict[str, dict] = {
     "qwen2-yarn": {"arch": "qwen2", "bias": "qkv", "floats": {"rope.freq_base": 1000000.0, "rope.scaling.factor": 8.0},
                    "strs": {"rope.scaling.type": "yarn"}, "ints": {"rope.scaling.original_context_length": 32}},
     "qwen3": {"arch": "qwen3", "head_dim": 16, "qk_norm": True, "own_output": True},
+    # A reranking model, with a row for "yes" and one for "no".
+    "qwen3-rank": {"arch": "qwen3", "head_dim": 16, "qk_norm": True, "own_output": True, "answers": ["yes", "no"], "ints": {"pooling_type": 4}},
     "llama-moe": {"arch": "llama", "experts": (8, 2)},
     "qwen2moe": {"arch": "qwen2moe", "bias": "qkv", "experts": (12, 4), "own_output": True, "shared": True,
                  "ints": {"expert_feed_forward_length": 36, "expert_shared_feed_forward_length": 70}},
@@ -164,6 +166,10 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
                  "g": ("ffn_gate", hidden), "u": ("ffn_up", hidden), "d": ("ffn_down", dim)}
         for letter in m.get("bias", ""):
             tensor(f"{b}{sizes[letter][0]}.bias", sizes[letter][1], scale=0.3)
+    if m.get("answers"):
+        w.add_classifier_output_labels(m["answers"])
+        w.add_string("tokenizer.chat_template.rerank", "<|im_start|>Query: {query}\nDocument: {document}<|im_end|>\n")
+        tensor("cls.output.weight", len(m["answers"]), dim, scale=0.1)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()

@@ -102,7 +102,7 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - Passed 2026-12-23: all 98 replies of `api_suite.py --set verbose` are identical to those of `llama-server`, streamed and not, for SmolLM2-135M F16 (also with `--no-jinja`), Qwen3-0.6B Q8_0, Llama-3.2-1B Q4_K_M and Gemma-3-270m Q8_0. The fields of `__verbose` are compared in order. The N in the grammar rules named `until-N` is not compared: it depends on the C++ compiler that built llama.cpp
 - [x] **Server:** text completion, tokens and what the server says about itself
   - Passed 2026-12-23 against `llama-server`: `api_suite.py --set raw` (`/completion`, `/v1/completions`) 322 of 322 replies identical, `--set see` (`/tokenize`, `/detokenize`, `/apply-template`, `/props`, `/slots`, errors) 129 of 129, both with SmolLM2-135M F16, and `--set infill` 30 of 30 with Qwen2.5-0.5B Q4_K_M
-  - Embeddings, reranking and audio give the errors that `llama-server` gives without the options for them
+  - Without their options, embeddings, reranking and audio give the errors that `llama-server` gives
 - [x] **Server:** Anthropic's `/v1/messages` and OpenAI's `/v1/responses`
   - Passed 2026-12-23 against `llama-server`: `api_suite.py --set messages` (350 replies) and `--set responses` (392) are identical for SmolLM2-135M F16, Qwen3-0.6B Q8_0 and Qwen2.5-0.5B Q4_K_M, streamed and not: tools, thoughts, stop strings, token counts and errors
 - [x] **Server:** which slot a prompt gets, `--cache-ram`, and ending the thinking of a running reply
@@ -111,3 +111,8 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
 - [x] **Server:** `/metrics`, and slots saved to files (`--metrics`, `--slot-save-path`)
   - Passed 2026-12-24 against `llama-server`: all 91 replies of `api_suite.py --set kept` are identical for SmolLM2-135M F16. Measured times and file sizes are not compared. The files have bllama's own format, so the two servers can't read each other's
   - Files that are cut short, too long, changed in their header or made by another model are refused, and file names can't lead out of the directory (`tests/slot_tests.blood`)
+- [x] **Server:** `/embeddings` and `/rerank` (`--embeddings`, `--reranking`, `--pooling`, `--embd-normalize`)
+  - Passed 2026-12-24: `parity/embedding_suite.py` finds every number bit-identical to llama.cpp's, reading one token at a time. That is 619,968 numbers for each token's vector with stories15M F32, SmolLM2-135M F16, Qwen3-0.6B Q8_0, Gemma-3-270m Q8_0 and stories110M Q4_K_M, 4,032 with `--pooling last`, and 21 scores of the small `qwen3-rank` model from `make_models.py`
+  - Passed 2026-12-24 against `llama-server`: `api_suite.py --set vectors` with `--pooling last` 144 of 144 replies for SmolLM2-135M F16, Qwen3-0.6B Q8_0 and Gemma-3-270m Q8_0, and `--set ranks` 68 of 68. `llama-server` computes at least 2 tokens at once here, which changes its last digits, so numbers are compared to 4 decimals (2 for the Q8_0 models)
+  - With the other kinds of pooling, `llama-server` refuses prompts longer than its physical batch. bllama has no such limit and takes prompts up to the context size, so those replies differ: 6 of 144 with `mean` and `cls`, and 4 with `none`
+  - For `/embeddings` on a reranking server, `llama-server` reads past the end of the score. `bllama-server` returns the score

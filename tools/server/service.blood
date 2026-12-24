@@ -38,8 +38,9 @@ const RESPONSE: u32 = 2100
 const COUNT_RESPONSE: u32 = 2200
 const NO_PROPS: u32 = 1100
 const SLOT: u32 = 1200
-const NO_EMBEDDINGS: u32 = 1300
-const NO_RANKS: u32 = 1400
+const EMBED: u32 = 1300
+const RANK: u32 = 1400
+const EMBED_OPENAI: u32 = 2300
 const NO_EARS: u32 = 1500
 const NO_VOICE: u32 = 1600
 const NO_DECISIONS: u32 = 1700
@@ -357,6 +358,10 @@ needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend
             match page {
                 CHAT | COMPLETION | TEXT | INFILL | MESSAGE | RESPONSE => generate(e, d, handle, page, meta.request_id, meta.start_ns + timeout_ns, req.body_bytes())?,
                 SLOT => .Reply(json(200, move_slot(e, d, meta.request_id, meta.start_ns + timeout_ns, req)?)),
+                EMBED | EMBED_OPENAI | RANK => {
+                    let reading = if page == RANK { e.read_ranking(req.body_bytes())? } else { e.read_embeddings(req.body_bytes(), page == EMBED_OPENAI)? }
+                    .Reply(json(200, embed(e, d, reading, meta.request_id, meta.start_ns + timeout_ns)?))
+                },
                 _ => .Reply(json(200, answer(e, d, page, req.body_bytes())?)),
             }
         } catch { why => .Reply(refuse(why)) }
@@ -403,6 +408,43 @@ needs { std.sys.Fs, std.sys.Clock } fails { bllama.server.ApiError } {
     answer?
 }
 
+/// The connection behind a request without a reply text.
+struct Waiter { desk: view Desk, call: u64, deadline: u64 }
+
+impl bllama.server.Patience for Waiter {
+    fn halt(w: Waiter, now: u64) -> std.Option<bllama.server.Halt> {
+        if !w.desk.wanted(w.call) { return .Some(.Cancelled) }
+        if now >= w.deadline { .Some(.TimedOut) } else { .None }
+    }
+}
+
+/// Makes embeddings or ranks documents in the next free slot.
+fn embed(e: bllama.server.Engine, d: Desk, r: bllama.server.Reading, call: u64, deadline: u64) -> str
+needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.ApiError } {
+    let waiter = Waiter { desk: d, call, deadline }
+    d.wait(true)
+    let slots = try {
+        loop {
+            if waiter.halt(std.sys.Clock.now()) is .Some(why) { fail bllama.server.GenerateError.Halted { why } }
+            if d.rack.with({ mut rack => rack.take(r.prompts[0], 1, .None) }) is .Some(slots) { break slots }
+            let _ = d.room.recv_timeout(SECOND / 50)
+        }
+    } catch { why => {
+        d.wait(false)
+        fail failure(why)
+    } }
+    d.wait(false)
+    let answer = try e.embed(mut slots[0], r, waiter)
+    let id = slots[0].id
+    d.seats.with({ mut seats => seats[id].leave(0) })
+    d.rack.with({ mut rack => rack.give(slots) })
+    let _ = d.room.try_send(true)
+    match answer {
+        .Ok(text) => text,
+        .Err(why) => fail failure(why),
+    }
+}
+
 /// The last value of `name` in a query, or nothing.
 fn query_value(query: [u8], name: str) -> str {
     let value = ""
@@ -434,8 +476,6 @@ fn answer(e: bllama.server.Engine, d: Desk, page: u32, body: [u8]) -> str needs 
         // Streams aren't kept for clients that come back.
         NO_STREAMS => "[]",
         NO_PROPS => fail bllama.server.unsupported_page("/props"),
-        NO_EMBEDDINGS => fail bllama.server.unsupported_page("/embeddings"),
-        NO_RANKS => fail bllama.server.unsupported_page("/rerank"),
         NO_EARS => fail bllama.server.unsupported_page("/audio/transcriptions"),
         NO_VOICE => fail bllama.server.unsupported_page("/audio/speech"),
         NO_DECISIONS => fail bllama.server.unsupported_page("/v1/systemone"),
@@ -500,7 +540,7 @@ layer Site(e: bllama.server.Engine, d: Desk, slots: u64, max_body: u64, metrics:
             (INFILL, ["/infill"]), (TOKENIZE, ["/tokenize"]), (DETOKENIZE, ["/detokenize"]), (TEMPLATE, ["/apply-template"]),
             (COUNT, ["/chat/completions/input_tokens", "/v1/chat/completions/input_tokens"]), (SET_ADAPTERS, ["/lora-adapters"]),
             (CONTROL, ["/v1/chat/completions/control"]), (NO_PROPS, ["/props"]), (SLOT, ["/slots/{id}", "/slots/"]),
-            (NO_EMBEDDINGS, ["/embedding", "/embeddings", "/v1/embeddings"]), (NO_RANKS, ["/rerank", "/reranking", "/v1/rerank", "/v1/reranking"]),
+            (EMBED, ["/embedding", "/embeddings"]), (EMBED_OPENAI, ["/v1/embeddings"]), (RANK, ["/rerank", "/reranking", "/v1/rerank", "/v1/reranking"]),
             (NO_EARS, ["/audio/transcriptions", "/v1/audio/transcriptions"]), (NO_VOICE, ["/tts", "/audio/speech", "/v1/audio/speech"]),
             (MESSAGE, ["/v1/messages"]), (COUNT_MESSAGE, ["/v1/messages/count_tokens"]), (RESPONSE, ["/responses", "/v1/responses"]),
             (COUNT_RESPONSE, ["/responses/input_tokens", "/v1/responses/input_tokens"]), (NO_DECISIONS, ["/v1/systemone"]), (NO_STREAMS, ["/v1/streams/lookup"]),

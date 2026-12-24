@@ -26,6 +26,14 @@ struct Args {
     slot_save_path: str,
     @cli.Command(help: "Tell at /metrics what the server has done, for Prometheus")
     metrics: bool,
+    @cli.Command(help: "Make embeddings at /embeddings; for models that were trained for that")
+    embeddings: bool,
+    @cli.Command(help: "Rank documents by how well they fit a query at /rerank; for models that were trained for that")
+    reranking: bool,
+    @cli.Command(help: "Which token's state an embedding is: none for every token's own, mean, cls for the first, last, or rank; the model's choice if empty", default: "")
+    pooling: str,
+    @cli.Command(help: "How embeddings are normalized: -1 not at all, 0 to 16-bit numbers, 1 taxicab, 2 Euclidean, or a p-norm", default: "2")
+    embd_normalize: i64,
     @cli.Command(help: "How many more requests may wait", default: "16")
     queue: u64,
     @cli.Command(help: "Seconds until a request is given up", default: "600")
@@ -134,6 +142,18 @@ fn load(a: Args) -> bllama.server.Engine needs { std.sys.Fs, std.sys.Clock } fai
     let options = chat_options(a)?
     let engine = bllama.server.Engine.load(move file, name, a.ctx, a.context_shift, move options, bllama.strftime.Moment.now()) catch {
         why => fail Failure { message: "cannot load the model: $why" }
+    }
+    engine.embedder.on = a.embeddings || a.reranking
+    engine.embedder.normalize = a.embd_normalize
+    if a.embd_normalize < -1 || a.embd_normalize > 2147483647 { fail Failure { message: "--embd-normalize must be from -1 to 2147483647" } }
+    if !a.pooling.is_empty() {
+        let .Some(pooling) = bllama.server.Pooling.named(a.pooling) else { fail Failure { message: "--pooling must be none, mean, cls, last or rank" } }
+        engine.embedder.pooling = pooling
+        engine.embedder.ranks = pooling == .Rank
+    }
+    if a.reranking {
+        engine.embedder.pooling = .Rank
+        engine.embedder.ranks = true
     }
     if a.ctx == 0 && engine.model.config.cache_bytes(engine.ctx) > MAX_CACHE_BYTES / a.parallel {
         fail Failure { message: "the model's own context of ${engine.ctx} tokens needs too much memory; choose one with --ctx" }

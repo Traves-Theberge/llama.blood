@@ -325,6 +325,17 @@ pub fn Tokenizer.encode_part(t: Tokenizer, text: str, special: bool) -> Vec<u32>
     out
 }
 
+/// A query and a document with the markers that some vocabularies add around each, for reranking.
+pub fn Tokenizer.encode_pair(t: Tokenizer, query: str, document: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if t.add_bos { out.push(t.bos) }
+    t.push_text(query, false, mut out)
+    if t.add_eos { out.push(t.eos) }
+    t.push_text(document, false, mut out)
+    if t.add_eos { out.push(t.eos) }
+    out
+}
+
 fn Tokenizer.push_text(t: Tokenizer, text: str, special: bool, mut out: Vec<u32>) {
     let after_special = true
     for f in t.fragments(text, special) {

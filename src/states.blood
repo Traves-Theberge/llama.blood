@@ -1,0 +1,52 @@
+/// What the model computed for each token instead of the next one, for embeddings and reranking.
+///
+/// Follows `llm_graph_context::build_pooling` in llama.cpp's `src/llama-graph.cpp`.
+namespace bllama.model
+
+/// Like `Model.feed`, but returns the last layer's normalized state of the last token, or of `all` tokens in turn.
+pub fn Model.states(m: Model, file: [u8], mut s: Session, tokens: [u32], all: bool) -> Vec<f32>
+needs { bllama.backend.ComputeBackend } fails { ModelError } {
+    m.check(s, tokens)?
+    let dim = m.config.dim
+    let out: Vec<f32> = Vec.with_capacity(if all { tokens.len() * dim } else { dim })
+    let start: u64 = 0
+    while start < tokens.len() {
+        let most = std.num.min(BATCH, tokens.len() - start)
+        let end = start + (if m.config.window == 0 { most } else { s.window_cells.free_run(most) })
+        m.run(file, mut s, tokens[start..end])?
+        for g in mut s.groups {
+            if !all && start + g.first + g.count < tokens.len() { continue }
+            g.norm(bllama.weights.bytes(file, m.output_norm), m.config)
+            for i in (if all { 0u64 } else { g.count - 1 })..g.count { for v in g.normed[i * dim..(i + 1) * dim] { out.push(v) } }
+        }
+        start = end
+    }
+    out
+}
+
+/// How a reranking model turns the state of the last token into a score.
+pub struct Judge {
+    /// Has a row for each answer, the first of which counts.
+    priv head: Option<bllama.weights.Matrix>,
+    /// Whether the scores of the answers are made to add up to 1.
+    priv softens: bool,
+}
+
+pub fn Judge.load(file: [u8], info: gguf.Info, c: Config) -> Judge fails { ModelError } {
+    // Of the architectures here, llama.cpp knows such a matrix only for this one.
+    if (gguf.get_str(file, "general.architecture") ?? "") != "qwen3" { return Judge { head: .None, softens: false } }
+    let .Some(t) = gguf.find_tensor(file, info, "cls.output.weight") else { return Judge { head: .None, softens: true } }
+    if t.dims[1] > MAX_SIZE { fail .BadShape }
+    Judge { head: .Some(bllama.weights.matrix(file, info, "cls.output.weight", c.dim, t.dims[1])?), softens: true }
+}
+
+pub fn Judge.score(j: Judge, file: [u8], state: [f32]) -> f32 needs { bllama.backend.ComputeBackend } {
+    let scores = state.to_vec()
+    if j.head is .Some(head) {
+        scores = zeros(head.span.len / head.stride)
+        let scratch: Vec<bllama.quant.Activations> = []
+        bllama.backend.ComputeBackend.matmul(mut scores, mut scratch, file, head, state, 1)
+    }
+    if j.softens { bllama.backend.softmax(mut scores, false) }
+    scores[0]
+}

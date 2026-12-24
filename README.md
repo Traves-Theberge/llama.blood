@@ -78,6 +78,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 - **Chats and texts:** `/v1/chat/completions`, `/v1/completions`, llama.cpp's own `/completion`, and `/infill` for models that can fill in the middle. All of them can stream.
 - **Other chat APIs:** Anthropic's `/v1/messages` and OpenAI's `/v1/responses`, with streams, tools and token counts.
 - **Other endpoints:** `/tokenize`, `/detokenize`, `/apply-template`, `/v1/models`, `/props`, `/slots` and `/health`, and `/metrics` for Prometheus with `--metrics`.
+- **Embeddings and reranking:** `--embeddings` turns on `/embeddings` and `/v1/embeddings`, and `--reranking` turns on `/rerank`, each for models trained for it. `--pooling` picks the vector that stands for a text: `mean`, `cls`, `last`, or `none` for one per token.
 - **Local only:** it listens on 127.0.0.1 without encryption or keys. To share it, put a proxy such as Caddy or nginx in front.
 - **Structured replies:** `grammar` takes a [GBNF grammar](https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md), and `response_format` a JSON schema.
 - **Log probabilities:** `logprobs` with `top_logprobs`.

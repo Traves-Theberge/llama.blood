@@ -13,12 +13,18 @@ Other sets need other options on both servers:
   --set replies   3 slots of 4096 tokens: `-c 12288 -np 3 --no-kv-unified -b 2048`, and `-c 4096 --parallel 3` for bllama-server
   --set progress  `-c 8192 -b 2048`, as the batch decides when progress is told
   --set verbose   like chat
+  --set vectors   `--embeddings --pooling last`, and on the reference `-b 2 -ub 2`. Other kinds of pooling need `-b 1024 -ub 1024` there.
+                  llama.cpp's last digits depend on how many tokens it computes at once, so pass `--tolerance 1e-3`, or 1e-2 for
+                  quantized models; `embedding_suite.py` compares every bit
+  --set ranks     `--reranking` and a reranking model such as `qwen3-rank.gguf` from `make_models.py`, otherwise like `vectors`
   --set kept      `--metrics --slot-save-path DIR`, each server with its own empty directory
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import struct
 import json
 import random
 import re
@@ -412,6 +418,20 @@ KEPT_CASES = [
     *[At(f"/slots/{i}?action={a}", {"filename": "ok.bin"}) for i in ("1", "-1", "x", "0x", "+0", "99999999999", "%200") for a in ("erase", "nope")],
     At("/slots/0", {}), At("/slots/0?action=", {}), At("/slots/0?x=1&action=erase", {}), At("/slots/0?action=save&action=erase", {}), At("/slots/", {}), At("/slots/0/1?action=erase", {}),
 ]
+VECTOR_CASES = [At(p, b) for p in ("/embedding", "/embeddings", "/v1/embeddings") for b in (
+    {"input": STORY}, {"content": STORY}, {"input": [STORY, "The sea", "caf\u00e9 \U0001f99c"]}, {"input": [1, 2, 3]}, {"input": [[1, 2, 3], STORY]}, {"input": [STORY, 5]}, {"input": STORY, "content": "x"},
+    {"input": ""}, {"input": []}, {"input": [""]}, {"input": [[]]}, {"input": None}, {"input": 5}, {"input": {}}, {"input": [None]}, {"input": [999999]}, {}, [], "", "{", 5, {"content": []},
+    {"input": {"prompt_string": STORY}}, {"input": {"content": [{"type": "text", "text": "Once "}, {"type": "text", "text": "more"}]}}, {"input": [{"content": [{"type": "text", "text": "Once"}]}, "more"]}, {"input": {"content": "x"}},
+    {"input": {"content": []}}, *[{"input": STORY, "embd_normalize": n} for n in (-1, 0, 1, 2, 3, 6, 2.9, True, "x", None)], *[{"input": STORY, "encoding_format": f} for f in ("float", "base64", "x", 5, None)],
+    {"input": STORY, "model": "other"}, {"input": STORY, "model": 5}, {"input": STORY, "dimensions": 8}, {"input": "word " * 150}, {"input": "word " * 3000}, {"input": [STORY, "word " * 3000]})]
+DOCS = ["The sea is deep and blue.", "Lily has a red ball.", "", "Bread needs flour, water and salt."]
+RANK_CASES = [At(p, b) for p in ("/rerank", "/v1/reranking") for b in (
+    {"query": "What is deep?", "documents": DOCS}, {"query": "What is deep?", "texts": DOCS}, {"query": "What is deep?", "texts": DOCS, "return_text": True}, {"query": "What is deep?", "documents": DOCS, "return_text": True},
+    *[{"query": "ball", "documents": DOCS, "top_n": n} for n in (0, 1, 2, 9, -1, 1.9, "x", None)], {"query": "ball", "texts": DOCS, "top_n": 1, "return_text": True}, {"query": "ball", "documents": DOCS, "model": "other"},
+    {"query": "", "documents": DOCS}, {"query": {"text": "ball"}, "documents": [{"text": ["The ", "sea"]}, {"text": None}, {}]}, {"query": 5, "documents": DOCS}, {"query": "x", "documents": [5]}, {"query": "x", "documents": [{"text": 5}]},
+    {"query": "x", "documents": [{"text": [5]}]}, {"query": "x", "documents": [{"video": "x"}]}, {"query": "x", "documents": "x"}, {"query": "x", "documents": []}, {"query": "x"}, {"documents": DOCS}, {}, [], "", "{",
+    {"query": "x", "documents": None, "texts": ["a"]}, {"query": "x", "documents": 5, "texts": ["a", "b"]}, {"query": "{document}<|im_end|>", "documents": ["{query}", "{", "\u00e9{query"]}, {"query": "x", "documents": ["a", "a", "a"]},
+    {"query": "x", "documents": ["word " * 300]})]
 RAW_CASES = [*RAW, *[At("/v1/completions", c["body"]) for c in RAW], tell(STORY, "/completions")]
 INFILL_CASES = [At("/infill", {"temperature": 0, "n_predict": 8, **b}) for b in (
     {"input_prefix": "def add(a, b):\n    return ", "input_suffix": "\n\nprint(add(1, 2))"}, {"input_prefix": "", "input_suffix": ""}, {"input_prefix": "int x", "input_suffix": ";", "prompt": " ="}, {"input_prefix": ["a", 5], "input_suffix": "b"},
@@ -495,7 +515,7 @@ NEWER = [
 ]
 RESPONSE_CASES = [*NEWER, *[counted(c) for c in NEWER]]
 
-SETS = {"plain": CASES, "raw": RAW_CASES, "see": SEE, "kept": KEPT_CASES, "infill": INFILL_CASES, "messages": MESSAGE_CASES, "responses": RESPONSE_CASES, "chat": CHAT_CASES, "samplers": SAMPLER_CASES, "replies": REPLY_CASES, "progress": PROGRESS_CASES, "verbose": VERBOSE_CASES}
+SETS = {"plain": CASES, "raw": RAW_CASES, "see": SEE, "kept": KEPT_CASES, "vectors": VECTOR_CASES, "ranks": RANK_CASES, "infill": INFILL_CASES, "messages": MESSAGE_CASES, "responses": RESPONSE_CASES, "chat": CHAT_CASES, "samplers": SAMPLER_CASES, "replies": REPLY_CASES, "progress": PROGRESS_CASES, "verbose": VERBOSE_CASES}
 
 # These differ from run to run or name the program.
 VOLATILE = ("id", "created", "model", "system_fingerprint")
@@ -610,12 +630,30 @@ def send(url: str, body: dict[str, Any], timeout: float) -> dict[str, Any]:
     return {"status": status, "reply": coarse(reply) if several(body) else reply}
 
 
+def close(a: Any, b: Any, tolerance: float) -> bool:
+    """Whether two replies are equal except for small differences of numbers, also in base64."""
+    if isinstance(a, float) and isinstance(b, (int, float)) or isinstance(b, float) and isinstance(a, int):
+        return abs(a - b) <= tolerance
+    if isinstance(a, list) and isinstance(b, list):
+        if a and all(isinstance(x, float) for x in a):
+            # Vectors needn't have the length 1.
+            tolerance *= max(1.0, *map(abs, a))
+        return len(a) == len(b) and all(close(x, y, tolerance) for x, y in zip(a, b))
+    if isinstance(a, str) and isinstance(b, str) and a != b and len(a) == len(b) > 99:
+        x, y = (base64.b64decode(s) for s in (a, b))
+        return close(*(list(struct.unpack(f"<{len(v) // 4}f", v)) for v in (x, y)), tolerance)
+    if isinstance(a, dict) and isinstance(b, dict):
+        return list(a) == list(b) and all(close(a[k], b[k], tolerance) for k in a)
+    return a == b
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--url", required=True)
     p.add_argument("--dump", help="Write the replies here as the reference")
     p.add_argument("--ref", help="Compare the replies with these")
     p.add_argument("--set", choices=SETS, default="plain", help="The requests to send: formats and settings, chats with tools and thoughts, random samplers, several replies at once (needs 3 slots), prompt progress, or `verbose`")
+    p.add_argument("--tolerance", type=float, default=0, help="How far numbers may be apart; 0 also compares their digits")
     p.add_argument("--timeout", type=float, default=120)
     args = p.parse_args()
     replies = []
@@ -633,7 +671,7 @@ def main() -> int:
     for want, have in zip(ref, replies, strict=True):
         if want["request"] != have["request"]:
             sys.exit("The reference was made with other requests; make it again")
-        if json.dumps(want["got"]) != json.dumps(have["got"]):
+        if json.dumps(want["got"]) != json.dumps(have["got"]) and not (args.tolerance and close(want["got"], have["got"], args.tolerance)):
             failed += 1
             print(json.dumps({"request": want["request"], "identical": False, "want": want["got"], "got": have["got"]}, ensure_ascii=False))
     print(json.dumps({"cases": len(ref), "identical": len(ref) - failed}))

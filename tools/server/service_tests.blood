@@ -24,7 +24,7 @@ const WHOLE: str = r#"{"messages":[{"role":"user","content":"hi"}],"temperature"
 const SHORT: str = r#"{"messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":2}"#
 
 @derive(Copy)
-enum Script { Golden, Answers, Texts, Limits, Leaving, Slowness, Queue, Several, Files, Counts }
+enum Script { Golden, Answers, Texts, Limits, Leaving, Slowness, Queue, Several, Files, Counts, Vectors, Ranks }
 
 fn options() -> bllama_server.Options {
     bllama_server.Options { port: 0, slots: 1, queue: 4, timeout_ns: 60 * bllama_server.SECOND, max_body: 100000, room: .Bytes(1048576), likeness: 0.1, metrics: true, slot_files: "" }
@@ -306,6 +306,8 @@ needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
             .Several => return several(port)?,
             .Files => files(port)?,
             .Counts => counts(port)?,
+            .Vectors => vectors(port)?,
+            .Ranks => rankings(port)?,
         }
         true
     } catch {
@@ -336,6 +338,25 @@ needs {
         } }
         t.join_ok()
     }
+}
+
+/// `/embeddings` over HTTP. The compared replies are in `api_suite.py`.
+fn vectors(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let plain = ask(port, "POST /embeddings", r#"{"input":"Once upon a time"}"#)?
+    assert plain.contains(" 200 ") && plain.contains("\r\n\r\n[{\"index\":0,\"embedding\":[[")
+    let listed = ask(port, "POST /v1/embeddings", r#"{"input":["a","b"]}"#)?
+    assert listed.contains("\"object\":\"list\",\"usage\":{\"prompt_tokens\":4,\"total_tokens\":4}") && listed.contains("\"index\":1,\"object\":\"embedding\"")
+    assert ask(port, "POST /v1/embeddings", r#"{"input":"a","encoding_format":"base64"}"#)?.contains("\"encoding_format\":\"base64\"")
+    assert ask(port, "POST /v1/embeddings", "{}")?.contains(" 400 ")
+    assert ask(port, "POST /rerank", r#"{"query":"a","documents":["b"]}"#)?.contains("--reranking")
+}
+
+fn rankings(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    for path in ["/rerank", "/reranking", "/v1/rerank", "/v1/reranking"] {
+        let reply = ask(port, "POST $path", r#"{"query":"cat","documents":["a dog","a cat"],"top_n":1}"#)?
+        assert reply.contains(" 200 ") && reply.contains("\"results\":[{\"index\":") && reply.split("relevance_score").len() == 2
+    }
+    assert ask(port, "POST /rerank", r#"{"query":"cat"}"#)?.contains(" 400 ")
 }
 
 test "replies equal llama.cpp's" {
@@ -375,6 +396,23 @@ test "conversations go to files and come back" {
 test "metrics add up what requests did" {
     provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
         assert play(engine(SMALL, 0)?, options(), .Counts, std.sync.Atomic.new(0))?
+    }
+}
+
+/// An engine that makes embeddings.
+fn embedder(pooling: bllama.server.Pooling) -> bllama.server.Engine
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bllama.server.EngineError } {
+    let e = engine(SMALL, 0)?
+    e.embedder.on = true
+    e.embedder.pooling = pooling
+    e.embedder.ranks = pooling == .Rank
+    e
+}
+
+test "embeddings and rankings are served" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
+        assert play(embedder(.Last)?, options(), .Vectors, std.sync.Atomic.new(0))?
+        assert play(embedder(.Rank)?, options(), .Ranks, std.sync.Atomic.new(0))?
     }
 }
 

@@ -1,0 +1,321 @@
+/// `/embeddings` and `/rerank`: a vector for a text, and how well documents fit a query.
+///
+/// Follows `handle_embeddings_impl` and `handle_rerank_impl` in llama.cpp's `tools/server/server-context.cpp`.
+namespace bllama.server
+
+/// Which token's state stands for a text: every token's own, their average, the first, the last, or a score made from the last.
+@derive(Copy, Eq, Show)
+pub enum Pooling { Each, Mean, First, Last, Rank }
+
+/// The `--pooling` with this name.
+pub fn Pooling.named(name: str) -> std.Option<Pooling> {
+    match name {
+        "none" => .Some(.Each),
+        "mean" => .Some(.Mean),
+        "cls" => .Some(.First),
+        "last" => .Some(.Last),
+        "rank" => .Some(.Rank),
+        _ => .None,
+    }
+}
+
+/// The pooling that a model file asks for.
+fn Pooling.of(file: [u8]) -> Pooling {
+    match gguf.get_u32(file, "${gguf.get_str(file, "general.architecture") ?? ""}.pooling_type") ?? 0 {
+        1 => .Mean,
+        2 => .First,
+        3 => .Last,
+        4 => .Rank,
+        _ => .Each,
+    }
+}
+
+/// How the server makes embeddings, if it does.
+pub struct Embedder {
+    pub on: bool,
+    pub pooling: Pooling,
+    /// Whether it was started for reranking.
+    pub ranks: bool,
+    /// The usual `embd_normalize`; see `normalized`.
+    pub normalize: i64,
+    pub judge: bllama.model.Judge,
+}
+
+/// Off, with what the model file says.
+fn Embedder.load(file: [u8], info: gguf.Info, c: bllama.model.Config) -> Embedder fails { bllama.model.ModelError } {
+    Embedder { on: false, pooling: Pooling.of(file), ranks: false, normalize: 2, judge: bllama.model.Judge.load(file, info, c)? }
+}
+
+/// Divides `v` by its size. As in llama.cpp, that is its Euclidean norm for 2, the largest value that fits 16 bits for 0,
+/// nothing for -1, and the p-norm for other numbers.
+pub fn normalized(v: [f32], how: i64) -> Vec<f32> {
+    let sum = 0.0f64
+    match how {
+        -1 => sum = 1.0,
+        0 => {
+            for x in v { if sum < x.abs().to_f64() { sum = x.abs().to_f64() } }
+            sum /= 32760.0
+        },
+        2 => {
+            for x in v { sum += (x * x).to_f64() }
+            sum = std.f64.sqrt(sum)
+        },
+        _ => {
+            for x in v { sum += std.f64.pow(x.abs().to_f64(), how.to_f64()) }
+            sum = std.f64.pow(sum, 1.0 / how.to_f64())
+        },
+    }
+    let by = if sum > 0.0 { (1.0 / sum).to_f32() } else { 0.0f32 }
+    let out: Vec<f32> = Vec.with_capacity(v.len())
+    for x in v { out.push(x * by) }
+    out
+}
+
+/// What a request to `/embeddings` or `/rerank` runs, and how to answer it.
+pub struct Reading {
+    pub prompts: Vec<Vec<u32>>,
+    answer: Answer,
+}
+
+enum Answer {
+    /// llama.cpp's own format, which allows a vector for each token.
+    Plain { normalize: i64 },
+    OpenAi { normalize: i64, base64: bool, model: str },
+    /// `texts` are the documents if the reply repeats them. `short` is the format of Hugging Face's server.
+    Ranks { model: str, texts: std.Option<Vec<str>>, short: bool, most: u64 },
+}
+
+/// Reads the body of a request to `/embeddings`, or with `openai` to `/v1/embeddings`.
+pub fn Engine.read_embeddings(e: Engine, body: [u8], openai: bool) -> Reading fails { ApiError } {
+    if !e.embedder.on { fail unsupported_page("/embeddings") }
+    if openai && e.embedder.pooling == .Each { fail invalid("Pooling type 'none' is not OAI compatible. Please use a different pooling type") }
+    let values = read_body(body)?
+    let (input, plain) = if values.get("input") is .Some(v) { (v.clone(), !openai) }
+        else if values.get("content") is .Some(v) { (v.clone(), true) }
+        else { fail invalid("\"input\" or \"content\" must be provided") }
+    let base64 = false
+    if values.get("encoding_format") is .Some(given) {
+        let .Text(format) = given else { fail invalid(mistyped("string", given)) }
+        base64 = format == "base64"
+        if !base64 && format != "float" { fail invalid("The format to return the embeddings in. Can be either float or base64") }
+    }
+    let prompts: Vec<Vec<u32>> = []
+    let one = true
+    if input is .List(items) {
+        one = false
+        for item in items { if is_integer(item) { one = true } }
+        if !one { for item in items { prompts.push(e.text_to_embed(item)?) } }
+    }
+    if one { prompts.push(e.text_to_embed(input)?) }
+    if prompts.is_empty() { fail invalid("\"input\" must not be empty") }
+    for p in prompts { if p.is_empty() { fail invalid("Input content cannot be empty") } }
+    let normalize = e.embedder.normalize
+    if values.get("embd_normalize") is .Some(given) {
+        let .Some(n) = whole_part(given) else { fail invalid(mistyped("number", given)) }
+        normalize = n
+    }
+    let answer: Answer = if plain { .Plain { normalize } } else { .OpenAi { normalize, base64, model: text_or(values, "model", e.name) } }
+    Reading { prompts, answer }
+}
+
+/// One text, as a prompt or as the content of a chat message.
+fn Engine.text_to_embed(e: Engine, v: bllama.json.Json) -> Vec<u32> fails { ApiError } {
+    let .Some(content) = v.get("content") else {
+        let prompt = e.prompt_of(v)?
+        for id in prompt { if id.to_u64() >= e.tokenizer.count() { fail invalid("Prompt contains invalid tokens") } }
+        return prompt
+    }
+    let .List(parts) = content else { fail invalid("\"content\" must be an array") }
+    let text = ""
+    for p in parts { text.push(text_or(p, "text", "")) }
+    e.tokenizer.encode(text, true)
+}
+
+/// Reads the body of a request to `/rerank`.
+pub fn Engine.read_ranking(e: Engine, body: [u8]) -> Reading fails { ApiError } {
+    if !e.embedder.on || !e.embedder.ranks { fail unsupported_page("/rerank") }
+    let values = read_body(body)?
+    let .Some(asked) = values.get("query") else { fail invalid("\"query\" must be provided") }
+    let query = text_to_rank(asked)?
+    let given = value_of(values, "documents") ?? (value_of(values, "texts") ?? .Null)
+    let .List(items) = given else { fail invalid("\"documents\" must be a non-empty array of strings or objects") }
+    if items.is_empty() { fail invalid("\"documents\" must be a non-empty array of strings or objects") }
+    let texts: Vec<str> = []
+    for item in items { texts.push(text_to_rank(item)?) }
+    let most = number_or(values, "top_n", texts.len().to_i64())
+    if most < 0 { fail invalid("\"top_n\" must be >= 0") }
+    let prompts: Vec<Vec<u32>> = []
+    let format = gguf.get_str(e.file, "tokenizer.chat_template.rerank")
+    for t in texts {
+        prompts.push(if format is .Some(f) { e.tokenizer.encode_part(filled(f, query, t), true) } else { e.tokenizer.encode_pair(query, t) })
+    }
+    let short = values.has("texts")
+    let shown = if short && flag_or(values, "return_text", false) { std.Option.Some(texts) } else { std.Option<Vec<str>>.None }
+    Reading { prompts, answer: .Ranks { model: text_or(values, "model", e.name), texts: shown, short, most: most.to_u64() } }
+}
+
+/// The text of a query or document.
+fn text_to_rank(v: bllama.json.Json) -> str fails { ApiError } {
+    if v is .Text(s) { return s.clone() }
+    if !v.is_object() { fail invalid("rerank input must be a string or an object of the form {\"text\": ..., \"image\": ...}") }
+    if v.has("video") || v.has("fps") || v.has("max_frames") { fail invalid("video/fps/max_frames are not supported for rerank input") }
+    let out = ""
+    if v.get("text") is .Some(text) {
+        match text {
+            .Text(s) => out = s.clone(),
+            .List(parts) => for p in parts {
+                let .Text(s) = p else { fail invalid("\"text\" array elements must be strings") }
+                out.push(s)
+            },
+            .Null => {},
+            _ => fail invalid("\"text\" must be a string or an array of strings"),
+        }
+    }
+    if v.get("image") is .Some(image) { if !image.is_null() { fail invalid("multimodal rerank input requires --mmproj") } }
+    out
+}
+
+/// A model's reranking prompt. What the texts contain is never replaced.
+fn filled(format: str, query: str, document: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < format.len() {
+        let asks = format[at..].starts_with("{query}")
+        if !asks && !format[at..].starts_with("{document}") {
+            at += 1
+            while at < format.len() && format.byte(at) & 0xC0 == 0x80 { at += 1 }
+            continue
+        }
+        out.push(format[from..at])
+        out.push(if asks { query } else { document })
+        at += if asks { 7 } else { 10 }
+        from = at
+    }
+    out.push(format[from..])
+    out
+}
+
+/// Tells when to give up on a request.
+pub trait Patience {
+    /// Asked between parts of a prompt. `now` is the time in nanoseconds.
+    fn halt(p: Self, now: u64) -> std.Option<Halt>;
+}
+
+/// What the model made of one prompt: its vectors, or for reranking a score.
+fn Engine.vectors<P: Patience>(e: Engine, mut s: Slot, prompt: [u32], normalize: i64, patience: P) -> Vec<Vec<f32>>
+needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
+    let n = prompt.len()
+    let how = e.embedder.pooling
+    // llama-server can run a prompt in parts only if just its last token counts. It keeps a cell free for a reply then.
+    if (how == .Last || how == .Rank) && n >= e.ctx { fail .Failed { why: too_long(n, e.ctx) } }
+    if n > e.ctx {
+        let why = too_long(n, e.ctx)
+        why.message = "input ($n tokens) is larger than the max context size (${e.ctx} tokens). skipping"
+        fail .Failed { why }
+    }
+    let dim = e.model.config.dim
+    let out: Vec<Vec<f32>> = []
+    let sums: Vec<f64> = []
+    let last: Vec<f32> = []
+    s.empty()
+    let at: u64 = 0
+    while at < n {
+        if patience.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
+        let end = std.num.min(at + bllama.model.BATCH, n)
+        let all = how == .Each || how == .Mean || how == .First && at == 0
+        let states = e.model.states(e.file, mut s.session, prompt[at..end], all) catch { why => fail unrunnable(why) }
+        match how {
+            .Each => for i in 0..end - at { out.push(states[i * dim..(i + 1) * dim].to_vec()) },
+            .Mean => {
+                if at == 0 { for _d in 0..dim { sums.push(0.0) } }
+                for i in 0..states.len() { sums[i % dim] += states[i].to_f64() }
+            },
+            .First => if at == 0 { last = states[0..dim].to_vec() },
+            .Last | .Rank => last = states,
+        }
+        at = end
+    }
+    s.empty()
+    match how {
+        .Each => {},
+        .Mean => {
+            for x in sums { last.push((x / n.to_f64()).to_f32()) }
+            out.push(normalized(last, normalize))
+        },
+        .First | .Last => out.push(normalized(last, normalize)),
+        .Rank => out.push([e.embedder.judge.score(e.file, last)]),
+    }
+    out
+}
+
+/// Runs what `r` asks for and returns the reply. The slot is empty afterwards.
+pub fn Engine.embed<P: Patience>(e: Engine, mut s: Slot, r: Reading, patience: P) -> str
+needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
+    let normalize = match r.answer {
+        .Plain { normalize } => normalize,
+        .OpenAi { normalize, .. } => normalize,
+        .Ranks { .. } => 2,
+    }
+    let results: Vec<Vec<Vec<f32>>> = []
+    let count: u64 = 0
+    for p in r.prompts {
+        results.push(e.vectors(mut s, p, normalize, patience)?)
+        count += p.len()
+    }
+    match r.answer {
+        .Plain { .. } => {
+            let out: Vec<str> = []
+            for i in 0..results.len() {
+                let rows: Vec<str> = []
+                for v in results[i] { rows.push(floats_json(v)) }
+                out.push("{\"index\":$i,\"embedding\":${list_of(rows)}}")
+            }
+            list_of(out)
+        },
+        .OpenAi { base64, model, .. } => {
+            let out: Vec<str> = []
+            for i in 0..results.len() {
+                let v = results[i][0].clone()
+                out.push(if base64 { "{\"embedding\":\"${in_base64(v)}\",\"index\":$i,\"object\":\"embedding\",\"encoding_format\":\"base64\"}" }
+                    else { "{\"embedding\":${floats_json(v)},\"index\":$i,\"object\":\"embedding\"}" })
+            }
+            "{${listed(model, count)}\"data\":${list_of(out)}}"
+        },
+        .Ranks { model, texts, short, most } => {
+            // Best first; equal ones stay in order.
+            let order: Vec<u64> = []
+            for i in 0..results.len() {
+                order.push(i)
+                let k = i
+                while k > 0 && results[order[k]][0][0] > results[order[k - 1]][0][0] {
+                    order.swap(k - 1, k)
+                    k -= 1
+                }
+            }
+            let out: Vec<str> = []
+            for i in order[0..std.num.min(most, order.len())] {
+                let text = if texts is .Some(all) { ",\"text\":${bllama.json.quoted(all[i])}" } else { "" }
+                out.push("{\"index\":$i,\"${if short { "score" } else { "relevance_score" }}\":${bllama.json.number(results[i][0][0].to_f64())}$text}")
+            }
+            if short { list_of(out) } else { "{${listed(model, count)}\"results\":${list_of(out)}}" }
+        },
+    }
+}
+
+/// The start of OpenAI's lists.
+fn listed(model: str, tokens: u64) -> str {
+    "\"model\":${bllama.json.quoted(model)},\"object\":\"list\",\"usage\":{\"prompt_tokens\":$tokens,\"total_tokens\":$tokens},"
+}
+
+fn floats_json(v: [f32]) -> str {
+    let out: Vec<str> = Vec.with_capacity(v.len())
+    for x in v { out.push(bllama.json.number(x.to_f64())) }
+    list_of(out)
+}
+
+fn in_base64(v: [f32]) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for x in v { bytes.push_u32_le(x.to_bits()) }
+    std.enc.base64_str(bytes, .Standard)
+}
