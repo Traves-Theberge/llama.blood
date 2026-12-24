@@ -150,27 +150,27 @@ python3 parity/bllama_parity.py sampler-suite -m models/stories15M.gguf --cli "$
 
 ## Performance
 
-Tokens per second on an 8-core laptop CPU (Ryzen AI 7 350, under WSL), for a 512-token prompt and for generating 128 tokens. llama.cpp was timed by its own `llama-bench`, in turns with `bllama`; each number is the median of six runs.
+Tokens per second on an 8-core laptop CPU (Ryzen AI 7 350, under WSL), for a 512-token prompt and for generating 128 tokens. llama.cpp was timed by its own `llama-bench`, in turns with `bllama`; each number is the median of 18 runs.
 
 | Model | Threads | Prompt: bllama | Prompt: llama.cpp | Generation: bllama | Generation: llama.cpp |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| stories15M F32 | 1 | 2,753 | 4,979 | 763 | 690 |
-| stories15M F32 | 8 | 10,978 | 20,824 | 770 | 768 |
-| stories15M Q8_0 | 1 | 3,286 | 4,996 | 1,589 | 1,413 |
-| stories15M Q8_0 | 8 | 13,311 | 20,548 | 2,651 | 2,675 |
-| stories110M Q8_0 | 1 | 399 | 586 | 248 | 230 |
-| stories110M Q8_0 | 8 | 1,889 | 2,387 | 308 | 324 |
-| stories110M Q4_K_M | 1 | 434 | 647 | 199 | 210 |
-| stories110M Q4_K_M | 8 | 2,005 | 2,784 | 387 | 419 |
+| stories15M F32 | 1 | 3,688 | 4,696 | 608 | 566 |
+| stories15M F32 | 8 | 11,523 | 16,571 | 643 | 589 |
+| stories15M Q8_0 | 1 | 4,693 | 4,914 | 1,558 | 1,461 |
+| stories15M Q8_0 | 8 | 13,419 | 15,215 | 2,200 | 2,462 |
+| stories110M Q8_0 | 1 | 401 | 502 | 210 | 179 |
+| stories110M Q8_0 | 8 | 1,365 | 1,587 | 201 | 218 |
+| stories110M Q4_K_M | 1 | 556 | 631 | 192 | 199 |
+| stories110M Q4_K_M | 8 | 1,737 | 2,090 | 296 | 336 |
 
-Generation runs at 95% to 113% of llama.cpp's speed on one thread and at 93% to 100% on eight. After 512 tokens of context, that is 92% to 103% and 87% to 99%. Prompts run at 50% to 79%: llama.cpp has special kernels for batches, whose results differ slightly from its own one-token-at-a-time results, while a batch in `bllama` gives exactly the same bits.
+Generation runs at 97% to 117% of llama.cpp's speed on one thread and at 88% to 109% on eight. After 512 tokens of context, that is 92% to 109% and 77% to 104%. Prompts run at 70% to 96%, and at 83% to 107% after 512 tokens: llama.cpp has special kernels for batches, whose results differ slightly from its own one-token-at-a-time results, while a batch in `bllama` gives exactly the same bits.
 
 `llama-bench` can't use the `F32` KV cache of the parity tests, so it ran with its default, `F16`. [`parity/bench_history.jsonl`](parity/bench_history.jsonl) has every measurement, by commit. To add one, build `llama-bench` from llama.cpp and run:
 
 ```sh
 ./blood.sh build bllama_bench.main -o "$HOME/bllama-bench"
 python3 parity/bllama_parity.py bench-suite -m models/stories15M.gguf --tool "$HOME/bllama-bench" \
-    --llama-bench /path/to/llama-bench --commit $(git rev-parse --short HEAD) --record
+    --llama-bench /path/to/llama-bench --commit $(git rev-parse --short HEAD) --rounds 9 --record
 ```
 
 It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in the last record on the same CPU.
