@@ -1,0 +1,144 @@
+/// Pictures and vision models, compared with what llama.cpp makes of them.
+namespace bllama.vision_tests
+
+@derive(std.Json)
+struct Case { name: str, file: str, width: u64, height: u64, pixels: str, vectors: str }
+
+fn cases() -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Vec<Case>>(std.sys.Fs.read_text("parity/fixtures/golden/ref_vision.json")?)?
+}
+
+fn hash(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+test "pictures have the same pixels as in llama.cpp" {
+    provide { std.sys.Host } {
+        let (read, refused): (u64, u64) = (0, 0)
+        for c in cases()? {
+            match try { bllama.image.read(bllama.server.from_base64(c.file))? } {
+                .Ok(p) => {
+                    assert p.width == c.width && p.height == c.height && hash(p.rgb) == c.pixels
+                    read += 1
+                },
+                .Err(_) => {
+                    assert c.width == 0
+                    refused += 1
+                },
+            }
+        }
+        assert read > 20 && refused > 0
+    }
+}
+
+test "a vision model gives the same vectors as in llama.cpp, on any number of threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let file = bllama.testing_tests.model("arch/vision.gguf")?
+        let seen: u64 = 0
+        for threads in [1u64, 2, 5] {
+            let e = bllama.vision.Encoder.load(file, bllama.loader.open_vision(file)?, threads)?
+            assert e.vectors() == 16 && e.out_width == 48
+            for c in cases()? {
+                if c.vectors.is_empty() { continue }
+                let tiles = bllama.image.read(bllama.server.from_base64(c.file))?.tiled(e.side, e.longest)?
+                let bytes = std.bytes.Bytes.new()
+                for t in tiles.tiles { for v in e.encode(file, t) { bytes.push_u32_le(v.to_bits()) } }
+                for v in e.encode(file, tiles.overview) { bytes.push_u32_le(v.to_bits()) }
+                assert hash(bytes) == c.vectors
+                seen += 1
+            }
+        }
+        assert seen == 15
+    }
+}
+
+/// Whether the file is refused, and not with a crash.
+fn is_refused(file: [u8]) -> bool {
+    let info = bllama.loader.open_vision(file) catch { _ => return true }
+    (try { let _ = bllama.vision.Encoder.load(file, info, 2)? }) is .Err(_)
+}
+
+test "vision models with something wrong are refused" {
+    provide { std.sys.Host } {
+        let file = bllama.testing_tests.model("arch/vision.gguf")?
+        assert !is_refused(file)
+        for name in ["clip.vision.image_size", "clip.vision.patch_size", "clip.vision.embedding_length", "clip.vision.attention.head_count",
+            "clip.vision.feed_forward_length", "clip.vision.block_count", "clip.vision.projector.scale_factor"] {
+            let at = std.bytes.find(file, 0, file.len(), std.bytes.of_str(name)) + name.len() + 4
+            assert at < file.len()
+            for value in [0u32, 1, 7, 64, 4096, 65536, 0x7fffffff, 0xffffffff] {
+                let changed = file.clone()
+                for i in 0..4u64 { changed[at + i] = (value >> (i * 8).to_u32() & 0xff).to_u8() }
+                assert is_refused(changed) || value == 1 && name.ends_with("block_count") || value == 1 && name.ends_with("head_count")
+            }
+        }
+        for n in [0u64, 4, 100, 1000, file.len() / 2, file.len() - 1] { assert is_refused(file[0..n]) }
+        let text = bllama.testing_tests.model("arch/llama-bias.gguf")?
+        assert is_refused(text)
+    }
+}
+
+test "damaged vision models never crash" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let whole = bllama.testing_tests.model("arch/vision.gguf")?
+        let header = bllama.loader.open_vision(whole)?.header_end
+        let p = bllama.image.Picture { width: 40, height: 9, rgb: std.Vec.filled(40 * 9 * 3, 90u8) }
+        let random = bllama.mt19937.Random.new(11)
+        let ran: u64 = 0
+        for _i in 0..3000u32 {
+            let file = whole.clone()
+            for _j in 0..1 + random.next() % 3 { file[random.next().to_u64() % header] = (random.next() & 255).to_u8() }
+            let info = bllama.loader.open_vision(file) catch { _ => continue }
+            if try { bllama.vision.Encoder.load(file, info, 1)? } is .Ok(e) {
+                if try { p.tiled(e.side, e.longest)? } is .Ok(t) {
+                    assert e.encode(file, t.overview).len() == e.vectors() * e.out_width
+                    ran += 1
+                }
+            }
+        }
+        assert ran > 20
+    }
+}
+
+test "damaged pictures never crash" {
+    provide { std.sys.Host } {
+        let all = cases()?
+        let random = bllama.mt19937.Random.new(3)
+        let read: u64 = 0
+        for _i in 0..3000u32 {
+            let bytes = bllama.server.from_base64(all[random.next().to_u64() % all.len()].file)
+            for _j in 0..random.next() % 6 { bytes[random.next().to_u64() % bytes.len()] = (random.next() & 255).to_u8() }
+            if random.next() % 4 == 0 { bytes.truncate(random.next().to_u64() % bytes.len()) }
+            if try { bllama.image.read(bytes)? } is .Ok(p) {
+                assert p.rgb.len() == p.width * p.height * 3
+                read += 1
+            }
+        }
+        assert read > 300
+    }
+}
+
+test "products give each row and vector one running total" {
+    let random = bllama.mt19937.Random.new(9)
+    for cols in [8u64, 9, 23, 40] {
+        let w: Vec<f32> = []
+        let x: Vec<f32> = []
+        for _i in 0..8 * cols { w.push((random.next() % 2001).to_f32() / 1000.0 - 1.0) }
+        for _i in 0..5 * cols { x.push((random.next() % 2001).to_f32() / 1000.0 - 1.0) }
+        let out: Vec<f32> = std.Vec.filled(40, 0.0f32)
+        bllama.vision.multiply_single(mut out, w, x, cols)
+        for v in 0..5u64 {
+            for r in 0..8u64 {
+                let total: [f32; 8] = [0.0; 8]
+                for i in 0..cols { total[i % 8] = std.f32.fma(w[r * cols + i], x[v * cols + i], total[i % 8]) }
+                assert out[v * 8 + r].to_bits() == bllama.mathf.sum8(total).to_bits()
+            }
+        }
+    }
+}
+
+fn text_of(base64: str) -> str { std.text.from_utf8_lossy(bllama.server.from_base64(base64)) }
+
+test "Base64 is read up to the first character that isn't" {
+    assert text_of("SGVsbG8=") == "Hello" && text_of("SGVsbG8") == "Hello" && text_of("SGVs*bG8") == "Hel"
+    assert text_of("") == "" && text_of("S") == "" && text_of("=SGVs") == ""
+    assert bllama.server.from_base64("+/+/") == [251u8, 255, 191]
+}

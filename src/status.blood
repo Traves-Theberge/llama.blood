@@ -65,7 +65,8 @@ pub fn Engine.prompt_json(e: Engine, body: [u8], now: bllama.strftime.Moment) ->
 /// The number of tokens in the prompt of a chat request.
 pub fn Engine.count_json(e: Engine, shape: Shape, body: [u8], now: bllama.strftime.Moment) -> str fails { ApiError } {
     let c = e.read_chat(chat_body(shape, body)?, now)?
-    "{\"input_tokens\":${e.tokens_of(c.format).len()}${if shape == .Messages { "" } else { ",\"object\":\"response.input_tokens\"" }}}"
+    let count = (e.tokens_of(c) catch { why => fail internal(why.message) }).tokens.len()
+    "{\"input_tokens\":$count${if shape == .Messages { "" } else { ",\"object\":\"response.input_tokens\"" }}}"
 }
 
 /// The reply to `POST /lora-adapters`. bllama loads none, so like llama-server without any it ignores the scales.
@@ -102,8 +103,9 @@ pub fn Engine.props_json(e: Engine, slots: u64, metrics: bool) -> str {
     let name = bllama.json.quoted(e.name)
     let out = "{\"default_generation_settings\":{\"params\":${default_settings()},\"n_ctx\":${e.ctx}},\"total_slots\":$slots,"
     out.push("\"model_alias\":$name,\"model_ftype\":${bllama.json.quoted(file_type_name(gguf.get_u32(e.file, "general.file_type")))},")
+    let marker = if e.eyes.is_some() { e.marker() } else { "<__media__>" }
     // Not the whole path, which is nobody's business.
-    out.push("\"model_path\":$name,\"modalities\":{\"vision\":false,\"video\":false,\"audio\":false},\"media_marker\":\"<__media__>\",")
+    out.push("\"model_path\":$name,\"modalities\":{\"vision\":${e.eyes.is_some()},\"video\":false,\"audio\":false},\"media_marker\":${bllama.json.quoted(marker)},")
     out.push("\"endpoint_slots\":true,\"endpoint_props\":false,\"endpoint_metrics\":$metrics,\"ui\":false,\"ui_settings\":{},")
     out.push("\"chat_template\":${bllama.json.quoted(t.source)},\"chat_template_caps\":{")
     let all = [

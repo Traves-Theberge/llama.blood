@@ -8,6 +8,10 @@ struct Args {
     model: str,
     @cli.Command(short: "p", help: "Text to continue")
     prompt: str,
+    @cli.Command(help: "Path to the vision model that belongs to the model (mmproj), to use --image", default: "")
+    mmproj: str,
+    @cli.Command(help: "PNG or JPEG files, separated by commas. They go where the prompt says <__media__>, or else before it", default: "")
+    image: str,
     @cli.Command(help: "Send the prompt as a chat message, in the model's own chat format")
     chat: bool,
     @cli.Command(help: "System message to start the chat with", default: "")
@@ -91,11 +95,14 @@ const MAX_CTX: u64 = 1048576
 /// A failure to show the user.
 struct Failure { message: str }
 
-/// The tokens to start from: the prompt itself, or a chat that ends with it.
-fn prompt_tokens(a: Args, file: [u8], t: bllama.tokenizer.Tokenizer) -> Vec<u32> needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+/// Stands for an image in the prompt.
+const MARKER: str = "<__media__>"
+
+/// The text to start from: the prompt itself, or a chat that ends with it.
+fn prompt_text(a: Args, prompt: str, file: [u8], t: bllama.tokenizer.Tokenizer) -> str needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
     if !a.chat {
         if !a.system.is_empty() { fail Failure { message: "--system only works with --chat" } }
-        return t.encode(a.prompt, false)
+        return prompt.clone()
     }
     let sources: std.Option<(str, str)> = if a.chat_template_file.is_empty() { bllama.chat.sources(file) } else { .Some((read_text(a.chat_template_file)?, "")) }
     let .Some((usual, tools)) = sources else { fail Failure { message: "the chat template is not valid UTF-8" } }
@@ -103,15 +110,45 @@ fn prompt_tokens(a: Args, file: [u8], t: bllama.tokenizer.Tokenizer) -> Vec<u32>
         let .Some(format) = bllama.chat.from_sources(usual, tools) else { fail Failure { message: "unknown chat template" } }
         let messages: Vec<bllama.chat.Message> = []
         if !a.system.is_empty() { messages.push(bllama.chat.Message { role: "system", content: a.system.clone() }) }
-        messages.push(bllama.chat.Message { role: "user", content: a.prompt.clone() })
-        return t.encode(bllama.chat.build(format, messages, true), true)
+        messages.push(bllama.chat.Message { role: "user", content: prompt.clone() })
+        return bllama.chat.build(format, messages, true)
     }
     let now = bllama.strftime.Moment.now()
     let templates = bllama.template.Templates.read(usual, tools, t, now) catch { e => fail Failure { message: "cannot use the chat template: ${e.why}" } }
     let messages: Vec<bllama.template.Message> = []
     if !a.system.is_empty() { messages.push(bllama.template.Message.new("system", a.system)) }
-    messages.push(bllama.template.Message.new("user", a.prompt))
-    templates.prompt(t, move messages, now) catch { e => fail Failure { message: "cannot use the chat template: ${e.why}" } }
+    messages.push(bllama.template.Message.new("user", prompt))
+    templates.prompt(move messages, now) catch { e => fail Failure { message: "cannot use the chat template: ${e.why}" } }
+}
+
+/// The images that the prompt has, and what turns them into vectors.
+struct Sight { file: Vec<u8>, encoder: bllama.vision.Encoder, images: Vec<Vec<u8>> }
+
+fn sight(a: Args, dim: u64) -> std.Option<Sight> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
+    if a.image.is_empty() { return .None }
+    if a.mmproj.is_empty() { fail Failure { message: "--image needs a vision model; give one with --mmproj" } }
+    let file = std.sys.Fs.read(a.mmproj)?
+    let info = bllama.loader.open_vision(file) catch { e => fail Failure { message: "cannot load the vision model: $e" } }
+    let encoder = bllama.vision.Encoder.load(file, info, bllama.crew.threads(a.threads, std.tasks.Tasks.width())) catch {
+        e => fail Failure { message: "cannot use the vision model: $e" }
+    }
+    if encoder.out_width != dim { fail Failure { message: "the vision model belongs to another model" } }
+    let images: Vec<Vec<u8>> = []
+    for path in a.image.split(",") { images.push(std.sys.Fs.read(path)?) }
+    .Some(Sight { file, encoder, images })
+}
+
+/// The prompt's tokens, with places for the images.
+fn read_prompt(a: Args, seen: std.Option<Sight>, file: [u8], t: bllama.tokenizer.Tokenizer) -> bllama.vision.Prompt
+needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let .Some(s) = seen else { return bllama.vision.Prompt { tokens: t.encode(prompt_text(a, a.prompt, file, t)?, a.chat), media: [] } }
+    let prompt = a.prompt.clone()
+    if !prompt.contains(MARKER) { for _i in s.images { prompt = "$MARKER$prompt" } }
+    let frame = bllama.vision.Frame.find(t) catch { _ => fail Failure { message: "the model has no tokens for images" } }
+    s.encoder.prompt(t, frame, prompt_text(a, prompt, file, t)?, MARKER, s.images) catch {
+        bllama.vision.PromptError.Unreadable { why } => fail Failure { message: "cannot read an image: $why" },
+        _ => fail Failure { message: "the prompt must say $MARKER once for each image" },
+    }
 }
 
 fn read_text(path: str) -> str needs { std.sys.Fs } fails { Failure } {
@@ -156,7 +193,7 @@ fn settings(a: Args, ctx: u64) -> bllama.sampler.Settings needs { std.sys.Random
 }
 
 fn run(a: Args, file: [u8]) -> ()
-needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, bllama.backend.ComputeBackend }
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend }
 fails { std.sys.IoError, Failure } {
     let info = bllama.loader.open(file) catch { e => fail Failure { message: "cannot load the model: $e" } }
     let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch { e => fail Failure { message: "cannot use the vocabulary: $e" } }
@@ -172,19 +209,27 @@ fails { std.sys.IoError, Failure } {
     }
     sampler.grammar = grammar(a, tokenizer)?
 
-    let dump = TokenDump { prompt_tokens: prompt_tokens(a, file, tokenizer)?, generated_tokens: [] }
+    let seen = sight(a, model.config.dim)?
+    let prompt = read_prompt(a, seen, file, tokenizer)?
+    let dump = TokenDump { prompt_tokens: prompt.tokens.clone(), generated_tokens: [] }
     let prompt_len = dump.prompt_tokens.len()
     if prompt_len > ctx - 4 {
         fail Failure { message: "the prompt has $prompt_len tokens, but the context only has room for ${ctx - 4}" }
     }
     let session = bllama.model.Session.new(model.config, context_size(ctx, prompt_len, a.max_tokens))
     let logits = std.bytes.Bytes.new()
-    for id in dump.prompt_tokens { sampler.accept(id) }
+    for id in dump.prompt_tokens { if !bllama.vision.is_place(id) { sampler.accept(id) } }
     if prompt_len > 0 {
         let last = dump.prompt_tokens[prompt_len - 1]
-        model.feed(file, mut session, dump.prompt_tokens[0..prompt_len - 1]) catch {
-            e => fail Failure { message: "cannot run the model: $e" }
+        let start: u64 = 0
+        if seen is .Some(s) {
+            for m in prompt.media {
+                feed(model, file, mut session, dump.prompt_tokens[start..m.at])?
+                model.feed_vectors(file, mut session, s.encoder.encode(s.file, m.tile)) catch { e => fail Failure { message: "cannot run the model: $e" } }
+                start = m.at + s.encoder.vectors()
+            }
         }
+        feed(model, file, mut session, dump.prompt_tokens[start..prompt_len - 1])?
         step(model, file, mut session, last)?
     }
 
@@ -199,7 +244,8 @@ fails { std.sys.IoError, Failure } {
         std.sys.Stdio.write_out(text.push(tokenizer, id) catch { e => fail Failure { message: "cannot decode token $id: $e" } })?
         if dump.generated_tokens.len() == a.max_tokens { break }
         if bllama.kv.completion_shift(session.pos, ctx, 1, prompt_len, a.keep, tokenizer.add_bos) is .Some(shift) {
-            if !a.context_shift { break }
+            // A context with images can't be cut.
+            if !a.context_shift || seen.is_some() { break }
             session.shift(shift.keep, shift.discard)
         }
         step(model, file, mut session, id)?
@@ -220,6 +266,11 @@ pub fn context_size(limit: u64, prompt: u64, generated: u64) -> u64 {
 fn step(m: bllama.model.Model, file: [u8], mut s: bllama.model.Session, id: u32) -> ()
 needs { bllama.backend.ComputeBackend } fails { Failure } {
     m.forward(file, mut s, id) catch { e => fail Failure { message: "cannot run the model: $e" } }
+}
+
+fn feed(m: bllama.model.Model, file: [u8], mut s: bllama.model.Session, ids: [u32]) -> ()
+needs { bllama.backend.ComputeBackend } fails { Failure } {
+    m.feed(file, mut s, ids) catch { e => fail Failure { message: "cannot run the model: $e" } }
 }
 
 pub fn main() -> u8 {

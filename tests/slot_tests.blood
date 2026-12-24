@@ -46,7 +46,7 @@ fn take(mut r: bllama.server.Rack, prompt: [u32], count: u64, wanted: std.Option
 struct Served { slot: u64, cached: u64, text: str }
 
 fn serve(e: bllama.server.Engine, mut r: bllama.server.Rack, prompt: str, more: str) -> Served
-needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.ApiError, bllama.server.GenerateError, std.NotFound } {
+needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { bllama.server.ApiError, bllama.server.GenerateError, std.NotFound } {
     let j = job(e, prompt, more)?
     let slots = take(mut r, j.prompt, j.request.replies, j.request.slot)?
     let id = slots[0].id
@@ -61,7 +61,7 @@ const DOG: str = "The dog ran quickly over the green hill to find his little blu
 const SUN: str = "Every morning Lily looked at the sun and asked her mother why it was so warm."
 
 test "a prompt gets the slot that has most of it, or else an empty one, or the one used longest ago" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
         let e = engine(SMALL)?
         let r = bllama.server.Rack.new(e, 2, .Nothing, 0.1)
         let cat = serve(e, mut r, CAT, "")?
@@ -89,7 +89,7 @@ test "a prompt gets the slot that has most of it, or else an empty one, or the o
 
 /// Whether a conversation that lost its slot comes back as it was, when there is room to keep it.
 fn comes_back(name: str) -> bool
-needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bllama.backend.ComputeBackend }
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend }
 fails { std.sys.IoError, bllama.server.EngineError, bllama.server.ApiError, bllama.server.GenerateError, std.NotFound } {
     let e = engine(name)?
     let r = bllama.server.Rack.new(e, 1, .Bytes(1073741824), 0.1)
@@ -106,14 +106,14 @@ fails { std.sys.IoError, bllama.server.EngineError, bllama.server.ApiError, blla
 }
 
 test "a conversation that lost its slot comes back from memory with the same reply" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
         assert comes_back(SMALL)?
         assert comes_back(GEMMA)?
     }
 }
 
 test "the oldest conversations go when there is no more room" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
         let e = engine(SMALL)?
         // Room for about two of them.
         let one = serve_size(e)?
@@ -129,7 +129,7 @@ test "the oldest conversations go when there is no more room" {
 
 /// The bytes that the cat's conversation takes.
 fn serve_size(e: bllama.server.Engine) -> u64
-needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.ApiError, bllama.server.GenerateError, std.NotFound } {
+needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { bllama.server.ApiError, bllama.server.GenerateError, std.NotFound } {
     let r = bllama.server.Rack.new(e, 1, .Nothing, 0.1)
     let _ = serve(e, mut r, CAT, "")?
     let slots = take(mut r, [1], 1, .None)?
@@ -139,7 +139,7 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.Api
 }
 
 test "a request for several replies that is given up leaves nothing wrong behind" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
         let e = engine(SMALL)?
         e.chat.replies = 2
         let slots: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 0), bllama.server.Slot.new(e, 1)]
@@ -175,7 +175,7 @@ test "file names lead nowhere else" {
 }
 
 test "only whole files of the same model are read" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
         let e = engine(SMALL)?
         let r = bllama.server.Rack.new(e, 1, .Nothing, 0.0)
         let first = serve(e, mut r, CAT, "")?

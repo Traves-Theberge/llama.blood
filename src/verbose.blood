@@ -163,7 +163,9 @@ pub fn Engine.verbose_json(e: Engine, job: Job, index: u64, done: Finished, odds
     let word = if end.word is .Some(i) { quoted_bytes(job.request.stops[i]) } else { "\"\"" }
     let out = "{\"index\":${job.first + index},\"content\":${quoted_bytes(done.written.text)},\"tokens\":${list_of(tokens)},\"id_slot\":${end.slot},\"stop\":true,"
     out.push("\"model\":${bllama.json.quoted(e.name)},\"tokens_predicted\":${end.generated},\"tokens_evaluated\":${end.prompt_tokens},")
-    out.push("\"generation_settings\":${e.settings_json(job, index)},\"prompt\":${quoted_bytes(e.tokenizer.text_of(job.prompt))},")
+    let words: Vec<u32> = []
+    for id in job.prompt { if !bllama.vision.is_place(id) { words.push(id) } }
+    out.push("\"generation_settings\":${e.settings_json(job, index)},\"prompt\":${quoted_bytes(e.tokenizer.text_of(words))},")
     out.push("\"has_new_line\":${end.has_line_break},\"truncated\":${end.truncated},\"stop_type\":\"${end.stop.name()}\",")
     out.push("\"stopping_word\":$word,\"tokens_cached\":${end.held},\"timings\":${timings(end)}")
     if !odds.is_empty() { out.push(",\"completion_probabilities\":${list_of(odds.to_vec())}") }

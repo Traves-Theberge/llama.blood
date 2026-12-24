@@ -121,7 +121,9 @@ pub fn Engine.read_embeddings(e: Engine, body: [u8], openai: bool) -> Reading fa
 /// One text, as a prompt or as the content of a chat message.
 fn Engine.text_to_embed(e: Engine, v: bllama.json.Json) -> Vec<u32> fails { ApiError } {
     let .Some(content) = v.get("content") else {
-        let prompt = e.prompt_of(v)?
+        let p = e.prompt_of(v)?
+        if !p.media.is_empty() { fail unsupported("bllama can't make embeddings of images") }
+        let prompt = p.tokens
         for id in prompt { if id.to_u64() >= e.tokenizer.count() { fail invalid("Prompt contains invalid tokens") } }
         return prompt
     }

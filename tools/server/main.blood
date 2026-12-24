@@ -6,6 +6,8 @@ namespace bllama_server
 struct Args {
     @cli.Command(short: "m", help: "Path to a GGUF model")
     model: str,
+    @cli.Command(help: "Path to the vision model that belongs to it (mmproj), to read images", default: "")
+    mmproj: str,
     @cli.Command(help: "Port on 127.0.0.1; 0 picks a free one", default: "8080")
     port: u16,
     @cli.Command(short: "c", help: "Context size of each request in tokens, rounded up to a multiple of 256; 0 uses the model's own", default: "0")
@@ -38,7 +40,7 @@ struct Args {
     queue: u64,
     @cli.Command(help: "Seconds until a request is given up", default: "600")
     timeout: u64,
-    @cli.Command(help: "Largest request body in bytes", default: "1048576")
+    @cli.Command(help: "Largest request body in bytes; 0 is 1 MiB, or 64 MiB with --mmproj", default: "0")
     max_body: u64,
     @cli.Command(help: "Use one of llama.cpp's built-in chat formats instead of running the model's chat template; without tool calls")
     no_jinja: bool,
@@ -135,13 +137,28 @@ fn chat_options(a: Args) -> bllama.server.ChatOptions needs { std.sys.Fs } fails
     o
 }
 
-fn load(a: Args) -> bllama.server.Engine needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Failure } {
+/// What stands for an image in a prompt: LLAMA_MEDIA_MARKER, or else something that nobody can guess.
+fn media_marker() -> str needs { std.sys.Env, std.sys.Random } fails { Failure } {
+    let given = std.sys.Env.var("LLAMA_MEDIA_MARKER") ?? ""
+    if !given.is_empty() { return given }
+    let secret = std.sys.Random.bytes(16) catch { _ => fail Failure { message: "no random numbers" } }
+    "<__media_${std.enc.hex_str(secret)}__>"
+}
+
+fn load(a: Args) -> bllama.server.Engine needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
     if a.parallel == 0 || a.parallel > 64 { fail Failure { message: "--parallel must be from 1 to 64" } }
     let name = if a.alias.is_empty() { file_name(a.model) } else { a.alias.clone() }
     let file = std.sys.Fs.read(a.model)?
     let options = chat_options(a)?
     let engine = bllama.server.Engine.load(move file, name, a.ctx, a.context_shift, move options, bllama.strftime.Moment.now()) catch {
         why => fail Failure { message: "cannot load the model: $why" }
+    }
+    if !a.mmproj.is_empty() {
+        let marker = media_marker()?
+        let mmproj = std.sys.Fs.read(a.mmproj)?
+        engine.open_eyes(move mmproj, marker, bllama.crew.threads(a.threads, std.tasks.Tasks.width())) catch {
+            why => fail Failure { message: "cannot load the vision model: $why" }
+        }
     }
     engine.embedder.on = a.embeddings || a.reranking
     engine.embedder.normalize = a.embd_normalize
@@ -171,8 +188,9 @@ needs {
     if a.cache_ram < -1 || a.cache_ram > 2147483647 { fail Failure { message: "--cache-ram must be from -1 to 2147483647" } }
     if !(a.slot_prompt_similarity >= 0.0 && a.slot_prompt_similarity <= 1.0) { fail Failure { message: "--slot-prompt-similarity must be from 0 to 1" } }
     let room: bllama.server.Room = if a.cache_ram == 0 { .Nothing } else if a.cache_ram < 0 { .Tokens(engine.ctx) } else { .Bytes(a.cache_ram.to_u64() * 1048576) }
+    let max_body = if a.max_body > 0 { a.max_body } else if a.mmproj.is_empty() { 1048576u64 } else { 67108864u64 }
     let options = Options {
-        port: a.port, slots: a.parallel, queue: a.queue, timeout_ns: a.timeout * SECOND, max_body: a.max_body,
+        port: a.port, slots: a.parallel, queue: a.queue, timeout_ns: a.timeout * SECOND, max_body,
         room, likeness: a.slot_prompt_similarity.to_f32(), metrics: a.metrics, slot_files: a.slot_save_path.clone(),
     }
     if !a.slot_save_path.is_empty() { let _ = std.sys.Fs.list(a.slot_save_path) catch { _ => fail Failure { message: "--slot-save-path must be a directory that exists" } } }

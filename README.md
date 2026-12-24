@@ -52,6 +52,7 @@ curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15
 | `--chat`, `--system` | Send the prompt as a chat message, optionally with a system message |
 | `--no-jinja`, `--chat-template-file` | Use a built-in chat format, or another chat template |
 | `--grammar`, `--grammar-file`, `--json-schema` | Only write text that follows a grammar or a JSON schema |
+| `--mmproj`, `--image` | A vision model, and the PNG or JPEG files to show it, separated by commas |
 | `-n, --max-tokens` | Most tokens to generate (default 32) |
 | `--context-shift`, `--keep` | When the context is full, drop older tokens instead of stopping |
 | `-c, --ctx` | Context size in tokens (default: the model's own) |
@@ -87,7 +88,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 - **Sampling:** all of llama.cpp's samplers, in the order that `samplers` gives.
 - **Several replies:** `n`, up to the number of slots that `--parallel` sets. `return_progress` tells how much of a long prompt has run.
 - **Many conversations:** a prompt gets the slot that already has most of it. Conversations that lose their slot stay in memory, up to `--cache-ram` MiB, and come back without running again. With `--slot-save-path DIR`, clients can also save a slot's conversation to a file, restore it and erase it (`POST /slots/ID?action=save`).
-- **Not supported:** images and audio. Requests that need them get an error.
+- **Images:** with `--mmproj FILE`, chats and prompts can have PNG and JPEG images, sent as `data:` URLs. The server never downloads images.
+- **Not supported:** audio and video. Requests that need them get an error.
 
 ### In the browser
 
@@ -104,6 +106,7 @@ Its logits are bit for bit the same as llama.cpp's too, but it runs on one threa
 
 - **Architectures:** `llama` (Llama 1 to 3.3, Mistral, SmolLM), `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3` and `phi3`, and the mixtures of experts `qwen2moe`, `qwen3moe` and `llama` (Mixtral).
 - **RoPE scaling:** linear, YaRN, LongRoPE and Llama 3's frequency factors. Other kinds are refused, not ignored.
+- **Vision models:** SmolVLM and others with the Idefics 3 projector, from an `mmproj` file. Other kinds are refused.
 - **Tensor types:** `F32`, `F16`, `BF16`, `Q8_0`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `Q2_K` to `Q6_K`, every IQ type from `IQ1_S` to `IQ4_XS`, `TQ1_0`, `TQ2_0` and `MXFP4`, mixed freely within a file.
 - **Tokenizer:** SentencePiece, and byte-level BPE with the GPT-2, SmolLM, Llama 3 or Qwen2 pre-tokenizer. Others are refused.
 - **Chat templates:** the Jinja template in the model file runs as in llama.cpp. With `--no-jinja`, one of the 55 formats that llama.cpp has built in is used instead.
@@ -137,6 +140,7 @@ What "the same as llama.cpp" means here:
 - Layers with a sliding window (Gemma 2 and 3) follow llama.cpp's full-size cache (`--swa-full`).
 - The reference evaluates one token at a time. `bllama` gives the same bits however it splits a prompt, but llama.cpp uses different kernels for batches, so its own results change with batching: by up to 0.49 for one `Q4_K_M` logit.
 
+- Images give the same pixels, tokens and vectors as llama.cpp, bit for bit. `parity/vision_suite.py` compares them.
 - Seeded sampling picks the same tokens too, with two exceptions: llama.cpp leaves the order of exactly equal logits to the C++ library, and its typical sampler produces NaN scores when top-n-sigma has masked tokens.
 
 To run the comparison yourself, in a Python environment with `llama-cpp-python` and `numpy`:
@@ -190,6 +194,7 @@ It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in
 | OpenAI-compatible HTTP server | Done; chat completions with grammars, JSON schemas and log probabilities, tool calls and reasoning |
 | KV cache shift, truncate and clear | Done; bookkeeping proved correct for caches of up to 6 tokens |
 | Parser fuzzing | Done; 20 million generated files, no crashes |
+| Images | SmolVLM's kind of vision model; audio is not supported |
 | WebAssembly build | Done; the optional GPU backend is not |
 
 ## Development
@@ -213,7 +218,7 @@ The tests read these files from `models/`:
 | :--- | :--- |
 | `src/` | The engine: loader, tokenizer, kernels, model, CLI |
 | `tests/` | Blood tests |
-| `tools/parity/`, `tools/bench/` | Run saved token sequences and speed measurements for the harness |
+| `tools/parity/`, `tools/bench/`, `tools/vision/` | Run saved token sequences, speed measurements and pictures for the harness |
 | `parity/` | Python harness, reference data and malformed files |
 | `docs/` | [Design and parity plan](docs/HANDOFF_AND_PARITY.md), [checklist](docs/CHECKLIST.md), [speed plan](docs/PERFORMANCE.md), [references](docs/UPSTREAM_REFERENCES.md) |
 | `AGENTS.md` | Rules for coding agents working here |

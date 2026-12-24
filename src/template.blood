@@ -750,10 +750,10 @@ fn special_text(t: bllama.tokenizer.Tokenizer, id: u32) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-/// The tokens of a prompt that a user message starts or ends, without any options.
-pub fn Templates.prompt(ts: Templates, t: bllama.tokenizer.Tokenizer, move messages: Vec<Message>, now: bllama.strftime.Moment) -> Vec<u32> fails { ChatError } {
+/// The text of a prompt that a user message starts or ends, without any options.
+pub fn Templates.prompt(ts: Templates, move messages: Vec<Message>, now: bllama.strftime.Moment) -> str fails { ChatError } {
     let format = ts.apply(Request.new(messages), now)?
-    t.encode(std.text.from_utf8_lossy(whole(format.prompt)), true)
+    std.text.from_utf8_lossy(whole(format.prompt))
 }
 
 const NO_PARSER: str = "Unable to generate parser for this template. Automatic parser generation failed: "

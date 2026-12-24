@@ -76,7 +76,8 @@ fn Engine.start(mut e: Engine, prompt: [u8], r: Request) -> () fails { Failure }
     let tokens = if r.chat {
         let (usual, tools) = e.template
         let ts = bllama.template.Templates.read(usual, tools, e.tokenizer, r.now) catch { x => fail Failure { message: "Cannot use the chat template: ${x.why}" } }
-        ts.prompt(e.tokenizer, [bllama.template.Message.new("user", text)], r.now) catch { x => fail Failure { message: "Cannot use the chat template: ${x.why}" } }
+        let shown = ts.prompt([bllama.template.Message.new("user", text)], r.now) catch { x => fail Failure { message: "Cannot use the chat template: ${x.why}" } }
+        e.tokenizer.encode(shown, true)
     } else {
         e.tokenizer.encode(text, false)
     }

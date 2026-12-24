@@ -45,7 +45,7 @@ fn Engine.mixed(e: Engine, v: bllama.json.Json, add_special: bool, parse_special
 }
 
 /// One prompt. A negative ID becomes a large one, which no vocabulary has.
-fn Engine.prompt_of(e: Engine, v: bllama.json.Json) -> Vec<u32> fails { ApiError } {
+fn Engine.prompt_of(e: Engine, v: bllama.json.Json) -> bllama.vision.Prompt fails { ApiError } {
     let given = v.clone()
     match v {
         .Text(_) => {},
@@ -57,6 +57,17 @@ fn Engine.prompt_of(e: Engine, v: bllama.json.Json) -> Vec<u32> fails { ApiError
         },
         .Object(_) => {
             let .Some(text) = v.get("prompt_string") else { fail invalid(PROMPT_KINDS) }
+            if v.get("multimodal_data") is .Some(given) && e.eyes.is_some() {
+                let files: Vec<Vec<u8>> = []
+                if given is .List(items) {
+                    for item in items {
+                        let .Text(s) = item else { fail invalid(mistyped("string", item)) }
+                        files.push(from_base64(s))
+                    }
+                }
+                let .Text(s) = text else { fail invalid(mistyped("string", text)) }
+                return e.see(s, files)?
+            }
             if v.has("multimodal_data") { fail invalid("Multimodal data provided, but model does not support multimodal requests.") }
             given = text.to_owned()
         },
@@ -64,18 +75,23 @@ fn Engine.prompt_of(e: Engine, v: bllama.json.Json) -> Vec<u32> fails { ApiError
     }
     let out: Vec<u32> = []
     for n in e.mixed(given, true, true)? { out.push((n & 0xffffffff).to_u32()) }
-    out
+    bllama.vision.Prompt { tokens: out, media: [] }
 }
 
-fn Engine.prompts_of(e: Engine, body: bllama.json.Json) -> Vec<Vec<u32>> fails { ApiError } {
+fn Engine.prompts_of(e: Engine, body: bllama.json.Json, shape: Shape) -> Vec<bllama.vision.Prompt> fails { ApiError } {
     if !body.is_object() { fail invalid("[json.exception.type_error.304] cannot use at() with ${bllama.template.kind_of(body)}") }
     let .Some(prompt) = body.get("prompt") else { fail invalid(missing("prompt")) }
+    if shape == .Text && e.eyes.is_some() {
+        // With a vision model, llama-server takes only this here, and no pictures.
+        let .Text(s) = prompt else { fail invalid(mistyped("string", prompt)) }
+        return [e.see(s, [])?]
+    }
     if prompt is .List(items) {
         let numbers = false
         for item in items { if is_integer(item) { numbers = true } }
         if !numbers {
             if items.is_empty() { fail invalid("\"prompt\" must not be empty") }
-            let out: Vec<Vec<u32>> = []
+            let out: Vec<bllama.vision.Prompt> = []
             for item in items { out.push(e.prompt_of(item)?) }
             return out
         }
@@ -89,16 +105,17 @@ fn missing(key: str) -> str { "[json.exception.out_of_range.403] key '$key' not 
 /// Reads a text request, like `Engine.read` does a chat.
 pub fn Engine.read_text(e: Engine, body: [u8], shape: Shape, seed: u32, key: [u8]) -> Work fails { ApiError } {
     let values = read_body(body)?
-    let prompts = e.prompts_of(values)?
-    e.plan(values, prompts, shape, seed, key)?
+    let prompts = e.prompts_of(values, shape)?
+    e.plan(values, move prompts, shape, seed, key)?
 }
 
-fn Engine.plan(e: Engine, values: bllama.json.Json, prompts: [Vec<u32>], shape: Shape, seed: u32, key: [u8]) -> Work fails { ApiError } {
+fn Engine.plan(e: Engine, values: bllama.json.Json, move prompts: Vec<bllama.vision.Prompt>, shape: Shape, seed: u32, key: [u8]) -> Work fails { ApiError } {
     let c = e.bare(values) catch { why => fail refused(why) }
     let s = e.settle(c, seed) catch { why => fail refused(why) }
     let jobs: Vec<Job> = []
-    for i in 0..prompts.len() {
-        let job = try { e.launch(c, s, prompts[i], key, shape, i * s.request.replies)? }
+    let i: u64 = 0
+    for p in move prompts {
+        let job = try { e.launch(c, s, move p, key, shape, i * s.request.replies)? }
         match job {
             .Ok(ready) => jobs.push(ready),
             .Err(why) => {
@@ -106,6 +123,7 @@ fn Engine.plan(e: Engine, values: bllama.json.Json, prompts: [Vec<u32>], shape: 
                 return Work { jobs, error: .Some(why) }
             },
         }
+        i += 1
     }
     Work { jobs, error: .None }
 }
@@ -131,7 +149,7 @@ fn Engine.bare(e: Engine, values: bllama.json.Json) -> Chat fails { ApiError } {
     }
     if value_of(values, "grammar_triggers") is .Some(.List(items)) { for item in items { format.triggers.push(trigger_of(item)?) } }
     format.lazy = flag(values, "grammar_lazy", false)?
-    Chat { values: values.clone(), format, started: false, reasoning }
+    Chat { values: values.clone(), format, started: false, reasoning, files: [] }
 }
 
 fn trigger_of(v: bllama.json.Json) -> bllama.template.Trigger fails { ApiError } {
@@ -168,7 +186,7 @@ pub fn Engine.read_infill(e: Engine, body: [u8], seed: u32, key: [u8]) -> Work f
     let .Some(before) = values.get("input_prefix") else { fail invalid(missing("input_prefix")) }
     let .Some(after) = values.get("input_suffix") else { fail invalid(missing("input_suffix")) }
     let tokens = e.infill_prompt(e.mixed(before, false, false)?, e.mixed(after, false, false)?, extra, prompt)
-    e.plan(values, [tokens], .Raw, seed, key)?
+    e.plan(values, [bllama.vision.Prompt { tokens, media: [] }], .Raw, seed, key)?
 }
 
 /// The prompt that asks for the middle: other files, the end of `before`, `prompt`, and the start of `after`.

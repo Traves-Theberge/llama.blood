@@ -1,0 +1,110 @@
+/// Pictures in requests.
+///
+/// Follows `handle_media` and `process_mtmd_prompt` in llama.cpp's `tools/server/server-common.cpp`.
+namespace bllama.server
+
+/// A vision model beside the text model.
+pub struct Eyes {
+    pub file: Vec<u8>,
+    pub encoder: bllama.vision.Encoder,
+    priv frame: bllama.vision.Frame,
+    /// Stands for a picture in the text of a prompt. Users must not know it when they write the other text.
+    pub marker: str,
+}
+
+/// Lets the engine see, with the vision model in `file`.
+pub fn Engine.open_eyes(mut e: Engine, move file: Vec<u8>, marker: str, threads: u64) fails { EngineError } {
+    let info = bllama.loader.open_vision(file) catch { why => fail .File { why } }
+    let encoder = bllama.vision.Encoder.load(file, info, threads) catch { why => fail .Weights { why } }
+    if encoder.out_width != e.model.config.dim { fail .Weights { why: .BadShape } }
+    let frame = bllama.vision.Frame.find(e.tokenizer) catch { _ => fail .Vocabulary { why: .UnknownToken } }
+    // A picture can't be cut in half.
+    e.shift = false
+    e.eyes = .Some(Eyes { file, encoder, frame, marker: marker.clone() })
+}
+
+/// What stands for a picture in the text of a prompt, or nothing without a vision model.
+fn Engine.marker(e: Engine) -> str { if e.eyes is .Some(eyes) { eyes.marker.clone() } else { "" } }
+
+/// The bytes that Base64 stands for, up to the first character that doesn't belong there.
+pub fn from_base64(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len() / 4 * 3)
+    let (bits, count): (u32, u32) = (0, 0)
+    for c in std.bytes.of_str(text) {
+        let value: u8 = if c >= 'A' && c <= 'Z' { c - 'A' }
+            else if c >= 'a' && c <= 'z' { c - 'a' + 26 }
+            else if c >= '0' && c <= '9' { c - '0' + 52 }
+            else if c == '+' { 62 }
+            else if c == '/' { 63 }
+            else { break }
+        bits = (bits << 6 | value.to_u32()) & 0xffff
+        count += 6
+        if count >= 8 {
+            count -= 8
+            out.push((bits >> count & 0xff).to_u8())
+        }
+    }
+    out
+}
+
+/// The file that a request gives as a data URL, or as Base64 alone.
+fn file_at(url: str) -> Vec<u8> fails { ApiError } {
+    if url.starts_with("http") { fail internal("bllama does not download images; send them as data: URLs") }
+    if url.starts_with("file://") { fail invalid("file:// URLs are not allowed unless --media-path is specified") }
+    if url.starts_with("data:") {
+        let parts = url.split(",")
+        if parts.len() != 2 { fail invalid("Invalid uri-encoded base64 value") }
+        let kind = parts[0]
+        if !kind.starts_with("data:image/") && !kind.starts_with("data:video/") && !kind.starts_with("data:audio/") { fail invalid("Invalid uri format: $kind") }
+        if !kind.ends_with("base64") { fail invalid("uri must be base64 encoded") }
+        return from_base64(parts[1])
+    }
+    let file = from_base64(url)
+    if file.is_empty() { fail internal("Invalid base64 value") }
+    file
+}
+
+/// Takes the files out of a message's content, and puts markers in their places.
+fn take_files(mut parts: Vec<bllama.json.Json>, mut files: Vec<Vec<u8>>, marker: str) fails { ApiError } {
+    for i in 0..parts.len() {
+        let media = match text_or(parts[i], "type", "") {
+            "text" | "tool_reference" => continue,
+            "image_url" => "image",
+            "input_audio" => "audio",
+            "input_video" | "video_url" => "video",
+            _ => fail invalid("unsupported content[].type"),
+        }
+        if marker.is_empty() || media != "image" {
+            fail internal("$media input is not supported - hint: if this is unexpected, you may need to provide the mmproj")
+        }
+        files.push(file_at(text_or(object_of(parts[i], "image_url"), "url", ""))?)
+        parts[i].set("type", .Text("media_marker"))
+        parts[i].set("text", .Text(marker.clone()))
+        parts[i].remove("image_url")
+    }
+}
+
+/// The tokens of a text, with places for pictures instead of its markers.
+fn Engine.see(e: Engine, text: str, files: [Vec<u8>]) -> bllama.vision.Prompt fails { ApiError } {
+    let .Some(eyes) = e.eyes else { return bllama.vision.Prompt { tokens: e.tokenizer.encode(text, true), media: [] } }
+    eyes.encoder.prompt(e.tokenizer, eyes.frame, text, eyes.marker, files) catch {
+        bllama.vision.PromptError.Unreadable { .. } => fail invalid("Failed to load image or audio file"),
+        _ => fail invalid("Failed to tokenize prompt"),
+    }
+}
+
+/// Runs the picture whose place in the prompt is at `at`, and returns where the prompt goes on.
+fn Engine.look(e: Engine, mut s: Slot, job: Job, at: u64) -> u64
+needs { std.tasks.Tasks, bllama.backend.ComputeBackend } fails { GenerateError } {
+    if e.eyes is .Some(eyes) {
+        for m in job.media {
+            if m.at != at { continue }
+            let vectors = eyes.encoder.encode(eyes.file, m.tile)
+            e.model.feed_vectors(e.file, mut s.session, vectors) catch { why => fail unrunnable(why) }
+            let end = at + eyes.encoder.vectors()
+            for id in job.prompt[at..end] { s.tokens.push(id) }
+            return end
+        }
+    }
+    fail .Failed { why: internal("failed to process mtmd chunk") }
+}

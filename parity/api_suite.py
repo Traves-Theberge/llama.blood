@@ -17,6 +17,7 @@ Other sets need other options on both servers:
                   llama.cpp's last digits depend on how many tokens it computes at once, so pass `--tolerance 1e-3`, or 1e-2 for
                   quantized models; `embedding_suite.py` compares every bit
   --set ranks     `--reranking` and a reranking model such as `qwen3-rank.gguf` from `make_models.py`, otherwise like `vectors`
+  --set images    `--mmproj` with a vision model, `-c 2048`, and LLAMA_MEDIA_MARKER=<__media__> in the environment; SmolVLM-256M-Instruct will do
   --set kept      `--metrics --slot-save-path DIR`, each server with its own empty directory
 """
 
@@ -31,6 +32,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -515,7 +517,48 @@ NEWER = [
 ]
 RESPONSE_CASES = [*NEWER, *[counted(c) for c in NEWER]]
 
-SETS = {"plain": CASES, "raw": RAW_CASES, "see": SEE, "kept": KEPT_CASES, "vectors": VECTOR_CASES, "ranks": RANK_CASES, "infill": INFILL_CASES, "messages": MESSAGE_CASES, "responses": RESPONSE_CASES, "chat": CHAT_CASES, "samplers": SAMPLER_CASES, "replies": REPLY_CASES, "progress": PROGRESS_CASES, "verbose": VERBOSE_CASES}
+
+def painted(width: int, height: int, seed: int) -> str:
+    """A PNG file with coloured stripes, as base64."""
+    rows = b"".join(b"\0" + bytes((x * seed // 3 + y * c * 5 + (x * y) // 90) & 255 for x in range(width) for c in range(3)) for y in range(height))
+    out = b"\x89PNG\r\n\x1a\n"
+    for kind, data in ((b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)), (b"IDAT", zlib.compress(rows)), (b"IEND", b"")):
+        out += struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return base64.b64encode(out).decode()
+
+
+def shown(url: Any) -> dict[str, Any]:
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def look(*content: Any, **more: Any) -> dict[str, Any]:
+    return {"messages": [{"role": "user", "content": list(content)}], "temperature": 0, "max_tokens": 16, "logprobs": True, "top_logprobs": 3, **more}
+
+
+RED, BLUE = painted(90, 70, 7), painted(300, 900, 4)
+SMALL, WIDE = "data:image/png;base64," + RED, "data:image/png;base64," + BLUE
+WHAT = {"type": "text", "text": "What is this?"}
+TOLD = {"role": "assistant", "content": "Stripes."}
+IMAGES = [
+    look(shown(SMALL), WHAT), look(WHAT, shown(SMALL)), look(shown(SMALL)), look(shown(WIDE), WHAT), look(shown(SMALL), shown(WIDE), WHAT), look(WHAT, shown(SMALL), WHAT, shown(SMALL)), look(shown(RED), WHAT), look(shown(RED + "="), WHAT), look(shown(RED + "*x"), WHAT),
+    # The start of these is in the cache, up to a picture or past it.
+    look(shown(SMALL), {"type": "text", "text": "What was this?"}), look(shown(SMALL), shown(SMALL), WHAT), {**look(), "messages": [*look(shown(SMALL), WHAT)["messages"], TOLD, {"role": "user", "content": "Go on."}]}, {**look(), "messages": [*look(shown(SMALL), WHAT)["messages"], TOLD, *look(shown(WIDE))["messages"]]},
+    look(shown(SMALL), WHAT, temperature=1.0, seed=3), look(shown(SMALL), WHAT, repeat_penalty=1.5, dry_multiplier=0.8, max_tokens=24), look(shown(SMALL), WHAT, cache_prompt=False), look(shown(SMALL), WHAT, verbose=True), look(shown(SMALL), WHAT, response_format={"type": "json_object"}, max_tokens=30),
+    {**look(), "messages": [{"role": "system", "content": "Be brief."}, *look(shown(SMALL), WHAT)["messages"]]}, look({"type": "text", "text": "<__media__>"}, shown(SMALL)), look({"type": "text", "text": "<__media__>"}), look(WHAT), ask("Hi"),
+    look(shown("data:image/png;base64,AAAA")), look(shown("data:image/png;base64," + RED[:900])), look(shown("data:image/png;base64," + RED[:40])), look(shown("data:image/png;base64,")), look(shown("data:image/png;base64")), look(shown("data:image/png," + RED)), look(shown("data:text/plain;base64," + RED)), look(shown("data:a,b,c")),
+    look(shown("")), look(shown("*")), look(shown(5)), look(shown("file:///etc/hostname")), look({"type": "image_url"}), look({"type": "image_url", "image_url": SMALL}), look({"type": "input_audio", "input_audio": {"data": "AAAA"}}), look({"type": "x"}), look(shown(SMALL), {"type": "x"}),
+    look(*[shown(WIDE)] * 9), look(shown(SMALL), WHAT, n=2),
+]
+SIGHT = "What is <__media__> this?"
+IMAGE_CASES = [
+    *IMAGES, At("/apply-template", look(shown(SMALL), WHAT)), At("/props"), At("/v1/models"), At("/models"),
+    tell({"prompt_string": SIGHT, "multimodal_data": [RED]}, n_probs=2), tell({"prompt_string": SIGHT, "multimodal_data": [RED]}, verbose=True), tell({"prompt_string": "<__media__>", "multimodal_data": [RED]}), tell({"prompt_string": "<__media__>a<__media__>", "multimodal_data": [RED, BLUE]}), tell({"prompt_string": SIGHT, "multimodal_data": [RED]}, path="/v1/completions"),
+    tell([{"prompt_string": SIGHT, "multimodal_data": [RED]}, STORY]), tell({"prompt_string": SIGHT, "multimodal_data": []}), tell({"prompt_string": SIGHT}), tell({"prompt_string": STORY, "multimodal_data": [RED]}), tell({"prompt_string": STORY, "multimodal_data": []}), tell({"prompt_string": SIGHT, "multimodal_data": ["AAAA"]}), tell({"prompt_string": SIGHT, "multimodal_data": [5]}), tell(SIGHT),
+    claude([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": RED}}, {"type": "text", "text": "What is this?"}]), claude([{"type": "image", "source": PIXEL}]), respond([said("user", [{"type": "input_image", "image_url": SMALL}, {"type": "input_text", "text": "What is this?"}])]),
+    counted(claude([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": RED}}])), counted(claude([{"type": "image", "source": PIXEL}])), counted(respond([said("user", [{"type": "input_image", "image_url": WIDE}])])),
+]
+
+SETS = {"images": IMAGE_CASES, "plain": CASES, "raw": RAW_CASES, "see": SEE, "kept": KEPT_CASES, "vectors": VECTOR_CASES, "ranks": RANK_CASES, "infill": INFILL_CASES, "messages": MESSAGE_CASES, "responses": RESPONSE_CASES, "chat": CHAT_CASES, "samplers": SAMPLER_CASES, "replies": REPLY_CASES, "progress": PROGRESS_CASES, "verbose": VERBOSE_CASES}
 
 # These differ from run to run or name the program.
 VOLATILE = ("id", "created", "model", "system_fingerprint")
@@ -578,6 +621,11 @@ def plainer(value: Any, path: str) -> Any:
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():
+            # bllama doesn't read videos.
+            if k == "input_modalities":
+                v = [x for x in v if x != "video"]
+            elif k == "modalities":
+                v = {**v, "video": False}
             if k in ("timings", "created", "system_fingerprint", "model", "time_ms", "build_info", "model_path", "model_alias", "media_marker", "id_task", "n_written", "n_read", "save_ms", "restore_ms", "created_at", "completed_at", "item_id", "call_id") or k in ("name", "aliases") and path.endswith("/models") or k == "id" and isinstance(v, str):
                 v = list(v) if k == "timings" else type(v).__name__
             elif k == "grammar":
@@ -626,7 +674,10 @@ def send(url: str, body: dict[str, Any], timeout: float) -> dict[str, Any]:
         lines = [line.split(": ", 1) for line in raw.split("\n") if line]
         events = [[k, clean(json.loads(v)) if v != "[DONE]" else v] for k, v in lines]
         return {"status": status, "events": coarse(by_reply(events)) if several(body) else events}
-    reply = clean(json.loads(raw))
+    try:
+        reply = clean(json.loads(raw))
+    except ValueError:
+        return {"status": status, "text": raw}
     return {"status": status, "reply": coarse(reply) if several(body) else reply}
 
 

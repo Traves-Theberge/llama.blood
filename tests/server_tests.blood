@@ -11,7 +11,7 @@ fn refusal(body: str) -> str {
     try {
         let j = bllama.server.read_body(std.bytes.of_str(body))?
         let _ = bllama.server.schema_of(j)?
-        let _ = bllama.server.messages_of(j)?
+        let _ = bllama.server.messages_of(j, "")?
         let _ = bllama.server.Request.read(j, 7, 2, .Deepseek)?
         ""
     } catch { bllama.server.ApiError { message, .. } => message }
@@ -103,7 +103,7 @@ test "verbose needs a yes or a no, and the fields to report must be a list of na
 }
 
 test "a verbose report has the prompt, the tokens and only the fields asked for" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
         let e = engine(SMALL, 0, false)?
         let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 5)]
         let r = read(e, with(r#""temperature":0,"max_tokens":3,"return_tokens":true,"seed":9"#))?
@@ -189,7 +189,7 @@ fn read(e: bllama.server.Engine, body: str) -> bllama.server.Job needs { std.sys
 }
 
 test "generation obeys stop strings, limits and the listener" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
         let e = engine(SMALL, 0, false)?
         let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 0)]
         let r = read(e, with(r#""temperature":0,"max_tokens":12"#))?
@@ -231,7 +231,7 @@ test "generation obeys stop strings, limits and the listener" {
 }
 
 test "the thinking can be ended from outside, if the request allows that" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
         let e = engine("Qwen3-0.6B-Q8_0.gguf", 256, false)?
         for (more, ends) in [(",\"reasoning_control\":true", true), ("", false)] {
             let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 0)]
@@ -279,7 +279,7 @@ impl bllama.server.Listener for Choir {
 fn choir() -> Choir { Choir { texts: ["", "", ""], progress: [], done: [] } }
 
 test "several replies to one request are those of the next seeds" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
         let e = engine(SMALL, 0, false)?
         e.chat.replies = 3
         let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 0), bllama.server.Slot.new(e, 1), bllama.server.Slot.new(e, 2)]
@@ -303,7 +303,7 @@ test "several replies to one request are those of the next seeds" {
 
 /// Runs `r` on `s` and returns the text, the tokens reused, and the final logits as bits.
 fn run(e: bllama.server.Engine, mut s: Vec<bllama.server.Slot>, r: bllama.server.Job) -> (str, u64, Vec<u32>)
-needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.ApiError, bllama.server.GenerateError } {
+needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { bllama.server.ApiError, bllama.server.GenerateError } {
     let c = collector(1000)
     let end = e.generate(mut s, r, mut c)?[0].ending
     let bits: Vec<u32> = []
@@ -312,7 +312,7 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.Api
 }
 
 test "a slot that is used again replies like a new one" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
         let e = engine(SMALL, 0, true)?
         let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 0)]
         // The second request continues the first, the third shares only its start, the fourth
@@ -337,7 +337,7 @@ test "a slot that is used again replies like a new one" {
 }
 
 test "a full context ends the reply, or drops old tokens" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
         for shift in [false, true] {
             let e = engine(SMALL, 0, shift)?
             let r = read(e, with(r#""seed":5,"temperature":1.5,"max_tokens":300"#))?

@@ -83,6 +83,8 @@ struct Chat {
     /// Whether the prompt ends with the start of the reply.
     started: bool,
     reasoning: ReasoningFormat,
+    /// The pictures that the prompt has markers for.
+    files: Vec<Vec<u8>>,
 }
 
 fn told(e: bllama.template.ChatError) -> ApiError { if e.invalid { invalid(e.why) } else { internal(e.why) } }
@@ -138,11 +140,13 @@ fn any_object(schema: bllama.json.Json) -> bllama.json.Json {
     if schema.is_object() && schema.is_empty() { .Object([bllama.json.Field { key: "type", value: .Text("object") }]) } else { schema.clone() }
 }
 
-/// The messages of a request.
-pub fn messages_of(body: bllama.json.Json) -> Vec<bllama.template.Message> fails { ApiError } {
+/// The messages of a request, and the files in them, for which `marker` is written. If that is empty, there can't be any.
+pub fn messages_of(body: bllama.json.Json, marker: str) -> (Vec<bllama.template.Message>, Vec<Vec<u8>>) fails { ApiError } {
     let .Some(messages) = body.get("messages") else { fail invalid("'messages' is required") }
-    let .List(items) = messages else { fail invalid("Expected 'messages' to be an array") }
-    for m in items {
+    let files: Vec<Vec<u8>> = []
+    let .List(items) = messages.to_owned() else { fail invalid("Expected 'messages' to be an array") }
+    for i in 0..items.len() {
+        let m = items[i].clone()
         let content = m.get("content")
         if text_or(m, "role", "") != "assistant" {
             if content.is_none() { fail invalid("All non-assistant messages must contain 'content'") }
@@ -152,22 +156,15 @@ pub fn messages_of(body: bllama.json.Json) -> Vec<bllama.template.Message> fails
         let .Some(content) = content else { continue }
         match content {
             .Text(_) | .Null => {},
-            .List(parts) => { for p in parts { check_part(text_or(p, "type", ""))? } },
+            .List(given) => {
+                let parts = given.clone()
+                take_files(mut parts, mut files, marker)?
+                items[i].set("content", .List(parts))
+            },
             _ => fail invalid("Expected 'content' to be a string or an array"),
         }
     }
-    bllama.template.read_messages(messages) catch { e => fail told(e) }
-}
-
-fn check_part(kind: str) fails { ApiError } {
-    let media = match kind {
-        "text" | "tool_reference" => return,
-        "image_url" => "image",
-        "input_audio" => "audio",
-        "input_video" | "video_url" => "video",
-        _ => fail invalid("unsupported content[].type"),
-    }
-    fail internal("$media input is not supported - hint: if this is unexpected, you may need to provide the mmproj")
+    (bllama.template.read_messages(.List(items)) catch { why => fail told(why) }, files)
 }
 
 /// How to go on with the last message, and whether to add what starts a reply.
@@ -226,7 +223,8 @@ fn Engine.read_chat(e: Engine, body: bllama.json.Json, now: bllama.strftime.Mome
     values.set("stop", if stop is .Text(_) { .List([stop.clone()]) } else { stop.clone() })
     let schema = schema_of(body)?
 
-    let r = bllama.template.Request.new(messages_of(body)?)
+    let (messages, files) = messages_of(body, e.marker())?
+    let r = bllama.template.Request.new(messages)
     r.tools = bllama.template.read_tools(tools) catch { e => fail told(e) }
     r.choice = bllama.template.read_choice(choice) catch { e => fail told(e) }
     r.schema = schema
@@ -267,7 +265,7 @@ fn Engine.read_chat(e: Engine, body: bllama.json.Json, now: bllama.strftime.Mome
         values.remove("grammar")
         values.remove("json_schema")
     }
-    Chat { values, format, started: continuation != .No && !echo, reasoning }
+    Chat { values, format, started: continuation != .No && !echo, reasoning, files }
 }
 
 fn as_text(bytes: [u8]) -> bllama.json.Json { .Text(std.text.from_utf8_lossy(bytes)) }
@@ -285,7 +283,7 @@ fn Engine.plain_format(e: Engine, r: bllama.template.Request) -> bllama.template
     for m in r.messages {
         let content = m.content.clone()
         for p in m.pieces {
-            if p.kind != "text" { continue }
+            if p.kind != "text" && p.kind != "media_marker" { continue }
             if !content.is_empty() { content.push("\n") }
             content.push(p.text)
         }
@@ -554,6 +552,8 @@ fn bias_of(v: bllama.json.Json) -> std.Option<f32> {
 pub struct Job {
     pub request: Request,
     pub prompt: Vec<u32>,
+    /// The pictures in it, in order.
+    pub media: Vec<bllama.vision.Media>,
     pub turn: bllama.turn.Turn,
     /// Special tokens to write out instead of leaving them out.
     pub shown: Vec<u32>,
@@ -585,15 +585,15 @@ fn chat_body(shape: Shape, body: [u8]) -> bllama.json.Json fails { ApiError } {
 /// Reads a request to any of the chat APIs.
 pub fn Engine.read_as(e: Engine, shape: Shape, body: [u8], seed: u32, key: [u8], now: bllama.strftime.Moment) -> Job fails { ApiError } {
     let c = e.read_chat(chat_body(shape, body)?, now)?
-    let prompt = e.tokens_of(c.format)
+    let prompt = e.tokens_of(c)?
     let s = e.settle(c, seed)?
     e.launch(c, s, prompt, key, shape, 0)?
 }
 
 /// The prompt of a chat.
-fn Engine.tokens_of(e: Engine, f: bllama.template.Format) -> Vec<u32> {
-    let written: Vec<u8> = bllama.template.whole(f.prompt)
-    e.tokenizer.encode(std.text.from_utf8_lossy(written), true)
+fn Engine.tokens_of(e: Engine, c: Chat) -> bllama.vision.Prompt fails { ApiError } {
+    let written: Vec<u8> = bllama.template.whole(c.format.prompt)
+    e.see(std.text.from_utf8_lossy(written), c.files)?
 }
 
 fn Engine.settle(e: Engine, c: Chat, seed: u32) -> Settled fails { ApiError } {
@@ -631,10 +631,10 @@ fn Engine.settle(e: Engine, c: Chat, seed: u32) -> Settled fails { ApiError } {
 }
 
 /// Checks the prompt and gets the sampler ready, in llama-server's order.
-fn Engine.launch(e: Engine, c: Chat, s: Settled, prompt: [u32], key: [u8], shape: Shape, first: u64) -> Job fails { ApiError } {
+fn Engine.launch(e: Engine, c: Chat, s: Settled, move p: bllama.vision.Prompt, key: [u8], shape: Shape, first: u64) -> Job fails { ApiError } {
     let t: view bllama.tokenizer.Tokenizer = e.tokenizer
     let r: view Request = s.request
-    for id in prompt { if id.to_u64() >= t.count() { fail invalid("Prompt contains invalid tokens") } }
+    for i in 0..p.tokens.len() { if p.tokens[i].to_u64() >= t.count() && !p.has_place(i) { fail invalid("Prompt contains invalid tokens") } }
     let sampler = bllama.sampler.Sampler.with(r.settings, r.chain, t) catch { why => fail unusable(why) }
     let biases = r.biases.clone()
     for b in sampler.biases { biases.push(b) }
@@ -656,9 +656,9 @@ fn Engine.launch(e: Engine, c: Chat, s: Settled, prompt: [u32], key: [u8], shape
         sampler.budget = s.budget.clone()
         for id in opening { sampler.think(t, id) }
     }
-    if prompt.len() >= e.ctx { fail too_long(prompt.len(), e.ctx) }
+    if p.tokens.len() >= e.ctx { fail too_long(p.tokens.len(), e.ctx) }
     let turn = bllama.turn.Turn.new(c.format.clone(), t, c.started, key) catch { why => fail told(why) }
-    Job { request: s.request.clone(), prompt: prompt.to_vec(), turn, shown: s.shown.clone(), sampler, shape, first }
+    Job { request: s.request.clone(), prompt: p.tokens, media: p.media, turn, shown: s.shown.clone(), sampler, shape, first }
 }
 
 fn unready(why: str) -> ApiError { invalid("Failed to initialize samplers: $why") }

@@ -267,7 +267,7 @@ impl bllama.server.Listener for Caller {
 
 /// Waits for a free slot for each reply and generates with them.
 fn compute(e: bllama.server.Engine, work: bllama.server.Job, mut c: Caller) -> Vec<bllama.server.Finished>
-needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.GenerateError } {
+needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { bllama.server.GenerateError } {
     let slots = take_slots(c, work)?
     defer {
         let busy = c.desk.busy()
@@ -319,7 +319,7 @@ needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } {
 
 /// Computes streams until the desk closes.
 fn decode(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle)
-needs { std.sys.Clock, bllama.backend.ComputeBackend } {
+needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } {
     while (try d.jobs.recv()).ok() is .Some(job) {
         d.wait(false)
         let caller = Caller.new(d, handle, job.id, job.deadline, job.work, job.reply, true)
@@ -350,7 +350,7 @@ fn json(status: u16, text: str) -> http.Response { http.Response.text(status, te
 
 /// Answers requests with a body on the worker tasks.
 layer ApiWorker(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle, timeout_ns: u64): http.WorkerHandler
-needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend } {
+needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if !d.begin(meta.request_id) { return .Abort }
         try {
@@ -484,7 +484,7 @@ fn answer(e: bllama.server.Engine, d: Desk, page: u32, body: [u8]) -> str needs 
 }
 
 fn generate(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle, page: u32, id: u64, deadline: u64, body: [u8]) -> http.Outcome
-needs { std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend } fails { bllama.server.ApiError } {
+needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { bllama.server.ApiError } {
     let random = std.sys.Random.bytes(68) catch { _ => fail bllama.server.internal("No random numbers") }
     let bits = std.bytes.Reader.new(random[32..36])
     let seed = bits.u32_le() ?? 0
@@ -571,7 +571,7 @@ layer Site(e: bllama.server.Engine, d: Desk, slots: u64, max_body: u64, metrics:
 /// Opens the port. Only programs on this computer can connect.
 fn bind(o: Options) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
     // The tick makes sure that no stream waits long if a wake-up is missed.
-    http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: o.port, drain_ms: 1000, tick_ms: .Some(100) })?
+    http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: o.port, drain_ms: 1000, tick_ms: .Some(100), config: http.Config { max_body: o.max_body } })?
 }
 
 /// Serves until a signal arrives or `handle` is shut down. Ends every computation before it returns.
