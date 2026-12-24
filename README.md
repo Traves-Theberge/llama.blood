@@ -211,7 +211,7 @@ The tests read these files from `models/`:
 | `tests/` | Blood tests |
 | `tools/parity/`, `tools/bench/` | Run saved token sequences and speed measurements for the harness |
 | `parity/` | Python harness, reference data and malformed files |
-| `docs/` | [Design and parity plan](docs/HANDOFF_AND_PARITY.md), [checklist](docs/CHECKLIST.md), [references](docs/UPSTREAM_REFERENCES.md) |
+| `docs/` | [Design and parity plan](docs/HANDOFF_AND_PARITY.md), [checklist](docs/CHECKLIST.md), [speed plan](docs/PERFORMANCE.md), [references](docs/UPSTREAM_REFERENCES.md) |
 | `AGENTS.md` | Rules for coding agents working here |
 
 ## Acknowledgements

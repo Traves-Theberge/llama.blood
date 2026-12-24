@@ -65,7 +65,7 @@ One step per commit, in this order. Shares are re-measured after each step, and 
 
 **Exactness.** All must pass, with no tolerance:
 
-1. The new kernel gives the same bits as a plain scalar version kept in the tests, which adds in ggml's order. Inputs: random rows, plus rows with the largest and smallest weights, scales and activations, zeros, and every length the kernel treats differently. Every format and every number of vectors is covered.
+1. The new kernel gives the same bits as a plain scalar version kept in the tests, which adds in ggml's order. Inputs: random rows, plus rows with the largest and smallest weights, scales and activations, zeros, and every length the kernel treats differently. `tests/scalar_tests.blood` covers F32, F16, BF16, Q8_0, Q4_0, Q5_0, Q4_K and Q6_K, alone and together. The rarer formats in `src/blocks.blood` have ggml's own results in `ref_kernels.json`, and get a plain version before their kernels change.
 2. A deliberately broken kernel (one sign, one lane order, one missed tail) makes that test fail. A test that can't fail proves nothing.
 3. `./blood.sh test`, including `quant_vectors.json`, batches against single tokens, and crews against one thread.
 4. `parity-suite --tier exact` on every model: `max_abs_diff 0.0`.
@@ -83,4 +83,4 @@ One step per commit, in this order. Shares are re-measured after each step, and 
 
 | Step | Commit | Exactness | Speed |
 | :--- | :--- | :--- | :--- |
-| – | – | – | – |
+| 0: plain versions of the kernels in the tests | `Check every row kernel…` | 8 of 8 formats match; 7 of 7 deliberately broken kernels are caught | no kernel changed |

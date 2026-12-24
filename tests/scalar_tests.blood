@@ -1,0 +1,285 @@
+/// Every row kernel against a plain version of itself, one number at a time, on ordinary and extreme
+/// inputs. The plain versions add in ggml's order, so results must have the same bits.
+namespace bllama.scalar_tests
+
+/// A vector rounded to 8 bits as ggml does, with one scale per block.
+struct Rounded { q: Vec<i32>, scale: Vec<f32> }
+
+fn round_all(x: [f32], block: u64) -> Rounded {
+    let r = Rounded { q: [], scale: [] }
+    for b in 0..x.len() / block {
+        let values = x[b * block..(b + 1) * block]
+        let max: f32 = 0.0
+        for v in values { if std.f32.abs(v) > std.f32.abs(max) { max = v } }
+        let factor: f32 = 0.0
+        if block == 32 {
+            max = std.f32.abs(max)
+            if max != 0.0 { factor = 127.0f32 / max }
+            r.scale.push((max / 127.0f32).to_f16().to_f32())
+        } else {
+            if max != 0.0 { factor = -127.0f32 / max }
+            r.scale.push(if max != 0.0 { 1.0f32 / factor } else { 0.0 })
+        }
+        for v in values { r.q.push(std.f32.round_ties_even(v * factor).to_i32()) }
+    }
+    r
+}
+
+fn half(d: [u8], at: u64) -> f32 { std.f16.from_bits(d[at].to_u16() | d[at + 1].to_u16() << 8).to_f32() }
+
+fn whole(d: [u8], at: u64) -> f32 {
+    std.f32.from_bits(d[at].to_u32() | d[at + 1].to_u32() << 8 | d[at + 2].to_u32() << 16 | d[at + 3].to_u32() << 24)
+}
+
+fn brain(d: [u8], at: u64) -> f32 { std.f32.from_bits(d[at].to_u32() << 16 | d[at + 1].to_u32() << 24) }
+
+/// The nearest number with 16 fewer bits, or the even one of two.
+@overflow(wrap)
+fn to_brain(x: f32) -> f32 {
+    let bits = x.to_bits()
+    let rest = bits & 0xFFFF
+    let kept = bits >> 16
+    if rest > 0x8000 || (rest == 0x8000 && kept % 2 == 1) { kept = kept + 1 }
+    std.f32.from_bits(kept << 16)
+}
+
+fn add_eight(v: [f32]) -> f32 { ((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7])) }
+
+/// Scale and minimum `j` of a Q4_K block.
+fn scale_min(d: [u8], j: u64) -> (i32, i32) {
+    let k = j % 4
+    if j < 4 { return ((d[4 + k] & 63).to_i32(), (d[8 + k] & 63).to_i32()) }
+    (((d[12 + k] & 15) | d[4 + k] >> 6 << 4).to_i32(), (d[12 + k] >> 4 | d[8 + k] >> 6 << 4).to_i32())
+}
+
+/// Weight `i` of a block, times the whole-number scale of its part. 32 too large for Q6_K.
+fn weight(kind: u32, d: [u8], i: u64) -> i32 {
+    match kind {
+        8 => d[2 + i].to_i8().to_i32(),
+        2 => (if i < 16 { d[2 + i] & 15 } else { d[2 + i - 16] >> 4 }).to_i32() - 8,
+        6 => {
+            let low = if i < 16 { d[6 + i] & 15 } else { d[6 + i - 16] >> 4 }
+            let fifth = d[2 + i / 8] >> (i % 8).to_u8() & 1
+            (low | fifth << 4).to_i32() - 16
+        },
+        12 => {
+            let byte = d[16 + i / 64 * 32 + i % 32]
+            let (scale, _) = scale_min(d, i / 32)
+            (if i / 32 % 2 == 0 { byte & 15 } else { byte >> 4 }).to_i32() * scale
+        },
+        _ => {
+            let j = i / 32
+            let low = d[j / 4 * 64 + j % 2 * 32 + i % 32] >> (j % 4 / 2 * 4).to_u8() & 15
+            let high = d[128 + j / 4 * 32 + i % 32] >> (j % 4 * 2).to_u8() & 3
+            (low | high << 4).to_i32() * d[192 + i / 16].to_i8().to_i32()
+        },
+    }
+}
+
+/// Row times vector for the quantized formats.
+fn quantized(kind: u32, interleaved: bool, row: [u8], x: [f32]) -> f32 {
+    let (block, bytes, at): (u64, u64, u64) = match kind {
+        8 => (32, 34, 0), 2 => (32, 18, 0), 6 => (32, 22, 0), 12 => (256, 144, 0), _ => (256, 210, 208),
+    }
+    let r = round_all(x, block)
+    let acc: [f32; 8] = [0.0; 8]
+    let mins: [f32; 4] = [0.0; 4]
+    let (total, min_total): (f32, f32) = (0.0, 0.0)
+    for b in 0..r.scale.len() {
+        let d = row[b * bytes..(b + 1) * bytes]
+        let lanes: [i32; 8] = [0; 8]
+        for i in 0..block { lanes[i % 32 / 4] = lanes[i % 32 / 4] + weight(kind, d, i) * r.q[b * block + i] }
+        if kind == 14 {
+            // ggml takes the 32 off for each 32 values together, all from one lane.
+            for i in 0..256u64 { lanes[i / 32] = lanes[i / 32] - 32 * d[192 + i / 16].to_i8().to_i32() * r.q[b * 256 + i] }
+        }
+        let min_lanes: [i32; 4] = [0; 4]
+        if kind == 12 {
+            for i in 0..256u64 {
+                let (_, min) = scale_min(d, i / 32)
+                min_lanes[i / 64] = min_lanes[i / 64] + min * r.q[b * 256 + i]
+            }
+        }
+        let scale = half(d, at) * r.scale[b]
+        let min_scale = if kind == 12 { half(d, 2) * r.scale[b] } else { 0.0 }
+        if interleaved {
+            let (sum, min_sum) = (0i32, 0i32)
+            for v in lanes { sum += v }
+            for v in min_lanes { min_sum += v }
+            total = std.f32.fma(sum.to_f32(), scale, total)
+            min_total = std.f32.fma(min_sum.to_f32(), min_scale, min_total)
+        } else {
+            for l in 0..8u64 { acc[l] = std.f32.fma(scale, lanes[l].to_f32(), acc[l]) }
+            for l in 0..4u64 { mins[l] = std.f32.fma(-min_scale, min_lanes[l].to_f32(), mins[l]) }
+        }
+    }
+    if interleaved { return if kind == 12 { total - min_total } else { total } }
+    let sum = add_eight(acc)
+    if kind == 12 { sum + ((mins[0] + mins[2]) + (mins[1] + mins[3])) } else { sum }
+}
+
+/// Row times vector for F32, F16 and BF16, in 32 lanes.
+fn floats(kind: u32, row: [u8], x: [f32]) -> f32 {
+    let s: [f32; 32] = [0.0; 32]
+    let n = x.len()
+    let i: u64 = 0
+    while i + 32 <= n {
+        for l in 0..32u64 {
+            let (w, v) = match kind {
+                0 => (whole(row, (i + l) * 4), x[i + l]),
+                1 => (half(row, (i + l) * 2), x[i + l]),
+                _ => (brain(row, (i + l) * 2), to_brain(x[i + l])),
+            }
+            s[l] = std.f32.fma(w, v, s[l])
+        }
+        i += 32
+    }
+    let t: [f32; 8] = [0.0; 8]
+    if kind == 0 {
+        for l in 0..8u64 { t[l] = (s[l] + s[16 + l]) + (s[8 + l] + s[24 + l]) }
+        let total = ((t[0] + t[4]) + (t[1] + t[5])) + ((t[2] + t[6]) + (t[3] + t[7]))
+        while i < n {
+            // The last 1 to 3 are fused; those before them come in fours and are not.
+            let w = whole(row, i * 4)
+            total = if i < n / 4 * 4 { total + w * x[i] } else { std.f32.fma(w, x[i], total) }
+            i += 1
+        }
+        return total
+    }
+    if kind == 1 {
+        while i + 8 <= n {
+            for l in 0..8u64 { s[l] = std.f32.fma(half(row, (i + l) * 2), x[i + l], s[l]) }
+            i += 8
+        }
+        for l in 0..8u64 { t[l] = (s[l] + s[8 + l]) + (s[16 + l] + s[24 + l]) }
+    } else {
+        for l in 0..8u64 { t[l] = (s[l] + s[16 + l]) + (s[8 + l] + s[24 + l]) }
+    }
+    let total = add_eight(t).to_f64()
+    while i < n {
+        let product = if kind == 1 { half(row, i * 2) * x[i] } else { brain(row, i * 2) * to_brain(x[i]) }
+        total += product.to_f64()
+        i += 1
+    }
+    total.to_f32()
+}
+
+@overflow(wrap)
+fn next(mut state: u32) -> u32 {
+    state = state * 1664525 + 1013904223
+    state >> 8
+}
+
+/// Vectors: 0 random, 1 all at the largest value, 2 at the largest with changing signs, 3 zeros,
+/// 4 one large value among tiny ones, 5 all at the most negative, 6 exactly between two whole numbers.
+const VECTORS: u64 = 7
+
+fn vector(mut state: u32, shape: u64, n: u64) -> Vec<f32> {
+    let x: Vec<f32> = []
+    for i in 0..n {
+        let r = (next(mut state) % 20001).to_f32() / 5000.0 - 2.0
+        x.push(match shape {
+            0 => r,
+            1 => 3.5,
+            2 => if i % 2 == 0 { 3.5 } else { -3.5 },
+            3 => 0.0,
+            4 => if i % 256 == 77 { -900.0 } else { r / 1000.0 },
+            5 => -3.5,
+            _ => if i % 32 == 0 { 127.0 } else { (next(mut state) % 253).to_f32() - 126.5 },
+        })
+    }
+    x
+}
+
+/// Rows: 0 random, 1 every bit set, 2 no bit set, 3 only the top bit of each byte, 4 all but the top bit.
+const ROWS: u64 = 5
+
+/// F16 numbers for the scales of a block: ordinary, negative, the largest, the smallest, zero.
+const SCALES: [u16; 6] = [0x2e66, 0xae66, 0x7bff, 0x0001, 0x0000, 0x1a3c]
+
+fn row_of(mut state: u32, shape: u64, kind: u32, n: u64) -> Vec<u8> {
+    let row: Vec<u8> = []
+    if kind == 0 || kind == 1 || kind == 30 {
+        for _i in 0..n {
+            // Finite numbers whose sums stay finite.
+            let v = match shape {
+                0 => (next(mut state) % 20001).to_f32() / 7000.0 - 1.4,
+                1 => 60000.0,
+                2 => 0.0,
+                3 => -0.0,
+                _ => 6.0e-8,
+            }
+            if kind == 1 {
+                let bits = v.to_f16().to_bits()
+                row.push((bits & 255).to_u8())
+                row.push((bits >> 8).to_u8())
+            } else {
+                let bits = v.to_bits()
+                for byte in (if kind == 0 { 0u32 } else { 2u32 })..4 { row.push((bits >> (byte * 8) & 255).to_u8()) }
+            }
+        }
+        return row
+    }
+    let (block, bytes): (u64, u64) = match kind {
+        8 => (32, 34), 2 => (32, 18), 6 => (32, 22), 12 => (256, 144), _ => (256, 210),
+    }
+    for _b in 0..n / block {
+        let start = row.len()
+        for _i in 0..bytes {
+            row.push(match shape { 0 => (next(mut state) & 255).to_u8(), 1 => 255, 2 => 0, 3 => 128, _ => 127 })
+        }
+        // Random bits could make a scale infinite, so scales are picked from the list.
+        let places: Vec<u64> = match kind { 12 => [0, 2], 14 => [208], _ => [0] }
+        for at in places {
+            let bits = SCALES[next(mut state).to_u64() % 6]
+            row[start + at] = (bits & 255).to_u8()
+            row[start + at + 1] = (bits >> 8).to_u8()
+        }
+    }
+    row
+}
+
+fn check(kind: u32, lengths: [u64]) needs { std.test.Asserts } {
+    let state: u32 = 20261223
+    let one = bllama.quant.Activations.new()
+    let many = bllama.quant.Activations.new()
+    for n in lengths {
+        let x: Vec<f32> = []
+        // One more than a multiple of four, so that shapes meet different neighbours.
+        for k in 0..VECTORS + 1 { for v in vector(mut state, k % VECTORS, n) { x.push(v) } }
+        for shape in 0..ROWS + 3 {
+            let row = row_of(mut state, if shape < ROWS { shape } else { 0 }, kind, n)
+            for interleaved in [false, true] {
+                if interleaved && !bllama.quant.is_interleaved(kind, 8) { continue }
+                for first in [0u64, 4] {
+                    many.set_many(kind, x[first * n..(first + 4) * n], 4)
+                    let got = many.dot_many(kind, interleaved, row)
+                    for k in 0..4u64 {
+                        let v = x[(first + k) * n..(first + k + 1) * n]
+                        let want = if kind == 0 || kind == 1 || kind == 30 { floats(kind, row, v) } else { quantized(kind, interleaved, row, v) }
+                        one.set(kind, v)
+                        let what = "kind $kind, $n values, row $shape, vector ${first + k}, interleaved $interleaved"
+                        std.test.assert_eq("$what, alone", one.dot(kind, interleaved, row).to_bits(), want.to_bits())
+                        std.test.assert_eq("$what, together", got[k].to_bits(), want.to_bits())
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "F32 rows match plain sums" { check(0, [1, 3, 4, 7, 31, 32, 33, 36, 39, 63, 64, 71, 288]) }
+
+test "F16 rows match plain sums" { check(1, [1, 3, 7, 8, 9, 31, 32, 33, 40, 47, 63, 64, 71, 288]) }
+
+test "BF16 rows match plain sums" { check(30, [1, 8, 31, 32, 33, 40, 63, 64, 71, 288]) }
+
+test "Q8_0 rows match plain sums" { check(8, [32, 64, 96, 288, 768]) }
+
+test "Q4_0 rows match plain sums" { check(2, [32, 64, 96, 288, 768]) }
+
+test "Q5_0 rows match plain sums" { check(6, [32, 64, 96, 288, 768]) }
+
+test "Q4_K rows match plain sums" { check(12, [256, 512, 768, 1280]) }
+
+test "Q6_K rows match plain sums" { check(14, [256, 512, 768, 1280]) }
