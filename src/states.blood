@@ -99,7 +99,7 @@ pub fn Judge.load(file: [u8], info: gguf.Info, c: Config) -> Judge fails { Model
         j.first = .Some(bllama.weights.matrix(file, info, "cls.weight", c.dim, rows)?)
         j.first_bias = bllama.weights.optional(file, info, "cls.bias", rows)?
         // llama.cpp doesn't use its bias.
-        if gguf.find_tensor(file, info, "cls.norm.weight").is_some() { j.norm = .Some(Norm { weights: .Some(bllama.weights.norm(file, info, "cls.norm.weight", rows)?), bias: .None }) }
+        if gguf.find_tensor(file, info, "cls.norm.weight").is_some() { j.norm = .Some(Norm { weights: .Some(bllama.weights.norm(file, info, "cls.norm.weight", rows)?), bias: .None, centers: c.centers, eps: c.eps }) }
     }
     j
 }

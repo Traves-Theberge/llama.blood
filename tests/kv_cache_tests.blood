@@ -145,6 +145,20 @@ test "BERT and other models that only make vectors" {
     }
 }
 
+test "language models of Qwen-VL and others, which have positions with several parts" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["qwen2vl", "qwen2vl-still", "qwen3vl", "qwen3vl-yarn", "qwen3vlmoe", "paddleocr", "hunyuan-vl", "hunyuan-vl-plain", "glm4-vision"] { arch(name)? }
+    }
+}
+
+test "Llama 4, Chameleon, MiMo 2 and others" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in [
+            "cogvlm", "deepseek2-ocr", "llama-embed", "llama4", "llama4-large", "chameleon", "chameleon-swin", "grovemoe", "mimo2", "mimo2-plain", "kolibri1",
+        ] { arch(name)? }
+    }
+}
+
 fn arch(name: str) -> ()
 needs { std.sys.Env, std.sys.Fs, std.test.Asserts, bllama.backend.ComputeBackend }
 fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, bllama.model.ModelError } {
@@ -162,7 +176,10 @@ fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, b
         let file = bllama.testing_tests.model(run.model)?
         let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
         // llama.cpp refuses to shift only these.
-        assert model.config.shifts != (name.starts_with("arch/step35") || model.config.sees_all)
+        let parts = ["arch/qwen2vl", "arch/qwen3vl", "arch/paddleocr", "arch/hunyuan-vl", "arch/glm4-vision"]
+        let still = name.starts_with("arch/step35") || model.config.sees_all
+        for part in parts { if name.starts_with(part) && name != "arch/hunyuan-vl-plain.gguf" { still = true } }
+        assert model.config.shifts != still
         let s = bllama.model.Session.new(model.config, run.ctx)
         for i in 0..run.steps.len() {
             let step: view Step = run.steps[i]
@@ -173,7 +190,7 @@ fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, b
                 "read" => {
                     let bytes = std.bytes.Bytes.new()
                     for v in model.read(file, mut s, step.tokens)? { bytes.push_u32_le(v.to_bits()) }
-                    std.test.assert_eq("step $i", hex(std.crypto.sha256(bytes)), step.logits_sha256)
+                    std.test.assert_eq("$name step $i", hex(std.crypto.sha256(bytes)), step.logits_sha256)
                     evals += step.tokens.len()
                 },
                 _ => {
@@ -184,7 +201,7 @@ fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, b
                         for v in s.logits { bytes.push_u32_le(v.to_bits()) }
                         hash.update(bytes)
                     }
-                    std.test.assert_eq("step $i", hex(hash.finish()), step.logits_sha256)
+                    std.test.assert_eq("$name step $i", hex(hash.finish()), step.logits_sha256)
                     evals += step.tokens.len()
                 }
             }

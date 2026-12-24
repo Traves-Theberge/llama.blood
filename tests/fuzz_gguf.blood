@@ -258,9 +258,8 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
         if how != 3 { mistakes.meaning = [100u64, 30u64, 10u64][t.pick(3)] }
         if how >= 2 { mistakes.format = [400u64, 100u64, 25u64][t.pick(3)] }
     }
-    let file = bllama.fuzz_files.build(mut t, mistakes, vocab, with_model)
+    let .Some(file) = bllama.fuzz_files.build(mut t, mistakes, vocab, with_model, most) else { return }
     if source == .Damaged { bllama.fuzz_files.damage(mut t, mut file) }
-    if file.len() > most { return }
     use_file(mut t, mut seen, file)
 }
 
@@ -419,8 +418,10 @@ test "every shorter copy of a file is rejected" {
         let files: Vec<Vec<u8>> = [std.sys.Fs.read("parity/fixtures/synthetic_valid.gguf")?]
         for vocab in [bllama.fuzz_files.Vocab.Bpe, bllama.fuzz_files.Vocab.SentencePiece] {
             let t = std.tape.fresh(1)
-            files.push(bllama.fuzz_files.build(mut t, bllama.fuzz_files.Mistakes { format: 0, meaning: 0 }, vocab, vocab == .Bpe))
+            let made = bllama.fuzz_files.build(mut t, bllama.fuzz_files.Mistakes { format: 0, meaning: 0 }, vocab, vocab == .Bpe, std.u64.MAX)
+            if made is .Some(file) { files.push(file) }
         }
+        assert files.len() == 3
         for file in files {
             let _whole = bllama.loader.open(file)?
             for len in 0..file.len() {

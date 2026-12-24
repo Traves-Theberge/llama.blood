@@ -1968,7 +1968,7 @@ def cache_script(rng: random.Random, n_ctx: int, full: bool, short: bool) -> lis
 SEES_ALL = {"dream", "llada", "llada-moe", "rnd1"}
 
 # Architectures without logits, for which the vector of each token takes their place.
-ENCODES = {"bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3", "neo-bert", "modern-bert", "eurobert", "gemma-embedding"}
+ENCODES = {"bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3", "neo-bert", "modern-bert", "eurobert", "gemma-embedding", "llama-embed"}
 
 
 def architecture(model: str) -> str:
@@ -2114,6 +2114,10 @@ def read_whole(llm: Any, tokens: list[int]) -> Any:
     for i, token in enumerate(tokens):
         batch.token[i], batch.pos[i], batch.n_seq_id[i], batch.logits[i] = token, i, 1, 1
         batch.seq_id[i][0] = 0
+    # Llama-Embed has a cache, though every text is read as a whole.
+    memory = llama_cpp.llama_get_memory(llm.ctx)
+    if memory:
+        llama_cpp.llama_memory_clear(memory, True)
     if llama_cpp.llama_decode(llm.ctx, batch) != 0:
         raise ValueError("llama_decode failed")
     llama_cpp.llama_batch_free(batch)

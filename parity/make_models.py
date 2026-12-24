@@ -295,6 +295,40 @@ MODELS: dict[str, dict] = {
     "eurobert": {"arch": "eurobert", "bools": SEES_BOTH, "ints": {"pooling_type": 3}},
     "gemma-embedding": {"arch": "gemma-embedding", "head_dim": 16, "kv": 1, "post": True, "qk_norm": True, "layers": 7, "ints": {"attention.sliding_window": 8, "pooling_type": 1},
                         "floats": {"rope.freq_base": 1000000.0}, "refines": 72},
+    # Models that read pictures too. "lists" say which parts of a head turn by a token's place in one.
+    "qwen2vl": {"arch": "qwen2vl", "bias": "qkv", "lists": {"rope.dimension_sections": [2, 2, 2, 0]}, "floats": {"rope.freq_base": 1000000.0}},
+    "qwen2vl-still": {"arch": "qwen2vl", "bias": "qkv", "lists": {"rope.dimension_sections": [1, 1, 1, 1]}},
+    "qwen3vl": {"arch": "qwen3vl", "head_dim": 16, "qk_norm": True, "lists": {"rope.dimension_sections": [3, 2, 2, 0]}, "ints": {"n_deepstack_layers": 0},
+                "floats": {"rope.freq_base": 5000000.0}},
+    "qwen3vl-yarn": {"arch": "qwen3vl", "head_dim": 16, "qk_norm": True, "own_output": True, "lists": {"rope.dimension_sections": [3, 2, 2, 0]},
+                     "floats": {"rope.scaling.factor": 4.0}, "strs": {"rope.scaling.type": "yarn"}, "ints": {"rope.scaling.original_context_length": 32}},
+    "qwen3vlmoe": {"arch": "qwen3vlmoe", "head_dim": 16, "qk_norm": True, "experts": (8, 3), "lists": {"rope.dimension_sections": [4, 2, 2, 0]},
+                   "ints": {"expert_feed_forward_length": 40}},
+    "paddleocr": {"arch": "paddleocr", "head_dim": 16, "bias": "o", "lists": {"rope.dimension_sections": [2, 3, 3, 0]}},
+    "hunyuan-vl": {"arch": "hunyuan_vl", "head_dim": 16, "qk_norm": True, "lists": {"rope.dimension_sections": [2, 2, 2, 2]}, "floats": {"rope.scaling.alpha": 50.0}},
+    "hunyuan-vl-plain": {"arch": "hunyuan_vl", "head_dim": 16, "qk_norm": True},
+    "glm4-vision": {"arch": "glm4", "post": True, "merged": True, "turned": 6, "own_output": True, "lists": {"rope.dimension_sections": [1, 1, 1, 0]}},
+    "cogvlm": {"arch": "cogvlm", "kv": 4, "fused": True, "own_output": True, "sees_pictures": True},
+    "deepseek2-ocr": {"arch": "deepseek2-ocr", "kv": 4, "own_output": True, "experts": (8, 3), "shared": 72, "lead": 1,
+                      "ints": {"leading_dense_block_count": 1, "expert_feed_forward_length": 36, "expert_shared_count": 2}},
+    "llama4": {"arch": "llama4", "head_dim": 16, "own_output": True, "layers": 5, "experts": (8, 3), "every": 2, "shared": 36,
+               "ints": {"interleave_moe_layer_step": 2, "expert_feed_forward_length": 36}, "floats": {"rope.freq_base": 500000.0}},
+    "llama4-large": {"arch": "llama4", "layers": 4, "experts": (128, 2), "shared": 36, "factors": {"rope_freqs": (1.0, 9.0)},
+                     "ints": {"interleave_moe_layer_step": 1, "expert_feed_forward_length": 36}},
+    # Its tokens 4 to 8195 stand for parts of pictures.
+    "chameleon": {"arch": "chameleon", "vocab": 8256, "qk_norm": True, "apart": True, "apart_bias": True, "own_output": True},
+    "chameleon-swin": {"arch": "chameleon", "vocab": 8256, "qk_norm": True, "apart": True, "bools": {"swin_norm": True}},
+    "grovemoe": {"arch": "grovemoe", "head_dim": 16, "qk_norm": True, "experts": (12, 3), "helpers": (4, 24),
+                 "ints": {"expert_feed_forward_length": 36, "expert_chunk_feed_forward_length": 24, "experts_per_group": 3}, "floats": {"expert_group_scale": 0.05}},
+    "mimo2": {"arch": "mimo2", "head_dim": 16, "value_dim": 12, "own_output": True, "layers": 5, "extra": 1, "experts": (8, 3), "lead": 1, "leaning": ".bias", "sinks": "only",
+              "windows": [False, True, True, False, True, False], "ints": {"attention.sliding_window": 7, "expert_feed_forward_length": 36},
+              "floats": {"attention.value_scale": 0.612, "rope.freq_base": 5000000.0}},
+    "mimo2-plain": {"arch": "mimo2", "own_output": True, "fused": True, "windows": [True, False, True], "ints": {"attention.sliding_window": 7, "expert_feed_forward_length": 36},
+                    "floats": {"rope.freq_base_swa": 20000.0}},
+    "kolibri1": {"arch": "kolibri1", "head_dim": 16, "own_output": True, "post": True, "qk_norm": True, "layers": 4, "experts": (8, 3), "leaning": ".bias", "shared": 40,
+                 "windows": [True, True, True, False], "bools": {"expert_weights_norm": False},
+                 "ints": {"attention.sliding_window": 7, "expert_feed_forward_length": 36, "expert_shared_count": 1, "expert_shared_feed_forward_length": 40, "expert_gating_func": 2}},
+    "llama-embed": {"arch": "llama-embed", "bools": SEES_BOTH, "ints": {"pooling_type": 1}},
     "smallthinker-plain": {"arch": "smallthinker", "own_output": True, "experts": (8, 3), "ints": {"expert_feed_forward_length": 36, "expert_gating_func": 1}},
 }
 
@@ -321,6 +355,8 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     rng = np.random.default_rng(sum(name.encode()))
     w = GGUFWriter(path, m["arch"])
     dim, heads, kv, hd, hidden = m["dim"], m["heads"], m["kv"], m["head_dim"], m["hidden"]
+    vd = m.get("value_dim", hd)
+    words = m.get("vocab", VOCAB)
     w.add_name(name)
     w.add_context_length(256)
     w.add_embedding_length(dim)
@@ -360,7 +396,7 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         w.add_value_length(rank if m.get("absorbed") else unpacked)
     elif hd * heads != dim:
         w.add_key_length(hd)
-        w.add_value_length(hd)
+        w.add_value_length(vd)
     if hd * heads != dim or m.get("turned"):
         w.add_rope_dimension_count(m.get("turned", hd))
     for key, value in m["floats"].items():
@@ -384,11 +420,11 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
 
     def field(key: str) -> list:
         f = vocab.fields[key]
-        return [f.parts[i] for i in f.data[:VOCAB]]
+        return [f.parts[i] for i in f.data[:words]]
 
     w.add_tokenizer_model("llama")
     # These replace the last tokens. A Phi-3 file must have the first.
-    keep = VOCAB - len(SPECIAL)
+    keep = words - len(SPECIAL)
     w.add_token_list([bytes(p) for p in field("tokenizer.ggml.tokens")[:keep]] + SPECIAL)
     w.add_token_scores([float(p[0]) for p in field("tokenizer.ggml.scores")[:keep]] + [0.0] * len(SPECIAL))
     w.add_token_types([int(p[0]) for p in field("tokenizer.ggml.token_type")[:keep]] + [3] * len(SPECIAL))
@@ -411,9 +447,9 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
 
     inner, kv_dim = heads * hd, kv * hd
     if m.get("embedding", True):
-        tensor("token_embd.weight", VOCAB, dim)
+        tensor("token_embd.weight", words, dim)
     if m.get("own_output"):
-        tensor("output.weight", VOCAB, dim)
+        tensor("output.weight", words, dim)
     if m.get("output_bias"):
         tensor("output.bias", VOCAB, scale=0.3)
     if m.get("positions"):
@@ -468,6 +504,8 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         if m.get("qk_norm"):
             for key, count in (("attn_q_norm", heads), ("attn_k_norm", kv)):
                 norm(f"{b}{key}", *((count, hd) if m.get("apart") else (count * hd,) if m.get("whole") else (hd,)))
+                if m.get("apart_bias"):
+                    tensor(f"{b}{key}.bias", count, hd, scale=0.1)
         if rank:
             still = hd - m["turned"]
             if query_rank:
@@ -486,11 +524,17 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         elif not kv:
             pass
         elif m.get("fused"):
-            tensor(f"{b}attn_qkv.weight", inner + 2 * kv_dim, dim, scale=s)
+            tensor(f"{b}attn_qkv.weight", inner + kv_dim + kv * vd, dim, scale=s)
         else:
             tensor(f"{b}attn_q.weight", inner, dim, scale=s)
             tensor(f"{b}attn_k.weight", kv_dim, dim, scale=s)
-            tensor(f"{b}attn_v.weight", kv_dim, dim, scale=s)
+            tensor(f"{b}attn_v.weight", kv * vd, dim, scale=s)
+        if m.get("sees_pictures"):
+            tensor(f"{b}vis_attn_qkv.weight", inner + 2 * kv_dim, dim, scale=s)
+            tensor(f"{b}vis_attn_output.weight", dim, inner, scale=s)
+            tensor(f"{b}vis_gate.weight", hidden, dim, scale=s)
+            tensor(f"{b}vis_up.weight", hidden, dim, scale=s)
+            tensor(f"{b}vis_down.weight", dim, hidden, scale=s)
         if m.get("merged", m["arch"] == "phi3"):
             tensor(f"{b}ffn_up.weight", hidden * 2, dim, scale=s)
         elif hidden and (not mixed or m.get("beside") or m.get("keeps")):
@@ -500,7 +544,7 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
                 tensor(f"{b}ffn_gate.weight", wide, dim, scale=s)
             tensor(f"{b}ffn_up.weight", wide, dim, scale=s)
         if heads:
-            tensor(f"{b}attn_output.weight", dim, heads * unpacked if kv else dim, scale=s)
+            tensor(f"{b}attn_output.weight", dim, heads * (unpacked if rank else vd) if kv else dim, scale=s)
         if m.get("doors"):
             tensor(f"{b}attn_gate.weight", heads if m["doors"] == "heads" else inner, dim, scale=s)
         if m.get("starts"):
@@ -517,6 +561,11 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
                     tensor(f"{b}ffn_gate_exps.weight", experts, expert_hidden, reads, scale=s * strong)
                 tensor(f"{b}ffn_up_exps.weight", experts, expert_hidden, reads, scale=s * strong)
             tensor(f"{b}ffn_down_exps.weight", experts, reads, expert_hidden, scale=s / strong**2)
+            if m.get("helpers"):
+                count, size = m["helpers"]
+                tensor(f"{b}ffn_gate_chexps.weight", count, size, dim, scale=s)
+                tensor(f"{b}ffn_up_chexps.weight", count, size, dim, scale=s)
+                tensor(f"{b}ffn_down_chexps.weight", count, dim, size, scale=s)
             if reads != dim:
                 tensor(f"{b}ffn_latent_down.weight", reads, dim, scale=s)
                 tensor(f"{b}ffn_latent_up.weight", dim, reads, scale=s)

@@ -328,7 +328,10 @@ pub layer Shared(crew: Crew): bllama.backend.ComputeBackend needs { std.tasks.Ta
         rope: bllama.backend.Rope, start: u64,
     ) -> () {
         if groups.len() == 1 && groups[0].count == 1 {
-            groups[0].project(file, w, c, rope, start) { mut out, mut scratch, m, x, _ => crew.multiply(mut out, mut scratch, file, m, x) }
+            groups[0].project(file, w, c, rope, start) { mut out, mut scratch, m, x, n =>
+                // A token may ask the same helper of its experts twice.
+                if n == 1 { crew.multiply(mut out, mut scratch, file, m, x) } else { bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+            }
             return
         }
         if crew.size == 1 {
@@ -349,7 +352,10 @@ pub layer Shared(crew: Crew): bllama.backend.ComputeBackend needs { std.tasks.Ta
     ) -> () {
         if groups.len() == 1 && groups[0].count == 1 {
             if !crew.attend(file, mut groups[0], w, c, mut cache, reach[0]) { groups[0].attend(w, c, cache, reach) }
-            groups[0].finish(file, w, c) { mut out, mut scratch, m, x, _ => crew.multiply(mut out, mut scratch, file, m, x) }
+            groups[0].finish(file, w, c) { mut out, mut scratch, m, x, n =>
+                // A token may ask the same helper of its experts twice.
+                if n == 1 { crew.multiply(mut out, mut scratch, file, m, x) } else { bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+            }
             return
         }
         if crew.size == 1 {
