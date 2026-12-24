@@ -1,0 +1,86 @@
+# Making bllama faster without changing a bit
+
+The aim is more speed in pure Blood, with logits that stay **bit-identical** to llama.cpp. There is no "fast mode" with slightly different results. A step that changes one bit is dropped, however fast it is.
+
+## Where we are
+
+Share of llama.cpp's speed, from the `bench-suite` record for `a66a9cc` (stories15M and stories110M, AMD Ryzen AI 7 350):
+
+| Work | 1 thread | 8 threads |
+| :--- | :--- | :--- |
+| Generation, empty context | 94–115% | 90–102% |
+| Generation, 512 tokens of context | 89–113% | 90–101% |
+| Prompt, empty context | 56–69% | 51–78% |
+| Prompt, 512 tokens of context | 47–66% | 51–75% |
+
+Generation is about level, so this plan is about **prompts**. Their time on 1 thread goes to:
+
+| stories110M Q4_K_M | Share | stories15M F32 | Share |
+| :--- | :--- | :--- | :--- |
+| `dot_q4_k_interleaved` | 53.6% | `dots_f32` | 39.5% |
+| `dot_q6_k` | 10.8% | `attend_cells` | 18.5% |
+| `mix` | 5.9% | `softmax` | 5.7% |
+| `attend_cells` | 5.4% | `exp8` | 3.2% |
+| `softmax` | 2.7% | `mix` | 2.8% |
+| `round_scaled` | 2.0% | | |
+
+A part that takes share `s` can speed up the whole by at most `1 / (1 - s)`: 2.2 times for `dot_q4_k_interleaved`, but only 1.02 times for `round_scaled`.
+
+## What experiments ruled out
+
+Measured on 2026-12-23 with Blood 0.0.19 on 4,096 products. All variants gave equal sums.
+
+| Idea | Result |
+| :--- | :--- |
+| Today's `i16x16.madd` | about 70–120 ns |
+| `i8x32.sdot`, `i8x16.sdot` | 560–850 ns and 315–410 ns: they don't become a dot-product instruction |
+| 8-bit products written as a loop, hoping for `vpmaddubsw` | 101–353 ns: the compiler doesn't find the instruction |
+| Building for `native`, `znver4` or `znver5` | the simple loop uses `vpdpwssd`, but took 158–207 ns |
+| Building for `x86-64-v4` | 67–69 ns, but the program no longer runs on CPUs without AVX-512 |
+
+ggml multiplies 32 weights per instruction with `vpmaddubsw`; Blood offers no such operation, so we multiply 16. **Quantized prompts may therefore stay slower than llama.cpp's until Blood adds one.** The default build stays `x86-64-v3`.
+
+## What may change, and what may not
+
+- **Whole-number sums** inside a quantized block are exact. They may be reordered, regrouped and shared freely, as long as no lane can overflow. Each kernel's comment states its largest possible sum.
+- **F32 sums** round at every step. Their lanes, order and fused operations must stay as in ggml. Only how many rows or vectors are worked on together may change.
+- **WebAssembly** must keep giving the same bits, through `src/fma.blood`.
+- No `unsafe`, no FFI, and no bounds check removed by assumption. A check goes only when the compiler proves it.
+
+## Steps
+
+One step per commit, in this order. Shares are re-measured after each step, and the order follows them.
+
+| # | Step | Why |
+| :--- | :--- | :--- |
+| 0 | Tests first: the checks under "Exactness" that don't exist yet | Nothing below is safe without them |
+| 1 | Quantized kernels: 8 vectors per unpacked row instead of 4, then two rows at once | Unpacks weights half as often; largest share |
+| 2 | `dots_f32` and `dots_f16`: other groupings of rows and vectors in the 16 registers | Largest share for F32 |
+| 3 | `attend_cells` and `mix`: several queries per pass over the keys and values | Grows with the context |
+| 4 | `softmax`, `exp8`, `round_scaled`: whole vectors instead of single lanes | Small shares, simple changes |
+| 5 | Threads: how a batch is split, and time spent waiting | After the kernels, because they change the balance |
+| 6 | Ask Blood's authors for an 8-bit multiply-add, with the experiment above | The only way past the 16-weight limit |
+
+## Checks for every step
+
+**Exactness.** All must pass, with no tolerance:
+
+1. The new kernel gives the same bits as a plain scalar version kept in the tests, which adds in ggml's order. Inputs: random rows, plus rows with the largest and smallest weights, scales and activations, zeros, and every length the kernel treats differently. Every format and every number of vectors is covered.
+2. A deliberately broken kernel (one sign, one lane order, one missed tail) makes that test fail. A test that can't fail proves nothing.
+3. `./blood.sh test`, including `quant_vectors.json`, batches against single tokens, and crews against one thread.
+4. `parity-suite --tier exact` on every model: `max_abs_diff 0.0`.
+5. The WebAssembly build gives the same tokens.
+
+**Speed.** Timings here are noisy: one program, run six times, ranged from 241 to 417 tokens per second. So a single run decides nothing:
+
+1. `blood profile --save` before and `--compare` after: instructions, allocations and copies.
+2. The old and new programs run in turns, at least 10 pairs, and the medians are compared.
+3. `bench-suite --record`, with the new lines of `parity/bench_history.jsonl` committed.
+
+**Keep or drop.** A step stays only if every exactness check passes, the new program wins at least 8 of 10 pairs on the work it targets, and no other format, thread count or generation speed falls by more than the noise between two runs of the same program. Otherwise it is reverted and listed below with its numbers.
+
+## Results
+
+| Step | Commit | Exactness | Speed |
+| :--- | :--- | :--- | :--- |
+| – | – | – | – |
