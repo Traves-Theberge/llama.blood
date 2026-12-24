@@ -1,0 +1,147 @@
+/// Tests of the text and token endpoints without HTTP. The expected values are what llama-server answers.
+namespace bllama.text_api_tests
+
+const MODEL: str = "SmolLM2-135M-Instruct-Q4_K_M.gguf"
+
+/// A model that knows how to fill in the middle.
+const CODER: str = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
+
+fn engine(name: str) -> bllama.server.Engine
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bllama.server.EngineError } {
+    bllama.server.Engine.load(bllama.testing_tests.model(name)?, name, 1024, false, bllama.server.ChatOptions.standard(), bllama.strftime.Moment.now())?
+}
+
+/// What `reply` returned, or the message of its error.
+fn outcome(reply: std.Result<str, bllama.server.ApiError>) -> str {
+    match reply {
+        .Ok(text) => text.clone(),
+        .Err(e) => e.message.clone(),
+    }
+}
+
+fn text_work(e: bllama.server.Engine, body: str) -> bllama.server.Work fails { bllama.server.ApiError } {
+    e.read_text(std.bytes.of_str(body), .Raw, 7, std.bytes.of_str("key"))?
+}
+
+fn refusal(e: bllama.server.Engine, body: str) -> str {
+    let work = text_work(e, body) catch { bllama.server.ApiError { message, .. } => return message }
+    if work.error is .Some(why) { why.message.clone() } else { "" }
+}
+
+test "texts become tokens and back as in llama-server" {
+    provide { std.sys.Host } {
+        let e = engine(MODEL)?
+        for (body, reply) in [
+            (r#"{"content":"Once upon a time"}"#, r#"{"tokens":[6403,1980,253,655]}"#),
+            (r#"{"content":"café 🦜<|im_end|>"}"#, r#"{"tokens":[83,1939,2756,15107,116,246,2]}"#),
+            (r#"{"content":"café 🦜<|im_end|>","parse_special":false}"#, r#"{"tokens":[83,1939,2756,15107,116,246,44,108,306,79,486,108,46]}"#),
+            (r#"{"content":["Once upon a time",5," there"]}"#, r#"{"tokens":[6403,1980,253,655,5,665]}"#),
+            (r#"{"content":[-1,99999999999]}"#, r#"{"tokens":[-1,1215752191]}"#),
+            (r#"{"content":[1939,15107,2],"with_pieces":true}"#,
+                r#"{"tokens":[{"id":1939,"piece":"af"},{"id":15107,"piece":[32,240,159]},{"id":2,"piece":"<|im_end|>"}]}"#),
+            ("{}", r#"{"tokens":[]}"#),
+            (r#"{"content":5}"#, "[json.exception.type_error.302] type must be string, but is number"),
+            (r#"{"content":[-1],"with_pieces":true}"#, "vector::_M_range_check: __n (which is 18446744073709551615) >= this->size() (which is 49152)"),
+        ] { assert outcome(try e.tokenize(std.bytes.of_str(body))) == reply }
+        for (body, reply) in [
+            (r#"{"tokens":[1,2,300,4000]}"#, r#"{"content":"<|im_start|><|im_end|>omogen"}"#),
+            (r#"{"tokens":[1.9,300]}"#, r#"{"content":"<|im_start|>om"}"#),
+            ("{}", r#"{"content":""}"#),
+            (r#"{"tokens":{}}"#, "[json.exception.type_error.302] type must be array, but is object"),
+            (r#"{"tokens":["x"]}"#, "[json.exception.type_error.302] type must be number, but is string"),
+            (r#"{"tokens":[999999]}"#, "vector::_M_range_check: __n (which is 999999) >= this->size() (which is 49152)"),
+        ] { assert outcome(try e.detokenize(std.bytes.of_str(body))) == reply }
+    }
+}
+
+test "a prompt is a text, tokens, both, or a list of prompts" {
+    provide { std.sys.Host } {
+        let e = engine(MODEL)?
+        let once: Vec<u32> = [6403, 1980, 253, 655]
+        let cases: Vec<(str, Vec<Vec<u32>>)> = [
+            (r#"{"prompt":"Once upon a time"}"#, [once.clone()]),
+            (r#"{"prompt":[6403,1980,253,655]}"#, [once.clone()]),
+            (r#"{"prompt":{"prompt_string":"Once upon a time"}}"#, [once.clone()]),
+            (r#"{"prompt":["Once upon a time",5]}"#, [[6403, 1980, 253, 655, 5]]),
+            (r#"{"prompt":["Once upon a time",[5,6]]}"#, [once.clone(), [5, 6]]),
+        ]
+        for (body, prompts) in cases {
+            let work = text_work(e, body)?
+            assert work.error.is_none() && work.jobs.len() == prompts.len()
+            for i in 0..prompts.len() { assert work.jobs[i].prompt == prompts[i] && work.jobs[i].first == i }
+        }
+        // With several replies to each, the second prompt's come after the first's.
+        assert text_work(e, r#"{"prompt":["a","b"],"n":1}"#)?.jobs[1].first == 1
+
+        assert refusal(e, "{}") == "[json.exception.out_of_range.403] key 'prompt' not found"
+        assert refusal(e, r#"{"prompt":[]}"#) == "\"prompt\" must not be empty"
+        for body in [r#"{"prompt":5}"#, r#"{"prompt":null}"#, r#"{"prompt":[null]}"#, r#"{"prompt":{}}"#] {
+            assert refusal(e, body).starts_with("\"prompt\" elements must be a string, a list of tokens")
+        }
+        assert refusal(e, r#"{"prompt":{"prompt_string":"a","multimodal_data":[]}}"#).starts_with("Multimodal data provided")
+    }
+}
+
+test "tokens outside the vocabulary never reach the model" {
+    provide { std.sys.Host } {
+        let e = engine(MODEL)?
+        for body in [r#"{"prompt":[-1]}"#, r#"{"prompt":[49152]}"#, r#"{"prompt":[1,4294967295]}"#, r#"{"prompt":["a",999999]}"#] {
+            assert !refusal(e, body).is_empty()
+        }
+        // A later prompt that is wrong leaves the earlier ones to be answered first.
+        let work = text_work(e, r#"{"prompt":["a",[49152]]}"#)?
+        assert work.jobs.len() == 1 && work.error.is_some()
+    }
+}
+
+test "filling in the middle asks with the text around it" {
+    provide { std.sys.Host } {
+        let e = engine(CODER)?
+        let start = "<|repo_name|>myproject\n<|file_sep|>"
+        for (body, prompt, count) in [
+            (r#"{"input_prefix":"int x","input_suffix":";","prompt":" ="}"#, "filename\n<|fim_prefix|>int x =<|fim_suffix|>;<|fim_middle|>", 14u64),
+            (r#"{"input_prefix":["a",5],"input_suffix":"b"}"#, "filename\n<|fim_prefix|>a&<|fim_suffix|>b<|fim_middle|>", 13),
+            (r#"{"input_prefix":"f(","input_suffix":")","input_extra":[{"text":"def f(x): pass","filename":"f.py"},{"text":"def g(): pass"}]}"#,
+                "f.py\ndef f(x): pass<|file_sep|>tmp\ndef g(): pass<|file_sep|>filename\n<|fim_prefix|>f(<|fim_suffix|>)<|fim_middle|>", 29),
+        ] {
+            // The context must be longer than the batch for other files to fit.
+            e.ctx = 4096
+            let work = e.read_infill(std.bytes.of_str(body), 7, std.bytes.of_str("key"))?
+            assert work.jobs.len() == 1 && work.jobs[0].prompt.len() == count
+            assert std.text.from_utf8_lossy(e.tokenizer.text_of(work.jobs[0].prompt)) == "$start$prompt"
+        }
+        for (body, why) in [
+            (r#"{"input_suffix":"b"}"#, "[json.exception.out_of_range.403] key 'input_prefix' not found"),
+            (r#"{"input_prefix":"a","input_suffix":null}"#, "[json.exception.type_error.302] type must be string, but is null"),
+            (r#"{"input_prefix":"a","input_suffix":"b","input_extra":[{}]}"#, "extra_context chunk must contain a \"text\" field with a string value"),
+        ] {
+            let said = try { e.read_infill(std.bytes.of_str(body), 7, std.bytes.of_str("key"))?.jobs.len() }
+            assert said is .Err(bllama.server.ApiError { message, .. }) && message == why
+        }
+        // Only the end of a long text before the middle is used, and the start of the one after it.
+        let long = "{\"input_prefix\":\"${"a ".repeat(3000)}\",\"input_suffix\":\"${" b".repeat(3000)}\"}"
+        assert e.read_infill(std.bytes.of_str(long), 7, std.bytes.of_str("key"))?.jobs[0].prompt.len() < 2048 + 16
+
+        let other = engine(MODEL)?
+        other.tokenizer.fim.middle = .None
+        let said = try { other.read_infill(std.bytes.of_str("{}"), 7, [])?.jobs.len() }
+        assert said is .Err(bllama.server.ApiError { message, .. }) && message.contains("middle token is missing. ")
+    }
+}
+
+test "a slot tells what it did, and only while it is busy how far it is" {
+    let s = bllama.server.Seat.new(1)
+    assert s.json(256) == r#"{"id":1,"n_ctx":256,"speculative":false,"is_processing":false}"#
+    s.take(5, .Some(8), "{}")
+    assert s.busy && s.json(256) == r#"{"id":1,"n_ctx":256,"speculative":false,"is_processing":true,"id_task":5,"n_prompt_tokens":0,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":0,"params":{},"next_token":[{"has_next_token":true,"has_new_line":false,"n_remain":8,"n_decoded":0}]}"#
+    let e = bllama.server.Ending.start(1)
+    e.prompt_tokens = 10
+    e.cached = 4
+    e.generated = 3
+    s.follow(e)
+    assert s.json(256).contains(r#""n_prompt_tokens":13,"n_prompt_tokens_processed":6,"n_prompt_tokens_cache":4,"#)
+    assert s.json(256).contains(r#""n_remain":5,"n_decoded":3}]"#)
+    s.leave(12)
+    assert !s.busy && s.json(256).contains(r#""n_prompt_tokens":12,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":0,"#)
+    assert s.json(256).contains(r#""has_next_token":false,"has_new_line":false,"n_remain":-1,"n_decoded":0}]"#)
+}

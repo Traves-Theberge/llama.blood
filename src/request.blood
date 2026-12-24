@@ -479,6 +479,8 @@ fn breakers_of(v: bllama.json.Json) -> Vec<str> fails { ApiError } {
 fn stops_of(values: bllama.json.Json) -> Vec<Vec<u8>> fails { ApiError } {
     let out: Vec<Vec<u8>> = []
     let .Some(v) = value_of(values, "stop") else { return out }
+    // One string alone is fine for text; `read_chat` always makes it a list.
+    if v is .Text(s) { return if s.is_empty() { out } else { [std.bytes.of_str(s)] } }
     let .List(items) = v else { return out }
     for item in items {
         match item {
@@ -551,11 +553,44 @@ pub struct Job {
     pub shown: Vec<u32>,
     /// Holds the grammar and the limit on thinking.
     pub sampler: bllama.sampler.Sampler,
+    pub shape: Shape,
+    /// Number of its first reply, if the request has several prompts.
+    pub first: u64,
 }
 
-/// Reads a request. `seed` is used unless the request has its own, and the IDs of tool calls are made from `key`.
+/// What a request says besides its prompts.
+struct Settled { request: Request, shown: Vec<u32>, starts: Vec<bllama.grammar.Start>, budget: std.Option<bllama.budget.Budget>, prefill: bool }
+
+/// Reads a chat request. `seed` is used unless the request has its own, and the IDs of tool calls are made from `key`.
 pub fn Engine.read(e: Engine, body: [u8], seed: u32, key: [u8], now: bllama.strftime.Moment) -> Job fails { ApiError } {
-    let c = e.read_chat(read_body(body)?, now)?
+    e.read_as(.Chat, body, seed, key, now)?
+}
+
+/// The body as that of a request to `/v1/chat/completions`.
+fn chat_body(shape: Shape, body: [u8]) -> bllama.json.Json fails { ApiError } {
+    let values = read_body(body)?
+    match shape {
+        .Messages => from_anthropic(values)?,
+        .Responses => from_responses(values)?,
+        _ => values,
+    }
+}
+
+/// Reads a request to any of the chat APIs.
+pub fn Engine.read_as(e: Engine, shape: Shape, body: [u8], seed: u32, key: [u8], now: bllama.strftime.Moment) -> Job fails { ApiError } {
+    let c = e.read_chat(chat_body(shape, body)?, now)?
+    let prompt = e.tokens_of(c.format)
+    let s = e.settle(c, seed)?
+    e.launch(c, s, prompt, key, shape, 0)?
+}
+
+/// The prompt of a chat.
+fn Engine.tokens_of(e: Engine, f: bllama.template.Format) -> Vec<u32> {
+    let written: Vec<u8> = bllama.template.whole(f.prompt)
+    e.tokenizer.encode(std.text.from_utf8_lossy(written), true)
+}
+
+fn Engine.settle(e: Engine, c: Chat, seed: u32) -> Settled fails { ApiError } {
     let t: view bllama.tokenizer.Tokenizer = e.tokenizer
 
     let shown: Vec<u32> = []
@@ -578,8 +613,6 @@ pub fn Engine.read(e: Engine, body: [u8], seed: u32, key: [u8], now: bllama.strf
     }
     if c.format.lazy && starts.is_empty() { fail internal("Error: no triggers set for lazy grammar!") }
 
-    let written: Vec<u8> = bllama.template.whole(c.format.prompt)
-    let prompt = t.encode(std.text.from_utf8_lossy(written), true)
     let r = Request.read(c.values, seed, e.chat.replies, c.reasoning)?
     let (grammar, prefill) = grammar_of(c.values, c.format.grammar)?
     r.grammar = grammar
@@ -587,7 +620,14 @@ pub fn Engine.read(e: Engine, body: [u8], seed: u32, key: [u8], now: bllama.strf
     r.report.ignore_end = flag_or(c.values, "ignore_eos", false)
     let budget = read_budget(c.values, t, c.format.lazy)?
     for text in c.format.stops { r.stops.push(text.clone()) }
+    Settled { request: r, shown, starts, budget, prefill }
+}
 
+/// Checks the prompt and gets the sampler ready, in llama-server's order.
+fn Engine.launch(e: Engine, c: Chat, s: Settled, prompt: [u32], key: [u8], shape: Shape, first: u64) -> Job fails { ApiError } {
+    let t: view bllama.tokenizer.Tokenizer = e.tokenizer
+    let r: view Request = s.request
+    for id in prompt { if id.to_u64() >= t.count() { fail invalid("Prompt contains invalid tokens") } }
     let sampler = bllama.sampler.Sampler.with(r.settings, r.chain, t) catch { why => fail unusable(why) }
     let biases = r.biases.clone()
     for b in sampler.biases { biases.push(b) }
@@ -599,20 +639,19 @@ pub fn Engine.read(e: Engine, body: [u8], seed: u32, key: [u8], now: bllama.strf
         for (id, bias) in r.biases { if bias == std.f32.NEG_INFINITY && t.is_end(id) { fail unready("EOG tokens cannot be banned when a grammar is set") } }
         let g = bllama.grammar.Grammar.parse(r.grammar, t) catch { _ => fail unready("failed to parse grammar") }
         if c.format.lazy {
-            g.wait_for(starts)
-        } else if prefill {
+            g.wait_for(s.starts.clone())
+        } else if s.prefill {
             for id in opening { g.accept(t, id) catch { _ => fail unready("std::exception") } }
         }
         sampler.grammar = .Some(g)
     }
-    if budget is .Some(_) {
-        sampler.budget = budget
+    if s.budget is .Some(_) {
+        sampler.budget = s.budget.clone()
         for id in opening { sampler.think(t, id) }
     }
-    if prompt.is_empty() { fail invalid("The prompt is empty") }
     if prompt.len() >= e.ctx { fail too_long(prompt.len(), e.ctx) }
-    let turn = bllama.turn.Turn.new(c.format, t, c.started, key) catch { why => fail told(why) }
-    Job { request: r, prompt, turn, shown, sampler }
+    let turn = bllama.turn.Turn.new(c.format.clone(), t, c.started, key) catch { why => fail told(why) }
+    Job { request: s.request.clone(), prompt: prompt.to_vec(), turn, shown: s.shown.clone(), sampler, shape, first }
 }
 
 fn unready(why: str) -> ApiError { invalid("Failed to initialize samplers: $why") }

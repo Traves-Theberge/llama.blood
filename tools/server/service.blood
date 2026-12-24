@@ -9,13 +9,40 @@ namespace bllama_server
 const SECOND: u64 = 1000000000
 const JSON: str = "application/json; charset=utf-8"
 
-// Each path has its own route ID, with or without `/v1`.
+// Each path has its own route ID. Paths for the same thing have IDs with the same hundreds.
 const HEALTH: u32 = 1
 const HEALTH_V1: u32 = 2
 const MODELS: u32 = 3
 const MODELS_V1: u32 = 4
-const CHAT: u32 = 5
-const CHAT_V1: u32 = 6
+const PROPS: u32 = 5
+const ADAPTERS: u32 = 6
+const NO_METRICS: u32 = 7
+const NOT_ALLOWED: u32 = 8
+const SLOTS: u32 = 10
+const NO_STREAM: u32 = 11
+// These have a body, which the workers read.
+const CHAT: u32 = 100
+const COMPLETION: u32 = 200
+const TEXT: u32 = 300
+const INFILL: u32 = 400
+const TOKENIZE: u32 = 500
+const DETOKENIZE: u32 = 600
+const TEMPLATE: u32 = 700
+const COUNT: u32 = 800
+const SET_ADAPTERS: u32 = 900
+const CONTROL: u32 = 1000
+const NO_STREAMS: u32 = 1800
+const MESSAGE: u32 = 1900
+const COUNT_MESSAGE: u32 = 2000
+const RESPONSE: u32 = 2100
+const COUNT_RESPONSE: u32 = 2200
+const NO_PROPS: u32 = 1100
+const NO_SLOTS: u32 = 1200
+const NO_EMBEDDINGS: u32 = 1300
+const NO_RANKS: u32 = 1400
+const NO_EARS: u32 = 1500
+const NO_VOICE: u32 = 1600
+const NO_DECISIONS: u32 = 1700
 
 /// Most bytes handed to a connection at once.
 const MAX_SEND: u64 = 65536
@@ -23,7 +50,7 @@ const MAX_SEND: u64 = 65536
 @derive(Copy)
 struct Options { port: u16, slots: u64, queue: u64, timeout_ns: u64, max_body: u64 }
 
-/// A chat request in progress, and the part of its stream that has not been sent.
+/// A request in progress, and the part of its stream that has not been sent.
 struct Call { id: u64, out: std.bytes.Bytes, finished: bool }
 
 struct Calls {
@@ -34,7 +61,7 @@ struct Calls {
 }
 
 /// A stream waiting for a decoder.
-struct Job { id: u64, work: bllama.server.Job, reply: bllama.server.Reply, deadline: u64 }
+struct Job { id: u64, work: bllama.server.Work, reply: bllama.server.Reply, deadline: u64 }
 
 /// What the tasks share.
 struct Desk {
@@ -44,6 +71,8 @@ struct Desk {
     slots: std.sync.Channel<bllama.server.Slot>,
     /// Holds one item, which a request needs before it takes several slots. Two that each have some would wait forever.
     several: std.sync.Channel<bool>,
+    /// What each slot does, for `/slots`.
+    seats: std.sync.Mutex<Vec<bllama.server.Seat>>,
 }
 
 fn Desk.new(e: bllama.server.Engine, o: Options) -> Desk {
@@ -52,12 +81,15 @@ fn Desk.new(e: bllama.server.Engine, o: Options) -> Desk {
     let several: std.sync.Channel<bool> = std.sync.Channel.new(1)
     let _ = several.try_send(true)
     let calls = std.sync.Mutex.new(Calls { open: [], gone: [], stopping: false })
-    Desk { calls, jobs: std.sync.Channel.new(std.num.max(o.queue, 1)), slots, several }
+    let seats: Vec<bllama.server.Seat> = []
+    for i in 0..o.slots { seats.push(bllama.server.Seat.new(i)) }
+    Desk { calls, jobs: std.sync.Channel.new(std.num.max(o.queue, 1)), slots, several, seats: std.sync.Mutex.new(seats) }
 }
 
 fn Desk.release(move d: Desk) {
-    let Desk { calls, jobs, slots, several } = move d
+    let Desk { calls, jobs, slots, several, seats } = move d
     let _ = calls.into_inner()
+    let _ = seats.into_inner()
     jobs.release()
     slots.release()
     several.release()
@@ -94,6 +126,20 @@ fn Desk.end(d: Desk, id: u64, started: bool) {
 }
 
 fn Desk.wanted(d: Desk, id: u64) -> bool { d.calls.with({ mut c => !c.stopping && c.find(id).is_some() }) }
+
+/// The reply to `GET /slots`. With `needs_room` it's an error that all of them are busy.
+fn Desk.show(d: Desk, ctx: u64, needs_room: bool) -> http.Response {
+    let (idle, text) = d.seats.with({ mut seats =>
+        let idle = false
+        let all: Vec<str> = []
+        for s in seats {
+            if !s.busy { idle = true }
+            all.push(s.json(ctx))
+        }
+        (idle, "[${std.text.join(all, ",")}]")
+    })
+    if needs_room && !idle { refuse(bllama.server.unavailable("no slot available")) } else { json(200, text) }
+}
 
 /// Makes every computation end before its next token, and the decoders with them.
 fn Desk.stop(d: Desk) {
@@ -139,17 +185,19 @@ struct Caller {
 }
 
 fn Caller.new(
-    d: Desk, handle: http.ServerHandle, id: u64, deadline: u64, work: bllama.server.Job, stream: std.Option<bllama.server.Reply>,
+    d: Desk, handle: http.ServerHandle, id: u64, deadline: u64, work: bllama.server.Work, stream: std.Option<bllama.server.Reply>,
 ) -> Caller from { d, handle } {
     let turns: Vec<bllama.turn.Turn> = []
     let odds: Vec<Vec<str>> = []
-    for i in 0..work.request.replies {
-        let turn = work.turn.clone()
-        turn.vary(i)
-        turns.push(turn)
-        odds.push([])
+    for job in work.jobs {
+        for i in 0..job.request.replies {
+            let turn = job.turn.clone()
+            turn.vary(i)
+            turns.push(turn)
+            odds.push([])
+        }
     }
-    Caller { desk: d, handle, id, deadline, stream: stream.clone(), include_usage: work.request.include_usage, turns, odds }
+    Caller { desk: d, handle, id, deadline, stream: stream.clone(), include_usage: work.jobs[0].request.include_usage, turns, odds }
 }
 
 impl bllama.server.Listener for Caller {
@@ -158,9 +206,13 @@ impl bllama.server.Listener for Caller {
         if now >= c.deadline { .Some(.TimedOut) } else { .None }
     }
     fn progress(mut c: Caller, index: u64, p: bllama.server.Progress, so_far: std.Option<bllama.server.Ending>) {
-        if c.stream is .Some(reply) { c.desk.append(c.handle, c.id, reply.progress_event(index, p, so_far), false) }
+        if c.stream.clone() is .Some(reply) {
+            let event = reply.progress_event(index, p, so_far, mut c.turns[index])
+            if !event.is_empty() { c.desk.append(c.handle, c.id, event, false) }
+        }
     }
     fn text(mut c: Caller, index: u64, piece: bllama.server.Piece) fails { bllama.server.ApiError } {
+        c.desk.seats.with({ mut seats => seats[piece.so_far.slot].follow(piece.so_far) })
         if c.stream.clone() is .Some(reply) {
             let events = reply.events(index, piece, mut c.turns[index])?
             if !events.is_empty() { c.desk.append(c.handle, c.id, events, false) }
@@ -179,7 +231,12 @@ impl bllama.server.Listener for Caller {
 fn compute(e: bllama.server.Engine, work: bllama.server.Job, mut c: Caller) -> Vec<bllama.server.Finished>
 needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.GenerateError } {
     let slots: Vec<bllama.server.Slot> = []
-    defer { while (try slots.pop()).ok() is .Some(slot) { let _ = c.desk.slots.try_send(slot) } }
+    defer {
+        while (try slots.pop()).ok() is .Some(slot) {
+            c.desk.seats.with({ mut seats => seats[slot.id].leave(slot.session.pos) })
+            let _ = c.desk.slots.try_send(slot)
+        }
+    }
     let count = work.request.replies
     if count > 1 {
         while c.desk.several.recv_timeout(SECOND / 50) is .Err(_) { check(c)? }
@@ -188,6 +245,10 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.Gen
         taken?
     } else {
         slots.push(take_slot(c)?)
+    }
+    for i in 0..slots.len() {
+        let settings = e.short_settings(work, i)
+        c.desk.seats.with({ mut seats => seats[slots[i].id].take(c.id, work.request.max_tokens, settings) })
     }
     e.generate(mut slots, work, mut c)?
 }
@@ -217,9 +278,14 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } {
     while (try d.jobs.recv()).ok() is .Some(job) {
         let caller = Caller.new(d, handle, job.id, job.deadline, job.work, .Some(job.reply.clone()))
         let last = try {
-            let _ = compute(e, job.work, mut caller)?
-            bllama.server.DONE
-        } catch { why => failure(why).event() }
+            let jobs: view Vec<bllama.server.Job> = job.work.jobs
+            for i in 0..jobs.len() {
+                // llama-server says this when it starts on another prompt.
+                if i > 0 && !jobs[i].prompt.is_empty() && !jobs[i].request.progress { d.append(handle, job.id, "data: null\n\n", false) }
+                let _ = compute(e, jobs[i], mut caller)?
+            }
+            if job.work.error is .Some(why) { why.event(job.reply.shape) } else { job.reply.shape.done() }
+        } catch { why => failure(why).event(job.reply.shape) }
         d.append(handle, job.id, last, true)
     }
 }
@@ -236,55 +302,115 @@ fn refuse(e: bllama.server.ApiError) -> http.Response { json(e.status, e.json())
 
 fn json(status: u16, text: str) -> http.Response { http.Response.text(status, text.clone()).with_content_type(JSON) }
 
-/// Answers chat requests on the worker tasks.
-layer ChatWorker(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle, timeout_ns: u64): http.WorkerHandler
+/// Answers requests with a body on the worker tasks.
+layer ApiWorker(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle, timeout_ns: u64): http.WorkerHandler
 needs { std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if !d.begin(meta.request_id) { return .Abort }
         try {
-            chat(e, d, handle, meta.request_id, meta.start_ns + timeout_ns, req.body_bytes())?
+            let page = meta.route_id / 100 * 100
+            match page {
+                CHAT | COMPLETION | TEXT | INFILL | MESSAGE | RESPONSE => generate(e, d, handle, page, meta.request_id, meta.start_ns + timeout_ns, req.body_bytes())?,
+                _ => .Reply(json(200, answer(e, page, req.body_bytes())?)),
+            }
         } catch { why => .Reply(refuse(why)) }
     }
 }
 
-fn chat(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle, id: u64, deadline: u64, body: [u8]) -> http.Outcome
+/// The reply to a request that generates nothing.
+fn answer(e: bllama.server.Engine, page: u32, body: [u8]) -> str needs { std.sys.Clock } fails { bllama.server.ApiError } {
+    match page {
+        TOKENIZE => e.tokenize(body)?,
+        DETOKENIZE => e.detokenize(body)?,
+        TEMPLATE => e.prompt_json(body, bllama.strftime.Moment.now())?,
+        COUNT => e.count_json(.Chat, body, bllama.strftime.Moment.now())?,
+        COUNT_MESSAGE => e.count_json(.Messages, body, bllama.strftime.Moment.now())?,
+        COUNT_RESPONSE => e.count_json(.Responses, body, bllama.strftime.Moment.now())?,
+        SET_ADAPTERS => bllama.server.set_adapters(body)?,
+        CONTROL => bllama.server.control(body)?,
+        // Streams aren't kept for clients that come back.
+        NO_STREAMS => "[]",
+        NO_PROPS => fail bllama.server.unsupported_page("/props"),
+        NO_SLOTS => fail bllama.server.unsupported_page("/slots"),
+        NO_EMBEDDINGS => fail bllama.server.unsupported_page("/embeddings"),
+        NO_RANKS => fail bllama.server.unsupported_page("/rerank"),
+        NO_EARS => fail bllama.server.unsupported_page("/audio/transcriptions"),
+        NO_VOICE => fail bllama.server.unsupported_page("/audio/speech"),
+        NO_DECISIONS => fail bllama.server.unsupported_page("/v1/systemone"),
+        _ => fail bllama.server.not_found(),
+    }
+}
+
+fn generate(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle, page: u32, id: u64, deadline: u64, body: [u8]) -> http.Outcome
 needs { std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend } fails { bllama.server.ApiError } {
     let random = std.sys.Random.bytes(68) catch { _ => fail bllama.server.internal("No random numbers") }
     let bits = std.bytes.Reader.new(random[32..36])
     let seed = bits.u32_le() ?? 0
-    let work = e.read(body, seed, random[36..68], bllama.strftime.Moment.now())?
-    let reply = bllama.server.Reply.new(e.name, now(), random[0..32])
-    if work.request.stream {
+    let work = match page {
+        COMPLETION => e.read_text(body, .Raw, seed, random[36..68])?,
+        TEXT => e.read_text(body, .Text, seed, random[36..68])?,
+        INFILL => e.read_infill(body, seed, random[36..68])?,
+        _ => bllama.server.Work { jobs: [e.read_as(if page == MESSAGE { .Messages } else if page == RESPONSE { .Responses } else { .Chat }, body, seed, random[36..68], bllama.strftime.Moment.now())?], error: .None },
+    }
+    let (stream, verbose, shape) = (work.jobs[0].request.stream, work.jobs[0].request.verbose, work.jobs[0].shape)
+    let reply = bllama.server.Reply.new(e.name, now(), random[0..32], work.jobs[0])
+    if stream {
         let job = Job { id, work, reply, deadline }
         if d.jobs.try_send(move job) is .Err(_) { fail bllama.server.unavailable("Too many requests are waiting") }
         return .Pull { head: http.ResponseHead.sse() }
     }
     let caller = Caller.new(d, handle, id, deadline, work, .None)
-    let all = compute(e, work, mut caller) catch { why => fail failure(why) }
-    let verbose = if work.request.verbose { e.verbose_json(work, 0, all[0], all[0].ending.kept_odds(caller.odds[0])) } else { "" }
-    .Reply(json(200, reply.completion_json(mut caller.turns, all, caller.odds, verbose)?))
+    let all: Vec<Vec<bllama.server.Finished>> = []
+    for job in work.jobs { all.push(compute(e, job, mut caller) catch { why => fail failure(why) }) }
+    // llama-server also notices this only after the prompts before it.
+    if work.error is .Some(why) { fail why.clone() }
+    if shape.is_text() { return .Reply(json(200, reply.whole_text(e, work.jobs, all, caller.odds))) }
+    if shape != .Chat { return .Reply(json(200, reply.whole_dialect(mut caller.turns, all[0])?)) }
+    let about = if verbose { e.verbose_json(work.jobs[0], 0, all[0][0], all[0][0].ending.kept_odds(caller.odds[0])) } else { "" }
+    .Reply(json(200, reply.completion_json(mut caller.turns, all[0], caller.odds, about)?))
 }
 
 /// Seconds since 1970.
 fn now() -> u64 needs { std.sys.Clock } { std.time.wall_ns().to_u64() / SECOND }
 
 /// Routes requests, answers the cheap ones, and sends the streams.
-layer Site(e: bllama.server.Engine, d: Desk, max_body: u64): http.Exchange needs { std.sys.Clock } {
+layer Site(e: bllama.server.Engine, d: Desk, slots: u64, max_body: u64): http.Exchange needs { std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let plain = http.RoutePolicy { body_plan: .Discard }
         b.add(.Get, "/health", HEALTH, plain)?
         b.add(.Get, "/v1/health", HEALTH_V1, plain)?
         b.add(.Get, "/models", MODELS, plain)?
         b.add(.Get, "/v1/models", MODELS_V1, plain)?
+        b.add(.Get, "/props", PROPS, plain)?
+        b.add(.Get, "/slots", SLOTS, plain)?
+        b.add(.Get, "/v1/stream", NO_STREAM, plain)?
+        b.add(.Get, "/lora-adapters", ADAPTERS, plain)?
+        b.add(.Get, "/metrics", NO_METRICS, plain)?
+        b.add(.Get, "/tools", NOT_ALLOWED, plain)?
+        b.add(.Get, "/cors-proxy", NOT_ALLOWED + 1, plain)?
         let worker = http.RoutePolicy { body_plan: .Worker { max_bytes: .Some(max_body) } }
-        b.add(.Post, "/chat/completions", CHAT, worker)?
-        b.add(.Post, "/v1/chat/completions", CHAT_V1, worker)?
+        let pages: [(u32, [str])] = [
+            (CHAT, ["/chat/completions", "/v1/chat/completions"]), (COMPLETION, ["/completion", "/completions"]), (TEXT, ["/v1/completions"]),
+            (INFILL, ["/infill"]), (TOKENIZE, ["/tokenize"]), (DETOKENIZE, ["/detokenize"]), (TEMPLATE, ["/apply-template"]),
+            (COUNT, ["/chat/completions/input_tokens", "/v1/chat/completions/input_tokens"]), (SET_ADAPTERS, ["/lora-adapters"]),
+            (CONTROL, ["/v1/chat/completions/control"]), (NO_PROPS, ["/props"]), (NO_SLOTS, ["/slots/{id}"]),
+            (NO_EMBEDDINGS, ["/embedding", "/embeddings", "/v1/embeddings"]), (NO_RANKS, ["/rerank", "/reranking", "/v1/rerank", "/v1/reranking"]),
+            (NO_EARS, ["/audio/transcriptions", "/v1/audio/transcriptions"]), (NO_VOICE, ["/tts", "/audio/speech", "/v1/audio/speech"]),
+            (MESSAGE, ["/v1/messages"]), (COUNT_MESSAGE, ["/v1/messages/count_tokens"]), (RESPONSE, ["/responses", "/v1/responses"]),
+            (COUNT_RESPONSE, ["/responses/input_tokens", "/v1/responses/input_tokens"]), (NO_DECISIONS, ["/v1/systemone"]), (NO_STREAMS, ["/v1/streams/lookup"]),
+        ]
+        for (page, paths) in pages { for i in 0..paths.len() { b.add(.Post, paths[i], page + i.to_u32(), worker)? } }
     }
-    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         .Reply(match meta.route_id {
             HEALTH | HEALTH_V1 => json(200, "{\"status\":\"ok\"}"),
             MODELS | MODELS_V1 => json(200, e.models_json(now())),
-            _ => refuse(bllama.server.not_found()),
+            PROPS => json(200, e.props_json(slots)),
+            SLOTS => d.show(e.ctx, asks_for_room(req.query())),
+            ADAPTERS => json(200, "[]"),
+            NO_STREAM => refuse(bllama.server.invalid("Missing conversation id in path")),
+            NO_METRICS => refuse(bllama.server.unsupported_page("/metrics")),
+            _ => refuse(if meta.route_id == NOT_ALLOWED || meta.route_id == NOT_ALLOWED + 1 { bllama.server.disabled() } else { bllama.server.not_found() }),
         })
     }
     fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
@@ -292,8 +418,14 @@ layer Site(e: bllama.server.Engine, d: Desk, max_body: u64): http.Exchange needs
     }
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
         // A request turned away because the workers are full ends with Overflow.
-        if meta.route_id == CHAT || meta.route_id == CHAT_V1 { d.end(meta.request_id, reason != .Overflow) }
+        if meta.route_id >= CHAT { d.end(meta.request_id, reason != .Overflow) }
     }
+}
+
+/// Whether `query` has a value for `fail_on_no_slot`.
+fn asks_for_room(query: [u8]) -> bool {
+    for part in std.text.from_utf8_lossy(query).split("&") { if part.starts_with("fail_on_no_slot=") && part.len() > 16 { return true } }
+    false
 }
 
 /// Opens the port. Only programs on this computer can connect.
@@ -331,7 +463,7 @@ fn run_tasks(
     std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
 } fails { std.sys.IoError, http.RouteConflict } {
     scope {
-        let workers = fork { provide { ChatWorker(e, desk, handle, o.timeout_ns) } { pool.run() } }
+        let workers = fork { provide { ApiWorker(e, desk, handle, o.timeout_ns) } { pool.run() } }
         let decoders = fork { run_decoders(e, desk, handle, o.slots) }
         defer {
             desk.stop()
@@ -339,7 +471,7 @@ fn run_tasks(
             move workers.join_ok()
             move decoders.join_ok()
         }
-        provide { http.WorkerLane.FromPool(pool), Site(e, desk, o.max_body), http.Ticker.None, http.PipeLane.None } {
+        provide { http.WorkerLane.FromPool(pool), Site(e, desk, o.slots, o.max_body), http.Ticker.None, http.PipeLane.None } {
             server.run_on_signals(signals)?
         }
     }

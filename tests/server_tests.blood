@@ -149,7 +149,8 @@ test "stop strings never leak, even when split" {
 test "errors have llama-server's shape" {
     let e = bllama.server.invalid("a \"b\"\n")
     assert e.json() == r#"{"error":{"code":400,"message":"a \"b\"\n","type":"invalid_request_error"}}"#
-    assert e.event() == "data: ${e.json()}\n\n"
+    assert e.event(.Chat) == "data: ${e.json()}\n\n"
+    assert e.event(.Messages) == "event: error\ndata: {\"code\":400,\"message\":\"a \\\"b\\\"\\n\",\"type\":\"invalid_request_error\"}\n\n"
 }
 
 /// Collects a reply, and gives up after `patience` tokens.

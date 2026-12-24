@@ -51,6 +51,17 @@ pub fn tokens_of(t: bllama.tokenizer.Tokenizer, text: [u8]) -> Vec<u32> {
 
 fn is_space(b: u8) -> bool { b == 32 || b >= 9 && b <= 13 }
 
+/// What the events of a stream have said so far, for the formats that announce each part of a reply.
+pub struct Told {
+    pub started: bool,
+    pub thoughts: bool,
+    pub text: bool,
+    /// The ID of the last call.
+    pub call: Vec<u8>,
+}
+
+pub fn Told.new() -> Told { Told { started: false, thoughts: false, text: false, call: [] } }
+
 pub struct Turn {
     pub format: bllama.template.Format,
     /// Starts with what the template already wrote.
@@ -60,12 +71,13 @@ pub struct Turn {
     ids: Vec<Vec<u8>>,
     /// What the IDs are made from.
     key: Vec<u8>,
+    pub told: Told,
 }
 
 /// Starts a turn. With `started`, what the prompt already has of the reply is not new.
 pub fn Turn.new(move format: bllama.template.Format, t: bllama.tokenizer.Tokenizer, started: bool, key: [u8]) -> Turn fails { bllama.template.ChatError } {
     let written = Written.of(t, format.opening)
-    let turn = Turn { format, written, reply: bllama.reply.Reply.new(), ids: [], key: key.to_vec() }
+    let turn = Turn { format, written, reply: bllama.reply.Reply.new(), ids: [], key: key.to_vec(), told: Told.new() }
     if started { turn.reply = turn.format.read(turn.written.text, turn.written.tokens, true)? }
     turn
 }

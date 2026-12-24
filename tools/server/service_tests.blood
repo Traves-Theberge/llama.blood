@@ -24,7 +24,7 @@ const WHOLE: str = r#"{"messages":[{"role":"user","content":"hi"}],"temperature"
 const SHORT: str = r#"{"messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":2}"#
 
 @derive(Copy)
-enum Script { Golden, Answers, Limits, Leaving, Slowness, Queue, Several }
+enum Script { Golden, Answers, Texts, Limits, Leaving, Slowness, Queue, Several }
 
 fn options() -> bllama_server.Options {
     bllama_server.Options { port: 0, slots: 1, queue: 4, timeout_ns: 60 * bllama_server.SECOND, max_body: 100000 }
@@ -119,7 +119,7 @@ fn answers(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
     }
     for line in ["GET /nope", "GET /v1/chat/completions", "POST /health"] {
         let reply = ask(port, line, "")?
-        assert reply.contains(" 404 ") && reply.ends_with(r#"{"error":{"code":404,"message":"File Not Found","type":"not_found_error"}}"#)
+        assert reply.contains(" 404 ") && reply.ends_with(r#"{"error":{"message":"File Not Found","type":"not_found_error","code":404}}"#)
     }
     let reply = ask(port, CHAT, SHORT)?
     assert reply.contains(" 200 ") && reply.contains("\"object\":\"chat.completion\"") && reply.contains("\"id\":\"chatcmpl-")
@@ -129,6 +129,24 @@ fn answers(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
     assert events.contains("Content-Type: text/event-stream")
     assert events.contains("\r\n\r\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}]")
     assert events.contains("data: {\"choices\":[],") && events.contains("\"usage\":{\"completion_tokens\":2,")
+}
+
+/// Text requests, tokens and slots over HTTP. The compared replies are in `api_suite.py`.
+fn texts(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let ask_text = r#"{"prompt":"Once upon a time","temperature":0,"n_predict":3}"#
+    let raw = ask(port, "POST /completion", ask_text)?
+    assert raw.contains(" 200 ") && raw.contains("\r\n\r\n{\"index\":0,\"content\":\"") && raw.contains("\"tokens_predicted\":3,")
+    let text = ask(port, "POST /v1/completions", ask_text)?
+    assert text.contains("\"object\":\"text_completion\"") && text.contains("\"finish_reason\":\"length\"")
+    // Each prompt has its own reply, and a stream of them ends once.
+    let events = ask(port, "POST /v1/completions", r#"{"prompt":["One","Two"],"temperature":0,"n_predict":2,"stream":true}"#)?
+    assert events.contains("\"index\":1,") && events.split("[DONE]").len() == 2
+
+    assert ask(port, "POST /tokenize", r#"{"content":""}"#)?.ends_with("\r\n\r\n{\"tokens\":[]}")
+    assert ask(port, "POST /infill", r#"{"input_prefix":"a","input_suffix":"b"}"#)?.contains(" 501 ")
+    assert ask(port, "POST /slots/0?action=erase", "{}")?.contains(" 501 ")
+    let slots = ask(port, "GET /slots?fail_on_no_slot=1", "")?
+    assert slots.contains(" 200 ") && slots.contains("\"is_processing\":false,\"id_task\":")
 }
 
 fn limits(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -200,7 +218,8 @@ fn queue(port: u16, count: std.sync.Atomic<u64>) -> bool needs { std.sys.Net, st
     send(second, CHAT, STREAM)?
     pause(200)
     let third = ask(port, CHAT, STREAM)?
-    busy && third.contains(" 503 ") && third.contains("\"type\":\"unavailable_error\"")
+    let slots = ask(port, "GET /slots?fail_on_no_slot=1", "")?
+    busy && slots.contains(" 503 ") && slots.contains("no slot available") && third.contains(" 503 ") && third.contains("\"type\":\"unavailable_error\"")
         && ask(port, "GET /health", "")?.contains("{\"status\":\"ok\"}")
 }
 
@@ -228,6 +247,7 @@ needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
         match script {
             .Golden => golden(port)?,
             .Answers => answers(port)?,
+            .Texts => texts(port)?,
             .Limits => limits(port)?,
             .Leaving => leaving(port, count)?,
             .Slowness => slowness(port, count)?,
@@ -274,6 +294,12 @@ test "replies equal llama.cpp's" {
 test "every path answers like llama-server" {
     provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
         assert play(engine(SMALL, 0)?, options(), .Answers, std.sync.Atomic.new(0))?
+    }
+}
+
+test "texts are completed over HTTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
+        assert play(engine(SMALL, 0)?, options(), .Texts, std.sync.Atomic.new(0))?
     }
 }
 

@@ -68,6 +68,17 @@ pub struct Tokenizer {
     priv clean_spaces: bool,
     /// Tokens that the model file says must never be picked.
     pub suppressed: Vec<u32>,
+    pub fim: Fim,
+}
+
+/// The tokens for filling in the middle of a text, if the model has them.
+@derive(Copy)
+pub struct Fim {
+    pub before: std.Option<u32>,
+    pub after: std.Option<u32>,
+    pub middle: std.Option<u32>,
+    pub repo: std.Option<u32>,
+    pub file: std.Option<u32>,
 }
 
 struct Bpe {
@@ -124,9 +135,14 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
             if !ends.contains(id) { ends.push(id) }
         }
     }
-    let _before = marker(file, ids, mut kinds, "tokenizer.ggml.fim_pre_token_id", BEFORE_PIECES)
-    let _after = marker(file, ids, mut kinds, "tokenizer.ggml.fim_suf_token_id", AFTER_PIECES)
-    let _middle = marker(file, ids, mut kinds, "tokenizer.ggml.fim_mid_token_id", MIDDLE_PIECES)
+    let fim = Fim {
+        before: marker(file, ids, mut kinds, "tokenizer.ggml.fim_pre_token_id", BEFORE_PIECES),
+        after: marker(file, ids, mut kinds, "tokenizer.ggml.fim_suf_token_id", AFTER_PIECES),
+        middle: marker(file, ids, mut kinds, "tokenizer.ggml.fim_mid_token_id", MIDDLE_PIECES),
+        repo: named[1],
+        file: named[2],
+    }
+    for found in [fim.before, fim.after, fim.middle] { if found is .Some(id) { if id.to_u64() >= count { fail .BadVocab } } }
     for piece in END_PIECES {
         if ids.get_cloned_str(piece) is .Some(id) {
             kinds[id.to_u64()] = KIND_CONTROL
@@ -173,7 +189,7 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
         add_eos: gguf.get_bool(file, "tokenizer.ggml.add_eos_token") ?? false,
         add_space_prefix: gguf.get_bool(file, "tokenizer.ggml.add_space_prefix") ?? !is_bpe,
         clean_spaces: gguf.get_bool(file, "tokenizer.ggml.clean_spaces") ?? (is_bpe && bllama.bpe.cleans_spaces(gguf.get_str(file, "tokenizer.ggml.pre") ?? "")),
-        suppressed,
+        suppressed, fim,
     }
 }
 

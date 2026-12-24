@@ -101,3 +101,8 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - Passed 2026-12-23: the same 36 and 24 for Gemma-3-270m Q8_0, with `llama-server --swa-full`
 - [x] **Server:** `verbose` and `response_fields`
   - Passed 2026-12-23: all 98 replies of `api_suite.py --set verbose` are identical to those of `llama-server`, streamed and not, for SmolLM2-135M F16 (also with `--no-jinja`), Qwen3-0.6B Q8_0, Llama-3.2-1B Q4_K_M and Gemma-3-270m Q8_0. The fields of `__verbose` are compared in order. The N in the grammar rules named `until-N` is not compared: it depends on the C++ compiler that built llama.cpp
+- [x] **Server:** text completion, tokens and what the server says about itself
+  - Passed 2026-12-23 against `llama-server`: `api_suite.py --set raw` (`/completion`, `/v1/completions`) 322 of 322 replies identical, `--set see` (`/tokenize`, `/detokenize`, `/apply-template`, `/props`, `/slots`, errors) 129 of 129, both with SmolLM2-135M F16, and `--set infill` 30 of 30 with Qwen2.5-0.5B Q4_K_M
+  - Embeddings, reranking, audio, `/metrics` and saving slots to files give the errors that `llama-server` gives without the options for them
+- [x] **Server:** Anthropic's `/v1/messages` and OpenAI's `/v1/responses`
+  - 2026-12-23, `api_suite.py --set messages` (350 replies) and `--set responses` (392), SmolLM2-135M F16 with 2 slots: 306 and 360 are identical. In the other 76 the first difference is the number of cached tokens, because `llama-server` picks the slot most like the prompt and `bllama-server` takes any free one

@@ -1,0 +1,265 @@
+/// Replies in the formats of Anthropic's `/v1/messages` and OpenAI's `/v1/responses`.
+///
+/// Follows `to_json_anthropic` and `to_json_oaicompat_resp` in llama.cpp's `tools/server/server-task.cpp`, whose streams
+/// have events with a name.
+namespace bllama.server
+
+/// An event and the fields after its type, each with a comma before it.
+struct Named { name: str, fields: str }
+
+fn named(name: str, fields: str) -> Named { Named { name: name.clone(), fields: fields.clone() } }
+
+/// The events as text. `extra` holds more fields for the last one.
+fn written(events: [Named], extra: str) -> str {
+    let out = ""
+    for i in 0..events.len() {
+        let e: view Named = events[i]
+        out.push("event: ${e.name}\ndata: {\"type\":\"${e.name}\"${e.fields}${if i + 1 == events.len() { extra } else { "" }}}\n\n")
+    }
+    out
+}
+
+/// An ID for a part of the reply at `index`. A stream repeats them, so they are made from the reply's own.
+fn Reply.part_id(r: Reply, kind: str, index: u64) -> str { "${kind}_${bllama.turn.letters(std.bytes.of_str("${r.id},$kind,$index"))}" }
+
+/// What the parts of the reply come after: its thoughts, then its text.
+fn one_if(on: bool) -> u64 { if on { 1 } else { 0 } }
+
+// Anthropic's messages.
+
+fn block_start(index: u64, block: str) -> Named { named("content_block_start", ",\"index\":$index,\"content_block\":$block") }
+
+fn block_delta(index: u64, kind: str, key: str, value: str) -> Named {
+    named("content_block_delta", ",\"index\":$index,\"delta\":{\"type\":\"$kind\",\"$key\":$value}")
+}
+
+fn block_stop(index: u64) -> Named { named("content_block_stop", ",\"index\":$index") }
+
+fn tool_use(id: [u8], name: [u8]) -> str { "\"type\":\"tool_use\",\"id\":${quoted_bytes(id)},\"name\":${quoted_bytes(name)}" }
+
+fn stop_reason(e: Ending, t: bllama.turn.Turn) -> str { if e.ran_out() { "max_tokens" } else if t.reply.calls.is_empty() { "end_turn" } else { "tool_use" } }
+
+fn input_usage(e: Ending) -> str { "\"cache_read_input_tokens\":${e.cached},\"input_tokens\":${std.num.max(e.prompt_tokens, e.cached) - e.cached}" }
+
+/// The stop string that ended the reply, or null.
+fn Reply.stop_word(r: Reply, e: Ending) -> str {
+    if e.word is .Some(i) { if !r.stops[i].is_empty() { return quoted_bytes(r.stops[i]) } }
+    "null"
+}
+
+/// The blocks for what is new. `calls` tells how many calls had a block before, or nothing to go by which have a name now.
+fn message_blocks(changes: [bllama.turn.Change], mut told: bllama.turn.Told, has_thoughts: bool, last: bool, has_text: bool, calls: [bllama.reply.Call]) -> Vec<Named> {
+    let out: Vec<Named> = []
+    let open: Vec<u64> = []
+    for c in changes {
+        match c {
+            .Reasoning { text } => {
+                if text.is_empty() { continue }
+                if !told.thoughts { out.push(block_start(0, "{\"type\":\"thinking\",\"thinking\":\"\"}")) }
+                told.thoughts = true
+                out.push(block_delta(0, "thinking_delta", "thinking", quoted_bytes(text)))
+            },
+            .Content { text } => {
+                if text.is_empty() { continue }
+                if !told.text { out.push(block_start(one_if(has_thoughts), "{\"type\":\"text\",\"text\":\"\"}")) }
+                told.text = true
+                out.push(block_delta(one_if(has_thoughts), "text_delta", "text", quoted_bytes(text)))
+            },
+            .Call { index, id, name, args } => {
+                let at = one_if(has_thoughts) + one_if(if last { has_text } else { told.text }) + index
+                if last {
+                    // The end starts the block of any call that it adds to, even if it had one.
+                    if !open.contains(index) { out.push(block_start(at, "{${tool_use(calls[index].id, calls[index].name)}}")) }
+                    open.push(index)
+                } else if !name.is_empty() {
+                    out.push(block_start(at, "{${tool_use(id, name)}}"))
+                }
+                if !args.is_empty() { out.push(block_delta(at, "input_json_delta", "partial_json", quoted_bytes(args))) }
+            },
+        }
+    }
+    out
+}
+
+fn Reply.message_events(r: Reply, p: Piece, mut turn: bllama.turn.Turn) -> str fails { ApiError } {
+    let changes = turn.add(p.written, false) catch { why => fail told(why) }
+    let out: Vec<Named> = []
+    if p.so_far.generated == 1 {
+        let about = "{\"id\":\"${r.id}\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":${bllama.json.quoted(r.model)},"
+        out.push(named("message_start", ",\"message\":$about\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{${input_usage(p.so_far)},\"output_tokens\":0}}"))
+    }
+    let has_thoughts = !turn.reply.reasoning.is_empty()
+    for e in message_blocks(changes, mut turn.told, has_thoughts, false, false, []) { out.push(e.clone()) }
+    written(out, "")
+}
+
+fn Reply.last_message_events(r: Reply, e: Ending, mut t: bllama.turn.Turn) -> str fails { ApiError } {
+    let changes = t.add(bllama.turn.Written.new(), true) catch { why => fail told(why) }
+    let (has_thoughts, has_text) = (!t.reply.reasoning.is_empty(), !t.reply.content.is_empty())
+    let fresh = bllama.turn.Told.new()
+    let out = message_blocks(changes, mut fresh, has_thoughts, true, has_text, t.reply.calls)
+    if has_thoughts {
+        out.push(block_delta(0, "signature_delta", "signature", "\"\""))
+        out.push(block_stop(0))
+    }
+    if has_text { out.push(block_stop(one_if(has_thoughts))) }
+    for i in 0..t.reply.calls.len() { out.push(block_stop(one_if(has_thoughts) + one_if(has_text) + i)) }
+    let why = "{\"stop_reason\":\"${stop_reason(e, t)}\",\"stop_sequence\":${r.stop_word(e)}}"
+    out.push(named("message_delta", ",\"delta\":$why,\"usage\":{\"output_tokens\":${e.generated}}"))
+    out.push(named("message_stop", ""))
+    written(out, "")
+}
+
+fn Reply.message_json(r: Reply, f: Finished, mut t: bllama.turn.Turn) -> str fails { ApiError } {
+    let _ = t.add(f.written, true) catch { why => fail told(why) }
+    let blocks: Vec<str> = []
+    if !t.reply.reasoning.is_empty() { blocks.push("{\"type\":\"thinking\",\"thinking\":${quoted_bytes(t.reply.reasoning)},\"signature\":\"\"}") }
+    let text = if t.reply.is_empty() { f.written.text.clone() } else { t.reply.content.clone() }
+    if !text.is_empty() { blocks.push("{\"type\":\"text\",\"text\":${quoted_bytes(text)}}") }
+    for c in t.reply.calls {
+        let input = try { bllama.json.Json.parse(std.text.from_utf8_lossy(c.args))?.dump() } catch { bllama.json.Bad { .. } => "{}" }
+        blocks.push("{${tool_use(c.id, c.name)},\"input\":$input}")
+    }
+    let e = f.ending
+    let out = "{\"id\":\"${r.id}\",\"type\":\"message\",\"role\":\"assistant\",\"content\":${list_of(blocks)},\"model\":${bllama.json.quoted(r.model)},"
+    out.push("\"stop_reason\":\"${stop_reason(e, t)}\",\"stop_sequence\":${r.stop_word(e)},\"usage\":{${input_usage(e)},\"output_tokens\":${e.generated}}}")
+    out
+}
+
+// OpenAI's responses.
+
+fn response_usage(e: Ending) -> str {
+    let all = e.generated + e.prompt_tokens
+    "{\"input_tokens\":${e.prompt_tokens},\"output_tokens\":${e.generated},\"total_tokens\":$all,\"input_tokens_details\":{\"cached_tokens\":${e.cached}}}"
+}
+
+fn Reply.response_started(r: Reply, index: u64, name: str) -> Named {
+    named(name, ",\"response\":{\"id\":\"${r.part_id("resp", index)}\",\"object\":\"response\",\"status\":\"in_progress\"}")
+}
+
+/// How far the prompt is, for a reply that may not have started yet.
+fn Reply.response_progress(r: Reply, index: u64, extra: str, mut told: bllama.turn.Told) -> str {
+    let out: Vec<Named> = []
+    if !told.started { out.push(r.response_started(index, "response.created")) }
+    out.push(r.response_started(index, "response.in_progress"))
+    told.started = true
+    written(out, extra)
+}
+
+fn Reply.response_events(r: Reply, index: u64, p: Piece, mut turn: bllama.turn.Turn) -> str fails { ApiError } {
+    let changes = turn.add(p.written, false) catch { why => fail told(why) }
+    let out: Vec<Named> = []
+    if !turn.told.started {
+        out.push(r.response_started(index, "response.created"))
+        out.push(r.response_started(index, "response.in_progress"))
+    }
+    // Like llama-server, which repeats the start if the first token gave no text.
+    if p.so_far.generated == 1 { turn.told.started = true }
+    let (thoughts_id, text_id) = (r.part_id("rs", index), r.part_id("msg", index))
+    let after = one_if(!turn.reply.reasoning.is_empty())
+    for c in changes {
+        match c {
+            .Reasoning { text } => {
+                if text.is_empty() { continue }
+                if !turn.told.thoughts {
+                    let item = "{\"id\":\"$thoughts_id\",\"summary\":[],\"type\":\"reasoning\",\"content\":[],\"encrypted_content\":\"\",\"status\":\"in_progress\"}"
+                    out.push(named("response.output_item.added", ",\"output_index\":0,\"item\":$item"))
+                }
+                turn.told.thoughts = true
+                out.push(named("response.reasoning_text.delta", ",\"output_index\":0,\"content_index\":0,\"delta\":${quoted_bytes(text)},\"item_id\":\"$thoughts_id\""))
+            },
+            .Content { text } => {
+                if text.is_empty() { continue }
+                let place = ",\"item_id\":\"$text_id\",\"output_index\":$after,\"content_index\":0"
+                if !turn.told.text {
+                    let item = "{\"content\":[],\"id\":\"$text_id\",\"role\":\"assistant\",\"status\":\"in_progress\",\"type\":\"message\"}"
+                    out.push(named("response.output_item.added", ",\"output_index\":$after,\"item\":$item"))
+                    out.push(named("response.content_part.added", "$place,\"part\":{\"type\":\"output_text\",\"text\":\"\"}"))
+                }
+                turn.told.text = true
+                out.push(named("response.output_text.delta", "$place,\"delta\":${quoted_bytes(text)}"))
+            },
+            .Call { index: call, id, name, args } => {
+                let place = after + one_if(turn.told.text) + call
+                if !name.is_empty() {
+                    let item = "{${call_ids(id)},\"name\":${quoted_bytes(name)},\"type\":\"function_call\",\"status\":\"in_progress\"}"
+                    out.push(named("response.output_item.added", ",\"output_index\":$place,\"item\":$item"))
+                    turn.told.call = id.clone()
+                }
+                if !args.is_empty() {
+                    let about = ",\"delta\":${quoted_bytes(args)},\"item_id\":${prefixed("fc_", turn.told.call)},\"output_index\":$place"
+                    out.push(named("response.function_call_arguments.delta", about))
+                }
+            },
+        }
+    }
+    written(out, if p.timed { ",\"timings\":${timings(p.so_far)}" } else { "" })
+}
+
+fn prefixed(kind: str, id: [u8]) -> str {
+    let all: Vec<u8> = []
+    all.push_str(kind)
+    all.push_bytes(id)
+    quoted_bytes(all)
+}
+
+fn call_ids(id: [u8]) -> str { "\"id\":${prefixed("fc_", id)},\"arguments\":\"\",\"call_id\":${prefixed("call_", id)}" }
+
+fn call_item(c: bllama.reply.Call) -> str {
+    let ids = "\"id\":${prefixed("fc_", c.id)},\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":${quoted_bytes(c.args)}"
+    "{$ids,\"call_id\":${prefixed("call_", c.id)},\"name\":${quoted_bytes(c.name)}}"
+}
+
+fn thoughts_item(id: str, text: [u8], more: str) -> str {
+    "{\"id\":\"$id\",\"summary\":[],\"type\":\"reasoning\",\"content\":[{\"text\":${quoted_bytes(text)},\"type\":\"reasoning_text\"}],\"encrypted_content\":\"\"$more}"
+}
+
+fn output_text(text: [u8]) -> str { "{\"type\":\"output_text\",\"annotations\":[],\"logprobs\":[],\"text\":${quoted_bytes(text)}}" }
+
+fn Reply.last_response_events(r: Reply, index: u64, e: Ending, mut t: bllama.turn.Turn) -> str fails { ApiError } {
+    // llama-server leaves out what only the end adds, but the texts below are whole.
+    let _ = t.add(bllama.turn.Written.new(), true) catch { why => fail told(why) }
+    let out: Vec<Named> = []
+    let items: Vec<str> = []
+    if !t.reply.reasoning.is_empty() { items.push(thoughts_item(r.part_id("rs", index), t.reply.reasoning, "")) }
+    if !items.is_empty() { out.push(named("response.output_item.done", ",\"output_index\":0,\"item\":${items[0]}")) }
+    if !t.reply.content.is_empty() {
+        let id = r.part_id("msg", index)
+        let part = output_text(t.reply.content)
+        let place = ",\"item_id\":\"$id\",\"output_index\":${items.len()},\"content_index\":0"
+        out.push(named("response.output_text.done", "$place,\"text\":${quoted_bytes(t.reply.content)}"))
+        out.push(named("response.content_part.done", "$place,\"part\":$part"))
+        let item = "{\"type\":\"message\",\"status\":\"completed\",\"id\":\"$id\",\"content\":[$part],\"role\":\"assistant\"}"
+        out.push(named("response.output_item.done", ",\"output_index\":${items.len()},\"item\":$item"))
+        items.push(item)
+    }
+    for c in t.reply.calls {
+        let item = call_item(c)
+        out.push(named("response.output_item.done", ",\"output_index\":${items.len()},\"item\":$item"))
+        items.push(item)
+    }
+    let whole = "{\"id\":\"${r.part_id("resp", index)}\",\"object\":\"response\",\"created_at\":${r.created},\"status\":\"completed\",\"model\":${bllama.json.quoted(r.model)},"
+    out.push(named("response.completed", ",\"response\":$whole\"output\":${list_of(items)},\"usage\":${response_usage(e)}}"))
+    written(out, ",\"timings\":${timings(e)}")
+}
+
+fn Reply.response_json(r: Reply, index: u64, f: Finished, mut t: bllama.turn.Turn) -> str fails { ApiError } {
+    let _ = t.add(f.written, true) catch { why => fail told(why) }
+    let items: Vec<str> = []
+    if !t.reply.reasoning.is_empty() { items.push(thoughts_item(r.part_id("rs", index), t.reply.reasoning, ",\"status\":\"completed\"")) }
+    let text = if t.reply.is_empty() { f.written.text.clone() } else { t.reply.content.clone() }
+    if !text.is_empty() {
+        items.push("{\"content\":[${output_text(text)}],\"id\":\"${r.part_id("msg", index)}\",\"role\":\"assistant\",\"status\":\"completed\",\"type\":\"message\"}")
+    }
+    for c in t.reply.calls { items.push(call_item(c)) }
+    let out = "{\"completed_at\":${r.created},\"created_at\":${r.created},\"id\":\"${r.part_id("resp", index)}\",\"model\":${bllama.json.quoted(r.model)},"
+    out.push("\"object\":\"response\",\"output\":${list_of(items)},\"status\":\"completed\",\"usage\":${response_usage(f.ending)}}")
+    out
+}
+
+/// The answer in one of these formats to a request that does not stream: a list if it asked for several replies.
+pub fn Reply.whole_dialect(r: Reply, mut turns: Vec<bllama.turn.Turn>, all: [Finished]) -> str fails { ApiError } {
+    let out: Vec<str> = []
+    for i in 0..all.len() { out.push(if r.shape == .Messages { r.message_json(all[i], mut turns[i])? } else { r.response_json(i, all[i], mut turns[i])? }) }
+    if out.len() == 1 { out[0].clone() } else { list_of(out) }
+}

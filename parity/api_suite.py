@@ -353,7 +353,138 @@ VERBOSE_CASES = [{"verbose": True, **body} for body in [
     say("Hi", verbose=False, response_fields=["content"], max_tokens=2), say("Hi", verbose=None, max_tokens=2), say("Hi", verbose=1), say("Hi", max_tokens=2, return_tokens=1),
 ]]
 
-SETS = {"plain": CASES, "chat": CHAT_CASES, "samplers": SAMPLER_CASES, "replies": REPLY_CASES, "progress": PROGRESS_CASES, "verbose": VERBOSE_CASES}
+
+
+class At(dict):
+    """A request to another path than the chat's. A body that is a string is sent as it is; None makes it a GET."""
+
+    def __init__(self, path: str, body: Any = None) -> None:
+        super().__init__(path=path, body=body)
+
+
+def tell(prompt: Any, path: str = "/completion", **more: Any) -> At:
+    return At(path, {"prompt": prompt, "temperature": 0, "n_predict": 8, **more})
+
+
+STORY = "Once upon a time"
+RAW = [
+    tell(STORY), tell(""), tell("caf\u00e9 \U0001f99c\U0001f600"), tell("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n", n_predict=20),
+    tell([1, 2, 3]), tell([STORY, 5, " there"]), tell([5, STORY]), tell({"prompt_string": STORY}), tell({"prompt_string": [STORY, 7]}), tell({"prompt_string": 5}),
+    tell([STORY, "The sea"]), tell([[1, 2, 3], STORY, {"prompt_string": "The"}]), tell([STORY]), tell([[STORY, 5], [6, 7]]), tell([]), tell([[]]), tell({}), tell(5), tell(None),
+    tell([1.5]), tell([True]), tell([STORY, None]), tell([STORY, []]), tell([1, None]), tell([-1]), tell([999999]), tell([1, 999999]), tell([[1], [999999]]), tell({"prompt_string": STORY, "multimodal_data": ["AAAA"]}),
+    tell("word " * 3000), tell([STORY, "word " * 3000]),
+    tell(STORY, n_predict=0), tell(STORY, n_predict=1), tell(STORY, n_predict=-1, stop=["."]), tell(STORY, stop="was"), tell(STORY, stop=["was", 5]), tell(STORY, stop=["", "a"]), tell(STORY, stop=5), tell(STORY, stop=[[]]),
+    tell(STORY, n_probs=2), tell(STORY, n_probs=2, post_sampling_probs=True), tell(STORY, logprobs=2), tell(STORY, logprobs=True), tell(STORY, n_probs=2, stop=["little"]), tell(STORY, top_logprobs=2),
+    tell(STORY, return_tokens=True), tell(STORY, return_tokens=True, stop=["little"]), tell(STORY, timings_per_token=True), tell(STORY, return_progress=True), tell(STORY, return_progress=True, timings_per_token=True),
+    tell(STORY, stream_options={"include_usage": True}), tell(STORY, response_fields=["content", "generation_settings/seed", "tokens_predicted"]), tell(STORY, verbose=True), tell(STORY, echo=True), tell(STORY, best_of=2, suffix="x"),
+    tell(STORY, grammar='root ::= "a"+ "b"', n_predict=5), tell(STORY, grammar="root ::= x"), tell(STORY, json_schema=PERSON, n_predict=20), tell(STORY, json_schema={"type": "what"}), tell(STORY, json_schema={}), tell(STORY, json_schema=PERSON, grammar='root ::= "x"'),
+    tell(STORY, response_format={"type": "json_object"}), tell(STORY, tools=5, messages="x"), tell(STORY, reasoning_format="none"), tell(STORY, chat_format=1),
+    tell(STORY, temperature=1.0, seed=4), tell([STORY, "The sea"], temperature=1.0, seed=4), tell(STORY, temperature="x"), tell(STORY, n_predict="x"), tell(STORY, max_tokens=2), tell(STORY, n_predict=None, max_tokens=2), tell(STORY, n=9), tell(STORY, id_slot=0), tell(STORY, id_slot=7), tell(STORY, model="other"),
+    tell(STORY, logit_bias=[[" there", False]]), tell(STORY, ignore_eos=True), tell(STORY, cache_prompt=False), tell("Hello\nthere\n", n_indent=2, n_predict=20), tell(STORY, t_max_predict_ms=1),
+]
+SEE = [
+    *[At("/tokenize", b) for b in (
+        {"content": STORY}, {"content": ""}, {"content": "caf\u00e9 \U0001f99c<|im_end|>"}, {"content": "caf\u00e9 \U0001f99c<|im_end|>", "parse_special": False}, {"content": STORY, "add_special": True},
+        {"content": "caf\u00e9 \U0001f99c<|im_end|>\n", "with_pieces": True}, {"content": [STORY, 5, " there"]}, {"content": [1, 2]}, {"content": []}, {"content": [1.7, True]}, {"content": [STORY, None]}, {"content": 5}, {"content": None}, {"content": {}},
+        {"content": {"a": "b"}}, {"content": STORY, "add_special": "x", "with_pieces": 1}, {}, [], "x", '{"content":', "", {"content": [-1, 99999999999]}, {"content": [-1], "with_pieces": True}, {"content": [999999], "with_pieces": True})],
+    *[At("/detokenize", b) for b in (
+        {"tokens": [1, 2, 300, 4000]}, {"tokens": []}, {"tokens": None}, {"tokens": "x"}, {"tokens": 5}, {"tokens": {}}, {"tokens": {"a": 7}}, {"tokens": [1.9, 300]}, {"tokens": ["x"]}, {"tokens": [True]}, {"tokens": [None]}, {"tokens": [999999]}, {"tokens": [-1]}, {}, [], 5, "{", {"tokens": [160, 240, 159]})],
+    *[At("/apply-template", b) for b in (
+        ask("Hi"), ask("Hi", tools=TOOLS), {"messages": []}, {}, [], "{", {"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Yes"}]}, ask("Hi", add_generation_prompt=False), ask("Hi", stop=5), ask("Hi", temperature="x"),
+        ask("Hi", top_logprobs=1), ask("Hi", chat_template_kwargs={"enable_thinking": False}), ask("Hi", json_schema={"type": "what"}))],
+    *[At(p, b) for p in ("/chat/completions/input_tokens", "/v1/chat/completions/input_tokens") for b in (ask("Hi"), ask("Hi", tools=TOOLS), {"messages": []}, {}, "{")],
+    At("/health"), At("/v1/health"), At("/props"), At("/props", {}), At("/slots"), At("/slots?fail_on_no_slot=1"), tell(STORY), At("/slots"), tell([STORY, []], top_k=3), At("/slots"), At("/v1/chat/completions", ask("Hi", max_tokens=3)), At("/slots"), At("/slots/0?action=erase", {}), At("/slots/0?action=save", {"filename": "x"}), At("/slots/9", {}), At("/metrics"), At("/models"), At("/v1/models"),
+    At("/lora-adapters"), At("/lora-adapters", []), At("/lora-adapters", [{"id": 0, "scale": 1}]), At("/lora-adapters", {}), At("/lora-adapters", [5]), At("/lora-adapters", "{"),
+    *[At(p, b) for p in ("/embedding", "/embeddings", "/v1/embeddings", "/rerank", "/reranking", "/v1/rerank", "/v1/reranking") for b in ({"input": "x"}, "{")],
+    *[At(p, {"input": "x"}) for p in ("/v1/audio/transcriptions", "/audio/transcriptions", "/v1/audio/speech", "/audio/speech", "/tts", "/v1/systemone")],
+    At("/v1/chat/completions/control", {}), At("/v1/chat/completions/control", {"id": "x"}), At("/v1/chat/completions/control", {"id": "x", "action": "reasoning_end"}), At("/v1/chat/completions/control", "{"),
+    At("/infill", {"input_prefix": "a", "input_suffix": "b"}), At("/nothing"), At("/nothing", {}), At("/completion"), At("/tokenize"), At("/health", {}), At("/v1/chat/completions", "{"), At("/completion", "{"), At("/completion", {}), At("/completion", []), At("/v1/completions", {}),
+    At("/cors-proxy"), At("/tools"), At("/v1/stream"), At("/v1/streams/lookup", {}), At("/models/load", {}),
+]
+RAW_CASES = [*RAW, *[At("/v1/completions", c["body"]) for c in RAW], tell(STORY, "/completions")]
+INFILL_CASES = [At("/infill", {"temperature": 0, "n_predict": 8, **b}) for b in (
+    {"input_prefix": "def add(a, b):\n    return ", "input_suffix": "\n\nprint(add(1, 2))"}, {"input_prefix": "", "input_suffix": ""}, {"input_prefix": "int x", "input_suffix": ";", "prompt": " ="}, {"input_prefix": ["a", 5], "input_suffix": "b"},
+    {"input_prefix": "f(", "input_suffix": ")", "input_extra": [{"text": "def f(x): pass", "filename": "f.py"}, {"text": "def g(): pass"}]}, {"input_prefix": "a " * 900, "input_suffix": " b" * 900}, {"input_prefix": "a " * 900, "input_suffix": " b" * 900, "input_extra": [{"text": "c " * 2500}]},
+    {"input_prefix": "f(", "input_suffix": ")", "input_extra": [{"text": 5}]}, {"input_prefix": "f(", "input_suffix": ")", "input_extra": [{}]}, {"input_prefix": "f(", "input_suffix": ")", "input_extra": [{"text": "x", "filename": 5}]}, {"input_prefix": "f(", "input_suffix": ")", "input_extra": 5},
+    {"input_prefix": 5, "input_suffix": "b"}, {"input_prefix": "a", "input_suffix": None}, {"input_prefix": "f(", "input_suffix": ")", "input_extra": None}, {"input_prefix": "f(", "input_suffix": ")", "n_probs": 1, "return_tokens": True})]
+
+# Anthropic's and OpenAI's newer APIs, as clients write them and with mistakes.
+WEATHER = {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}
+CLAUDE_TOOL = {"name": "get_weather", "description": "The weather in a city", "input_schema": WEATHER}
+OPENAI_TOOL = {"type": "function", "name": "get_weather", "description": "The weather in a city", "parameters": WEATHER}
+PIXEL = {"type": "base64", "media_type": "image/png", "data": "AAAA"}
+HEADER = "x-anthropic-billing-header: cc_version=2.1; cc_entrypoint=cli; cch=%s;Be brief."
+
+
+def claude(content: Any = "Tell me about the sea.", **more: Any) -> At:
+    return At("/v1/messages", {"model": "x", "max_tokens": 12, "temperature": 0, "messages": [{"role": "user", "content": content}], **more})
+
+
+def talk(*messages: Any, **more: Any) -> At:
+    return claude(messages=list(messages), **more)
+
+
+def counted(c: At) -> At:
+    return At(c["path"] + ("/count_tokens" if c["path"].endswith("messages") else "/input_tokens"), c["body"])
+
+
+ASKED = {"role": "user", "content": "Weather in Paris?"}
+USED = {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris", "days": 1.50}}
+
+
+def gave(content: Any, **more: Any) -> dict[str, Any]:
+    return {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": content, **more}]}
+
+
+CLAUDE = [
+    claude(), claude(max_tokens=1), claude(max_tokens=60), claude(system="Answer like a pirate."), claude(system=[{"type": "text", "text": "Be "}, {"type": "text", "text": "brief.", "cache_control": {"type": "ephemeral"}}, {"type": "x", "text": "no"}]),
+    claude(system=""), claude(system=None), claude(system=5), claude(system=HEADER % "a5145"), claude(system=HEADER % "a514"), claude(system=[{"type": "text", "text": HEADER % "12345"}]), claude(system="x-anthropic-billing-header: cch=a5145"),
+    claude([{"type": "text", "text": "Hello"}, {"type": "text", "text": "there"}]), claude([]), claude(None), claude(5), claude({}), claude([{"type": "image", "source": PIXEL}]), claude([{"type": "image", "source": {"type": "url", "url": "http://x/y.png"}}]), claude([{"type": "image"}, {"type": "text", "text": "Hi"}]),
+    claude([{"type": "document"}]), claude([5, "x", None]), claude("Count: one, two,", stop_sequences=["sea"], max_tokens=40), claude("Say hello", stop_sequences=["ello", "you"], max_tokens=40), claude(stop_sequences="the", max_tokens=40), claude(stop_sequences=5), claude(stop_sequences=[5]), claude(stop_sequences=None),
+    claude("Say only: ok", max_tokens=100), claude(max_tokens=None), claude(max_tokens="x"), claude(max_tokens=0), claude(max_tokens=-1, stop_sequences=["."]), claude(top_k=3, top_p=0.5, temperature=0.9, extra_params={"seed": 5}), claude(temperature="x"), claude(extra_params={"n": 2}), claude(extra_params={"n_predict": 3}), claude(extra_params=5),
+    claude(extra_params={"return_progress": True, "timings_per_token": True, "verbose": True}), claude(extra_params={"logprobs": True}), claude(seed=5, temperature=2.0, extra_params={"seed": 3}),
+    talk(ASKED, {"role": "assistant", "content": "It is"}), talk(ASKED, {"role": "assistant", "content": [{"type": "text", "text": "It is"}]}), talk(ASKED, {"role": "assistant"}, ASKED), talk(ASKED, {"role": "user"}), talk(), talk(5), talk({"content": "x"}), claude(messages=5), claude(messages={}), claude(messages=None), At("/v1/messages", {}), At("/v1/messages", []), At("/v1/messages", "{"), At("/v1/messages", {"system": "x"}),
+    claude("What is the weather in Paris?", tools=[CLAUDE_TOOL], max_tokens=60), claude("What is the weather in Paris?", tools=[CLAUDE_TOOL], tool_choice={"type": "any"}, max_tokens=60), claude("What is the weather in Paris?", tools=[CLAUDE_TOOL], tool_choice={"type": "tool", "name": "get_weather"}, max_tokens=8), claude("Hi", tools=[CLAUDE_TOOL], tool_choice={"type": "auto"}), claude("Hi", tools=[CLAUDE_TOOL], tool_choice={"type": "none"}), claude("Hi", tools=[CLAUDE_TOOL], tool_choice="any"),
+    claude(tools=[]), claude(tools=5), claude(tools=[{}]), claude(tools=[{"name": "f"}]), claude(tools=[5]), claude(tools=[{**CLAUDE_TOOL, "defer_loading": True}]), claude(tools=[{**CLAUDE_TOOL, "defer_loading": 5}]), claude(tools=None),
+    talk(ASKED, {"role": "assistant", "content": [{"type": "text", "text": "Let me see."}, USED]}, gave("Sunny, 20 degrees"), tools=[CLAUDE_TOOL]), talk(ASKED, {"role": "assistant", "content": [USED]}, gave([{"type": "text", "text": "Sunny, "}, {"type": "text", "text": "20 degrees"}]), tools=[CLAUDE_TOOL]),
+    talk(ASKED, {"role": "assistant", "content": [{"type": "thinking", "thinking": "I should look.", "signature": ""}, USED]}, gave(None), tools=[CLAUDE_TOOL]), talk(ASKED, {"role": "assistant", "content": [USED]}, gave([{"type": "image", "source": PIXEL}])), talk(ASKED, {"role": "assistant", "content": [USED]}, gave([{"type": "tool_reference", "tool_name": "get_weather"}, {"type": "text", "text": "x"}]), tools=[CLAUDE_TOOL]),
+    talk(ASKED, {"role": "assistant", "content": [{"type": "tool_use"}]}, gave(5)), talk(ASKED, {"role": "assistant", "content": [{"type": "thinking", "thinking": "Hm."}]}), talk(ASKED, {"role": "assistant", "content": [USED, {**USED, "id": "toolu_2"}]}, {"role": "user", "content": [*gave("Sunny")["content"], {"type": "text", "text": "And now?"}]}, tools=[CLAUDE_TOOL]),
+    claude("What is 2+3?", thinking={"type": "enabled", "budget_tokens": 8}, max_tokens=60), claude("What is 2+3?", thinking={"type": "enabled"}, max_tokens=60), claude("What is 2+3?", thinking={"type": "disabled"}, max_tokens=60), claude("What is 2+3?", max_tokens=300), claude(thinking=5), claude("Hi", chat_template_kwargs={"enable_thinking": False}), claude("Hi", output_config={"effort": "none"}, max_tokens=30), claude("Hi", output_config={"effort": "high"}), claude("Hi", output_config=5),
+    claude(metadata={"user_id": "u"}), claude(id_slot=0), claude("word " * 3000),
+]
+MESSAGE_CASES = [*CLAUDE, *[counted(c) for c in CLAUDE if isinstance(c["body"], dict) and c["body"].get("stream") is None]]
+
+
+def respond(given: Any = "Tell me about the sea.", **more: Any) -> At:
+    return At("/v1/responses", {"model": "x", "max_output_tokens": 12, "temperature": 0, "input": given, **more})
+
+
+def said(role: str, content: Any, **more: Any) -> dict[str, Any]:
+    return {"role": role, "content": content, **more}
+
+
+CALLED = {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}
+RETURNED = {"type": "function_call_output", "call_id": "call_1", "output": "Sunny"}
+THOUGHT = {"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "I should look."}]}
+SPOKE = {"type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Let me see."}]}
+NEWER = [
+    respond(), respond(max_output_tokens=1), respond(max_output_tokens=60), respond("Say only: ok", max_output_tokens=100), respond(instructions="Be brief."), respond(instructions=None), respond(instructions=5), respond(max_output_tokens=None, max_tokens=3), respond(max_output_tokens="x"), respond(max_output_tokens=0),
+    respond([]), respond(5), respond(None), respond({}), respond([5]), respond([{}]), respond([said("user", "Hi")]), respond([said("system", "Be brief."), said("developer", "Rhyme."), said("user", "Hi")]), respond([said("tool", "Hi")]), respond([said("user", 5)]), respond([said("user", None)]), respond([said("user", [])]),
+    respond([said("user", [{"type": "input_text", "text": "Hello"}, {"type": "input_text", "text": "there"}], type="message", status="completed")]), respond([said("user", [{"type": "input_text"}])]), respond([said("user", [{"type": "input_text", "text": 5}])]), respond([said("user", [{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}])]), respond([said("user", [{"type": "input_image"}])]), respond([said("user", [{"type": "input_file"}])]), respond([said("user", [{"type": "text", "text": "x"}])]), respond([said("user", [5])]),
+    respond([said("user", "Hi"), SPOKE]), respond([said("user", "Hi"), SPOKE, said("user", "Go on")]), respond([said("user", "Hi"), SPOKE, SPOKE, said("user", "Go on")]), respond([said("user", "Hi"), said("assistant", "Hello", type="message"), said("user", "Go on")]), respond([said("user", "Hi"), said("assistant", "Hello"), said("user", "Go on")]), respond([said("user", "Hi"), {"type": "message", "role": "assistant"}, said("user", "Go on")]),
+    respond([said("user", "Hi"), {**SPOKE, "content": [{"type": "refusal", "refusal": "No."}]}]), respond([said("user", "Hi"), {**SPOKE, "content": [{"type": "refusal"}]}]), respond([said("user", "Hi"), {**SPOKE, "content": [{"type": "output_text"}]}]), respond([said("user", "Hi"), {**SPOKE, "content": [{"type": "x"}]}]),
+    respond([said("user", "Weather in Paris?"), CALLED, RETURNED], tools=[OPENAI_TOOL]), respond([said("user", "Weather in Paris?"), THOUGHT, SPOKE, CALLED, {**CALLED, "call_id": "call_2"}, RETURNED, {**RETURNED, "call_id": "call_2"}], tools=[OPENAI_TOOL]), respond([said("user", "Weather in Paris?"), CALLED, {**RETURNED, "output": [{"type": "input_text", "text": "Sunny"}]}], tools=[OPENAI_TOOL]),
+    respond([CALLED, {**RETURNED, "output": [{"text": "x"}]}]), respond([CALLED, {**RETURNED, "output": [{"type": "x"}]}]), respond([CALLED, {**RETURNED, "output": [{"type": "input_image"}]}]), respond([CALLED, {**RETURNED, "output": [{"type": "input_image", "image_url": "x"}]}]), respond([CALLED, {**RETURNED, "output": 5}]), respond([{**CALLED, "arguments": {}}]), respond([{**CALLED, "arguments": "{"}, RETURNED]),
+    respond([said("user", "Hi"), THOUGHT, said("user", "Go on")]), respond([said("user", "Hi"), SPOKE, THOUGHT, said("user", "Go on")]), respond([{**THOUGHT, "content": []}]), respond([{**THOUGHT, "content": [{}]}]), respond([{"type": "reasoning", "summary": []}]), respond([{"type": "reasoning", "content": []}]),
+    respond("What is the weather in Paris?", tools=[OPENAI_TOOL], max_output_tokens=60), respond("What is the weather in Paris?", tools=[OPENAI_TOOL], tool_choice="required", max_output_tokens=60), respond("What is the weather in Paris?", tools=[OPENAI_TOOL], tool_choice="required", max_output_tokens=8), respond("Hi", tools=[{"type": "web_search"}]), respond("Hi", tools=[{"type": "web_search"}, OPENAI_TOOL], tool_choice="none"), respond("Hi", tools=[]), respond("Hi", tools=5), respond("Hi", tools=[5]), respond("Hi", tools=None), respond("Hi", tools=[{**OPENAI_TOOL, "strict": False}]), respond("Hi", tools=[{"type": "function"}]),
+    respond("What is 2+3?", reasoning={"effort": "low"}, max_output_tokens=60), respond("What is 2+3?", reasoning={"effort": "none"}), respond("What is 2+3?", reasoning={"effort": 5}), respond("What is 2+3?", reasoning={"summary": "auto"}, max_output_tokens=300), respond("What is 2+3?", reasoning=5),
+    respond("A city as JSON", text={"format": {"type": "json_schema", "name": "city", "schema": WEATHER}}, max_output_tokens=60), respond("A city as JSON", text={"format": {"type": "json_object"}}, max_output_tokens=30), respond(text={"format": {"type": "text"}}), respond(text={"format": {"type": "x"}}), respond(text={"format": {}}), respond(text={"format": 5}), respond(text={}), respond(text=5), respond(text=None),
+    respond(previous_response_id="resp_1"), respond(previous_response_id=""), respond(extra_params={"seed": 5, "n_predict": 3}), respond(extra_params=5), respond(stream_options={"include_usage": True}), respond(return_progress=True, timings_per_token=True), respond(return_progress=True), respond(n=2), respond(verbose=True), respond(logprobs=True), respond(stop=["the"], max_output_tokens=40), respond(temperature=0.9, seed=4, top_p=0.7), respond(store=False, metadata={"a": "b"}, truncation="disabled"),
+    respond("word " * 3000), At("/v1/responses", {}), At("/v1/responses", []), At("/v1/responses", "{"), At("/responses", {"input": "Hi", "max_output_tokens": 2, "temperature": 0}),
+]
+RESPONSE_CASES = [*NEWER, *[counted(c) for c in NEWER]]
+
+SETS = {"plain": CASES, "raw": RAW_CASES, "see": SEE, "infill": INFILL_CASES, "messages": MESSAGE_CASES, "responses": RESPONSE_CASES, "chat": CHAT_CASES, "samplers": SAMPLER_CASES, "replies": REPLY_CASES, "progress": PROGRESS_CASES, "verbose": VERBOSE_CASES}
 
 # These differ from run to run or name the program.
 VOLATILE = ("id", "created", "model", "system_fingerprint")
@@ -411,13 +542,52 @@ def by_reply(events: list[Any]) -> list[Any]:
     return sorted(events, key=lambda e: e[1]["choices"][0]["index"] if isinstance(e[1], dict) and e[1].get("choices") else 99)
 
 
+def plainer(value: Any, path: str) -> Any:
+    """Replaces what differs from run to run, and what names the server or its machine."""
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if k in ("timings", "created", "system_fingerprint", "model", "time_ms", "build_info", "model_path", "model_alias", "media_marker", "id_task", "created_at", "completed_at", "item_id", "call_id") or k in ("name", "aliases") and path.endswith("/models") or k == "id" and isinstance(v, str):
+                v = list(v) if k == "timings" else type(v).__name__
+            elif k == "grammar":
+                v = renumbered(v)
+            out[k] = plainer(v, path)
+        # Every field in its order, except for the models, whose file names differ.
+        return [[k, v] for k, v in out.items()]
+    return [plainer(v, path) for v in value] if isinstance(value, list) else value
+
+
+def seen(path: str, raw: str) -> dict[str, Any]:
+    if raw.startswith("data: ") or raw.startswith("error: ") or raw.startswith("event: "):
+        lines = [line.split(": ", 1) for line in raw.split("\n") if line]
+        return {"events": [[k, plainer(json.loads(v), path) if v[0] in "{[" and v != "[DONE]" else v] for k, v in lines]}
+    try:
+        return {"reply": plainer(json.loads(raw), path)}
+    except ValueError:
+        return {"text": raw}
+
+
+def streams(name: str, body: dict[str, Any]) -> tuple[bool, ...]:
+    if isinstance(body, At):
+        return (False, True) if name in ("raw", "infill", "messages", "responses") and isinstance(body["body"], dict) else (False,)
+    return (False,) if name == "samplers" else (False, True)
+
+
+def streamed(body: dict[str, Any]) -> dict[str, Any]:
+    return At(body["path"], {**body["body"], "stream": True}) if isinstance(body, At) else {**body, "stream": True}
+
+
 def send(url: str, body: dict[str, Any], timeout: float) -> dict[str, Any]:
-    req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    path, data = (body["path"], body["body"]) if isinstance(body, At) else ("/v1/chat/completions", body)
+    raw_body = data.encode() if isinstance(data, str) else None if data is None else json.dumps(data).encode()
+    req = urllib.request.Request(url + path, raw_body, {"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status, raw = resp.status, resp.read().decode("utf-8")
     except urllib.error.HTTPError as e:
         status, raw = e.code, e.read().decode("utf-8")
+    if isinstance(body, At):
+        return {"status": status, **seen(path, raw)}
     if raw.startswith("data: ") or raw.startswith("error: "):
         lines = [line.split(": ", 1) for line in raw.split("\n") if line]
         events = [[k, clean(json.loads(v)) if v != "[DONE]" else v] for k, v in lines]
@@ -436,8 +606,8 @@ def main() -> int:
     args = p.parse_args()
     replies = []
     for body in SETS[args.set]:
-        for stream in (False,) if args.set == "samplers" else (False, True):
-            request = {**body, "stream": True} if stream else body
+        for stream in streams(args.set, body):
+            request = streamed(body) if stream else body
             # Numbers keep their digits as text, so that they are compared exactly.
             replies.append({"request": json.dumps(request), "got": send(args.url, request, args.timeout)})
     if args.dump:

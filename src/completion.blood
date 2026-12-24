@@ -1,0 +1,269 @@
+/// Completing a text instead of a chat: `/completion`, `/v1/completions` and `/infill`.
+///
+/// Follows `tokenize_input_prompts` and `format_prompt_infill` in llama.cpp's `tools/server/server-common.cpp`, and the
+/// two reply formats in `server-task.cpp`.
+namespace bllama.server
+
+/// The API that a reply is for: chats, llama.cpp's own text API, OpenAI's older one, Anthropic's chats, or OpenAI's newer ones.
+@derive(Copy, Eq, Show)
+pub enum Shape { Chat, Raw, Text, Messages, Responses }
+
+/// Whether there is no chat.
+pub fn Shape.is_text(s: Shape) -> bool { s == .Raw || s == .Text }
+
+/// What a text request makes: a job for each prompt, in order. `error` is that of the next prompt, which ends the work.
+pub struct Work { pub jobs: Vec<Job>, pub error: std.Option<ApiError> }
+
+/// llama-server's usual batch size, which limits the text around the middle.
+const INFILL_BATCH: u64 = 2048
+
+const PROMPT_KINDS: str = "\"prompt\" elements must be a string, a list of tokens, a JSON object containing a prompt string, or a list of mixed strings & tokens."
+
+fn is_integer(v: bllama.json.Json) -> bool { v is .Int(_) || v is .Big(_) }
+
+/// Tokens given as a text, or as a list of texts and token IDs. IDs keep their sign, and are not checked.
+fn Engine.mixed(e: Engine, v: bllama.json.Json, add_special: bool, parse_special: bool) -> Vec<i64> fails { ApiError } {
+    let out: Vec<i64> = []
+    match v {
+        .Text(s) => {
+            let ids = if add_special { e.tokenizer.encode(s, parse_special) } else { e.tokenizer.encode_part(s, parse_special) }
+            for id in ids { out.push(id.to_i64()) }
+        },
+        .List(items) => {
+            for i in 0..items.len() {
+                if items[i] is .Text(_) {
+                    for id in e.mixed(items[i], add_special && i == 0, parse_special)? { out.push(id) }
+                } else {
+                    let .Some(n) = whole_part(items[i]) else { fail invalid(mistyped("number", items[i])) }
+                    out.push(n)
+                }
+            }
+        },
+        _ => fail invalid(mistyped("string", v)),
+    }
+    out
+}
+
+/// One prompt. A negative ID becomes a large one, which no vocabulary has.
+fn Engine.prompt_of(e: Engine, v: bllama.json.Json) -> Vec<u32> fails { ApiError } {
+    let given = v.clone()
+    match v {
+        .Text(_) => {},
+        .List(items) => {
+            let (texts, numbers) = (false, false)
+            let others = false
+            for item in items { if item is .Text(_) { texts = true } else if is_integer(item) { numbers = true } else { others = true } }
+            if !(texts && numbers) && (texts || others) { fail invalid(PROMPT_KINDS) }
+        },
+        .Object(_) => {
+            let .Some(text) = v.get("prompt_string") else { fail invalid(PROMPT_KINDS) }
+            if v.has("multimodal_data") { fail invalid("Multimodal data provided, but model does not support multimodal requests.") }
+            given = text.to_owned()
+        },
+        _ => fail invalid(PROMPT_KINDS),
+    }
+    let out: Vec<u32> = []
+    for n in e.mixed(given, true, true)? { out.push((n & 0xffffffff).to_u32()) }
+    out
+}
+
+fn Engine.prompts_of(e: Engine, body: bllama.json.Json) -> Vec<Vec<u32>> fails { ApiError } {
+    if !body.is_object() { fail invalid("[json.exception.type_error.304] cannot use at() with ${bllama.template.kind_of(body)}") }
+    let .Some(prompt) = body.get("prompt") else { fail invalid(missing("prompt")) }
+    if prompt is .List(items) {
+        let numbers = false
+        for item in items { if is_integer(item) { numbers = true } }
+        if !numbers {
+            if items.is_empty() { fail invalid("\"prompt\" must not be empty") }
+            let out: Vec<Vec<u32>> = []
+            for item in items { out.push(e.prompt_of(item)?) }
+            return out
+        }
+    }
+    [e.prompt_of(prompt)?]
+}
+
+/// What nlohmann's library says about a missing field.
+fn missing(key: str) -> str { "[json.exception.out_of_range.403] key '$key' not found" }
+
+/// Reads a text request, like `Engine.read` does a chat.
+pub fn Engine.read_text(e: Engine, body: [u8], shape: Shape, seed: u32, key: [u8]) -> Work fails { ApiError } {
+    let values = read_body(body)?
+    let prompts = e.prompts_of(values)?
+    e.plan(values, prompts, shape, seed, key)?
+}
+
+fn Engine.plan(e: Engine, values: bllama.json.Json, prompts: [Vec<u32>], shape: Shape, seed: u32, key: [u8]) -> Work fails { ApiError } {
+    let c = e.bare(values) catch { why => fail refused(why) }
+    let s = e.settle(c, seed) catch { why => fail refused(why) }
+    let jobs: Vec<Job> = []
+    for i in 0..prompts.len() {
+        let job = try { e.launch(c, s, prompts[i], key, shape, i * s.request.replies)? }
+        match job {
+            .Ok(ready) => jobs.push(ready),
+            .Err(why) => {
+                if i == 0 { fail why }
+                return Work { jobs, error: .Some(why) }
+            },
+        }
+    }
+    Work { jobs, error: .None }
+}
+
+/// These requests get the same status for every bad parameter.
+fn refused(e: ApiError) -> ApiError { invalid(e.message) }
+
+/// The parameters without a chat. What a chat template would have set can be given too.
+fn Engine.bare(e: Engine, values: bllama.json.Json) -> Chat fails { ApiError } {
+    let format = bllama.template.Format.plain("", [])
+    let reasoning = e.chat.reasoning
+    if value_of(values, "reasoning_format") is .Some(given) {
+        let .Text(name) = given else { fail bad_field("reasoning_format", mistyped("string", given)) }
+        let .Some(known) = ReasoningFormat.named(name) else { fail bad_field("reasoning_format", "Unknown reasoning format: $name") }
+        reasoning = known
+    }
+    if value_of(values, "preserved_tokens") is .Some(given) {
+        let .List(items) = given else { fail bad_field("preserved_tokens", mistyped("array", given)) }
+        for item in items {
+            let .Text(s) = item else { fail bad_field("preserved_tokens", mistyped("string", item)) }
+            format.preserved.push(std.bytes.of_str(s))
+        }
+    }
+    if value_of(values, "grammar_triggers") is .Some(.List(items)) { for item in items { format.triggers.push(trigger_of(item)?) } }
+    format.lazy = flag(values, "grammar_lazy", false)?
+    Chat { values: values.clone(), format, started: false, reasoning }
+}
+
+fn trigger_of(v: bllama.json.Json) -> bllama.template.Trigger fails { ApiError } {
+    let .Some(kind) = v.get("type") else { fail bad_field("grammar_triggers", missing("type")) }
+    let .Some(value) = v.get("value") else { fail bad_field("grammar_triggers", missing("value")) }
+    let .Text(text) = value else { fail bad_field("grammar_triggers", mistyped("string", value)) }
+    match whole_part(kind) ?? -1 {
+        0 | 1 => .Word(std.bytes.of_str(text)),
+        2 => .Pattern(text.clone()),
+        _ => fail bad_field("grammar_triggers", "bllama can't wait for a trigger of this type"),
+    }
+}
+
+/// Reads a request to fill in the text between `input_prefix` and `input_suffix`.
+pub fn Engine.read_infill(e: Engine, body: [u8], seed: u32, key: [u8]) -> Work fails { ApiError } {
+    let fim = e.tokenizer.fim
+    let lost = ""
+    if fim.before.is_none() { lost.push("prefix token is missing. ") }
+    if fim.after.is_none() { lost.push("suffix token is missing. ") }
+    if fim.middle.is_none() { lost.push("middle token is missing. ") }
+    if !lost.is_empty() { fail unsupported("Infill is not supported by this model: $lost") }
+
+    let values = read_body(body)?
+    let extra: Vec<bllama.json.Json> = []
+    if values.get("input_extra") is .Some(given) {
+        let .List(items) = given else { fail invalid("\"input_extra\" must be an array of {\"filename\": string, \"text\": string}") }
+        for item in items {
+            if !(item.get("text") is .Some(.Text(_))) { fail invalid("extra_context chunk must contain a \"text\" field with a string value") }
+            if item.get("filename") is .Some(name) { if !(name is .Text(_)) { fail invalid("extra_context chunk's \"filename\" field must be a string") } }
+        }
+        extra = items.clone()
+    }
+    let prompt = e.tokenizer.encode_part(text_or(values, "prompt", ""), true)
+    let .Some(before) = values.get("input_prefix") else { fail invalid(missing("input_prefix")) }
+    let .Some(after) = values.get("input_suffix") else { fail invalid(missing("input_suffix")) }
+    let tokens = e.infill_prompt(e.mixed(before, false, false)?, e.mixed(after, false, false)?, extra, prompt)
+    e.plan(values, [tokens], .Raw, seed, key)?
+}
+
+/// The prompt that asks for the middle: other files, the end of `before`, `prompt`, and the start of `after`.
+fn Engine.infill_prompt(e: Engine, before: [i64], after: [i64], extra: [bllama.json.Json], prompt: [u32]) -> Vec<u32> {
+    let t: view bllama.tokenizer.Tokenizer = e.tokenizer
+    let fim = t.fim
+    let files: Vec<u32> = []
+    if fim.repo is .Some(id) {
+        files.push(id)
+        files.append_copy(t.encode_part("myproject\n", false))
+    }
+    for chunk in extra {
+        if fim.file is .Some(id) {
+            files.push(id)
+            files.append_copy(t.encode_part("${text_or(chunk, "filename", "tmp")}\n", false))
+        } else {
+            files.append_copy(t.encode_part("\n\n--- snippet ---\n\n", false))
+        }
+        files.append_copy(t.encode_part(text_or(chunk, "text", ""), false))
+    }
+    if fim.file is .Some(id) {
+        files.push(id)
+        files.append_copy(t.encode_part("filename\n", false))
+    }
+
+    let quarter = INFILL_BATCH / 4
+    let most_before = std.num.min(before.len(), 3 * quarter)
+    let room = quarter - std.num.min(quarter, 2 + prompt.len())
+    let most_after = std.num.min(after.len(), room)
+    // llama-server takes off twice its own limit on new tokens too, which is -1.
+    let most_files = std.num.min(files.len(), if e.ctx + 2 > INFILL_BATCH { e.ctx + 2 - INFILL_BATCH } else { 0 })
+
+    let out: Vec<u32> = files[files.len() - most_files..].to_vec()
+    if t.add_bos { out.push(t.bos) }
+    out.push(fim.before ?? 0)
+    for n in before[before.len() - most_before..] { out.push((n & 0xffffffff).to_u32()) }
+    for id in prompt { out.push(id) }
+    out.push(fim.after ?? 0)
+    for n in after[0..most_after] { out.push((n & 0xffffffff).to_u32()) }
+    out.push(fim.middle ?? 0)
+    out
+}
+
+/// The event for a part of a text reply: one token, or how far the prompt is. `times` has a comma before it.
+fn Reply.part(r: Reply, index: u64, text: str, done: u64, prompt: u64, id: u32, times: str, odds: str, progress: str) -> str {
+    let progress = if progress.is_empty() { "" } else { ",\"prompt_progress\":$progress" }
+    let raw = "{\"index\":$index,\"content\":${bllama.json.quoted(text)},\"tokens\":[$id],\"stop\":false,\"id_slot\":-1,"
+    raw.push("\"tokens_predicted\":$done,\"tokens_evaluated\":$prompt$times$progress")
+    if !odds.is_empty() { raw.push(",\"completion_probabilities\":[$odds]") }
+    raw.push("}")
+    if r.shape == .Raw { return "data: $raw\n\n" }
+    let logprobs = if odds.is_empty() { "null" } else { "{\"content\":[$odds]}" }
+    let choice = "{\"text\":${bllama.json.quoted(text)},\"index\":$index,\"logprobs\":$logprobs,\"finish_reason\":null}"
+    "data: ${r.text_head(choice)},\"id\":\"${r.id}\"${verbose_field(if r.verbose { raw } else { "" })}$times$progress}\n\n"
+}
+
+fn Reply.text_head(r: Reply, choices: str) -> str {
+    let out = "{\"choices\":[$choices],\"created\":${r.created},\"model\":${bllama.json.quoted(r.model)},"
+    out.push("\"system_fingerprint\":\"$FINGERPRINT\",\"object\":\"text_completion\"")
+    out
+}
+
+/// One choice of a complete reply. `odds` is a list of them, if any.
+fn text_choice(index: u64, text: str, odds: str, e: Ending) -> str {
+    let logprobs = if odds.is_empty() { "null" } else { "{\"content\":$odds}" }
+    "{\"text\":${bllama.json.quoted(text)},\"index\":$index,\"logprobs\":$logprobs,\"finish_reason\":\"${if e.ran_out() { "length" } else { "stop" }}\"}"
+}
+
+fn Reply.text_json(r: Reply, choices: str, used: Ending, timed: Ending, verbose: str) -> str {
+    "${r.text_head(choices)},\"usage\":${usage(used)},\"id\":\"${r.id}\"${verbose_field(verbose)},\"timings\":${timings(timed)}}"
+}
+
+/// The answer to a text request that does not stream. `all` has the replies of each job, and `odds` those of each token of
+/// each reply.
+pub fn Reply.whole_text(r: Reply, e: Engine, jobs: [Job], all: [Vec<Finished>], odds: [Vec<str>]) -> str {
+    let raws: Vec<str> = []
+    let choices: Vec<str> = []
+    let used = all[0][0].ending
+    used.generated = 0
+    let verbose = ""
+    for j in 0..all.len() {
+        for i in 0..all[j].len() {
+            let index = jobs[j].first + i
+            let end = all[j][i].ending
+            let kept = end.kept_odds(odds[index])
+            used.generated += end.generated
+            if r.shape == .Raw || r.verbose && index == 0 {
+                let raw = e.verbose_json(jobs[j], i, all[j][i], kept)
+                if index == 0 { verbose = raw.clone() }
+                raws.push(raw)
+            }
+            let list = if kept.is_empty() { "" } else { list_of(kept.to_vec()) }
+            choices.push(text_choice(index, std.text.from_utf8_lossy(all[j][i].written.text), list, end))
+        }
+    }
+    if r.shape == .Raw { return if raws.len() == 1 { raws[0].clone() } else { list_of(raws) } }
+    r.text_json(std.text.join(choices, ","), used, all[0][0].ending, if r.verbose { verbose } else { "" })
+}

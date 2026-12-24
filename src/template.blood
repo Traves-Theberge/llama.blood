@@ -706,6 +706,9 @@ pub struct Templates {
     pub add_bos: bool,
     pub add_eos: bool,
     pub specials: Map<str, u32>,
+    /// What the templates were read from. The second one can be empty.
+    pub source: str,
+    pub tool_source: str,
 }
 
 const CHATML: str = "{%- for message in messages -%}\n  {{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' -}}\n{%- endfor -%}\n{%- if add_generation_prompt -%}\n  {{- '<|im_start|>assistant\n' -}}\n{%- endif -%}"
@@ -728,7 +731,8 @@ pub fn Templates.new(source: str, tool_source: str, bos: str, eos: str, now: bll
         } }
         if read { with_tools = .Some(t) }
     }
-    Templates { usual, with_tools, add_bos: false, add_eos: false, specials: Map.new() }
+    let read_tools_too = with_tools.is_some()
+    Templates { usual, with_tools, add_bos: false, add_eos: false, specials: Map.new(), source: text, tool_source: if read_tools_too { tool_source.clone() } else { "" } }
 }
 
 /// Reads the templates for the vocabulary `t`.

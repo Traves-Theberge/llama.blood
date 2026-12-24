@@ -27,6 +27,15 @@ pub fn not_found() -> ApiError {
     ApiError { status: 404, kind: "not_found_error", message: "File Not Found", sizes: .None }
 }
 
+pub fn unsupported(message: str) -> ApiError {
+    ApiError { status: 501, kind: "not_supported_error", message: message.clone(), sizes: .None }
+}
+
+/// The error for a page that llama-server only has with other options.
+pub fn disabled() -> ApiError {
+    ApiError { status: 403, kind: "feature_disabled", message: "this feature is disabled", sizes: .None }
+}
+
 pub fn unavailable(message: str) -> ApiError {
     ApiError { status: 503, kind: "unavailable_error", message: message.clone(), sizes: .None }
 }
@@ -55,6 +64,11 @@ fn too_long(count: u64, ctx: u64) -> ApiError {
 }
 
 pub fn ApiError.json(e: ApiError) -> str {
+    // llama-server writes these two in another order.
+    if e.status == 403 || e.status == 404 {
+        let code = if e.status == 404 { ",\"code\":404" } else { "" }
+        return "{\"error\":{\"message\":${bllama.json.quoted(e.message)},\"type\":${bllama.json.quoted(e.kind)}$code}}"
+    }
     let sizes = if e.sizes is .Some((prompt, ctx)) { ",\"n_prompt_tokens\":$prompt,\"n_ctx\":$ctx" } else { "" }
     "{\"error\":{\"code\":${e.status},\"message\":${bllama.json.quoted(e.message)},\"type\":${bllama.json.quoted(e.kind)}$sizes}}"
 }
@@ -281,10 +295,11 @@ pub struct Piece {
     pub written: bllama.turn.Written,
     /// The token's odds as JSON, if the request asked for them.
     pub odds: str,
-    /// Whether this is the reply's first token.
-    pub first: bool,
-    /// The speed so far, if the request asked for it or the token completed a stop string.
-    pub timings: std.Option<Ending>,
+    /// The token itself. The text can have others before it, which were half a character.
+    pub id: u32,
+    pub so_far: Ending,
+    /// Whether to tell the speed so far, because the request asked for it or the token completed a stop string.
+    pub timed: bool,
 }
 
 /// How far the prompt is.
@@ -303,7 +318,7 @@ pub struct Finished { pub ending: Ending, pub written: bllama.turn.Written, pub 
 
 /// What ended a reply.
 @derive(Copy, Eq, Show)
-pub enum Stop { Model, Word, Limit }
+pub enum Stop { Model, Word, Limit, Nothing }
 
 /// llama-server's name for it.
 fn Stop.name(s: Stop) -> str {
@@ -311,6 +326,7 @@ fn Stop.name(s: Stop) -> str {
         .Model => "eos",
         .Word => "word",
         .Limit => "limit",
+        .Nothing => "none",
     }
 }
 
@@ -391,6 +407,7 @@ const PROGRESS_STEP: u64 = 2048
 pub fn Engine.generate<L: Listener>(e: Engine, mut slots: Vec<Slot>, job: Job, mut listener: L) -> Vec<Finished>
 needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
     let r: view Request = job.request
+    if job.prompt.is_empty() { return e.answer_nothing(slots[0], job, mut listener)? }
     let start = std.sys.Clock.now()
     let cached = e.run_prompt(mut slots[0], job, start, mut listener)?
     let prompt_end = std.sys.Clock.now()
@@ -415,18 +432,13 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
             if r.progress && voices[i].end.generated == 0 {
                 let now = std.sys.Clock.now()
                 let p = Progress { total: end.prompt_tokens, cached, processed: end.prompt_tokens, time: now - start }
-                listener.progress(i, p, if r.timings { .Some(end) } else { .None })
+                listener.progress(job.first + i, p, if r.timings { .Some(end) } else { .None })
             }
             e.speak(mut slots[i], job, i, mut voices[i], prompt_end, mut listener)?
             if !voices[i].open {
                 voices[i].end.held = slots[i].session.pos
                 let end = voices[i].end
-                let verbose = if r.verbose && r.stream {
-                    e.verbose_json(job, i, Finished { ending: end, written: bllama.turn.Written.new(), tokens: [] }, [])
-                } else {
-                    ""
-                }
-                listener.done(i, end, verbose) catch { why => fail .Failed { why } }
+                listener.done(job.first + i, end, e.last_report(job, i, end)) catch { why => fail .Failed { why } }
                 left -= 1
             }
         }
@@ -435,6 +447,23 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
     for i in 1..r.replies { let _ = slots[i].rewind([0], false) }
     let out: Vec<Finished> = []
     for v in voices { out.push(Finished { ending: v.end, written: v.out.all.clone(), tokens: v.tokens.clone() }) }
+    out
+}
+
+/// What the end of a stream tells about how the reply at `index` was made, if anything.
+fn Engine.last_report(e: Engine, job: Job, index: u64, end: Ending) -> str {
+    if !job.request.stream || !(job.request.verbose || job.shape == .Raw) { return "" }
+    e.verbose_json(job, index, Finished { ending: end, written: bllama.turn.Written.new(), tokens: [] }, [])
+}
+
+/// Like llama-server, an empty prompt gets empty replies.
+fn Engine.answer_nothing<L: Listener>(e: Engine, s: Slot, job: Job, mut listener: L) -> Vec<Finished> fails { GenerateError } {
+    let out: Vec<Finished> = []
+    let end = Ending { stop: .Nothing, slot: s.id, held: s.session.pos, ..Ending.start(0) }
+    for i in 0..job.request.replies {
+        listener.done(job.first + i, end, e.last_report(job, i, end)) catch { why => fail .Failed { why } }
+        out.push(Finished { ending: end, written: bllama.turn.Written.new(), tokens: [] })
+    }
     out
 }
 
@@ -449,7 +478,7 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
         if r.progress && (at - cached) % PROGRESS_STEP == 0 {
             let time = std.sys.Clock.now() - start
             let so_far = Ending { prompt_tokens: at, prompt_time: if at == cached { 0 } else { time }, ..Ending.start(cached) }
-            listener.progress(0, Progress { total: prompt.len(), cached, processed: at, time }, if r.timings { .Some(so_far) } else { .None })
+            listener.progress(job.first, Progress { total: prompt.len(), cached, processed: at, time }, if r.timings { .Some(so_far) } else { .None })
         }
         if at + 1 >= prompt.len() { break }
         if listener.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
@@ -491,8 +520,7 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
             for i in 0..r.stops.len() { if v.end.word.is_none() && r.stops[i] == stop { v.end.word = .Some(i) } }
             v.end.stop_tokens = e.tokenizer.encode_part(std.text.from_utf8_lossy(stop), false).len()
         }
-        let timings: std.Option<Ending> = if r.timings || !v.open { .Some(v.end) } else { .None }
-        listener.text(reply, Piece { written, odds, first: v.end.generated == 1, timings }) catch { why => fail .Failed { why } }
+        listener.text(job.first + reply, Piece { written, odds, id, so_far: v.end, timed: r.timings || !v.open }) catch { why => fail .Failed { why } }
     }
     if !e.shift && s.session.pos + 1 >= e.ctx {
         v.open = false
@@ -553,14 +581,29 @@ fn Ending.start(cached: u64) -> Ending {
 fn unrunnable(why: bllama.model.ModelError) -> GenerateError { .Failed { why: internal("Cannot run the model: $why") } }
 
 /// What every part of one reply repeats.
-pub struct Reply { pub id: str, pub created: u64, pub model: str }
-
-/// The ID is made from `random`, which should have at least 16 bytes.
-pub fn Reply.new(model: str, created: u64, random: [u8]) -> Reply {
-    Reply { id: "chatcmpl-${bllama.turn.letters(random)}", created, model: model.clone() }
+pub struct Reply {
+    pub id: str,
+    pub created: u64,
+    pub model: str,
+    pub shape: Shape,
+    pub verbose: bool,
+    /// The request's stop strings.
+    priv stops: Vec<Vec<u8>>,
 }
 
-fn finish_reason(e: Ending, t: bllama.turn.Turn) -> str { if e.stop == .Limit { "length" } else if t.reply.calls.is_empty() { "stop" } else { "tool_calls" } }
+/// The ID is made from `random`, which should have at least 16 bytes.
+pub fn Reply.new(model: str, created: u64, random: [u8], job: Job) -> Reply {
+    let r: view Request = job.request
+    Reply {
+        id: "chatcmpl-${bllama.turn.letters(random)}", created, model: model.clone(), shape: job.shape, verbose: r.verbose,
+        stops: r.stops.clone(),
+    }
+}
+
+fn finish_reason(e: Ending, t: bllama.turn.Turn) -> str { if e.ran_out() { "length" } else if t.reply.calls.is_empty() { "stop" } else { "tool_calls" } }
+
+/// Whether the reply ended for another reason than its text.
+fn Ending.ran_out(e: Ending) -> bool { e.stop == .Limit || e.stop == .Nothing }
 
 fn usage(e: Ending) -> str {
     "{\"completion_tokens\":${e.generated},\"prompt_tokens\":${e.prompt_tokens},\"total_tokens\":${e.generated + e.prompt_tokens},\"prompt_tokens_details\":{\"cached_tokens\":${e.cached}}}"
@@ -616,30 +659,54 @@ fn Reply.chunk(r: Reply, choices: str, extra: str) -> str {
 }
 
 /// The event that tells how far the prompt is.
-pub fn Reply.progress_event(r: Reply, index: u64, p: Progress, so_far: std.Option<Ending>) -> str {
+pub fn Reply.progress_event(r: Reply, index: u64, p: Progress, so_far: std.Option<Ending>, mut turn: bllama.turn.Turn) -> str {
     let times = if so_far is .Some(e) { ",\"timings\":${timings(e)}" } else { "" }
-    let progress = "{\"total\":${p.total},\"cache\":${p.cached},\"processed\":${p.processed},\"time_ms\":${p.time / 1000000}}"
-    r.chunk("{\"finish_reason\":null,\"index\":$index,\"delta\":{\"role\":\"assistant\",\"content\":null}}", "$times,\"prompt_progress\":$progress")
+    match r.shape {
+        .Raw | .Text => return r.part(index, "", 0, p.total, 0, times, "", p.json()),
+        .Messages => return "",
+        .Responses => return r.response_progress(index, "$times,\"prompt_progress\":${p.json()}", mut turn.told),
+        .Chat => {},
+    }
+    r.chunk("{\"finish_reason\":null,\"index\":$index,\"delta\":{\"role\":\"assistant\",\"content\":null}}", "$times,\"prompt_progress\":${p.json()}")
+}
+
+fn Progress.json(p: Progress) -> str {
+    "{\"total\":${p.total},\"cache\":${p.cached},\"processed\":${p.processed},\"time_ms\":${p.time / 1000000}}"
 }
 
 /// The events for one token of the reply at `index`, whose text is added to `turn`. The first one also names the role. There may be none.
 pub fn Reply.events(r: Reply, index: u64, p: Piece, mut turn: bllama.turn.Turn) -> str fails { ApiError } {
+    let times = if p.timed { ",\"timings\":${timings(p.so_far)}" } else { "" }
+    match r.shape {
+        .Raw | .Text => {
+            return r.part(index, std.text.from_utf8_lossy(p.written.text), p.so_far.generated, p.so_far.prompt_tokens, p.id, times, p.odds, "")
+        },
+        .Messages => return r.message_events(p, mut turn)?,
+        .Responses => return r.response_events(index, p, mut turn)?,
+        .Chat => {},
+    }
     let changes = turn.add(p.written, false) catch { why => fail told(why) }
     let deltas: Vec<str> = []
-    if p.first { deltas.push("{\"role\":\"assistant\",\"content\":null}") }
+    if p.so_far.generated == 1 { deltas.push("{\"role\":\"assistant\",\"content\":null}") }
     for c in changes { deltas.push(c.json()) }
     let out = ""
     for i in 0..deltas.len() {
         let last = i + 1 == deltas.len()
         let odds = if last && !p.odds.is_empty() { ",\"logprobs\":{\"content\":[${p.odds}]}" } else { "" }
-        let times = if last && p.timings is .Some(at) { ",\"timings\":${timings(at)}" } else { "" }
-        out.push(r.chunk("{\"finish_reason\":null,\"index\":$index,\"delta\":${deltas[i]}$odds}", times))
+        out.push(r.chunk("{\"finish_reason\":null,\"index\":$index,\"delta\":${deltas[i]}$odds}", if last { times } else { "" }))
     }
     out
 }
 
-/// Everything after the last token of the reply at `index`. The first event has `verbose` as its `__verbose`, if there is any.
+/// Everything after the last token of the reply at `index`. For chats, the first event has `verbose` as its `__verbose`, if there is any.
 pub fn Reply.last_events(r: Reply, index: u64, e: Ending, mut t: bllama.turn.Turn, include_usage: bool, verbose: str) -> str fails { ApiError } {
+    match r.shape {
+        .Raw => return "data: $verbose\n\n",
+        .Text => return "data: ${r.text_json(text_choice(index, "", "", e), e, e, verbose)}\n\n",
+        .Messages => return r.last_message_events(e, mut t)?,
+        .Responses => return r.last_response_events(index, e, mut t)?,
+        .Chat => {},
+    }
     let changes = t.add(bllama.turn.Written.new(), true) catch { why => fail told(why) }
     let done = "{\"finish_reason\":\"${finish_reason(e, t)}\",\"index\":$index,\"delta\":{}}"
     let times = ",\"timings\":${timings(e)}"
@@ -657,8 +724,12 @@ pub fn Reply.last_events(r: Reply, index: u64, e: Ending, mut t: bllama.turn.Tur
     out
 }
 
-/// Ends a stream.
-pub const DONE: str = "data: [DONE]\n\n"
+/// Ends a stream. Only some of the APIs have an event for that.
+pub fn Shape.done(s: Shape) -> str { if s == .Chat || s == .Text { "data: [DONE]\n\n" } else { "" } }
 
 /// Ends a stream that failed.
-pub fn ApiError.event(e: ApiError) -> str { "data: ${e.json()}\n\n" }
+pub fn ApiError.event(e: ApiError, shape: Shape) -> str {
+    let whole = e.json()
+    // Anthropic's event names the error, so that llama-server gives only what is inside.
+    if shape == .Messages { "event: error\ndata: ${whole["{\"error\":".len()..whole.len() - 1]}\n\n" } else { "data: $whole\n\n" }
+}
