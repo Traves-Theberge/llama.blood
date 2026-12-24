@@ -97,23 +97,28 @@ fn round_small() -> str {
     kernel("round_small", 4, b)
 }
 
-/// Rounds blocks of 256 values: `round_large(values, bytes, scales, blocks, sums)`. See `Activations.set_q8_k`.
+/// Rounds blocks of 256 values: `round_large(values, bytes, scales, blocks, sums)`. See `Activations.set_q8_k`. The 16 threads of
+/// a block take 16 values each, in groups of `LARGE_THREADS`.
 fn round_large() -> str {
-    let b = "${place("%r3", "1")}${address("%d20", "%d0", "%r20", "1024")}${address("%d21", "%d1", "%r20", "256")}${address("%d22", "%d2", "%r20", "4")}"
-    b.push("${address("%d23", "%d4", "%r20", "64")}mov.u64 %d24, %d20;\nmov.f32 %f40, 0f00000000;\nmov.f32 %f44, 0f00000000;\nmov.u32 %r30, 16;\n")
-    // The first of the values that are furthest from zero, with its sign.
-    let look = load_floats(0, 16, "%d24", 0)
-    for i in 0..16u64 { look.push("abs.f32 %f41, %f$i;\nsetp.gt.f32 %p3, %f41, %f40;\nselp.f32 %f40, %f41, %f40, %p3;\nselp.f32 %f44, %f$i, %f44, %p3;\n") }
-    b.push(repeat("look", "%r30", "${look}add.u64 %d24, %d24, 64;\n"))
+    let b = ".shared .align 16 .b8 kept[${LARGE_THREADS * 8}];\n${place("4294967295", "1")}shr.u32 %r25, %r20, 4;\nsetp.ge.u32 %p5, %r25, %r3;\nand.b32 %r26, %r20, 15;\nmov.u32 %r24, %tid.x;\n"
+    b.push("mov.u64 %d27, kept;\n${address("%d28", "%d27", "%r24", "8")}mov.f32 %f40, 0f00000000;\nmov.f32 %f44, 0f00000000;\n@%p5 bra found;\n")
+    b.push("${address("%d20", "%d0", "%r20", "64")}${load_floats(0, 16, "%d20", 0)}")
+    // The first of the values that are furthest from zero, with its sign: of this thread's, then of the block's.
+    for i in 0..16u64 { b.push("abs.f32 %f41, %f$i;\nsetp.gt.f32 %p3, %f41, %f40;\nselp.f32 %f40, %f41, %f40, %p3;\nselp.f32 %f44, %f$i, %f44, %p3;\n") }
+    b.push("st.shared.f32 [%d28], %f40;\nst.shared.f32 [%d28+4], %f44;\nfound:\nbar.sync 0;\n@%p5 ret;\n")
+    b.push("and.b32 %r27, %r24, 4294967280;\n${address("%d28", "%d27", "%r27", "8")}mov.f32 %f40, 0f00000000;\nmov.f32 %f44, 0f00000000;\n")
+    for i in 0..16u64 { b.push("ld.shared.f32 %f41, [%d28+${i * 8}];\nld.shared.f32 %f45, [%d28+${i * 8 + 4}];\nsetp.gt.f32 %p3, %f41, %f40;\nselp.f32 %f40, %f41, %f40, %p3;\nselp.f32 %f44, %f45, %f44, %p3;\n") }
     b.push("div.rn.f32 %f43, ${float(-127.0)}, %f44;\ndiv.rn.f32 %f42, ${float(1.0)}, %f43;\nsetp.eq.f32 %p3, %f44, 0f00000000;\n")
-    b.push("selp.f32 %f43, 0f00000000, %f43, %p3;\nselp.f32 %f42, 0f00000000, %f42, %p3;\nst.global.f32 [%d22], %f42;\nmov.u32 %r30, 16;\n")
-    let round = "${load_floats(0, 16, "%d20", 0)}mov.u32 %r31, 0;\n"
-    for i in 0..16u64 { round.push("mul.rn.f32 %f$i, %f$i, %f43;\ncvt.rni.s32.f32 %r${40 + i}, %f$i;\nadd.s32 %r31, %r31, %r${40 + i};\n") }
-    for w in 0..4u64 { round.push(pack(80 + w, 40 + w * 4)) }
-    round.push("st.global.v4.u32 [%d21], {%r80, %r81, %r82, %r83};\nst.global.u32 [%d23], %r31;\nadd.u64 %d20, %d20, 64;\nadd.u64 %d21, %d21, 16;\nadd.u64 %d23, %d23, 4;\n")
-    b.push(repeat("round", "%r30", round))
+    b.push("selp.f32 %f43, 0f00000000, %f43, %p3;\nselp.f32 %f42, 0f00000000, %f42, %p3;\nmov.u32 %r31, 0;\n")
+    for i in 0..16u64 { b.push("mul.rn.f32 %f$i, %f$i, %f43;\ncvt.rni.s32.f32 %r${40 + i}, %f$i;\nadd.s32 %r31, %r31, %r${40 + i};\n") }
+    for w in 0..4u64 { b.push(pack(80 + w, 40 + w * 4)) }
+    b.push("${address("%d21", "%d1", "%r20", "16")}${address("%d23", "%d4", "%r20", "4")}st.global.v4.u32 [%d21], {%r80, %r81, %r82, %r83};\nst.global.u32 [%d23], %r31;\n")
+    b.push("setp.ne.u32 %p3, %r26, 0;\n@%p3 ret;\n${address("%d22", "%d2", "%r25", "4")}st.global.f32 [%d22], %f42;\n")
     kernel("round_large", 5, b)
 }
+
+/// Threads in a group of `round_large`.
+pub const LARGE_THREADS: u64 = 128
 
 // `dot_*(out, numbers, heads, vectors, scales, sums, vectors' count, rows, blocks or values / 32, stride, head_stride,
 // bytes from vector to vector, bytes from scales to scales)`. Each thread multiplies a row with a vector.

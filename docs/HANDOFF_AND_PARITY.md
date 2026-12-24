@@ -17,7 +17,7 @@
 - SentencePiece / GPT-2 BPE tokenizer & streaming UTF-8 decoder (`src/tokenizer.blood`)
 - Llama Transformer graph, RoPE, GQA, SwiGLU, and KV-cache scheduler (`src/model.blood`)
 - Sampler pipeline (`src/sampler.blood`)
-- Streaming CLI (`src/main.blood`) and HTTP/SSE server (`src/server.blood`)
+- Streaming CLI (`tools/cli/main.blood`) and HTTP/SSE server (`src/server.blood`)
 - CPU F32 & quantized (`Q4_0`, `Q8_0`, `Q4_K`, `Q6_K`) kernels (`src/backend.blood`)
 - Property-based fuzz tests (`tests/fuzz_gguf.blood`) and finite-state KV proofs (`tests/verify_kv.blood`)
 
@@ -171,7 +171,7 @@ Canonical block definitions live in `ggml-org/ggml/include/ggml.h`, `src/ggml-co
 ### Phase 5 — Sampling, Streaming CLI & HTTP/SSE Server (Items 13–15, 18)
 
 1. **Sampler Chain (`src/sampler.blood`):** `llama.cpp`'s default order, ported from `src/llama-sampler.cpp`: penalties, DRY, top-n-sigma, top-k, typical, top-p, min-p, XTC, dynamic temperature, then a draw with `std::mt19937`. Mirostat 1 and 2 replace everything but the temperature. A grammar (`src/grammar.blood`) is asked as in llama.cpp: first about the picked token alone, and only if it is refused about all of them.
-2. **CLI (`src/main.blood` — `bllama-cli`):** `@derive` CLI flag parsing (`-m/--model`, `-p/--prompt`, `-n/--max-tokens`, `-t/--temp`) + streaming UTF-8 piece output to stdout.
+2. **CLI (`tools/cli/main.blood` — `bllama-cli`):** `@derive` CLI flag parsing (`-m/--model`, `-p/--prompt`, `-n/--max-tokens`, `-t/--temp`) + streaming UTF-8 piece output to stdout.
 3. **HTTP/SSE Server (`src/server.blood` — `bllama-server`):**
    - Expose `POST /v1/chat/completions` with OpenAI-compatible `chat.completion.chunk` SSE frames (`id`, `object`, `created`, `model`, `choices[0].delta`), terminating with `data: [DONE]\n\n`.
    - Wrap each request in a structured concurrency timeout/cancellation scope so client disconnects stop token generation immediately.

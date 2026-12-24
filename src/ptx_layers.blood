@@ -5,7 +5,7 @@ namespace bllama.ptx
 
 /// Every program of this file.
 pub fn layers() -> str {
-    "${measure()}${normalize()}${add_vector()}${scale()}${rotate()}${store()}${score()}${peak()}${weigh()}${total()}${mix()}${gate("gate_silu", 3, silu())}${gate("gate_gelu", 4, gelu())}"
+    "${measure()}${square()}${measure_long()}${normalize()}${add_vector()}${scale()}${rotate()}${store()}${score()}${score_tile()}${peak()}${weigh()}${total()}${mix()}${mix_tile()}${gate("gate_silu", 3, silu())}${gate("gate_gelu", 4, gelu())}"
 }
 
 /// `%f<to> = exp(%f<x>)` for 32-bit numbers, like `bllama.mathf.exp`. Changes `%f100` to `%f112` and `%r190` to `%r193`.
@@ -24,16 +24,47 @@ fn exp(to: u64, x: u64) -> str {
     b
 }
 
-/// The first half of `normalize`: `measure(x, scales, vectors, values, eps)` finds what each vector is multiplied by.
-fn measure() -> str {
+/// Adds up the squares of the `%r3` values at `%d20` in `%g0`, in order.
+fn add_squares() -> str {
     let body = load_floats(0, 32, "%d20", 0)
     for i in 0..32u64 { body.push("mul.rn.f32 %f40, %f$i, %f$i;\ncvt.f64.f32 %g1, %f40;\nadd.rn.f64 %g0, %g0, %g1;\n") }
-    let b = "${place("%r2", "1")}mul.lo.u32 %r25, %r20, %r3;\n${address("%d20", "%d0", "%r25", "4")}${address("%d21", "%d1", "%r20", "4")}"
-    b.push("mov.f64 %g0, 0d0000000000000000;\nshr.u32 %r26, %r3, 5;\n${repeat("sum", "%r26", "${body}add.u64 %d20, %d20, 128;\n")}")
+    let b = "mov.f64 %g0, 0d0000000000000000;\nshr.u32 %r26, %r3, 5;\n${repeat("sum", "%r26", "${body}add.u64 %d20, %d20, 128;\n")}"
     b.push("and.b32 %r26, %r3, 31;\n${repeat("rest", "%r26", "ld.global.f32 %f0, [%d20];\nmul.rn.f32 %f40, %f0, %f0;\ncvt.f64.f32 %g1, %f40;\nadd.rn.f64 %g0, %g0, %g1;\nadd.u64 %d20, %d20, 4;\n")}")
-    b.push("cvt.rn.f64.u32 %g1, %r3;\ndiv.rn.f64 %g0, %g0, %g1;\ncvt.rn.f32.f64 %f40, %g0;\nmov.b32 %f41, %r4;\nadd.rn.f32 %f40, %f40, %f41;\n")
-    b.push("sqrt.rn.f32 %f40, %f40;\ndiv.rn.f32 %f40, ${float(1.0)}, %f40;\nst.global.f32 [%d21], %f40;\n")
+    b
+}
+
+/// The first half of `normalize`: `measure(x, scales, vectors, values, eps)` finds what each vector is multiplied by.
+fn measure() -> str {
+    let b = "${place("%r2", "1")}mul.lo.u32 %r25, %r20, %r3;\n${address("%d20", "%d0", "%r25", "4")}${address("%d21", "%d1", "%r20", "4")}${add_squares()}"
+    b.push("cvt.rn.f64.u32 %g1, %r3;\ndiv.rn.f64 %g0, %g0, %g1;\ncvt.rn.f32.f64 %f40, %g0;\n$FINISH")
     kernel("measure", 5, b)
+}
+
+/// Turns the mean of the squares, `%f40`, into the scale.
+const FINISH: str = "mov.b32 %f41, %r4;\nadd.rn.f32 %f40, %f40, %f41;\nsqrt.rn.f32 %f40, %f40;\ndiv.rn.f32 %f40, 0f3F800000, %f40;\nst.global.f32 [%d21], %f40;\n"
+
+/// Most values in a vector for `measure_long`.
+pub const LONGEST: u64 = 8192
+
+/// `square(x, sums, count)` adds up the squares of every 32 values.
+fn square() -> str {
+    let b = "${place("%r2", "1")}${address("%d20", "%d0", "%r20", "128")}${address("%d21", "%d1", "%r20", "8")}${load_floats(0, 32, "%d20", 0)}mov.f64 %g0, 0d0000000000000000;\n"
+    for i in 0..32u64 { b.push("mul.rn.f32 %f40, %f$i, %f$i;\ncvt.f64.f32 %g1, %f40;\nadd.rn.f64 %g0, %g0, %g1;\n") }
+    kernel("square", 3, "${b}st.global.f64 [%d21], %g0;\n")
+}
+
+/// `measure_long(x, scales, vectors, values, eps, sums)` is `measure` for vectors whose `square` is known.
+///
+/// Adding numbers that aren't negative in another order changes the F64 sum by a tiny part of itself: less than 2^-39 for up to
+/// `LONGEST` values, since each of the two sums is off by at most that many roundings of 2^-53. The mean becomes an F32. If that
+/// is the same for everything within 2^-38, it is the same for the CPU's order too. If not, this adds them up in that order.
+fn measure_long() -> str {
+    let b = "${place("%r2", "1")}shr.u32 %r26, %r3, 5;\nmul.lo.u32 %r27, %r20, %r26;\n${address("%d22", "%d5", "%r27", "8")}${address("%d21", "%d1", "%r20", "4")}mov.f64 %g0, 0d0000000000000000;\n"
+    b.push("${repeat("part", "%r26", "ld.global.f64 %g1, [%d22];\nadd.rn.f64 %g0, %g0, %g1;\nadd.u64 %d22, %d22, 8;\n")}cvt.rn.f64.u32 %g2, %r3;\n")
+    b.push("div.rn.f64 %g0, %g0, %g2;\nmul.rn.f64 %g3, %g0, 0d3D90000000000000;\nsub.rn.f64 %g4, %g0, %g3;\nadd.rn.f64 %g5, %g0, %g3;\n")
+    b.push("cvt.rn.f32.f64 %f40, %g4;\ncvt.rn.f32.f64 %f42, %g5;\nsetp.eq.f32 %p3, %f40, %f42;\n@%p3 bra known;\n")
+    b.push("mul.lo.u32 %r25, %r20, %r3;\n${address("%d20", "%d0", "%r25", "4")}${add_squares()}div.rn.f64 %g0, %g0, %g2;\ncvt.rn.f32.f64 %f40, %g0;\nknown:\n$FINISH")
+    kernel("measure_long", 6, b)
 }
 
 /// The second half: `normalize(out, x, scales, weights, vectors, values)`.
@@ -155,4 +186,62 @@ fn gelu() -> str {
     let b = "cvt.rn.f16.f32 %h0, %f0;\ncvt.u32.u16 %r25, %h0;\n${address("%d22", "%d3", "%r25", "2")}ld.global.b16 %h1, [%d22];\ncvt.f32.f16 %f2, %h1;\n"
     b.push("setp.ge.f32 %p3, %f0, ${float(10.0)};\nselp.f32 %f2, %f0, %f2, %p3;\nmul.rn.f32 %f2, %f2, %f1;\nsetp.le.f32 %p3, %f0, ${float(-10.0)};\nselp.f32 %f0, 0f00000000, %f2, %p3;\n")
     b
+}
+
+/// Tokens for each thread of `score_tile` and `mix_tile`.
+pub const TOGETHER: u64 = 4
+
+/// The numbers of the tokens that a thread works on, in `%r40` and so on: `TOGETHER` from `%r<first>` times that on. Those beyond
+/// the last, which is before `%r<count>`, are the last one again, and get the same results twice.
+fn tokens(first: u64, count: u64) -> str {
+    let b = "sub.u32 %r39, %r$count, 1;\nmul.lo.u32 %r38, %r$first, $TOGETHER;\n"
+    for i in 0..TOGETHER { b.push("add.u32 %r${40 + i}, %r38, $i;\nmin.u32 %r${40 + i}, %r${40 + i}, %r39;\n") }
+    b
+}
+
+/// `score` for several tokens in each thread, which loads a key once for all of them. Heads must have a multiple of 32 values.
+fn score_tile() -> str {
+    let b = "add.u32 %r30, %r5, ${TOGETHER - 1};\ndiv.u32 %r30, %r30, $TOGETHER;\nmul.lo.u32 %r30, %r30, %r6;\n${place("%r10", "%r30")}"
+    b.push("div.u32 %r26, %r21, %r6;\nrem.u32 %r27, %r21, %r6;\n${tokens(26, 5)}shr.u32 %r31, %r20, 5;\nand.b32 %r32, %r20, 31;\nshr.u32 %r33, %r10, 5;\nmov.u32 %r34, 0;\n")
+    for i in 0..TOGETHER {
+        b.push("mad.lo.u32 %r${50 + i}, %r${40 + i}, %r6, %r27;\nmad.lo.u32 %r29, %r${50 + i}, %r10, %r20;\n${address("%d${30 + i}", "%d0", "%r29", "4")}")
+        b.push("mul.lo.u32 %r29, %r${50 + i}, %r8;\n${address("%d${40 + i}", "%d1", "%r29", "4")}")
+        // Whether the token sees the cell, in `%r<60 + i>`.
+        b.push("${address("%d21", "%d3", "%r${40 + i}", "4")}ld.global.u32 %r28, [%d21];\nsetp.lt.u32 %p3, %r20, %r28;\nselp.b32 %r${60 + i}, 1, 0, %p3;\n")
+        b.push("setp.eq.u64 %p3, %d4, 0;\n@%p3 bra whole$i;\nmad.lo.u32 %r29, %r33, %r${40 + i}, %r31;\n${address("%d21", "%d4", "%r29", "4")}ld.global.u32 %r29, [%d21];\n")
+        b.push("shr.u32 %r29, %r29, %r32;\nand.b32 %r29, %r29, 1;\nxor.b32 %r29, %r29, 1;\nand.b32 %r${60 + i}, %r${60 + i}, %r29;\nwhole$i:\nor.b32 %r34, %r34, %r${60 + i};\n")
+    }
+    b.push("${clear_floats(0, 32 * TOGETHER)}setp.eq.u32 %p3, %r34, 0;\n@%p3 bra hidden;\n")
+    b.push("div.u32 %r29, %r27, %r7;\nmad.lo.u32 %r29, %r29, %r9, %r20;\nmul.lo.u32 %r29, %r29, %r8;\n${address("%d23", "%d2", "%r29", "4")}shr.u32 %r25, %r8, 5;\n")
+    let body = load_floats(160, 32, "%d23", 0)
+    for i in 0..TOGETHER {
+        body.push(load_floats(200, 32, "%d${40 + i}", 0))
+        for l in 0..32u64 { body.push("fma.rn.f32 %f${i * 32 + l}, %f${200 + l}, %f${160 + l}, %f${i * 32 + l};\n") }
+        body.push("add.u64 %d${40 + i}, %d${40 + i}, 128;\n")
+    }
+    b.push("${repeat("dot", "%r25", "${body}add.u64 %d23, %d23, 128;\n")}hidden:\nmov.b32 %f250, %r11;\n")
+    for i in 0..TOGETHER {
+        let f = i * 32
+        b.push("${sum32(f)}mul.rn.f32 %f$f, %f$f, %f250;\nsetp.eq.u32 %p3, %r${60 + i}, 0;\nselp.f32 %f$f, 0fFF800000, %f$f, %p3;\nst.global.f32 [%d${30 + i}], %f$f;\n")
+    }
+    kernel("score_tile", 12, b)
+}
+
+/// `mix` for several tokens in each thread, which loads the values once for all of them.
+fn mix_tile() -> str {
+    let b = "add.u32 %r31, %r4, ${TOGETHER - 1};\ndiv.u32 %r31, %r31, $TOGETHER;\nmul.lo.u32 %r30, %r5, %r7;\n${place("%r30", "%r31")}div.u32 %r26, %r20, %r7;\nrem.u32 %r27, %r20, %r7;\n${tokens(21, 4)}"
+    for i in 0..TOGETHER {
+        b.push("mad.lo.u32 %r25, %r${40 + i}, %r30, %r20;\n${address("%d${30 + i}", "%d0", "%r25", "4")}mad.lo.u32 %r28, %r${40 + i}, %r5, %r26;\n")
+        b.push("${address("%d21", "%d2", "%r28", "4")}ld.global.f32 %f${250 + i}, [%d21];\nmul.wide.u32 %d22, %r28, %r9;\nshl.b64 %d22, %d22, 2;\nadd.u64 %d${40 + i}, %d22, %d1;\n")
+    }
+    b.push("div.u32 %r29, %r26, %r6;\nmad.lo.u32 %r29, %r29, %r7, %r27;\nmul.wide.u32 %d23, %r29, %r8;\nshl.b64 %d23, %d23, 2;\nadd.u64 %d23, %d23, %d3;\nshr.u32 %r25, %r9, 5;\n")
+    let body = load_floats(160, 32, "%d23", 0)
+    for i in 0..TOGETHER {
+        body.push(load_floats(200, 32, "%d${40 + i}", 0))
+        for l in 0..32u64 { body.push("mul.rn.f32 %f${200 + l}, %f${200 + l}, %f${250 + i};\nfma.rn.f32 %f${i * 32 + l}, %f${200 + l}, %f${160 + l}, %f${i * 32 + l};\n") }
+        body.push("add.u64 %d${40 + i}, %d${40 + i}, 128;\n")
+    }
+    b.push("${clear_floats(0, 32 * TOGETHER)}${repeat("cells", "%r25", "${body}add.u64 %d23, %d23, 128;\n")}")
+    for i in 0..TOGETHER { b.push("${sum32(i * 32)}st.global.f32 [%d${30 + i}], %f${i * 32};\n") }
+    kernel("mix_tile", 10, b)
 }

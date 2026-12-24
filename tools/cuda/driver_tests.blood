@@ -57,7 +57,7 @@ test "a GPU multiplies like the CPU" {
 fn compare_products() needs { bllama.gpu.Accelerator, std.test.Asserts } {
     let random = bllama.mt19937.Random.new(20261224)
     for kind in [bllama.quant.F32, bllama.quant.F16, bllama.quant.Q8_0, bllama.quant.Q5_0, bllama.quant.Q4_0, bllama.quant.Q4_K, bllama.quant.Q6_K] {
-        for (cols, rows) in [(256u64, 8u64), (768, 131), (2048, 40), (120, 9)] {
+        for (cols, rows) in [(256u64, 8u64), (768, 131), (2048, 40), (4096, 72), (120, 9)] {
             // Only these two have rows that aren't made of blocks.
             if cols == 120 && kind != bllama.quant.F32 && kind != bllama.quant.F16 { continue }
             let file = rows_of(kind, cols, rows, mut random)

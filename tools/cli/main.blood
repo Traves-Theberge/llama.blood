@@ -1,5 +1,5 @@
 /// The `bllama-cli` program: Checklist Items #1 and #14.
-namespace bllama
+namespace bllama_cli
 
 /// Generates text from a GGUF model.
 @derive(cli.Command)
@@ -34,6 +34,8 @@ struct Args {
     ctx: u64,
     @cli.Command(short: "t", help: "Threads that do the maths; 0 uses half of the CPUs, and some CPUs always stay free", default: "0")
     threads: u64,
+    @cli.Command(help: "Most layers to run on an NVIDIA GPU, which gives the same results; as many as fit, or 0 for none", default: "0")
+    gpu_layers: u64,
     @cli.Command(help: "When the context is full, drop older tokens instead of stopping")
     context_shift: bool,
     @cli.Command(help: "How many prompt tokens a context shift keeps; -1 keeps them all", default: "0")
@@ -219,7 +221,7 @@ fails { std.sys.IoError, Failure } {
     if prompt_len > ctx - 4 {
         fail Failure { message: "the prompt has $prompt_len tokens, but the context only has room for ${ctx - 4}" }
     }
-    let session = bllama.model.Session.new(model.config, context_size(ctx, prompt_len, a.max_tokens))
+    let session = bllama.model.Session.new(model.config, bllama.kv.context_size(ctx, prompt_len, a.max_tokens))
     let logits = std.bytes.Bytes.new()
     for id in dump.prompt_tokens { if !bllama.vision.is_place(id) { sampler.accept(id) } }
     if prompt_len > 0 {
@@ -266,12 +268,6 @@ fails { std.sys.IoError, Failure } {
     if !a.tokens_out.is_empty() { std.sys.write_text(a.tokens_out, std.json.encode(dump))? }
 }
 
-/// How many tokens to make room for: `limit`, or fewer if the run cannot fill that many. A model
-/// file can claim a context of a million tokens, whose cache would not fit in memory.
-pub fn context_size(limit: u64, prompt: u64, generated: u64) -> u64 {
-    if prompt < limit && generated < limit - prompt { prompt + generated } else { limit }
-}
-
 fn step(m: bllama.model.Model, file: [u8], mut s: bllama.model.Session, id: u32) -> ()
 needs { bllama.backend.ComputeBackend } fails { Failure } {
     m.forward(file, mut s, id) catch { e => fail Failure { message: "cannot run the model: $e" } }
@@ -283,32 +279,45 @@ needs { bllama.backend.ComputeBackend } fails { Failure } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { bllama_cuda.Driver } {
         try {
             let a = cli.parse<Args>(std.os.args())?
             let file = std.sys.Fs.read(a.model)?
             let crew = bllama.crew.Crew.new(bllama.crew.threads(a.threads, std.tasks.Tasks.width()))
             defer crew.release()
-            run_with(crew, a, file)?
+            if a.gpu_layers == 0 {
+                provide { bllama.gpu.Absent } { run_on(crew, a, file)? }
+            } else {
+                let cuda = bllama_cuda.Cuda.open(bllama.gpu.programs()) catch { e => fail Failure { message: "cannot use a GPU: ${e.why}" } }
+                provide { bllama_cuda.Nvidia(cuda) } { run_on(crew, a, file)? }
+            }
             0
         } catch {
             std.sys.IoError { .. } => report("could not read or write a file"),
             Failure { message } => report(message),
             u => cli.report(u),
         }
-    }
+    } }
+}
+
+/// `run_with` with a card, which holds what is in the GPU's memory.
+fn run_on(crew: bllama.crew.Crew, a: Args, file: [u8]) -> ()
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks, bllama.gpu.Accelerator } fails { std.sys.IoError, Failure } {
+    let card = bllama.gpu.Card.new(1, a.gpu_layers)
+    defer card.release()
+    run_with(crew, card, a, file)?
 }
 
 /// `run` with the crew's helpers working beside it.
-fn run_with(crew: bllama.crew.Crew, a: Args, file: [u8]) -> ()
-needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
+fn run_with(crew: bllama.crew.Crew, card: bllama.gpu.Card, a: Args, file: [u8]) -> ()
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks, bllama.gpu.Accelerator } fails { std.sys.IoError, Failure } {
     scope {
         let helpers = fork { crew.help(file) }
         defer {
             crew.stop()
             move helpers.join_ok()
         }
-        provide { bllama.crew.Shared(crew) } { run(a, file)? }
+        provide { bllama.crew.Shared(crew) } { provide { bllama.gpu.GpuBackend(card) } { run(a, file)? } }
     }
 }
 

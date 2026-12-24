@@ -35,7 +35,7 @@ mkdir -p models
 curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15M/resolve/main/stories15M.gguf
 
 # Build and run
-./blood.sh build bllama.main -o "$HOME/bllama-cli"
+./blood.sh build bllama_cli.main -o "$HOME/bllama-cli"
 ~/bllama-cli -m models/stories15M.gguf -p "Once upon a time" -n 40 --temp 0
 ```
 
@@ -57,6 +57,7 @@ curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15
 | `--context-shift`, `--keep` | When the context is full, drop older tokens instead of stopping |
 | `-c, --ctx` | Context size in tokens (default: the model's own) |
 | `-t, --threads` | Threads that do the maths (default: half of the CPUs, at most seven eighths) |
+| `--gpu-layers` | Most layers to run on an NVIDIA GPU (default 0) |
 | `-s, --seed` | Random seed (default: a new one each time) |
 | `--temp`, `--top-k`, `--top-p`, `--min-p` | Sampling, with llama.cpp's defaults: 0.8, 40, 0.95 and 0.05 |
 | `--repeat-penalty`, `--frequency-penalty`, `--presence-penalty` | Repetition penalties (default: off) |
@@ -91,6 +92,15 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 - **Images:** with `--mmproj FILE`, chats and prompts can have PNG and JPEG images, sent as `data:` URLs. The server never downloads images.
 - **Audio:** with an audio model as `--mmproj`, chats and prompts can have WAV, FLAC and MP3 files as `input_audio`, and `/v1/audio/transcriptions` takes uploads.
 - **Not supported:** video and speech. Requests that need them get an error.
+
+### On a GPU
+
+With `--gpu-layers 99`, the command line and the server run a model's layers on an NVIDIA GPU, as many as fit in its memory. The results have the same bits as on the CPU.
+
+- **What you need:** NVIDIA's driver on 64-bit Linux or WSL. There is nothing else to install: `bllama` writes the GPU programs itself and finds the driver when it starts.
+- **On the GPU:** `F32`, `F16`, `Q8_0`, `Q6_K`, `Q5_0`, `Q4_0` and `Q4_K` matrices. A layer with any other format stays on the CPU, and so do the layers after it.
+- **On the CPU:** mixtures of experts, Gemma 2, and the image and audio models.
+- **When it helps:** long prompts, and larger models. On a laptop's RTX 5070, limited to 30 W, Llama 3.2 1B (`Q4_K_M`) read prompts about 7 times as fast as on 8 CPU threads and generated about twice as fast. SmolLM2 135M generated faster on the CPU.
 
 ### In the browser
 
@@ -150,7 +160,7 @@ To run the comparison yourself, in a Python environment with `llama-cpp-python` 
 ./blood.sh build parity_tool.main -o "$HOME/bllama-parity"
 python3 parity/bllama_parity.py parity-suite -m models/stories15M.gguf --tool "$HOME/bllama-parity" --tier exact
 
-./blood.sh build bllama.main -o "$HOME/bllama-cli"
+./blood.sh build bllama_cli.main -o "$HOME/bllama-cli"
 python3 parity/bllama_parity.py sampler-suite -m models/stories15M.gguf --cli "$HOME/bllama-cli"
 ```
 
@@ -197,7 +207,8 @@ It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in
 | Parser fuzzing | Done; 20 million generated files, no crashes |
 | Images | SmolVLM's kind of vision model |
 | Audio | Ultravox's kind of audio model |
-| WebAssembly build | Done; the optional GPU backend is not |
+| WebAssembly build | Done |
+| NVIDIA GPUs | Llama, Qwen, Gemma and Phi-3 models in seven formats; everything else runs on the CPU |
 
 ## Development
 

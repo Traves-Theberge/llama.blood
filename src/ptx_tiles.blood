@@ -1,0 +1,204 @@
+/// Faster programs for the products that take the most time, with the same sums as those in `ptx_dots.blood`.
+///
+/// `tile_*` is for many vectors: each thread multiplies a vector with several rows, so that it loads the vector once for all of
+/// them. `row_*` is for a single vector: the whole numbers of a row's blocks are added up by different threads, and then one
+/// thread adds up the blocks in order.
+namespace bllama.ptx
+
+/// Rows for each thread of `tile_*`, or 0 if there is no such program. The matrix must have a multiple of that.
+pub fn tile_rows(kind: u32, interleaved: bool) -> u64 {
+    if (kind == bllama.quant.Q4_K || kind == bllama.quant.Q4_0) && interleaved { return 8 }
+    if kind == bllama.quant.Q8_0 || kind == bllama.quant.Q6_K { return 4 }
+    0
+}
+
+/// Whether there is a `row_*` program.
+pub fn has_row(kind: u32, interleaved: bool) -> bool { kind == bllama.quant.Q6_K || kind == bllama.quant.Q4_K && interleaved }
+
+/// Threads in a group of `row_*`.
+pub const ROW_THREADS: u64 = 128
+
+/// Every program of this file.
+pub fn tiles() -> str {
+    "${tile(bllama.quant.Q4_K, true, tile_q4_k)}${tile(bllama.quant.Q4_0, true, tile_q4_0)}${tile(bllama.quant.Q8_0, false, tile_q8_0)}${tile(bllama.quant.Q6_K, false, tile_q6_k)}${row_q4_k()}${row_q6_k()}"
+}
+
+// Registers of row `r` in `tile_*`: its numbers are at `%d<30 + r>`, its heads at `%d<40 + r>`, its totals from `%f<200 + r * 10>`
+// on, and its whole sums from `%r<300 + r * 10>` on.
+
+/// `tile_*` takes what `dot_*` does. `body(rows)` adds a block of each row to its totals.
+fn tile(kind: u32, interleaved: bool, body: fn(u64) -> str) -> str {
+    let rows = tile_rows(kind, interleaved)
+    let (values, size, head): (u64, u64, u64) = if kind == bllama.quant.Q8_0 { (32, 32, 4) } else if kind == bllama.quant.Q4_0 { (32, 16, 4) }
+        else if kind == bllama.quant.Q4_K { (256, 128, 32) } else { (256, 192, 32) }
+    let b = "div.u32 %r26, %r7, $rows;\n${place("%r6", "%r26")}mul.lo.u32 %r21, %r21, $rows;\n${address("%d30", "%d1", "%r21", "%r9")}${address("%d40", "%d2", "%r21", "%r10")}"
+    for r in 1..rows { b.push("add.u64 %d${30 + r}, %d${29 + r}, %d9;\nadd.u64 %d${40 + r}, %d${39 + r}, %d10;\n") }
+    b.push("${address("%d22", "%d3", "%r20", "%r11")}${address("%d23", "%d4", "%r20", "%r12")}mul.wide.u32 %d24, %r20, %r12;\nshl.b64 %d24, %d24, 4;\nadd.u64 %d24, %d24, %d5;\n")
+    b.push("mul.wide.u32 %d25, %r20, %r7;\ncvt.u64.u32 %d26, %r21;\nadd.u64 %d25, %d25, %d26;\nshl.b64 %d25, %d25, 2;\nadd.u64 %d25, %d25, %d0;\nmov.u32 %r25, %r8;\n")
+    let totals: u64 = if !interleaved { 8 } else if kind == bllama.quant.Q4_K { 2 } else { 1 }
+    for r in 0..rows { for i in 0..totals { b.push("mov.f32 %f${200 + r * 10 + i}, 0f00000000;\n") } }
+    let step = "add.u64 %d22, %d22, $values;\nadd.u64 %d23, %d23, 4;\nadd.u64 %d24, %d24, 64;\n"
+    for r in 0..rows { step.push("add.u64 %d${30 + r}, %d${30 + r}, $size;\nadd.u64 %d${40 + r}, %d${40 + r}, $head;\n") }
+    b.push(repeat("block", "%r25", "${body(rows)}$step"))
+    for r in 0..rows {
+        let f = 200 + r * 10
+        if !interleaved { b.push(sum8(f)) }
+        if interleaved && kind == bllama.quant.Q4_K { b.push("sub.rn.f32 %f$f, %f$f, %f${f + 1};\n") }
+        b.push("st.global.f32 [%d25+${r * 4}], %f$f;\n")
+    }
+    kernel("tile_${dot_name(kind, interleaved)}", 13, b)
+}
+
+/// The low or high halves of the bytes of `%r<from>`, in `%r<to>`.
+fn nibbles(to: u64, from: u64, high: bool) -> str {
+    if high { "shr.u32 %r$to, %r$from, 4;\nand.b32 %r$to, %r$to, 0x0F0F0F0F;\n" } else { "and.b32 %r$to, %r$from, 0x0F0F0F0F;\n" }
+}
+
+/// `%f<to>` gets 8 more sums from `%r<sums>` on, each times `%f<by>`.
+fn take_lanes(to: u64, sums: u64, by: u64) -> str {
+    let out = ""
+    for i in 0..8u64 { out.push("cvt.rn.f32.s32 %f22, %r${sums + i};\nfma.rn.f32 %f${to + i}, %f$by, %f22, %f${to + i};\n") }
+    out
+}
+
+/// The sums of 32 neighbours of the vector, in `%r110` to `%r117`.
+fn pair_sums() -> str {
+    let out = load_words(120, 16, "%d24", 0)
+    for j in 0..8u64 { out.push("add.s32 %r${110 + j}, %r${120 + j * 2}, %r${121 + j * 2};\n") }
+    out
+}
+
+/// The products of 64 weights of a Q4_K block, whose words are in `%r40` and so on, with the values in `%r50` and so on, each 32
+/// times their scale. Adds them to `%r<to>`. The 8 scales are in `%r<scales>` and the register after it.
+fn quarter_q4_k(to: u64, scales: u64, pair: u64) -> str {
+    let out = ""
+    for half in 0..2u64 {
+        out.push("mov.u32 %r83, 0;\n")
+        for i in 0..8u64 { out.push("${nibbles(82, 40 + i, half == 1)}dp4a.u32.s32 %r83, %r82, %r${50 + half * 8 + i}, %r83;\n") }
+        out.push("bfe.u32 %r84, %r${scales + pair / 2}, ${pair % 2 * 16 + half * 8}, 8;\nmad.lo.s32 %r$to, %r83, %r84, %r$to;\n")
+    }
+    out
+}
+
+/// The minimums of a Q4_K block, in `%r<mins>` and the register after it, times the vector's sums, in `%r<to>`.
+fn mins_q4_k(to: u64, mins: u64) -> str {
+    let out = "mov.u32 %r$to, 0;\n"
+    for j in 0..8u64 { out.push("bfe.u32 %r92, %r${mins + j / 4}, ${j % 4 * 8}, 8;\nmad.lo.s32 %r$to, %r${110 + j}, %r92, %r$to;\n") }
+    out
+}
+
+fn tile_q4_k(rows: u64) -> str {
+    let b = "ld.global.f32 %f21, [%d23];\n${pair_sums()}"
+    for r in 0..rows { b.push("${load_words(400 + r * 8, 8, "%d${40 + r}", 0)}mov.u32 %r${300 + r * 10}, 0;\n") }
+    for pair in 0..4u64 {
+        b.push(load_words(50, 16, "%d22", pair * 64))
+        for r in 0..rows { b.push("${load_words(40, 8, "%d${30 + r}", pair * 32)}${quarter_q4_k(300 + r * 10, 402 + r * 8, pair)}") }
+    }
+    for r in 0..rows {
+        let f = 200 + r * 10
+        b.push("mov.b32 %f20, %r${400 + r * 8};\nmul.rn.f32 %f20, %f20, %f21;\ncvt.rn.f32.s32 %f22, %r${300 + r * 10};\nfma.rn.f32 %f$f, %f22, %f20, %f$f;\n")
+        b.push("${mins_q4_k(90, 404 + r * 8)}mov.b32 %f20, %r${401 + r * 8};\nmul.rn.f32 %f20, %f20, %f21;\ncvt.rn.f32.s32 %f22, %r90;\nfma.rn.f32 %f${f + 1}, %f22, %f20, %f${f + 1};\n")
+    }
+    b
+}
+
+fn tile_q4_0(rows: u64) -> str {
+    let b = "ld.global.f32 %f21, [%d23];\n${load_words(50, 8, "%d22", 0)}"
+    // The weights are from 0 to 15 and stand for -8 to 7, so 8 times the vector's sum has to go.
+    b.push("mov.u32 %r85, 0;\n")
+    for i in 0..8u64 { b.push("dp4a.u32.s32 %r85, 0x08080808, %r${50 + i}, %r85;\n") }
+    for r in 0..rows {
+        let f = 200 + r * 10
+        b.push("${load_words(40, 4, "%d${30 + r}", 0)}neg.s32 %r83, %r85;\n")
+        for i in 0..8u64 { b.push("${nibbles(82, 40 + i % 4, i >= 4)}dp4a.u32.s32 %r83, %r82, %r${50 + i}, %r83;\n") }
+        b.push("ld.global.f32 %f20, [%d${40 + r}];\nmul.rn.f32 %f20, %f20, %f21;\ncvt.rn.f32.s32 %f22, %r83;\nfma.rn.f32 %f$f, %f22, %f20, %f$f;\n")
+    }
+    b
+}
+
+fn tile_q8_0(rows: u64) -> str {
+    let b = "ld.global.f32 %f21, [%d23];\n${load_words(50, 8, "%d22", 0)}"
+    for r in 0..rows {
+        b.push("${load_words(40, 8, "%d${30 + r}", 0)}ld.global.f32 %f20, [%d${40 + r}];\nmul.rn.f32 %f20, %f20, %f21;\n")
+        for i in 0..8u64 { b.push("dp4a.s32.s32 %r${70 + i}, %r${40 + i}, %r${50 + i}, 0;\n") }
+        b.push(take_lanes(200 + r * 10, 70, 20))
+    }
+    b
+}
+
+/// Starts the 8 sums from `%r<to>` on with what the offset of 32 on every weight takes away. The scales are from `%r<scales>` on.
+fn offsets_q6_k(to: u64, scales: u64) -> str {
+    let b = ""
+    for l in 0..8u64 {
+        b.push("mov.u32 %r${to + l}, 0;\n")
+        for g in l * 2..l * 2 + 2 { b.push("bfe.s32 %r80, %r${scales + g / 4}, ${g % 4 * 8}, 8;\nmad.lo.s32 %r${to + l}, %r80, %r${120 + g}, %r${to + l};\n") }
+        b.push("shl.b32 %r${to + l}, %r${to + l}, 5;\nneg.s32 %r${to + l}, %r${to + l};\n")
+    }
+    b
+}
+
+/// Adds the products of 32 weights of a Q6_K block to the 8 sums from `%r<to>` on. The values are in `%r50` and so on, the half's
+/// low bits in `%r130` and so on, and its high bits in `%r150` and so on.
+fn eighth_q6_k(to: u64, scales: u64, half: u64, j: u64) -> str {
+    let g = (half * 4 + j) * 2
+    let b = "bfe.s32 %r80, %r${scales + g / 4}, ${g % 4 * 8}, 8;\nbfe.s32 %r81, %r${scales + g / 4}, ${g % 4 * 8 + 8}, 8;\n"
+    for i in 0..8u64 {
+        b.push("${nibbles(82, 130 + j % 2 * 8 + i, j >= 2)}")
+        b.push(if j < 2 { "shl.b32 %r83, %r${150 + i}, ${4 - j * 2};\n" } else { "shr.u32 %r83, %r${150 + i}, ${j * 2 - 4};\n" })
+        b.push("and.b32 %r83, %r83, 0x30303030;\nor.b32 %r82, %r82, %r83;\ndp4a.u32.s32 %r82, %r82, %r${50 + i}, 0;\nmad.lo.s32 %r${to + i}, %r82, %r${80 + i / 4}, %r${to + i};\n")
+    }
+    b
+}
+
+fn tile_q6_k(rows: u64) -> str {
+    let b = "ld.global.f32 %f21, [%d23];\n${load_words(120, 16, "%d24", 0)}"
+    for r in 0..rows { b.push("${load_words(400 + r * 8, 4, "%d${40 + r}", 0)}${offsets_q6_k(300 + r * 10, 400 + r * 8)}") }
+    for half in 0..2u64 {
+        for r in 0..rows { b.push("${load_words(500 + r * 24, 16, "%d${30 + r}", half * 64)}${load_words(516 + r * 24, 8, "%d${30 + r}", 128 + half * 32)}") }
+        for j in 0..4u64 {
+            b.push(load_words(50, 8, "%d22", (half * 4 + j) * 32))
+            for r in 0..rows {
+                for i in 0..8u64 { b.push("mov.u32 %r${130 + j % 2 * 8 + i}, %r${500 + r * 24 + j % 2 * 8 + i};\nmov.u32 %r${150 + i}, %r${516 + r * 24 + i};\n") }
+                b.push(eighth_q6_k(300 + r * 10, 400 + r * 8, half, j))
+            }
+        }
+    }
+    for r in 0..rows { b.push("ld.global.f32 %f20, [%d${40 + r}+16];\nmul.rn.f32 %f20, %f20, %f21;\n${take_lanes(200 + r * 10, 300 + r * 10, 20)}") }
+    b
+}
+
+/// `row_*` takes what `dot_*` does and the rows for each group, `ROW_THREADS / blocks`. `body` leaves what a block adds in the
+/// group's memory, `size` bytes at `%d28`. `chain` adds that to the totals, and `end` leaves the result in `%f0`.
+fn row(name: str, size: u64, head: u64, shared: u64, body: str, chain: str, end: str) -> str {
+    let b = ".shared .align 16 .b8 kept[${ROW_THREADS * shared}];\nmov.u32 %r20, %tid.x;\nmov.u32 %r21, %ctaid.x;\nmul.lo.u32 %r21, %r21, %r13;\n"
+    // The thread's row in the group and block in the row.
+    b.push("div.u32 %r26, %r20, %r8;\nrem.u32 %r27, %r20, %r8;\nadd.u32 %r28, %r21, %r26;\nmov.u64 %d27, kept;\nsetp.ge.u32 %p0, %r26, %r13;\nsetp.ge.u32 %p1, %r28, %r7;\nor.pred %p0, %p0, %p1;\n@%p0 bra computed;\n")
+    b.push("${address("%d29", "%d1", "%r28", "%r9")}${address("%d20", "%d29", "%r27", "$size")}${address("%d29", "%d2", "%r28", "%r10")}${address("%d21", "%d29", "%r27", "$head")}")
+    b.push("${address("%d22", "%d3", "%r27", "256")}${address("%d23", "%d4", "%r27", "4")}${address("%d24", "%d5", "%r27", "64")}${address("%d28", "%d27", "%r20", "$shared")}")
+    b.push("${body}computed:\nbar.sync 0;\nadd.u32 %r28, %r21, %r20;\nsetp.ge.u32 %p0, %r20, %r13;\nsetp.ge.u32 %p1, %r28, %r7;\nor.pred %p0, %p0, %p1;\n@%p0 ret;\n")
+    b.push("mul.lo.u32 %r27, %r20, %r8;\n${address("%d28", "%d27", "%r27", "$shared")}${address("%d25", "%d0", "%r28", "4")}mov.u32 %r25, %r8;\n${clear_floats(0, 8)}")
+    b.push("${repeat("block", "%r25", "${chain}add.u64 %d28, %d28, $shared;\n")}${end}st.global.f32 [%d25], %f0;\n")
+    kernel(name, 14, b)
+}
+
+fn row_q4_k() -> str {
+    let b = "ld.global.f32 %f21, [%d23];\n${pair_sums()}${load_words(400, 8, "%d21", 0)}mov.u32 %r300, 0;\n"
+    for pair in 0..4u64 { b.push("${load_words(50, 16, "%d22", pair * 64)}${load_words(40, 8, "%d20", pair * 32)}${quarter_q4_k(300, 402, pair)}") }
+    b.push("mov.b32 %f0, %r400;\nmul.rn.f32 %f0, %f0, %f21;\nmov.b32 %f1, %r401;\nmul.rn.f32 %f1, %f1, %f21;\n${mins_q4_k(90, 404)}")
+    b.push("cvt.rn.f32.s32 %f2, %r300;\ncvt.rn.f32.s32 %f3, %r90;\nst.shared.v4.f32 [%d28], {%f2, %f0, %f3, %f1};\n")
+    let chain = "ld.shared.v4.f32 {%f10, %f11, %f12, %f13}, [%d28];\nfma.rn.f32 %f0, %f10, %f11, %f0;\nfma.rn.f32 %f1, %f12, %f13, %f1;\n"
+    row("row_dot_${bllama.quant.Q4_K}_i", 128, 32, 16, b, chain, "sub.rn.f32 %f0, %f0, %f1;\n")
+}
+
+fn row_q6_k() -> str {
+    let b = "ld.global.f32 %f21, [%d23];\nld.global.f32 %f20, [%d21+16];\nmul.rn.f32 %f20, %f20, %f21;\n${load_words(120, 16, "%d24", 0)}${load_words(400, 4, "%d21", 0)}${offsets_q6_k(300, 400)}"
+    for half in 0..2u64 {
+        b.push("${load_words(130, 16, "%d20", half * 64)}${load_words(150, 8, "%d20", 128 + half * 32)}")
+        for j in 0..4u64 { b.push("${load_words(50, 8, "%d22", (half * 4 + j) * 32)}${eighth_q6_k(300, 400, half, j)}") }
+    }
+    for i in 0..8u64 { b.push("cvt.rn.f32.s32 %f$i, %r${300 + i};\n") }
+    b.push("st.shared.v4.f32 [%d28], {%f0, %f1, %f2, %f3};\nst.shared.v4.f32 [%d28+16], {%f4, %f5, %f6, %f7};\nst.shared.f32 [%d28+32], %f20;\n")
+    let chain = "ld.shared.v4.f32 {%f10, %f11, %f12, %f13}, [%d28];\nld.shared.v4.f32 {%f14, %f15, %f16, %f17}, [%d28+16];\nld.shared.f32 %f20, [%d28+32];\n"
+    for i in 0..8u64 { chain.push("fma.rn.f32 %f$i, %f20, %f${10 + i}, %f$i;\n") }
+    row("row_dot_${bllama.quant.Q6_K}", 192, 32, 48, b, chain, sum8(0))
+}

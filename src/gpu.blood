@@ -35,7 +35,7 @@ pub layer Absent(): Accelerator {
 fn missing() -> GpuError { GpuError { why: "there is no GPU" } }
 
 /// Every program that `Accelerator` has to know.
-pub fn programs() -> str { "${bllama.ptx.HEAD}${bllama.ptx.dots()}${bllama.ptx.layers()}" }
+pub fn programs() -> str { "${bllama.ptx.HEAD}${bllama.ptx.dots()}${bllama.ptx.tiles()}${bllama.ptx.layers()}" }
 
 /// A matrix in the GPU's memory.
 @derive(Copy)
@@ -158,17 +158,27 @@ fn Board.product(mut b: Board, out: u64, m: Placed, x: u64, cols: u64, count: u6
     let size = bllama.ptx.block_size(m.kind, cols) ?? 0
     let blocks = cols / (if size == 0 { 32 } else { size })
     if size != 0 && b.last != (x, size) {
-        let name = if size == 32 { "round_small" } else { "round_large" }
-        let args = [x, r.at, r.scales, blocks * count, r.sums]
-        let taken: u64 = if size == 32 { 4 } else { 5 }
-        Accelerator.start(name, (groups(blocks * count, 64), 1), (64, 1), args[..taken])?
+        if size == 32 { Accelerator.start("round_small", (groups(blocks * count, 64), 1), (64, 1), [x, r.at, r.scales, blocks * count])? }
+        else {
+            let threads = bllama.ptx.LARGE_THREADS
+            Accelerator.start("round_large", (groups(blocks * count * 16, threads), 1), (threads, 1), [x, r.at, r.scales, blocks * count, r.sums])?
+        }
         b.last = (x, size)
     }
-    let threads: (u64, u64) = if count == 1 { (1, 128) } else { (32, 4) }
-    Accelerator.start(bllama.ptx.dot_name(m.kind, m.interleaved), (groups(count, threads.0), groups(m.rows, threads.1)), threads, [
+    let name = bllama.ptx.dot_name(m.kind, m.interleaved)
+    let args = [
         out, m.numbers, m.heads, if size == 0 { x } else { r.at }, r.scales, r.sums, count, m.rows, blocks, m.stride, m.head_stride,
-        if size == 0 { cols * 4 } else { cols }, blocks * 4,
-    ])?
+        if size == 0 { cols * 4 } else { cols }, blocks * 4, std.num.max(1, bllama.ptx.ROW_THREADS / std.num.max(1, blocks)),
+    ]
+    let tile = bllama.ptx.tile_rows(m.kind, m.interleaved)
+    if count == 1 && blocks <= bllama.ptx.ROW_THREADS && bllama.ptx.has_row(m.kind, m.interleaved) {
+        Accelerator.start("row_$name", (groups(m.rows, args[13]), 1), (bllama.ptx.ROW_THREADS, 1), args)?
+    } else if count > 1 && tile > 0 && m.rows % tile == 0 {
+        Accelerator.start("tile_$name", (groups(count, 32), groups(m.rows / tile, 4)), (32, 4), args[..13])?
+    } else {
+        let threads: (u64, u64) = if count == 1 { (1, 128) } else { (32, 4) }
+        Accelerator.start(name, (groups(count, threads.0), groups(m.rows, threads.1)), threads, args[..13])?
+    }
 }
 
 /// Addresses for things that follow each other.

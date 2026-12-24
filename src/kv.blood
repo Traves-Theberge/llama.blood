@@ -176,3 +176,9 @@ requires ctx >= 4 && prompt_len <= ctx - 4 {
     if keep >= len { return .None }
     .Some(Shift { keep, discard: (len - keep) / 2 })
 }
+
+/// How many tokens to make room for: `limit`, or fewer if the run cannot fill that many. A model
+/// file can claim a context of a million tokens, whose cache would not fit in memory.
+pub fn context_size(limit: u64, prompt: u64, generated: u64) -> u64 {
+    if prompt < limit && generated < limit - prompt { prompt + generated } else { limit }
+}

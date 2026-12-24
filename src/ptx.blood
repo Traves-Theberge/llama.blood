@@ -17,7 +17,7 @@ pub fn kernel(name: str, count: u64, body: str) -> str {
         loads.push("ld.param.u64 %d$i, [a$i];\ncvt.u32.u64 %r$i, %d$i;\n")
     }
     let out = "$ENTRY$name(${std.text.join(params, ", ")}) {\n"
-    out.push(".reg .b64 %d<48>;\n.reg .b32 %r<200>;\n.reg .f32 %f<120>;\n.reg .f64 %g<16>;\n.reg .b16 %h<40>;\n.reg .pred %p<40>;\n")
+    out.push(".reg .b64 %d<64>;\n.reg .b32 %r<600>;\n.reg .f32 %f<300>;\n.reg .f64 %g<16>;\n.reg .b16 %h<40>;\n.reg .pred %p<40>;\n")
     out.push("$loads${body}ret;\n}\n")
     out
 }
@@ -40,7 +40,7 @@ pub fn place(across: str, down: str) -> str {
     out
 }
 
-/// `to = base + index * bytes`, for a 32-bit `index` and `bytes`.
+/// `to = base + index * bytes`, for a 32-bit `index` and `bytes`. `base` can't be `to`.
 pub fn address(to: str, base: str, index: str, bytes: str) -> str { "mul.wide.u32 $to, $index, $bytes;\nadd.u64 $to, $to, $base;\n" }
 
 /// Loads four numbers of type `kind` into `prefix` with the numbers from `first` on.

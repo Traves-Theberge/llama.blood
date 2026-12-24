@@ -10,7 +10,10 @@ struct Args {
     jobs: str,
     @cli.Command(positional: true, help: "Where to write the logits as little-endian F32")
     logits_out: str,
+    @cli.Command(help: "Most layers to run on an NVIDIA GPU", default: "0")
+    gpu_layers: u64,
 }
+
 
 /// The tokenizer disagrees with llama.cpp about `prompt`.
 @derive(Show)
@@ -25,20 +28,38 @@ struct Jobs { jobs: Vec<Job> }
 pub fn main() -> ()
 fails {
     cli.Usage, Mismatch, std.sys.IoError, std.Malformed, std.json.Bad,
-    bllama.loader.LoadError, bllama.tokenizer.TokenizerError, bllama.model.ModelError,
+    bllama.loader.LoadError, bllama.tokenizer.TokenizerError, bllama.model.ModelError, bllama.gpu.GpuError,
 } {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { bllama_cuda.Driver } {
         let a = cli.parse<Args>(std.os.args())?
         let file = std.sys.Fs.read(a.model)?
         let crew = bllama.crew.Crew.new(bllama.crew.threads(0, std.tasks.Tasks.width()))
         defer crew.release()
-        run_with(crew, a, file)?
-    }
+        if a.gpu_layers == 0 {
+            provide { bllama.gpu.Absent } { run_on(crew, a, file)? }
+            return
+        }
+        let cuda = bllama_cuda.Cuda.open(bllama.gpu.programs())?
+        provide { bllama_cuda.Nvidia(cuda) } { run_on(crew, a, file)? }
+    } }
+}
+
+/// `run_with` with a card, which holds what is in the GPU's memory.
+fn run_on(crew: bllama.crew.Crew, a: Args, file: [u8]) -> ()
+needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bllama.gpu.Accelerator }
+fails {
+    Mismatch, std.sys.IoError, std.Malformed, std.json.Bad,
+    bllama.loader.LoadError, bllama.tokenizer.TokenizerError, bllama.model.ModelError,
+} {
+    let card = bllama.gpu.Card.new(1, a.gpu_layers)
+    defer card.release()
+    run_with(crew, card, a, file)?
+    if a.gpu_layers > 0 { std.sys.Stdio.eprintln("${card.layers()} layers on the GPU") }
 }
 
 /// `run` with the crew's helpers working beside it.
-fn run_with(crew: bllama.crew.Crew, a: Args, file: [u8]) -> ()
-needs { std.sys.Fs, std.tasks.Tasks }
+fn run_with(crew: bllama.crew.Crew, card: bllama.gpu.Card, a: Args, file: [u8]) -> ()
+needs { std.sys.Fs, std.tasks.Tasks, bllama.gpu.Accelerator }
 fails {
     Mismatch, std.sys.IoError, std.Malformed, std.json.Bad,
     bllama.loader.LoadError, bllama.tokenizer.TokenizerError, bllama.model.ModelError,
@@ -49,7 +70,7 @@ fails {
             crew.stop()
             move helpers.join_ok()
         }
-        provide { bllama.crew.Shared(crew) } { run(a, file)? }
+        provide { bllama.crew.Shared(crew) } { provide { bllama.gpu.GpuBackend(card) } { run(a, file)? } }
     }
 }
 

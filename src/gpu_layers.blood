@@ -36,7 +36,7 @@ struct Mirror {
 @derive(Copy)
 struct Desk {
     rounded: Rounded,
-    x: u64, normed: u64, scales: u64, q: u64, attn: u64, projected: u64, gate: u64, up: u64, logits: u64,
+    x: u64, normed: u64, scales: u64, squares: u64, q: u64, attn: u64, projected: u64, gate: u64, up: u64, logits: u64,
     /// Every layer's keys and values.
     kept: u64,
     scores: u64, peaks: u64, sums: u64, totals: u64,
@@ -59,7 +59,7 @@ fn desk(mut s: Shelf, m: bllama.model.Model, layers: u64, ctx: u64) -> Desk {
         sights[i] = SightAt { turns: s.take(vector * c.head_dim), places: s.take(vector), reach: s.take(vector), holes: s.take(BATCH * ctx / 8), cells: 0 }
     }
     Desk {
-        rounded: s.rounded(widest, BATCH), x: s.take(vector * c.dim), normed: s.take(vector * c.dim), scales: s.take(vector * c.heads),
+        rounded: s.rounded(widest, BATCH), x: s.take(vector * c.dim), normed: s.take(vector * c.dim), scales: s.take(vector * c.heads), squares: s.take(BATCH * widest / 4),
         q: s.take(vector * c.inner()), attn: s.take(vector * c.inner()), projected: s.take(vector * c.dim),
         gate: s.take(vector * c.hidden), up: s.take(vector * c.hidden), logits: s.take(c.vocab * 4),
         kept: s.take(layers * 2 * vector * c.kv_heads * c.head_dim),
@@ -226,7 +226,12 @@ fn store(c: bllama.model.Config, m: Mirror, layer: u64, k: u64, v: u64, places: 
 /// `out = normalize(x)` for `count` vectors of `len` values, unless there are no `weights`.
 fn normalize(out: u64, x: u64, weights: u64, count: u64, len: u64, eps: f32, d: Desk) needs { Accelerator } fails { GpuError } {
     if weights == 0 { return }
-    Accelerator.start("measure", (groups(count, 32), 1), (32, 1), [x, d.scales, count, len, bits(eps)])?
+    if len % 32 == 0 && len >= 256 && len <= bllama.ptx.LONGEST {
+        each("square", count * len / 32, [x, d.squares, count * len / 32])?
+        Accelerator.start("measure_long", (groups(count, 32), 1), (32, 1), [x, d.scales, count, len, bits(eps), d.squares])?
+    } else {
+        Accelerator.start("measure", (groups(count, 32), 1), (32, 1), [x, d.scales, count, len, bits(eps)])?
+    }
     grid("normalize", len, count, [out, x, d.scales, weights, count, len])?
 }
 
@@ -271,14 +276,17 @@ fn Board.run_layer(mut b: Board, c: bllama.model.Config, l: u64, mirror: u64, ro
         let count = std.num.min(most, n - start)
         let rows = count * c.heads
         let holes = if sight.holes == 0 { 0 } else { sight.holes + start * cells / 8 }
-        grid("score", cells, rows, [
+        // Several tokens at once are faster if there are any.
+        let tiled = count > 1 && c.head_dim % 32 == 0
+        let tiles = groups(count, bllama.ptx.TOGETHER)
+        grid(if tiled { "score_tile" } else { "score" }, cells, if tiled { tiles * c.heads } else { rows }, [
             d.scores, d.q + start * c.inner() * 4, keys, sight.reach + start * 4, holes, count, c.heads, shared, c.head_dim, m.ctx, cells,
             bits(c.score_scale),
         ])?
         each("peak", rows, [d.scores, d.peaks, rows, cells])?
         grid("weigh", cells / 8, rows, [d.scores, d.peaks, d.sums, rows, cells / 8])?
         each("total", rows, [d.sums, d.totals, rows, cells / 8])?
-        grid("mix", c.inner(), count, [d.attn + start * c.inner() * 4, d.scores, d.totals, values, count, c.heads, shared, c.head_dim, m.ctx, cells])?
+        grid(if tiled { "mix_tile" } else { "mix" }, c.inner(), if tiled { tiles } else { count }, [d.attn + start * c.inner() * 4, d.scores, d.totals, values, count, c.heads, shared, c.head_dim, m.ctx, cells])?
         start += count
     }
 
