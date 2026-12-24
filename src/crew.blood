@@ -89,7 +89,7 @@ pub fn Crew.new(size: u64) -> Crew {
     for _i in 0..MAX_PARTS {
         parts.push_linear(std.sync.Mutex.new(Part {
             cache: bllama.backend.HeadCache { keys: [], values: [] }, q: [], out: [], scores: [],
-            heads: bllama.backend.Heads { count: 0, kv_count: 0, dim: 0, scale: 1.0, cap: 0.0, tilt: 0.0 }, sinks: [], first: 0,
+            heads: bllama.backend.Heads { count: 0, kv_count: 0, dim: 0, value_dim: 0, scale: 1.0, cap: 0.0, squeeze: 1.0, tilt: 0.0 }, sinks: [], first: 0,
             reach: bllama.backend.Reach { cells: 0, holes: [], gaps: [] },
         }))
     }
@@ -249,15 +249,15 @@ fn Crew.attend(
     if c.size == 1 || count == 1 || count > MAX_PARTS || r.cells * m.inner() < MIN_ATTENTION { return false }
     if c.taken.swap(true, .Acquire) { return false }
     defer c.taken.store(false, .Release)
-    let width = m.inner() / count
+    let (width, wide) = (m.inner() / count, m.outer() / count)
     for h in 0..count {
         c.parts[h].with { mut p =>
             std.mem.swap(mut p.cache, mut cache[h])
             p.q.clear()
             for i in 0..width { p.q.push(g.q[h * width + i]) }
-            p.out.truncate(width)
-            p.out.reserve(width - p.out.len())
-            while p.out.len() < width { p.out.push(0.0) }
+            p.out.truncate(wide)
+            p.out.reserve(wide - p.out.len())
+            while p.out.len() < wide { p.out.push(0.0) }
             p.heads = m.shape()
             p.sinks.clear()
             for s in w.sinks { p.sinks.push(s) }
@@ -275,7 +275,7 @@ fn Crew.attend(
     for h in 0..count {
         c.parts[h].with { mut p =>
             std.mem.swap(mut p.cache, mut cache[h])
-            for i in 0..width { g.attn[h * width + i] = p.out[i] }
+            for i in 0..wide { g.attn[h * wide + i] = p.out[i] }
         }
     }
     true

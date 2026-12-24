@@ -12,13 +12,13 @@ pub fn Saved.push_to(s: Saved, mut out: std.bytes.Bytes) {
 /// Reads what `push_to` wrote for `tokens` tokens, or nothing if `bytes` has any other length.
 pub fn Saved.read(c: Config, tokens: u64, bytes: [u8]) -> Option<Saved> {
     let heads = c.layers * c.kv_heads
-    let values = try { tokens.checked_mul(c.head_dim)? } catch { std.Overflow { .. } => return .None }
-    let size = try { values.checked_mul(8)?.checked_mul(heads)? } catch { std.Overflow { .. } => return .None }
+    let size = try { tokens.checked_mul((c.head_dim + c.value_dim) * 4)?.checked_mul(heads)? } catch { std.Overflow { .. } => return .None }
     if size != bytes.len() { return .None }
     let cache: Vec<bllama.backend.HeadCache> = Vec.with_capacity(heads)
+    let (keys, all) = (tokens * c.head_dim * 4, tokens * (c.head_dim + c.value_dim) * 4)
     for h in 0..heads {
-        let from = bytes[h * values * 8..(h + 1) * values * 8]
-        cache.push(bllama.backend.HeadCache { keys: floats(from[0..values * 4]), values: floats(from[values * 4..values * 8]) })
+        let from = bytes[h * all..(h + 1) * all]
+        cache.push(bllama.backend.HeadCache { keys: floats(from[0..keys]), values: floats(from[keys..all]) })
     }
     .Some(Saved { tokens, cache })
 }

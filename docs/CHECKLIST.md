@@ -94,7 +94,11 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - Refused: `mpt` with norms for queries, on which llama.cpp itself aborts, `bitnet` with scales, and `glm4` with positions of several parts
 - [x] **14 more architectures:** `gpt-oss`, `deepseek`, `glm4moe`, `minimax-m2`, `hy_v3`, `ernie4_5-moe`, `exaone-moe`, `dots1`, `bailingmoe`, `bailingmoe2`, `phimoe`, `arctic`, `jais2` and `plamo3`. They bring experts in some layers only, sigmoid routers, biases for choosing experts, networks beside the experts, and heads that may look at nothing
   - Passed 2026-12-24: `parity-suite --tier exact` on all 134 models, on the CPU and with their layers on the GPU, where only the tiny `mpt` has none because its vectors have 60 values. All 200 tests and 13 GPU tests pass, and WebAssembly gives the same tokens for 3 models
-  - Refused: `ernie4_5-moe` with experts in every few layers, which llama.cpp can't load either, stacks with gates and values in one matrix, and positions of several parts
+  - Refused: `ernie4_5-moe` with experts in every few layers, which llama.cpp can't load either, and positions of several parts
+- [x] **7 more architectures:** `deepseek2` (DeepSeek 2, 3 and R1), `minicpm3`, `plm`, `afmoe`, `grok`, `cohere2moe` and `smallthinker`. They bring keys and values that are kept in one shorter vector, in both of the layouts that files have, a gate for attention, routers that read a layer's input, and experts with gates and values in one matrix
+  - Passed 2026-12-24: `parity-suite --tier exact` on all 148 models, on the CPU and with `--gpu-layers 999`, where 142 of them had layers on the GPU. All 202 tests and 13 GPU tests pass, and WebAssembly gives the same tokens for 3 models
+  - Not on the GPU yet: `deepseek2`, `minicpm3` and `plm`
+  - Refused: `afmoe` without a sliding window, on which llama.cpp itself crashes, and `grok` with a part of YaRN
 - [x] **Tokenizers for them:** 91 of llama.cpp's 100 names of BPE pre-tokenizers, with the regular expressions that `parity/gen_splitters.py` takes from its source
   - Passed 2026-12-24: `text-suite --only split` finds all 156,000 random texts split into the same words, and `--only tokens` finds the same tokens for 2,752,432 texts in 16 real vocabularies: random ones, and every token on its own and between other words
   - Refused: `gemma4`, `granite-embed-multi-311m`, `mmbert`, `sarvam-moe`, `whitespace`, `domyn-small`, `kimi-k2`, `nemotron-3.5-embed` and `soprano`

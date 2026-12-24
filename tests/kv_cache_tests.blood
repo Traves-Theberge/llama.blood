@@ -94,8 +94,18 @@ test "models whose scores depend on the distance" {
 
 test "models with experts in some of their layers" {
     provide { std.sys.Host, bllama.backend.SingleThread } {
-        for name in ["deepseek", "dots1", "glm4moe", "glm4moe-plain", "bailingmoe", "bailingmoe2", "ernie4_5-moe", "exaone-moe", "minimax-m2", "hy_v3"] { arch(name)? }
+        for name in ["deepseek", "dots1", "glm4moe", "glm4moe-plain", "bailingmoe", "bailingmoe2", "ernie4_5-moe", "exaone-moe", "minimax-m2", "hy_v3", "hy_v3-joined"] { arch(name)? }
     }
+}
+
+test "models with experts that decide in other ways" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["afmoe", "afmoe-plain", "grok", "grok-2", "cohere2moe", "cohere2moe-joined", "smallthinker", "smallthinker-plain"] { arch(name)? }
+    }
+}
+
+test "models that keep keys and values in a shorter vector" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["plm", "minicpm3", "deepseek2-old", "deepseek2", "deepseek2-joined"] { arch(name)? } }
 }
 
 test "models with experts beside a network, LongRoPE or windows" {

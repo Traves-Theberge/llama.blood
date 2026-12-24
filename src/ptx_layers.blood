@@ -5,7 +5,7 @@ namespace bllama.ptx
 
 /// Every program of this file.
 pub fn layers() -> str {
-    "${powers()}${measure()}${square()}${measure_long()}${normalize()}${by_vector("add_vector", "add")}${by_vector("mul_vector", "mul")}${scale()}${limit()}${tilt()}${square_positive()}${rotate()}${store()}${score()}${score_tile()}${peak()}${weigh()}${raise()}${total("total", false)}${total("total_beside", true)}${mix()}${mix_tile()}${gate("gate_silu", 4, silu())}${gate("gate_gelu", 4, gelu())}${gate("gate_capped", 4, capped())}"
+    "${powers()}${measure()}${square()}${measure_long()}${normalize()}${by_vector("add_vector", "add")}${by_vector("mul_vector", "mul")}${scale()}${limit()}${tilt()}${square_positive()}${rotate()}${store()}${score()}${score_tile()}${peak()}${weigh()}${raise()}${total("total", false)}${total("total_beside", true)}${mix()}${mix_tile()}${gate("gate_silu", 4, silu())}${gate("gate_gelu", 4, gelu())}${gate("gate_capped", 4, capped())}${gate("gate_positive", 3, positive())}${gate("let_through", 3, opened())}"
 }
 
 /// `%f<to> = exp(%f<x>)` for 32-bit numbers, like `bllama.mathf.exp`. Changes `%f100` to `%f112` and `%r190` to `%r193`.
@@ -243,6 +243,14 @@ fn capped() -> str {
     let b = "min.f32 %f0, %f0, ${float(7.0)};\nmax.f32 %f1, %f1, ${float(-7.0)};\nmin.f32 %f1, %f1, ${float(7.0)};\nneg.f32 %f3, %f0;\nmul.rn.f32 %f3, %f3, ${float(1.702)};\n"
     b.push("${libm_exp(2, 3)}add.rn.f32 %f2, %f2, ${float(1.0)};\ndiv.rn.f32 %f0, %f0, %f2;\nadd.rn.f32 %f1, %f1, ${float(1.0)};\nmul.rn.f32 %f0, %f0, %f1;\n")
     b
+}
+
+/// See `bllama.backend.gate_positive`.
+fn positive() -> str { "mul.rn.f32 %f1, %f0, %f1;\nsetp.gt.f32 %p3, %f0, 0f00000000;\nselp.f32 %f0, %f1, 0f00000000, %p3;\n" }
+
+/// See `bllama.backend.let_through`. `%f1` is the gate here.
+fn opened() -> str {
+    "sub.rn.f32 %f3, 0f00000000, %f1;\n${libm_exp(2, 3)}add.rn.f32 %f2, %f2, ${float(1.0)};\ndiv.rn.f32 %f2, 0f3F800000, %f2;\nmul.rn.f32 %f0, %f0, %f2;\n"
 }
 
 /// The fourth number is the address of `bllama.backend.gelu_table`.

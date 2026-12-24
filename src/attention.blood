@@ -14,6 +14,7 @@ const MIX_DIMS: u64 = 8
 struct Eight {
     /// Where each query and its result start.
     at: [u64; 8],
+    to: [u64; 8],
     /// Which `Reach` each query has.
     token: [u64; 8],
     /// The first value of each query, then the second of each, and so on.
@@ -22,7 +23,7 @@ struct Eight {
     scores: Vec<f32>,
 }
 
-fn Eight.new() -> Eight { Eight { at: [0; 8], token: [0; 8], q: [], scores: [] } }
+fn Eight.new() -> Eight { Eight { at: [0; 8], to: [0; 8], token: [0; 8], q: [], scores: [] } }
 
 /// `attend_cells` for each query. No score may have a cap.
 fn Eight.attend(mut e: Eight, mut out: [f32], q: [f32], cache: HeadCache, heads: Heads, sinks: [f32], reach: [Reach]) {
@@ -49,7 +50,7 @@ fn Eight.attend(mut e: Eight, mut out: [f32], q: [f32], cache: HeadCache, heads:
     let nothing: [f32; 8] = [std.f32.NEG_INFINITY; 8]
     if !sinks.is_empty() { for i in 0..QUERIES { nothing[i] = sinks[e.at[i] / dim % heads.count] } }
     weigh_cells(mut e.scores, nothing)
-    mix_cells(mut out, e.at, e.scores, cache.values[0..cells * dim], dim)
+    mix_cells(mut out, e.to, e.scores, cache.values[0..cells * heads.value_dim], heads.value_dim)
 }
 
 /// Sets the 8 scaled scores of every cell.

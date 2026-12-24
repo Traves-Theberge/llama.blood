@@ -38,10 +38,14 @@ pub struct Heads {
     pub count: u64,
     pub kv_count: u64,
     pub dim: u64,
+    /// Values of what goes with a key.
+    pub value_dim: u64,
     /// What scores are multiplied by.
     pub scale: f32,
     /// See `bllama.model.Config.score_cap`.
     pub cap: f32,
+    /// See `bllama.model.Config.score_squeeze`.
+    pub squeeze: f32,
     /// See `bllama.model.Config.tilt`.
     pub tilt: f32,
 }
@@ -57,8 +61,9 @@ pub fn Heads.slope(heads: Heads, h: u64) -> f32 {
 
 /// How positions turn a head's values.
 pub struct Rope {
-    /// How many of a head's values turn: the first ones.
+    /// How many of a head's values turn, and the first of them.
     pub dims: u64,
+    pub first: u64,
     pub base: f32,
     /// What angles are multiplied by.
     pub scale: f32,
@@ -138,7 +143,7 @@ pub fn multiply(
 /// Scaled dot-product attention of one layer. `q` and `out` hold one vector per token, and `reach`
 /// says which cells of the cache each token looks at. `sinks` has a score for each head, or nothing: see `bllama.model.Layer.sinks`.
 pub fn attend(mut out: [f32], q: [f32], cache: [HeadCache], heads: Heads, sinks: [f32], reach: [Reach]) {
-    let dim = heads.count * heads.dim
+    let (dim, width) = (heads.count * heads.dim, heads.count * heads.value_dim)
     let shared = heads.count / heads.kv_count
     let queries = reach.len() * shared
     let together = if heads.cap == 0.0 { queries / QUERIES * QUERIES } else { 0 }
@@ -148,13 +153,14 @@ pub fn attend(mut out: [f32], q: [f32], cache: [HeadCache], heads: Heads, sinks:
         for i in 0..together {
             eight.token[i % QUERIES] = i / shared
             eight.at[i % QUERIES] = i / shared * dim + (h * shared + i % shared) * heads.dim
+            eight.to[i % QUERIES] = i / shared * width + (h * shared + i % shared) * heads.value_dim
             if i % QUERIES == QUERIES - 1 { eight.attend(mut out, q, cache[h], heads, sinks, reach) }
         }
         for i in together..queries {
             let k = i / shared
             let at = k * dim + (h * shared + i % shared) * heads.dim
-            let end = at + heads.dim
-            attend_shared(mut out[at..end], mut scores, q[at..end], cache[h], heads, sinks, h * shared + i % shared, reach[k])
+            let to = k * width + (h * shared + i % shared) * heads.value_dim
+            attend_shared(mut out[to..to + heads.value_dim], mut scores, q[at..at + heads.dim], cache[h], heads, sinks, h * shared + i % shared, reach[k])
         }
     }
 }
@@ -165,11 +171,11 @@ pub fn attend_shared(mut out: [f32], mut scores: Vec<f32>, q: [f32], cache: Head
     scores.truncate(cells)
     scores.reserve(cells - scores.len())
     while scores.len() < cells { scores.push(0.0) }
-    let dim = heads.dim
-    for i in 0..out.len() / dim {
+    let (dim, wide) = (heads.dim, heads.value_dim)
+    for i in 0..q.len() / dim {
         attend_cells(
-            mut out[i * dim..(i + 1) * dim], mut scores, q[i * dim..(i + 1) * dim],
-            cache.keys[0..cells * dim], cache.values[0..cells * dim], reach, heads, heads.slope(first + i), if sinks.is_empty() { .None } else { .Some(sinks[first + i]) })
+            mut out[i * wide..(i + 1) * wide], mut scores, q[i * dim..(i + 1) * dim],
+            cache.keys[0..cells * dim], cache.values[0..cells * wide], reach, heads, heads.slope(first + i), if sinks.is_empty() { .None } else { .Some(sinks[first + i]) })
     }
 }
 
@@ -226,7 +232,7 @@ pub fn rotate(mut x: [f32], pos: i64, head_dim: u64, rope: Rope) {
             cos *= magnitude
         }
         for head in 0..x.len() / head_dim {
-            let i = head * head_dim + pair * near
+            let i = head * head_dim + rope.first + pair * near
             let a = x[i]
             let b = x[i + far]
             x[i] = std.f32.fma(a, cos, -(b * sin))
@@ -273,11 +279,16 @@ fn corrected(n: f32, original: f32, turns: f32, base: f32) -> f32 {
     n * bllama.mathf.log(original / (turns * 2.0f32 * 3.14159274f32)) / (2.0f32 * bllama.mathf.log(base))
 }
 
-/// Keeps every value between `-cap` and `cap`.
-pub fn soften(mut x: [f32], cap: f32) {
-    let inverse = 1.0f32 / cap
-    for v in mut x { v = bllama.mathf.tanh(v * inverse) * cap }
+/// Multiplies every value by `by` and keeps it between -1 and 1, then multiplies it by `cap`.
+pub fn soften(mut x: [f32], by: f32, cap: f32) { for v in mut x { v = bllama.mathf.tanh(v * by) * cap } }
+
+/// `x[i] *= sigmoid(gate[i])`.
+pub fn let_through(mut x: [f32], gate: [f32]) {
+    for i in 0..x.len() { x[i] *= 1.0f32 / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - gate[i])) }
 }
+
+/// `gate[i] *= up[i]` where the gate is positive, and 0 elsewhere.
+pub fn gate_positive(mut gate: [f32], up: [f32]) { for i in 0..gate.len() { gate[i] = if gate[i] > 0.0 { gate[i] * up[i] } else { 0.0 } } }
 
 /// GELU of every F16 value, as F16 bits: ggml looks its results up in the same table.
 pub fn gelu_table() -> Vec<u16> {
@@ -333,7 +344,7 @@ fn attend_cells(
 ) {
     let n = q.len()
     for t in 0..scores.len() { scores[t] = dot(q, keys[t * n..(t + 1) * n]) }
-    if heads.cap != 0.0 { soften(mut scores, heads.cap) }
+    if heads.cap != 0.0 { soften(mut scores, heads.squeeze, heads.cap) }
     for s in mut scores { s *= heads.scale }
     for t in 0..reach.gaps.len() { scores[t] = std.f32.fma(slope, reach.gaps[t], scores[t]) }
     for t in reach.holes { scores[t] = std.f32.NEG_INFINITY }

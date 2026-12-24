@@ -98,7 +98,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 With `--gpu-layers 99`, the command line and the server run a model's layers on an NVIDIA GPU, as many as fit in its memory. The results have the same bits as on the CPU.
 
 - **What you need:** NVIDIA's driver on 64-bit Linux or WSL. There is nothing else to install: `bllama` writes the GPU programs itself and finds the driver when it starts.
-- **On the GPU:** every model architecture and matrix format that runs on the CPU, including mixtures of experts, whose experts the CPU chooses, and the layers of image and audio models. The less common formats are unpacked to a byte for each weight, so they take more of the GPU's memory than of the file.
+- **On the GPU:** every matrix format and nearly every model architecture that runs on the CPU (not yet `deepseek2`, `minicpm3` and `plm`, which stay on the CPU), including mixtures of experts, whose experts the CPU chooses, and the layers of image and audio models. The less common formats are unpacked to a byte for each weight, so they take more of the GPU's memory than of the file.
 - **On the CPU:** mixtures of experts, Gemma 2, and the image and audio models.
 - **When it helps:** long prompts, and larger models. On a laptop's RTX 5070, limited to 30 W, Llama 3.2 1B (`Q4_K_M`) read prompts about 7 times as fast as on 8 CPU threads and generated about twice as fast. SmolLM2 135M generated faster on the CPU.
 
@@ -115,8 +115,8 @@ Its logits are bit for bit the same as llama.cpp's too, but it runs on one threa
 
 ## Supported models
 
-- **Architectures:** `llama` (Llama 1 to 3.3, Mistral, SmolLM), `mistral3`, `qwen`, `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3`, `phi3`, `smollm3`, `olmo2` (OLMo 2 and 3), `granite`, `exaone`, `exaone4`, `internlm2`, `ernie4_5`, `hunyuan-dense`, `seed_oss`, `minicpm`, `arcee`, `baichuan`, `xverse`, `maincoder`, `pangu-embedded`, `gpt2`, `starcoder`, `starcoder2`, `codeshell`, `falcon`, `gptneox`, `phi2`, `stablelm`, `orion`, `olmo`, `nemotron`, `command-r`, `cohere2`, `chatglm`, `glm4`, `plamo`, `plamo3`, `bitnet`, `bloom`, `mpt`, `refact`, `jais` and `jais2`.
-- **Mixtures of experts:** `llama` (Mixtral), `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `hunyuan-moe`, `hy_v3`, `dbrx`, `gpt-oss`, `deepseek` (the first one), `glm4moe`, `minimax-m2`, `ernie4_5-moe`, `exaone-moe`, `dots1`, `bailingmoe`, `bailingmoe2`, `phimoe` and `arctic`.
+- **Architectures:** `llama` (Llama 1 to 3.3, Mistral, SmolLM), `mistral3`, `qwen`, `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3`, `phi3`, `smollm3`, `olmo2` (OLMo 2 and 3), `granite`, `exaone`, `exaone4`, `internlm2`, `ernie4_5`, `hunyuan-dense`, `seed_oss`, `minicpm`, `minicpm3`, `arcee`, `baichuan`, `xverse`, `maincoder`, `pangu-embedded`, `gpt2`, `starcoder`, `starcoder2`, `codeshell`, `falcon`, `gptneox`, `phi2`, `stablelm`, `orion`, `olmo`, `nemotron`, `command-r`, `cohere2`, `chatglm`, `glm4`, `plamo`, `plamo3`, `plm`, `bitnet`, `bloom`, `mpt`, `refact`, `jais` and `jais2`.
+- **Mixtures of experts:** `llama` (Mixtral), `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `hunyuan-moe`, `hy_v3`, `dbrx`, `gpt-oss`, `deepseek` (the first one), `glm4moe`, `minimax-m2`, `ernie4_5-moe`, `exaone-moe`, `dots1`, `bailingmoe`, `bailingmoe2`, `phimoe`, `arctic`, `deepseek2` (DeepSeek 2, 3 and R1), `cohere2moe`, `grok`, `afmoe` and `smallthinker`.
 - **RoPE scaling:** linear, YaRN, LongRoPE and Llama 3's frequency factors. Other kinds are refused, not ignored.
 - **Vision models:** SmolVLM and others with the Idefics 3 projector, from an `mmproj` file. Other kinds are refused.
 - **Tensor types:** `F32`, `F16`, `BF16`, `Q8_0`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `Q2_K` to `Q6_K`, every IQ type from `IQ1_S` to `IQ4_XS`, `TQ1_0`, `TQ2_0` and `MXFP4`, mixed freely within a file.
@@ -143,7 +143,7 @@ Each model gets 8 prompts (7 for SmolLM2 and Qwen, which can't take an empty one
 | Qwen3-0.6B | Q8_0 | 0.0 | 100% |
 | Gemma-3-270m-it | Q8_0 | 0.0 | 100% |
 | SmolLM2-135M-Instruct | Q2_K, Q3_K_S, Q3_K_M, Q3_K_L, Q5_K_S, Q5_K_M, IQ3_XS, IQ3_M, IQ4_XS | 0.0 | 100% |
-| 88 tiny random models, covering all 65 architectures and every RoPE scaling | F32 | 0.0 | 100% |
+| 102 tiny random models, covering all 72 architectures and every RoPE scaling | F32 | 0.0 | 100% |
 | 24 tiny random models, one for each tensor type | all but F32 | 0.0 | 100% |
 
 What "the same as llama.cpp" means here:
@@ -198,7 +198,7 @@ It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in
 | :--- | :--- |
 | GGUF v3 loader | Done |
 | Tokenizers | Done; 16 vocabularies match llama.cpp on every token and thousands of random texts |
-| Transformer for 65 architectures, KV cache, multithreaded CPU backend | Done |
+| Transformer for 72 architectures, KV cache, multithreaded CPU backend | Done |
 | Streaming CLI | Done |
 | Quantized models | Done; 22 formats |
 | Chat templates | Done; Jinja, and all 55 of llama.cpp's built-in formats |
@@ -209,7 +209,7 @@ It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in
 | Images | SmolVLM's kind of vision model |
 | Audio | Ultravox's kind of audio model |
 | WebAssembly build | Done |
-| NVIDIA GPUs | Every supported model and format, including images and audio |
+| NVIDIA GPUs | Every format and nearly every model, including images and audio |
 
 ## Development
 

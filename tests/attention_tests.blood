@@ -90,7 +90,7 @@ fn check_with(dim: u64, tokens: u64, shared: u64, before: u64, holes: [u64], siz
         reach.push(r)
     }
     let scale = 1.0f32 / std.f32.sqrt(dim.to_f32())
-    let heads = bllama.backend.Heads { count: kv * shared, kv_count: kv, dim, scale, cap: 0.0, tilt: 0.0 }
+    let heads = bllama.backend.Heads { count: kv * shared, kv_count: kv, dim, value_dim: dim, scale, cap: 0.0, squeeze: 1.0, tilt: 0.0 }
     let out: Vec<f32> = []
     for _v in q { out.push(9.0) }
     bllama.backend.attend(mut out, q, cache, heads, sinks, reach)
