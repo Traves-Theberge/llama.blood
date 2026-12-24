@@ -666,7 +666,7 @@ pub fn Reply.progress_event(r: Reply, index: u64, p: Progress, so_far: std.Optio
     let times = if so_far is .Some(e) { ",\"timings\":${timings(e)}" } else { "" }
     match r.shape {
         .Raw | .Text => return r.part(index, "", 0, p.total, 0, times, "", p.json()),
-        .Messages => return "",
+        .Messages | .Transcript => return "",
         .Responses => return r.response_progress(index, "$times,\"prompt_progress\":${p.json()}", mut turn.told),
         .Chat => {},
     }
@@ -686,6 +686,7 @@ pub fn Reply.events(r: Reply, index: u64, p: Piece, mut turn: bllama.turn.Turn) 
         },
         .Messages => return r.message_events(p, mut turn)?,
         .Responses => return r.response_events(index, p, mut turn)?,
+        .Transcript => return transcript_events(p, mut turn)?,
         .Chat => {},
     }
     let changes = turn.add(p.written, false) catch { why => fail told(why) }
@@ -708,6 +709,7 @@ pub fn Reply.last_events(r: Reply, index: u64, e: Ending, mut t: bllama.turn.Tur
         .Text => return "data: ${r.text_json(text_choice(index, "", "", e), e, e, verbose)}\n\n",
         .Messages => return r.last_message_events(e, mut t)?,
         .Responses => return r.last_response_events(index, e, mut t)?,
+        .Transcript => return "data: ${transcript_json(bllama.turn.Written.new(), e, mut t)?}\n\n",
         .Chat => {},
     }
     let changes = t.add(bllama.turn.Written.new(), true) catch { why => fail told(why) }
@@ -728,7 +730,7 @@ pub fn Reply.last_events(r: Reply, index: u64, e: Ending, mut t: bllama.turn.Tur
 }
 
 /// Ends a stream. Only some of the APIs have an event for that.
-pub fn Shape.done(s: Shape) -> str { if s == .Chat || s == .Text { "data: [DONE]\n\n" } else { "" } }
+pub fn Shape.done(s: Shape) -> str { if s == .Chat || s == .Text || s == .Transcript { "data: [DONE]\n\n" } else { "" } }
 
 /// Ends a stream that failed.
 pub fn ApiError.event(e: ApiError, shape: Shape) -> str {

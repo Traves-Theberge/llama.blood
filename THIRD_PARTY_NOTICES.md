@@ -56,7 +56,7 @@ SOFTWARE.
 
 `src/wav.blood`, `src/flac.blood`, `src/mp3.blood`, `src/mp3_tables.blood` and `src/sound.blood` follow [miniaudio](https://github.com/mackron/miniaudio) and its dr_wav, dr_flac and dr_mp3 by David Reid, which are in the public domain. dr_mp3 is based on [minimp3](https://github.com/lieff/minimp3), which is under CC0.
 
-`erf` in `src/mathf.blood` ports `erff` from [CORE-MATH](https://core-math.gitlabpages.inria.fr) by Alexei Sibidanov, under the MIT License: see [docs/licenses/core-math.txt](docs/licenses/core-math.txt).
+`src/forms.blood` follows the form parser of [cpp-httplib](https://github.com/yhirose/cpp-httplib) by Yuji Hirose, and `erf` in `src/mathf.blood` ports `erff` from [CORE-MATH](https://core-math.gitlabpages.inria.fr) by Alexei Sibidanov. Both are under the MIT License: see [docs/licenses/cpp-httplib.txt](docs/licenses/cpp-httplib.txt) and [docs/licenses/core-math.txt](docs/licenses/core-math.txt).
 
 `Picture.resized` in `src/resize.blood` follows Pillow's `Resample.c`, by way of llama.cpp:
 

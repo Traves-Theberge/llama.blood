@@ -19,6 +19,7 @@ Other sets need other options on both servers:
   --set ranks     `--reranking` and a reranking model such as `qwen3-rank.gguf` from `make_models.py`, otherwise like `vectors`
   --set images    `--mmproj` with a vision model, `-c 2048`, and LLAMA_MEDIA_MARKER=<__media__> in the environment; SmolVLM-256M-Instruct will do
   --set audio     the same with an audio model: Ultravox, or a tiny one from `write_hearing` in `make_models.py`
+  --set forms     recordings to write down, and forms with files, with the same options as for `audio`
   --set kept      `--metrics --slot-save-path DIR`, each server with its own empty directory
 """
 
@@ -373,6 +374,23 @@ class At(dict):
         super().__init__(path=path, body=body)
 
 
+class Sent(dict):
+    """A form with files. `parts` has the name, the file name if any, and the content of each; `raw` replaces all of it."""
+
+    def __init__(self, *parts: Any, path: str = "/v1/audio/transcriptions", raw: str | None = None, kind: str = "multipart/form-data; boundary=XX") -> None:
+        super().__init__(path=path, parts=list(parts), raw=raw, kind=kind)
+
+    def data(self) -> bytes:
+        if self["raw"] is not None:
+            return self["raw"].encode()
+        out = b""
+        for name, file, text in self["parts"]:
+            told = f'; filename="{file}"' if file is not None else ""
+            out += f'--XX\r\nContent-Disposition: form-data; name="{name}"{told}\r\n\r\n'.encode()
+            out += (text.encode() if file is None else base64.b64decode(text)) + b"\r\n"
+        return out + b"--XX--\r\n"
+
+
 def tell(prompt: Any, path: str = "/completion", **more: Any) -> At:
     return At(path, {"prompt": prompt, "temperature": 0, "n_predict": 8, **more})
 
@@ -594,7 +612,42 @@ AUDIO_CASES = [
     counted(claude([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": RED}}])), respond([said("user", [{"type": "input_audio", "input_audio": {"data": HUM, "format": "wav"}}, {"type": "input_text", "text": "What is this?"}])]),
 ]
 
-SETS = {"images": IMAGE_CASES, "audio": AUDIO_CASES, "plain": CASES, "raw": RAW_CASES, "see": SEE, "kept": KEPT_CASES, "vectors": VECTOR_CASES, "ranks": RANK_CASES, "infill": INFILL_CASES, "messages": MESSAGE_CASES, "responses": RESPONSE_CASES, "chat": CHAT_CASES, "samplers": SAMPLER_CASES, "replies": REPLY_CASES, "progress": PROGRESS_CASES, "verbose": VERBOSE_CASES}
+# Requests for what is said in a recording. As a chat, the instruction comes first, and the end of the user's turn after the sound.
+TAPE = ("file", "a.wav", HUM)
+
+
+def tape(*more: Any, file: Any = TAPE, **fields: Any) -> Sent:
+    """Fields are texts. The reply is short unless `max_tokens` says otherwise."""
+    return Sent(*([file] if file else []), *more, *((k, None, v) for k, v in {"temperature": "0", "max_tokens": "12", **fields}.items() if v is not None))
+
+
+def formed(head: str, body: str = "hi", end: str = "--XX--\r\n", start: str = "--XX\r\n", **more: Any) -> Sent:
+    """A form that is written out by hand, for a page that shows what it makes of it."""
+    return Sent(path="/tokenize", raw=f"{start}{head}\r\n\r\n{body}\r\n{end}", **more)
+
+
+NAMED = 'Content-Disposition: form-data; name="content"'
+FORM_CASES = [
+    tape(), tape(stream="true"), tape(stream="True"), tape(stream="1"), tape(stream="false"), tape(prompt="Say it"), tape(prompt="Say it", stream="true"), tape(prompt=""), tape(language="en"), tape(language="de", prompt="W\u00f6rtlich"), tape(language=""),
+    tape(response_format="json"), tape(response_format="text"), tape(response_format="verbose_json"), tape(response_format=""), tape(model="x", foo="bar"), tape(prompt="<__media__>"), tape(prompt="a", messages="b"),
+    tape(file=None), tape(file=("file", None, HUM)), tape(file=("file", "", HUM)), tape(file=("sound", "a.wav", HUM)), tape(("file", "b.wav", SONG)), tape(("other", "b.wav", SONG)), tape(file=("file", "a.wav", SONG)), tape(file=("file", "a.wav", RED)), tape(file=("file", "a.wav", "AAAA")), tape(file=("file", "a.wav", "")), tape(file=("file", "a.wav", HUM[:900])),
+    *(tape(max_tokens=n) for n in ("3", " 3", "+3", "3x", "3.9", "", "x", "-1", "-2", "0", "2147483647", "2147483648", "4294967299", "18446744073709551615", "18446744073709551616")),
+    *(tape(temperature=t) for t in ("0.0", "0.", "-1", "-.5", "0e5", " 0", "0x", "", "x", ".", "1e99", "1e-99", "-0")),
+    tape(("prompt", None, "a"), prompt="b"), tape(("max_tokens", None, "3")), tape(("temperature", None, "0")), tape(("stream", None, "true"), stream="true"), tape(("language", None, "a"), language="b"),
+    tape(top_k="1"), tape(top_k="x"), tape(seed="5"), tape(n="2"), tape(stop="a"), tape(logprobs="true"), tape(tools="[]"), tape(tool_choice="auto"), tape(grammar='root ::= "yes"'), tape(json_schema="{}"), tape(return_progress="true", stream="true"), tape(timings_per_token="true", stream="true"), tape(cache_prompt="false"), tape(max_completion_tokens="4"), tape(reasoning_format="none"), tape(reasoning_format="x"), tape(chat_template_kwargs="{}"), tape(verbose="true"), tape(add_generation_prompt="false"), tape(ignore_eos="true"),
+    At("/v1/audio/transcriptions", {}), At("/v1/audio/transcriptions", {"file": HUM}), At("/v1/audio/transcriptions", "x"), At("/v1/audio/transcriptions", "[]"), Sent(TAPE, ("max_tokens", None, "4"), ("temperature", None, "0"), path="/audio/transcriptions"),
+    # Forms on other pages.
+    Sent(("content", None, "Hello there")), Sent(("content", None, "Hello there"), path="/tokenize"), Sent(("content", None, "a"), ("content", None, "b"), path="/tokenize"), Sent(("prompt", None, STORY), ("n_predict", None, "4"), path="/completion", raw=None), Sent(("prompt", None, STORY), ("top_k", None, "1"), path="/v1/completions"), Sent(("messages", None, "[]"), path="/v1/chat/completions"), Sent(("a\\\"b", None, "\u00e9\n\"\\"), ("content", None, "\u00e9\n\"\\\x01"), path="/tokenize"),
+    # How forms are read.
+    formed(NAMED), formed(NAMED.lower()), formed(NAMED.replace("form-data", "FORM-DATA")), formed(NAMED.replace('"', "")), formed(NAMED.replace(": ", ":\t ")), formed(NAMED + " ; x=1"), formed(NAMED + "\r\nContent-Type: text/plain"), formed("X-A: 1\r\n" + NAMED), formed(NAMED + '; name="b"'), formed(NAMED.replace("name", "NAME")), formed(NAMED.replace("name", '"name"')), formed(NAMED.replace('"content"', '"con\\tent"')), formed(NAMED.replace('"content"', '"con\\\\tent"')), formed(NAMED.replace(' name="content"', ' x="a;name=b"; name="content"')), formed(NAMED.replace(' name="content"', "")), formed(NAMED.replace("form-data;", "form-data")), formed(NAMED.replace("form-data", "attachment")), formed("X-A: 1"), formed("X A: 1\r\n" + NAMED), formed("X-A\r\n" + NAMED), formed("X-A: \x01\r\n" + NAMED), formed(": 1\r\n" + NAMED), formed("X-A:\r\n" + NAMED),
+    formed(NAMED + "; filename=a"), formed(NAMED + '; filename=""'), formed(NAMED + "; filename*=UTF-8''a"), formed(NAMED + "; filename*=utf-8''a"), formed(NAMED + "; filename*=UTF-8''"), formed(NAMED + "; filename*=a"), formed(NAMED + "; filename"), formed(NAMED + "; name"),
+    formed("\r\n".join([NAMED] + ["X: 1"] * 99)), formed("\r\n".join([NAMED] + ["X: 1"] * 100)), formed(NAMED + "\r\nX: " + "a" * 8000), formed(NAMED + "\r\nX: " + "a" * 20000),
+    formed(NAMED, start="--XX\n"), formed(NAMED, start="intro\r\n--XX\r\n"), formed(NAMED, start="--XX--XX\r\n"), formed(NAMED, start="--XY\r\n"), formed(NAMED, start=""), formed(NAMED, end="--XX\r\n"), formed(NAMED, end="--XX"), formed(NAMED, end="--XX--"), formed(NAMED, end="--XX-- after"), formed(NAMED, end="--XX --"), formed(NAMED, end=""), formed(NAMED, "a\r\n--X\r\n-- XX"), formed(NAMED, ""), formed(NAMED, "\r\n"), Sent(path="/tokenize", raw=""), Sent(path="/tokenize", raw="--XX--\r\n"), Sent(path="/tokenize", raw=f"--XX\r\n{NAMED}\r\n\r\n--XX--\r\n"),
+    *(formed(NAMED, kind=k) for k in ("multipart/form-data", "multipart/form-data; boundary=", 'multipart/form-data; boundary="XX"', "Multipart/Form-Data; BOUNDARY=XX", "multipart/form-data ;boundary = XX", "multipart/form-data; charset=utf-8; boundary=XX; boundary=YY", "multipart/form-data; boundary=XY", "multipart/mixed; boundary=XX", "multipart/form-data; boundary=" + "X" * 71, 'multipart/form-data; a="b;c"; boundary=XX')),
+    *(Sent(*[(f"a{i}", None, "x") for i in range(n - 1)], ("content", None, "hi"), path="/tokenize") for n in (1024, 1025)),
+]
+
+SETS = {"forms": FORM_CASES, "images": IMAGE_CASES, "audio": AUDIO_CASES, "plain": CASES, "raw": RAW_CASES, "see": SEE, "kept": KEPT_CASES, "vectors": VECTOR_CASES, "ranks": RANK_CASES, "infill": INFILL_CASES, "messages": MESSAGE_CASES, "responses": RESPONSE_CASES, "chat": CHAT_CASES, "samplers": SAMPLER_CASES, "replies": REPLY_CASES, "progress": PROGRESS_CASES, "verbose": VERBOSE_CASES}
 
 # These differ from run to run or name the program.
 VOLATILE = ("id", "created", "model", "system_fingerprint")
@@ -683,6 +736,8 @@ def seen(path: str, raw: str) -> dict[str, Any]:
 
 
 def streams(name: str, body: dict[str, Any]) -> tuple[bool, ...]:
+    if isinstance(body, Sent):
+        return (False,)
     if isinstance(body, At):
         return (False, True) if name in ("raw", "infill", "messages", "responses") and isinstance(body["body"], dict) else (False,)
     return (False,) if name == "samplers" else (False, True)
@@ -693,15 +748,19 @@ def streamed(body: dict[str, Any]) -> dict[str, Any]:
 
 
 def send(url: str, body: dict[str, Any], timeout: float) -> dict[str, Any]:
-    path, data = (body["path"], body["body"]) if isinstance(body, At) else ("/v1/chat/completions", body)
-    raw_body = data.encode() if isinstance(data, str) else None if data is None else json.dumps(data).encode()
-    req = urllib.request.Request(url + path, raw_body, {"Content-Type": "application/json"})
+    kind = "application/json"
+    if isinstance(body, Sent):
+        path, raw_body, kind = body["path"], body.data(), body["kind"]
+    else:
+        path, data = (body["path"], body["body"]) if isinstance(body, At) else ("/v1/chat/completions", body)
+        raw_body = data.encode() if isinstance(data, str) else None if data is None else json.dumps(data).encode()
+    req = urllib.request.Request(url + path, raw_body, {"Content-Type": kind})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status, raw = resp.status, resp.read().decode("utf-8")
     except urllib.error.HTTPError as e:
         status, raw = e.code, e.read().decode("utf-8")
-    if isinstance(body, At):
+    if isinstance(body, (At, Sent)):
         if path == "/metrics" and status == 200:
             # Times differ, but whether there are any doesn't.
             raw = re.sub(r"(_seconds(?:_total)?) (?!0$)[-+.e\d]+$", r"\1 some", raw, flags=re.M)

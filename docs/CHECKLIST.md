@@ -128,3 +128,6 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - Passed 2026-12-24 against `llama-server`: all 94 replies of `api_suite.py --set audio` are identical, for a tiny audio model beside SmolLM2-135M and for Ultravox beside Llama-3.2-1B
   - Damaged sounds and audio models are read or refused without a crash (`tests/sound_tests.blood`)
   - Difference: `llama-server` ends with a failed assertion if a prompt ends with a sound. `bllama-server` answers
+- [x] **Server:** `/v1/audio/transcriptions`, and forms (`multipart/form-data`) on every page
+  - Passed 2026-12-24 against `llama-server`: all 158 replies of `api_suite.py --set forms` are identical: recordings, streams, settings given as texts, and forms with something wrong
+  - Difference: a `temperature` in a form can't be hexadecimal, `inf` or `nan`. The prompts that llama.cpp has for LFM2, LFM3 and VibeVoice are missing, because bllama doesn't run those audio models

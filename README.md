@@ -89,7 +89,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 - **Several replies:** `n`, up to the number of slots that `--parallel` sets. `return_progress` tells how much of a long prompt has run.
 - **Many conversations:** a prompt gets the slot that already has most of it. Conversations that lose their slot stay in memory, up to `--cache-ram` MiB, and come back without running again. With `--slot-save-path DIR`, clients can also save a slot's conversation to a file, restore it and erase it (`POST /slots/ID?action=save`).
 - **Images:** with `--mmproj FILE`, chats and prompts can have PNG and JPEG images, sent as `data:` URLs. The server never downloads images.
-- **Audio:** with an audio model as `--mmproj`, chats and prompts can have WAV, FLAC and MP3 files as `input_audio`.
+- **Audio:** with an audio model as `--mmproj`, chats and prompts can have WAV, FLAC and MP3 files as `input_audio`, and `/v1/audio/transcriptions` takes uploads.
 - **Not supported:** video and speech. Requests that need them get an error.
 
 ### In the browser

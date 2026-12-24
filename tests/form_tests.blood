@@ -1,0 +1,84 @@
+/// Forms with files, and the requests for transcripts that come in them. `parity/api_suite.py --set forms` compares both
+/// with llama-server.
+namespace bllama.form_tests
+
+const KIND: str = "multipart/form-data; boundary=XX"
+
+/// A form with one part, whose head is `head`.
+fn part(head: str, text: str) -> str { "--XX\r\nContent-Disposition: form-data; $head\r\n\r\n$text\r\n" }
+
+/// The fields of a form as JSON and the names of its files, or why it is refused.
+fn read(kind: str, form: str) -> (str, str) {
+    let f = bllama.forms.read(kind, std.bytes.of_str(form)) catch {
+        bllama.forms.BadForm {} => return ("bad", ""),
+        bllama.forms.BadText { why } => return (why.clone(), ""),
+    }
+    let names = ""
+    for file in f.files { names.push("${std.text.from_utf8_lossy(file.key)}=${std.text.from_utf8_lossy(file.file)};") }
+    (std.text.from_utf8_lossy(f.body), names)
+}
+
+test "forms become JSON and files" {
+    assert read(KIND, "${part("name=\"b\"", "1")}${part("name=\"a\"", "x\r\n--X\n")}${part("name=\"b\"", "2")}--XX--") == (r#"{"a":"x\r\n--X\n","b":["1","2"]}"#, "")
+    assert read(KIND, "${part("name=\"f\"; filename=\"a;b\"", "one")}${part("name=f; filename=c", "two")}--XX--\r\n") == ("{}", "f=two;")
+    assert read("Multipart/Form-Data; a=\"b;c\"; Boundary=\"XX\"", "intro${part("name=\"q\\\"\"", "")}--XX--") == (r#"{"q\"":""}"#, "")
+}
+
+test "forms with something wrong are refused" {
+    let good = part("name=\"a\"", "x")
+    assert read(KIND, "$good--XX--").0 == "{\"a\":\"x\"}"
+    for kind in ["multipart/form-data", "multipart/form-data; boundary=", "multipart/form-data; boundary=YY"] { assert read(kind, "$good--XX--").0 == "bad" }
+    for form in ["", good, "$good--XX", "$good--XX -", "--XX--", part("x=1", "x"), part("name=a; filename*=b", "x"), "--XX\r\nno colon\r\n\r\nx\r\n--XX--"] {
+        assert read(KIND, form).0 == "bad"
+    }
+    assert bllama.forms.is_form("multipart/form-data") && !bllama.forms.is_form("multipart/form-data2") && !bllama.forms.is_form("")
+}
+
+test "text that is not UTF-8 is refused with nlohmann's words" {
+    let start = std.bytes.of_str("--XX\r\nContent-Disposition: form-data; name=a\r\n\r\n")
+    let cases: [([u8], str)] = [
+        (b"ab\xff", "invalid UTF-8 byte at index 2: 0xFF"), (b"\xc3\x28", "invalid UTF-8 byte at index 1: 0x28"),
+        (b"\xe0\x80\x80", "invalid UTF-8 byte at index 1: 0x80"), (b"\xe2\x82", "incomplete UTF-8 string; last byte: 0x82"),
+    ]
+    for (text, want) in cases {
+        let form = start.clone()
+        form.push_bytes(text)
+        form.push_str("\r\n--XX--")
+        let why = try {
+            let _ = bllama.forms.read(KIND, form)?
+            ""
+        } catch {
+            bllama.forms.BadForm {} => "bad",
+            bllama.forms.BadText { why } => why,
+        }
+        assert why == "[json.exception.type_error.316] $want"
+    }
+}
+
+test "damaged forms never crash" {
+    let whole = std.bytes.of_str("${part("name=\"a\\\"b\"", "x")}${part("name=f; filename*=UTF-8''a", "y")}--XX--")
+    let marks = b"\r\n-X\";=\\: \xff"
+    let random = bllama.mt19937.Random.new(5)
+    let read: u64 = 0
+    for _i in 0..20000u32 {
+        let form = whole.clone()
+        for _j in 0..random.next() % 4 { form[random.next().to_u64() % form.len()] = marks[random.next().to_u64() % marks.len()] }
+        if random.next() % 4 == 0 { form.truncate(random.next().to_u64() % form.len()) }
+        if read_any(form) { read += 1 }
+    }
+    assert read > 2000
+}
+
+fn read_any(form: [u8]) -> bool {
+    let _ = bllama.forms.read(KIND, form) catch { _ => return false }
+    true
+}
+
+test "numbers in forms are read like C++ does" {
+    let wholes: [(str, u64)] = [("3", 3), (" \t+3x", 3), ("3.9", 3), ("-1", 18446744073709551615), ("18446744073709551615", 18446744073709551615)]
+    for (text, want) in wholes { assert bllama.server.leading_whole(text)? == want }
+    for text in ["", "x", "-", "18446744073709551616"] { assert (try { bllama.server.leading_whole(text)? }) is .Err(_) }
+    let numbers: [(str, f32)] = [("0.7", 0.7), ("1.", 1.0), (" -.5", -0.5), ("2e", 2.0), ("2e1x", 20.0), ("1E-1", 0.1), ("0x1", 0.0)]
+    for (text, want) in numbers { assert bllama.server.leading_number(text)? == want }
+    for text in ["", ".", "x", "-", "1e99", "1e-99"] { assert (try { bllama.server.leading_number(text)? }) is .Err(_) }
+}

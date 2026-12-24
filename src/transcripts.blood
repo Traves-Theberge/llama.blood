@@ -1,0 +1,128 @@
+/// Writing down what is said in a recording: OpenAI's `/v1/audio/transcriptions`.
+///
+/// Follows `convert_transcriptions_to_chatcmpl` in llama.cpp's `tools/server/server-chat.cpp`, and the replies in
+/// `server-task.cpp`.
+namespace bllama.server
+
+const NO_FLOAT: str = "stof"
+const NO_WHOLE: str = "stoul"
+
+fn is_space(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 }
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The number that a text starts with, like C++'s `stoul`: one below 0 counts from the top.
+@overflow(wrap)
+pub fn leading_whole(text: str) -> u64 fails { ApiError } {
+    let d = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < d.len() && is_space(d[i]) { i += 1 }
+    let minus = i < d.len() && d[i] == '-'
+    if i < d.len() && (d[i] == '-' || d[i] == '+') { i += 1 }
+    let start = i
+    while i < d.len() && is_digit(d[i]) { i += 1 }
+    if i == start { fail invalid(NO_WHOLE) }
+    let n = std.num.parse_u64(std.text.from_utf8_lossy(d[start..i])) catch { _ => fail internal(NO_WHOLE) }
+    if minus { 0 - n } else { n }
+}
+
+/// The number that a text starts with, like C++'s `stof`, except that bllama doesn't read hexadecimal ones, `inf` or `nan`.
+pub fn leading_number(text: str) -> f32 fails { ApiError } {
+    let d = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < d.len() && is_space(d[i]) { i += 1 }
+    let whole = "0"
+    if i < d.len() && (d[i] == '-' || d[i] == '+') {
+        if d[i] == '-' { whole = "-0" }
+        i += 1
+    }
+    let digits: u64 = 0
+    while i < d.len() && is_digit(d[i]) {
+        whole.push(text[i..i + 1])
+        i += 1
+        digits += 1
+    }
+    if i < d.len() && d[i] == '.' {
+        i += 1
+        whole.push(".0")
+        // The 0 keeps a number like `1.` valid, and has to go if there are more digits.
+        if i < d.len() && is_digit(d[i]) { whole = whole[..whole.len() - 1].clone() }
+        while i < d.len() && is_digit(d[i]) {
+            whole.push(text[i..i + 1])
+            i += 1
+            digits += 1
+        }
+    }
+    if digits == 0 { fail invalid(NO_FLOAT) }
+    if i < d.len() && (d[i] == 'e' || d[i] == 'E') {
+        let from = i
+        i += 1
+        if i < d.len() && (d[i] == '-' || d[i] == '+') { i += 1 }
+        let first = i
+        while i < d.len() && is_digit(d[i]) { i += 1 }
+        if i > first { whole.push(text[from..i]) }
+    }
+    let wide = std.num.parse_f64(whole) catch { _ => fail internal(NO_FLOAT) }
+    let x = wide.to_f32()
+    // Too large, or too small to keep its digits.
+    if x.abs() > 3.4028235e38 || wide != 0.0 && x.abs() < 1.1754944e-38 { fail internal(NO_FLOAT) }
+    x
+}
+
+/// The text of a field that has to be one.
+fn text_field(values: bllama.json.Json, key: str) -> std.Option<str> fails { ApiError } {
+    match values.get(key) {
+        .None => .None,
+        .Some(.Text(s)) => .Some(s.clone()),
+        .Some(other) => fail invalid(mistyped("string", other)),
+    }
+}
+
+/// The chat that asks for the text of a recording, which `marker` stands for. In forms, every value is a text.
+pub fn from_form(form: bllama.json.Json, marker: str) -> bllama.json.Json fails { ApiError } {
+    if text_or(form, "response_format", "json") != "json" { fail invalid("Only 'json' response_format is supported for transcription") }
+    let prompt = text_or(form, "prompt", "")
+    if prompt.is_empty() { prompt = "Transcribe audio to text" }
+    let language = text_or(form, "language", "")
+    if !language.is_empty() { prompt.push(" (language: $language)") }
+    prompt.push(marker)
+    let out = form.clone()
+    out.set("messages", .List([made([("role", .Text("user")), ("content", .Text(prompt))])]))
+    out.set("stream", .Bool(text_or(form, "stream", "false") == "true"))
+    if text_field(form, "max_tokens")? is .Some(text) {
+        let n = leading_whole(text)?
+        out.set("max_tokens", if n > std.i64.MAX.to_u64() { .Big(n) } else { .Int(n.to_i64()) })
+    }
+    if text_field(form, "temperature")? is .Some(text) { out.set("temperature", .Float(leading_number(text)?.to_f64())) }
+    out
+}
+
+/// Reads a request for the text of a recording.
+pub fn Engine.read_recording(e: Engine, body: [u8], files: [bllama.forms.Upload], seed: u32, key: [u8], now: bllama.strftime.Moment) -> Job fails { ApiError } {
+    if !e.allowed().sound { fail unsupported("The current model does not support audio input.") }
+    let form = read_body(body)?
+    let recordings: Vec<Vec<u8>> = []
+    for f in files { if std.bytes.cmp(f.key, "file") == .Equal { recordings.push(f.file.clone()) } }
+    if recordings.is_empty() { fail invalid("No input file found for transcription") }
+    let c = e.read_chat(from_form(form, e.marker())?, now)?
+    c.files = recordings
+    let prompt = e.tokens_of(c)?
+    let s = e.settle(c, seed)?
+    e.launch(c, s, prompt, key, .Transcript, 0)?
+}
+
+/// The events for a new part of the text.
+fn transcript_events(p: Piece, mut t: bllama.turn.Turn) -> str fails { ApiError } {
+    let out = ""
+    for c in t.add(p.written, false) catch { why => fail told(why) } {
+        if c is .Content { text } { out.push("data: {\"type\":\"transcript.text.delta\",\"delta\":${quoted_bytes(text)}}\n\n") }
+    }
+    out
+}
+
+/// The whole text, once `last` is added to it.
+fn transcript_json(last: bllama.turn.Written, e: Ending, mut t: bllama.turn.Turn) -> str fails { ApiError } {
+    let _ = t.add(last, true) catch { why => fail told(why) }
+    // The same counts as for OpenAI's newer chats, after the kind of usage.
+    "{\"type\":\"transcript.text.done\",\"text\":${quoted_bytes(t.reply.content)},\"usage\":{\"type\":\"tokens\",${response_usage(e)[1..]}}"
+}

@@ -260,6 +260,12 @@ fn Reply.response_json(r: Reply, index: u64, f: Finished, mut t: bllama.turn.Tur
 /// The answer in one of these formats to a request that does not stream: a list if it asked for several replies.
 pub fn Reply.whole_dialect(r: Reply, mut turns: Vec<bllama.turn.Turn>, all: [Finished]) -> str fails { ApiError } {
     let out: Vec<str> = []
-    for i in 0..all.len() { out.push(if r.shape == .Messages { r.message_json(all[i], mut turns[i])? } else { r.response_json(i, all[i], mut turns[i])? }) }
+    for i in 0..all.len() {
+        out.push(match r.shape {
+            .Messages => r.message_json(all[i], mut turns[i])?,
+            .Transcript => transcript_json(all[i].written, all[i].ending, mut turns[i])?,
+            _ => r.response_json(i, all[i], mut turns[i])?,
+        })
+    }
     if out.len() == 1 { out[0].clone() } else { list_of(out) }
 }

@@ -41,7 +41,7 @@ const SLOT: u32 = 1200
 const EMBED: u32 = 1300
 const RANK: u32 = 1400
 const EMBED_OPENAI: u32 = 2300
-const NO_EARS: u32 = 1500
+const HEAR: u32 = 1500
 const NO_VOICE: u32 = 1600
 const NO_DECISIONS: u32 = 1700
 
@@ -355,26 +355,35 @@ needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, bllama.backe
         if !d.begin(meta.request_id) { return .Abort }
         try {
             let page = meta.route_id / 100 * 100
+            // Like llama-server, takes forms on every page, though only one has a use for files.
+            let kind = req.header("content-type") ?? ""
+            let form = if bllama.forms.is_form(kind) {
+                bllama.forms.read(kind, req.body_bytes()) catch {
+                    bllama.forms.BadForm {} => return .Reply(http.Response.text(400, "")),
+                    bllama.forms.BadText { why } => return .Reply(http.Response.text(500, why.clone())),
+                }
+            } else { bllama.forms.Form { body: [], files: [] } }
+            let body: [u8] = if form.body.is_empty() { req.body_bytes() } else { form.body }
             match page {
-                CHAT | COMPLETION | TEXT | INFILL | MESSAGE | RESPONSE => generate(e, d, handle, page, meta.request_id, meta.start_ns + timeout_ns, req.body_bytes())?,
-                SLOT => .Reply(json(200, move_slot(e, d, meta.request_id, meta.start_ns + timeout_ns, req)?)),
+                CHAT | COMPLETION | TEXT | INFILL | MESSAGE | RESPONSE | HEAR => generate(e, d, handle, page, meta.request_id, meta.start_ns + timeout_ns, body, form.files)?,
+                SLOT => .Reply(json(200, move_slot(e, d, meta.request_id, meta.start_ns + timeout_ns, req, body)?)),
                 EMBED | EMBED_OPENAI | RANK => {
-                    let reading = if page == RANK { e.read_ranking(req.body_bytes())? } else { e.read_embeddings(req.body_bytes(), page == EMBED_OPENAI)? }
+                    let reading = if page == RANK { e.read_ranking(body)? } else { e.read_embeddings(body, page == EMBED_OPENAI)? }
                     .Reply(json(200, embed(e, d, reading, meta.request_id, meta.start_ns + timeout_ns)?))
                 },
-                _ => .Reply(json(200, answer(e, d, page, req.body_bytes())?)),
+                _ => .Reply(json(200, answer(e, d, page, body)?)),
             }
         } catch { why => .Reply(refuse(why)) }
     }
 }
 
 /// Saves a slot's conversation to a file, reads one, or forgets it. Waits until no request uses the slot.
-fn move_slot(e: bllama.server.Engine, d: Desk, call: u64, deadline: u64, req: http.Request) -> str
+fn move_slot(e: bllama.server.Engine, d: Desk, call: u64, deadline: u64, req: http.Request, body: [u8]) -> str
 needs { std.sys.Fs, std.sys.Clock } fails { bllama.server.ApiError } {
     if d.slot_files.is_empty() { fail bllama.server.unsupported_page("/slots") }
     let number = bllama.server.slot_number(decoded(req.param(0) ?? ""))?
     let action = bllama.server.slot_action(query_value(req.query(), "action"))?
-    let name = if action == .Erase { "" } else { bllama.server.slot_file_name(req.body_bytes())? }
+    let name = if action == .Erase { "" } else { bllama.server.slot_file_name(body)? }
     let place = bllama.server.slot_place(number, d.slots)
     let slot = loop {
         if !d.wanted(call) { fail bllama.server.unavailable("The request was cancelled") }
@@ -476,14 +485,13 @@ fn answer(e: bllama.server.Engine, d: Desk, page: u32, body: [u8]) -> str needs 
         // Streams aren't kept for clients that come back.
         NO_STREAMS => "[]",
         NO_PROPS => fail bllama.server.unsupported_page("/props"),
-        NO_EARS => fail bllama.server.unsupported_page("/audio/transcriptions"),
         NO_VOICE => fail bllama.server.unsupported_page("/audio/speech"),
         NO_DECISIONS => fail bllama.server.unsupported_page("/v1/systemone"),
         _ => fail bllama.server.not_found(),
     }
 }
 
-fn generate(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle, page: u32, id: u64, deadline: u64, body: [u8]) -> http.Outcome
+fn generate(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle, page: u32, id: u64, deadline: u64, body: [u8], files: [bllama.forms.Upload]) -> http.Outcome
 needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { bllama.server.ApiError } {
     let random = std.sys.Random.bytes(68) catch { _ => fail bllama.server.internal("No random numbers") }
     let bits = std.bytes.Reader.new(random[32..36])
@@ -492,6 +500,7 @@ needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks, bllama.backend.ComputeBa
         COMPLETION => e.read_text(body, .Raw, seed, random[36..68])?,
         TEXT => e.read_text(body, .Text, seed, random[36..68])?,
         INFILL => e.read_infill(body, seed, random[36..68])?,
+        HEAR => bllama.server.Work { jobs: [e.read_recording(body, files, seed, random[36..68], bllama.strftime.Moment.now())?], error: .None },
         _ => bllama.server.Work { jobs: [e.read_as(if page == MESSAGE { .Messages } else if page == RESPONSE { .Responses } else { .Chat }, body, seed, random[36..68], bllama.strftime.Moment.now())?], error: .None },
     }
     let (stream, verbose, shape) = (work.jobs[0].request.stream, work.jobs[0].request.verbose, work.jobs[0].shape)
@@ -541,7 +550,7 @@ layer Site(e: bllama.server.Engine, d: Desk, slots: u64, max_body: u64, metrics:
             (COUNT, ["/chat/completions/input_tokens", "/v1/chat/completions/input_tokens"]), (SET_ADAPTERS, ["/lora-adapters"]),
             (CONTROL, ["/v1/chat/completions/control"]), (NO_PROPS, ["/props"]), (SLOT, ["/slots/{id}", "/slots/"]),
             (EMBED, ["/embedding", "/embeddings"]), (EMBED_OPENAI, ["/v1/embeddings"]), (RANK, ["/rerank", "/reranking", "/v1/rerank", "/v1/reranking"]),
-            (NO_EARS, ["/audio/transcriptions", "/v1/audio/transcriptions"]), (NO_VOICE, ["/tts", "/audio/speech", "/v1/audio/speech"]),
+            (HEAR, ["/audio/transcriptions", "/v1/audio/transcriptions"]), (NO_VOICE, ["/tts", "/audio/speech", "/v1/audio/speech"]),
             (MESSAGE, ["/v1/messages"]), (COUNT_MESSAGE, ["/v1/messages/count_tokens"]), (RESPONSE, ["/responses", "/v1/responses"]),
             (COUNT_RESPONSE, ["/responses/input_tokens", "/v1/responses/input_tokens"]), (NO_DECISIONS, ["/v1/systemone"]), (NO_STREAMS, ["/v1/streams/lookup"]),
         ]
