@@ -22,6 +22,10 @@ struct Args {
     cache_ram: i64,
     @cli.Command(help: "How much of a prompt a slot must already have to be picked for that, from 0 to 1; 0 picks by age alone", default: "0.1")
     slot_prompt_similarity: f64,
+    @cli.Command(help: "Directory for conversations that clients save with POST /slots/ID?action=save; off if empty", default: "")
+    slot_save_path: str,
+    @cli.Command(help: "Tell at /metrics what the server has done, for Prometheus")
+    metrics: bool,
     @cli.Command(help: "How many more requests may wait", default: "16")
     queue: u64,
     @cli.Command(help: "Seconds until a request is given up", default: "600")
@@ -74,7 +78,7 @@ pub fn main() -> u8 {
 /// `run` with the crew's helpers working beside it.
 fn run_with(crew: bllama.crew.Crew, a: Args, engine: bllama.server.Engine) -> ()
 needs {
-    std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs,
     std.tasks.Tasks, http.SseHub,
 } fails { std.sys.IoError, Failure } {
     // Threads started before this would still be killed by these signals.
@@ -139,7 +143,7 @@ fn load(a: Args) -> bllama.server.Engine needs { std.sys.Fs, std.sys.Clock } fai
 
 fn run(a: Args, engine: bllama.server.Engine, signals: std.sys.SignalWatcher) -> ()
 needs {
-    std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs,
     std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
 } fails { std.sys.IoError, Failure } {
     if a.queue > 1024 { fail Failure { message: "--queue must be at most 1024" } }
@@ -149,8 +153,9 @@ needs {
     let room: bllama.server.Room = if a.cache_ram == 0 { .Nothing } else if a.cache_ram < 0 { .Tokens(engine.ctx) } else { .Bytes(a.cache_ram.to_u64() * 1048576) }
     let options = Options {
         port: a.port, slots: a.parallel, queue: a.queue, timeout_ns: a.timeout * SECOND, max_body: a.max_body,
-        room, likeness: a.slot_prompt_similarity.to_f32(),
+        room, likeness: a.slot_prompt_similarity.to_f32(), metrics: a.metrics, slot_files: a.slot_save_path.clone(),
     }
+    if !a.slot_save_path.is_empty() { let _ = std.sys.Fs.list(a.slot_save_path) catch { _ => fail Failure { message: "--slot-save-path must be a directory that exists" } } }
     let (server, handle) = bind(options)?
     defer handle.release()
     std.sys.Stdio.eprintln("bllama-server: ${engine.name} is ready on http://127.0.0.1:${handle.port()}")

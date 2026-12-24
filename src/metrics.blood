@@ -1,0 +1,134 @@
+/// What the server has done since it started, for `GET /metrics` in Prometheus' text format.
+///
+/// Follows `server_metrics` and `server_task_result_metrics::to_metrics` in llama.cpp's `tools/server`.
+namespace bllama.server
+
+/// Tokens and the nanoseconds they took. `steps` leaves out the first token of each reply, which came with the prompt.
+@derive(Copy)
+struct Tally { count: u64, steps: u64, time: u64 }
+
+fn Tally.new() -> Tally { Tally { count: 0, steps: 0, time: 0 } }
+
+fn Tally.add(mut t: Tally, count: u64, steps: u64, time: u64) {
+    t.count += count
+    t.steps += steps
+    t.time += time
+}
+
+fn Tally.rate(t: Tally) -> f64 { if t.time == 0 { 0.0 } else { t.steps.to_f64() / t.time.to_f64() * 1.0e9 } }
+
+pub struct Metrics {
+    /// Microseconds, as llama-server's clock gives them.
+    priv started: u64,
+    priv prompt: Tally,
+    priv predicted: Tally,
+    /// The same since the last time someone asked.
+    priv recent_prompt: Tally,
+    priv recent_predicted: Tally,
+    priv cached: u64,
+    priv longest: u64,
+    /// Runs of the model, and how many slots were busy during each, added up.
+    priv runs: u64,
+    priv busy: u64,
+    /// Requests that wait for a slot.
+    pub waiting: u64,
+}
+
+pub fn Metrics.new(now_ns: u64) -> Metrics {
+    let t = Tally.new()
+    Metrics {
+        started: now_ns / 1000, prompt: t, predicted: t, recent_prompt: t, recent_predicted: t,
+        cached: 0, longest: 0, runs: 0, busy: 0, waiting: 0,
+    }
+}
+
+/// Counts what became of a reply, also one that was cancelled, during which `busy` slots worked. Only the
+/// `first` reply to a prompt ran it.
+pub fn Metrics.add(mut m: Metrics, e: Ending, first: bool, busy: u64) {
+    let read = if first { std.num.max(e.prompt_tokens, e.cached) - e.cached } else { 0 }
+    let prompt_time = if first { e.prompt_time } else { 0 }
+    let steps = if e.generated == 0 { 0u64 } else { e.generated - 1 }
+    m.prompt.add(read, read, prompt_time)
+    m.recent_prompt.add(read, read, prompt_time)
+    m.predicted.add(e.generated, steps, e.generation_time)
+    m.recent_predicted.add(e.generated, steps, e.generation_time)
+    if first { m.cached += e.cached }
+    // The last token never went through the model.
+    m.longest = std.num.max(m.longest, e.prompt_tokens + steps)
+    let runs = (read + bllama.model.BATCH - 1) / bllama.model.BATCH + steps
+    m.runs += runs
+    m.busy += runs * busy
+}
+
+/// The header that tells when the server started.
+pub fn Metrics.start_time(m: Metrics) -> str { "${m.started}" }
+
+/// The reply to `GET /metrics`. `busy` is how many slots work now.
+pub fn Metrics.show(mut m: Metrics, busy: u64) -> str {
+    let counters = [
+        ("prompt_tokens_total", "Number of prompt tokens processed, excluding cached tokens", m.prompt.count.to_f64()),
+        ("prompt_tokens_cached_total", "Number of prompt tokens reused from the cache", m.cached.to_f64()),
+        ("prompt_seconds_total", "Total time spent processing prompts", m.prompt.time.to_f64() / 1.0e9),
+        ("tokens_predicted_total", "Number of generation tokens processed", m.predicted.count.to_f64()),
+        ("tokens_predicted_seconds_total", "Total time spent generating tokens", m.predicted.time.to_f64() / 1.0e9),
+        ("n_decode_total", "Total number of llama_decode() calls, excluding speculative decoding and multimodal decoding", m.runs.to_f64()),
+        ("n_tokens_max", "Largest observed sequence length (prompt + generation)", m.longest.to_f64()),
+        ("spec_decode_num_draft_tokens_total", "Speculative: Total draft tokens generated", 0.0),
+        ("spec_decode_num_accepted_tokens_total", "Speculative: Total draft tokens accepted by the target model", 0.0),
+        ("spec_decode_num_drafts_total", "Speculative: Total speculative decoding verification steps", 0.0),
+    ]
+    let gauges = [
+        ("prompt_tokens_seconds", "Average prompt throughput in tokens/s", m.recent_prompt.rate()),
+        ("predicted_tokens_seconds", "Average generation throughput in tokens/s", m.recent_predicted.rate()),
+        ("requests_processing", "Number of requests processing", busy.to_f64()),
+        ("requests_deferred", "Number of requests deferred", m.waiting.to_f64()),
+        ("n_busy_slots_per_decode", "Average number of busy slots per llama_decode() call", m.busy.to_f64() / std.num.max(m.runs, 1u64).to_f64()),
+    ]
+    m.recent_prompt = Tally.new()
+    m.recent_predicted = Tally.new()
+    let out = ""
+    for (name, about, value) in counters { out.push(item("counter", name, about, value)) }
+    for (name, about, value) in gauges { out.push(item("gauge", name, about, value)) }
+    out
+}
+
+fn item(kind: str, name: str, about: str, value: f64) -> str {
+    "# HELP llamacpp:$name $about\n# TYPE llamacpp:$name $kind\nllamacpp:$name ${six_digits(value)}\n"
+}
+
+/// A number of at least 0 as C++ streams print it: 6 digits, without zeros at the end.
+pub fn six_digits(x: f64) -> str {
+    if !(x > 0.0) { return "0" }
+    let power: i64 = 0
+    while ten_to(power + 1) <= x { power += 1 }
+    while ten_to(power) > x { power -= 1 }
+    // All 6 digits before the point.
+    let shift = power - 5
+    let scaled = if shift >= 0 { x / ten_to(shift) } else { x * ten_to(-shift) }
+    let digits = std.f64.round_ties_even(scaled).to_u64()
+    if digits == 1000000 {
+        digits = 100000
+        power += 1
+    }
+    let all = "$digits"
+    let kept = all.len()
+    while kept > 1 && all.byte(kept - 1) == 0x30 { kept -= 1 }
+    if power < -4 || power >= 6 {
+        let size = std.i64.abs(power)
+        let rest = if kept > 1 { ".${all[1..kept]}" } else { "" }
+        return "${all[0..1]}${rest}e${if power < 0 { "-" } else { "+" }}${if size < 10 { "0" } else { "" }}$size"
+    }
+    if power < 0 {
+        let zeros = ""
+        for _i in 1..-power { zeros.push("0") }
+        return "0.$zeros${all[0..kept]}"
+    }
+    let whole = power.to_u64() + 1
+    if kept <= whole { all[0..whole].clone() } else { "${all[0..whole]}.${all[whole..kept]}" }
+}
+
+fn ten_to(power: i64) -> f64 {
+    let v: f64 = 1.0
+    for _i in 0..std.i64.abs(power) { v *= 10.0 }
+    if power < 0 { 1.0 / v } else { v }
+}

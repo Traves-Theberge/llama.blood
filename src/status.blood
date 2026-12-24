@@ -95,8 +95,8 @@ pub fn hurry(mut seats: Vec<Seat>, id: str) -> str {
     "{\"success\":false,\"message\":\"no active completion for this id\"}"
 }
 
-/// The reply to `GET /props`. `slots` is how many requests run at once.
-pub fn Engine.props_json(e: Engine, slots: u64) -> str {
+/// The reply to `GET /props`. `slots` is how many requests run at once, and `metrics` whether `/metrics` is on.
+pub fn Engine.props_json(e: Engine, slots: u64, metrics: bool) -> str {
     let t: view bllama.template.Templates = e.templates
     let caps = t.caps()
     let name = bllama.json.quoted(e.name)
@@ -104,7 +104,7 @@ pub fn Engine.props_json(e: Engine, slots: u64) -> str {
     out.push("\"model_alias\":$name,\"model_ftype\":${bllama.json.quoted(file_type_name(gguf.get_u32(e.file, "general.file_type")))},")
     // Not the whole path, which is nobody's business.
     out.push("\"model_path\":$name,\"modalities\":{\"vision\":false,\"video\":false,\"audio\":false},\"media_marker\":\"<__media__>\",")
-    out.push("\"endpoint_slots\":true,\"endpoint_props\":false,\"endpoint_metrics\":false,\"ui\":false,\"ui_settings\":{},")
+    out.push("\"endpoint_slots\":true,\"endpoint_props\":false,\"endpoint_metrics\":$metrics,\"ui\":false,\"ui_settings\":{},")
     out.push("\"chat_template\":${bllama.json.quoted(t.source)},\"chat_template_caps\":{")
     let all = [
         ("object_arguments", caps.object_arguments), ("parallel_tool_calls", caps.parallel_tool_calls), ("preserve_reasoning", caps.preserve_reasoning),
@@ -159,6 +159,9 @@ pub fn Seat.take(mut s: Seat, task: u64, reply: str, r: Request, settings: str) 
     s.hurried = false
     s.so_far = Ending.start(0)
 }
+
+/// How far the reply got.
+pub fn Seat.reached(s: Seat) -> Ending { s.so_far }
 
 pub fn Seat.follow(mut s: Seat, so_far: Ending) {
     s.so_far = so_far

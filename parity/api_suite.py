@@ -13,6 +13,7 @@ Other sets need other options on both servers:
   --set replies   3 slots of 4096 tokens: `-c 12288 -np 3 --no-kv-unified -b 2048`, and `-c 4096 --parallel 3` for bllama-server
   --set progress  `-c 8192 -b 2048`, as the batch decides when progress is told
   --set verbose   like chat
+  --set kept      `--metrics --slot-save-path DIR`, each server with its own empty directory
 """
 
 from __future__ import annotations
@@ -401,6 +402,16 @@ SEE = [
     At("/infill", {"input_prefix": "a", "input_suffix": "b"}), At("/nothing"), At("/nothing", {}), At("/completion"), At("/tokenize"), At("/health", {}), At("/v1/chat/completions", "{"), At("/completion", "{"), At("/completion", {}), At("/completion", []), At("/v1/completions", {}),
     At("/cors-proxy"), At("/tools"), At("/v1/stream"), At("/v1/streams/lookup", {}), At("/models/load", {}),
 ]
+# Need `--metrics` and `--slot-save-path`, and one slot.
+KEPT_CASES = [
+    At("/metrics"), At("/props"), tell(STORY), At("/metrics"), At("/slots/0?action=save", {"filename": "story.bin"}), At("/slots"), tell("The sea"), At("/slots/0?action=restore", {"filename": "story.bin"}), At("/slots"), tell(STORY),
+    At("/metrics"), At("/slots/0?action=erase", {}), At("/slots"), At("/slots/0?action=erase"), At("/slots/0?action=erase", ""), At("/slots/0?action=save", {"filename": "empty.bin"}), At("/slots/0?action=restore", {"filename": "empty.bin"}),
+    tell([1, 2, 3, 4, 5], n_predict=0), tell([1, 2, 3, 4, 5], n_predict=1), tell([STORY, "The"]), At("/v1/chat/completions", ask("Hi", max_tokens=5)), At("/metrics"), At("/metrics"), At("/metrics", {}),
+    *[At(f"/slots/0?action={a}", {"filename": name}) for a in ("save", "restore") for name in ("", "..", ".", "a/b", "a\\b", "../x", "a.", " a", "a ", "a:b", "a\nb", "x" * 256, 5, None, [], "missing.bin" if a == "restore" else "ok.bin")],
+    *[At(f"/slots/0?action={a}", b) for a in ("save", "restore", "erase") for b in ({}, [], "", "{", 5)],
+    *[At(f"/slots/{i}?action={a}", {"filename": "ok.bin"}) for i in ("1", "-1", "x", "0x", "+0", "99999999999", "%200") for a in ("erase", "nope")],
+    At("/slots/0", {}), At("/slots/0?action=", {}), At("/slots/0?x=1&action=erase", {}), At("/slots/0?action=save&action=erase", {}), At("/slots/", {}), At("/slots/0/1?action=erase", {}),
+]
 RAW_CASES = [*RAW, *[At("/v1/completions", c["body"]) for c in RAW], tell(STORY, "/completions")]
 INFILL_CASES = [At("/infill", {"temperature": 0, "n_predict": 8, **b}) for b in (
     {"input_prefix": "def add(a, b):\n    return ", "input_suffix": "\n\nprint(add(1, 2))"}, {"input_prefix": "", "input_suffix": ""}, {"input_prefix": "int x", "input_suffix": ";", "prompt": " ="}, {"input_prefix": ["a", 5], "input_suffix": "b"},
@@ -484,7 +495,7 @@ NEWER = [
 ]
 RESPONSE_CASES = [*NEWER, *[counted(c) for c in NEWER]]
 
-SETS = {"plain": CASES, "raw": RAW_CASES, "see": SEE, "infill": INFILL_CASES, "messages": MESSAGE_CASES, "responses": RESPONSE_CASES, "chat": CHAT_CASES, "samplers": SAMPLER_CASES, "replies": REPLY_CASES, "progress": PROGRESS_CASES, "verbose": VERBOSE_CASES}
+SETS = {"plain": CASES, "raw": RAW_CASES, "see": SEE, "kept": KEPT_CASES, "infill": INFILL_CASES, "messages": MESSAGE_CASES, "responses": RESPONSE_CASES, "chat": CHAT_CASES, "samplers": SAMPLER_CASES, "replies": REPLY_CASES, "progress": PROGRESS_CASES, "verbose": VERBOSE_CASES}
 
 # These differ from run to run or name the program.
 VOLATILE = ("id", "created", "model", "system_fingerprint")
@@ -547,7 +558,7 @@ def plainer(value: Any, path: str) -> Any:
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():
-            if k in ("timings", "created", "system_fingerprint", "model", "time_ms", "build_info", "model_path", "model_alias", "media_marker", "id_task", "created_at", "completed_at", "item_id", "call_id") or k in ("name", "aliases") and path.endswith("/models") or k == "id" and isinstance(v, str):
+            if k in ("timings", "created", "system_fingerprint", "model", "time_ms", "build_info", "model_path", "model_alias", "media_marker", "id_task", "n_written", "n_read", "save_ms", "restore_ms", "created_at", "completed_at", "item_id", "call_id") or k in ("name", "aliases") and path.endswith("/models") or k == "id" and isinstance(v, str):
                 v = list(v) if k == "timings" else type(v).__name__
             elif k == "grammar":
                 v = renumbered(v)
@@ -587,6 +598,9 @@ def send(url: str, body: dict[str, Any], timeout: float) -> dict[str, Any]:
     except urllib.error.HTTPError as e:
         status, raw = e.code, e.read().decode("utf-8")
     if isinstance(body, At):
+        if path == "/metrics" and status == 200:
+            # Times differ, but whether there are any doesn't.
+            raw = re.sub(r"(_seconds(?:_total)?) (?!0$)[-+.e\d]+$", r"\1 some", raw, flags=re.M)
         return {"status": status, **seen(path, raw)}
     if raw.startswith("data: ") or raw.startswith("error: "):
         lines = [line.split(": ", 1) for line in raw.split("\n") if line]

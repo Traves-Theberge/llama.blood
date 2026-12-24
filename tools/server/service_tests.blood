@@ -24,10 +24,10 @@ const WHOLE: str = r#"{"messages":[{"role":"user","content":"hi"}],"temperature"
 const SHORT: str = r#"{"messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":2}"#
 
 @derive(Copy)
-enum Script { Golden, Answers, Texts, Limits, Leaving, Slowness, Queue, Several }
+enum Script { Golden, Answers, Texts, Limits, Leaving, Slowness, Queue, Several, Files, Counts }
 
 fn options() -> bllama_server.Options {
-    bllama_server.Options { port: 0, slots: 1, queue: 4, timeout_ns: 60 * bllama_server.SECOND, max_body: 100000, room: .Bytes(1048576), likeness: 0.1 }
+    bllama_server.Options { port: 0, slots: 1, queue: 4, timeout_ns: 60 * bllama_server.SECOND, max_body: 100000, room: .Bytes(1048576), likeness: 0.1, metrics: true, slot_files: "" }
 }
 
 fn pause(ms: u64) {
@@ -241,6 +241,57 @@ fn several(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
         && ask(port, CHAT, "{\"n\":4,${SHORT[1..SHORT.len()]}")?.contains(" 400 ")
 }
 
+/// Conversations go to files and come back, and nothing else is read or written.
+fn files(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let story = r#"{"prompt":"Once upon a time there was a girl","temperature":0,"n_predict":6}"#
+    let first = ask(port, "POST /completion", story)?
+    let saved = ask(port, "POST /slots/0?action=save", r#"{"filename":"girl.bin"}"#)?
+    assert saved.contains(" 200 ") && saved.contains("{\"id_slot\":0,\"filename\":\"girl.bin\",\"n_saved\":")
+    assert ask(port, "POST /slots/0?action=erase", "{}")?.contains("{\"id_slot\":0,\"n_erased\":")
+    assert ask(port, "POST /slots/0?action=erase", "{}")?.ends_with("{\"id_slot\":0,\"n_erased\":0}")
+    let restored = ask(port, "POST /slots/0?action=restore", r#"{"filename":"girl.bin"}"#)?
+    assert restored.contains(" 200 ") && restored.contains("\"n_restored\":")
+    // The same text follows, and only the last token of the prompt is read again.
+    let again = ask(port, "POST /completion", story)?
+    assert part(again, "\"content\":") == part(first, "\"content\":") && again.contains("\"prompt_n\":1,") && first.contains("\"cache_n\":0,")
+
+    for name in ["../girl.bin", "/etc/passwd", "a/b", "a\\\\b", "..", ""] {
+        for action in ["save", "restore"] {
+            let reply = ask(port, "POST /slots/0?action=$action", "{\"filename\":\"$name\"}")?
+            assert reply.contains(" 400 ") && reply.contains("Invalid filename")
+        }
+    }
+    assert ask(port, "POST /slots/0?action=restore", r#"{"filename":"nothing.bin"}"#)?.contains(" 400 ")
+    // Other numbers wrap around.
+    for id in ["7", "-1"] { assert ask(port, "POST /slots/$id?action=erase", "{}")?.contains(" 200 ") }
+    assert ask(port, "POST /slots/x?action=erase", "{}")?.contains("Invalid slot ID")
+    assert ask(port, "POST /slots/0?action=copy", "{}")?.contains("Invalid action")
+    assert ask(port, CHAT, SHORT)?.contains(" 200 ")
+}
+
+/// What follows `mark` up to the next comma.
+fn part(text: str, mark: str) -> str {
+    let after = text.split(mark)
+    if after.len() < 2 { return "nothing" }
+    after[1].split(",")[0].clone()
+}
+
+/// `/metrics` adds up what requests did.
+fn counts(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let before = ask(port, "GET /metrics", "")?
+    assert before.contains("Content-Type: text/plain; version=0.0.4") && before.contains("Process-Start-Time-Unix: ")
+    assert before.contains("\nllamacpp:tokens_predicted_total 0\n") && before.contains("\nllamacpp:n_busy_slots_per_decode 0\n")
+    let story = r#"{"prompt":[1,2,3,4,5],"temperature":0,"n_predict":3}"#
+    for _i in 0..2u64 { assert ask(port, "POST /completion", story)?.contains(" 200 ") }
+    let after = ask(port, "GET /metrics", "")?
+    // The second request reads only the last token again.
+    for line in ["prompt_tokens_total 6", "prompt_tokens_cached_total 4", "tokens_predicted_total 6", "n_tokens_max 7", "requests_processing 0", "requests_deferred 0", "n_busy_slots_per_decode 1"] {
+        assert after.contains("\nllamacpp:$line\n")
+    }
+    // Speeds are since the last time someone asked.
+    assert !after.contains("predicted_tokens_seconds 0\n") && ask(port, "GET /metrics", "")?.contains("\nllamacpp:predicted_tokens_seconds 0\n")
+}
+
 fn client(script: Script, port: u16, count: std.sync.Atomic<u64>) -> bool
 needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
     try {
@@ -253,6 +304,8 @@ needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
             .Slowness => slowness(port, count)?,
             .Queue => return queue(port, count)?,
             .Several => return several(port)?,
+            .Files => files(port)?,
+            .Counts => counts(port)?,
         }
         true
     } catch {
@@ -306,6 +359,22 @@ test "texts are completed over HTTP" {
 test "oversized and broken requests are refused" {
     provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
         assert play(engine(SMALL, 0)?, options(), .Limits, std.sync.Atomic.new(0))?
+    }
+}
+
+test "conversations go to files and come back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
+        let dir = std.r#test.TempDir.with_prefix("bllama_slots")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let o = options()
+        o.slot_files = std.r#test.TempDir.path(dir)
+        assert play(engine(SMALL, 0)?, o, .Files, std.sync.Atomic.new(0))?
+    }
+}
+
+test "metrics add up what requests did" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
+        assert play(engine(SMALL, 0)?, options(), .Counts, std.sync.Atomic.new(0))?
     }
 }
 

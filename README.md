@@ -77,7 +77,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 
 - **Chats and texts:** `/v1/chat/completions`, `/v1/completions`, llama.cpp's own `/completion`, and `/infill` for models that can fill in the middle. All of them can stream.
 - **Other chat APIs:** Anthropic's `/v1/messages` and OpenAI's `/v1/responses`, with streams, tools and token counts.
-- **Other endpoints:** `/tokenize`, `/detokenize`, `/apply-template`, `/v1/models`, `/props`, `/slots` and `/health`.
+- **Other endpoints:** `/tokenize`, `/detokenize`, `/apply-template`, `/v1/models`, `/props`, `/slots` and `/health`, and `/metrics` for Prometheus with `--metrics`.
 - **Local only:** it listens on 127.0.0.1 without encryption or keys. To share it, put a proxy such as Caddy or nginx in front.
 - **Structured replies:** `grammar` takes a [GBNF grammar](https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md), and `response_format` a JSON schema.
 - **Log probabilities:** `logprobs` with `top_logprobs`.
@@ -85,7 +85,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 - **Reasoning:** thoughts arrive in `reasoning_content`. `reasoning_budget_tokens` limits them, and `chat_template_kwargs` can turn them off.
 - **Sampling:** all of llama.cpp's samplers, in the order that `samplers` gives.
 - **Several replies:** `n`, up to the number of slots that `--parallel` sets. `return_progress` tells how much of a long prompt has run.
-- **Many conversations:** a prompt gets the slot that already has most of it. Conversations that lose their slot stay in memory, up to `--cache-ram` MiB, and come back without running again.
+- **Many conversations:** a prompt gets the slot that already has most of it. Conversations that lose their slot stay in memory, up to `--cache-ram` MiB, and come back without running again. With `--slot-save-path DIR`, clients can also save a slot's conversation to a file, restore it and erase it (`POST /slots/ID?action=save`).
 - **Not supported:** images and audio. Requests that need them get an error.
 
 ### In the browser

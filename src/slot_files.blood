@@ -1,0 +1,151 @@
+/// Conversations in files: `POST /slots/{id}?action=save`, `restore` and `erase`.
+///
+/// Answers like llama-server, but the files are bllama's own: llama-server's hold llama.cpp's internal state.
+/// A file is not trusted. Nothing is read from it before its length fits its number of tokens.
+namespace bllama.server
+
+/// The start of every file: "bllama slot 1" and a line feed, a mark of the model, and the number of tokens.
+const MAGIC_BYTES: [u8; 14] = [0x62, 0x6C, 0x6C, 0x61, 0x6D, 0x61, 0x20, 0x73, 0x6C, 0x6F, 0x74, 0x20, 0x31, 0x0A]
+const HEAD: u64 = 50
+
+/// What to do with a slot.
+@derive(Copy, Eq, Show)
+pub enum SlotAction { Save, Restore, Erase }
+
+pub fn slot_action(name: str) -> SlotAction fails { ApiError } {
+    match name {
+        "save" => .Save,
+        "restore" => .Restore,
+        "erase" => .Erase,
+        _ => fail invalid("Invalid action"),
+    }
+}
+
+/// The slot that a path names, read as C++'s `stoi` does: whatever follows the number is ignored.
+pub fn slot_number(text: str) -> i64 fails { ApiError } {
+    let at: u64 = 0
+    while at < text.len() && (text.byte(at) == 0x20 || text.byte(at) >= 9 && text.byte(at) <= 13) { at += 1 }
+    let negative = at < text.len() && text.byte(at) == 0x2D
+    if at < text.len() && (negative || text.byte(at) == 0x2B) { at += 1 }
+    let first = at
+    let n: i64 = 0
+    while at < text.len() && text.byte(at) >= 0x30 && text.byte(at) <= 0x39 {
+        n = n * 10 + (text.byte(at) - 0x30).to_i64()
+        if n > 2147483648 { fail invalid("Invalid slot ID") }
+        at += 1
+    }
+    if at == first || (!negative && n == 2147483648) { fail invalid("Invalid slot ID") }
+    if negative { -n } else { n }
+}
+
+/// The name of the file that a request asks for. It never leads out of the directory for them.
+pub fn slot_file_name(body: [u8]) -> str fails { ApiError } {
+    let values = read_body(body)?
+    if !values.is_object() { fail invalid("[json.exception.type_error.304] cannot use at() with ${bllama.template.kind_of(values)}") }
+    let .Some(given) = values.get("filename") else { fail invalid(missing("filename")) }
+    let .Text(name) = given else { fail invalid(mistyped("string", given)) }
+    if !is_file_name(name) { fail invalid("Invalid filename") }
+    name.clone()
+}
+
+/// `fs_validate_filename` of llama.cpp: no separators, no control characters, and nothing that Windows changes.
+pub fn is_file_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 { return false }
+    for c in name.chars() {
+        let n: u32 = c
+        let refused = n <= 0x1F || n >= 0x7F && n <= 0x9F || n == 0xFF0E || n == 0x2215 || n == 0x2216 || n == 0xFFFD || n == 0xFEFF
+        // / \ : * ? " < > |
+        let special = n == 0x2F || n == 0x5C || n == 0x3A || n == 0x2A || n == 0x3F || n == 0x22 || n == 0x3C || n == 0x3E || n == 0x7C
+        if refused || special { return false }
+    }
+    !name.starts_with(" ") && !name.ends_with(" ") && !name.ends_with(".") && !name.contains("..")
+}
+
+/// Tells models apart without reading all of a large file: its size, start and end.
+pub fn Engine.mark(e: Engine) -> [u8; 32] {
+    let n = e.file.len()
+    let part = std.num.min(n, 1048576u64)
+    let all = std.bytes.Bytes.new()
+    all.push_u64_le(n)
+    all.push_bytes(e.file[0..part])
+    all.push_bytes(e.file[n - part..n])
+    std.crypto.sha256(all)
+}
+
+/// The slot's conversation as the bytes of a file, unless a context shift moved its tokens.
+pub fn Slot.to_file(s: Slot, mark: [u8; 32]) -> std.Option<std.bytes.Bytes> {
+    let n = s.tokens.len()
+    let .Some(state) = s.session.save(n) else { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(MAGIC_BYTES)
+    out.push_bytes(mark)
+    out.push_u32_le(n.to_u32())
+    for id in s.tokens { out.push_u32_le(id) }
+    state.push_to(mut out)
+    .Some(out)
+}
+
+/// Puts the conversation from a file into the slot. The slot is empty afterwards if the file is no good.
+pub fn Slot.from_file(mut s: Slot, e: Engine, mark: [u8; 32], bytes: [u8]) -> bool {
+    s.empty()
+    if bytes.len() < HEAD || bytes[0..14] != MAGIC_BYTES || bytes[14..46] != mark { return false }
+    let n = le32(bytes, 46).to_u64()
+    if n > e.ctx || bytes.len() - HEAD < n * 4 { return false }
+    let tokens: Vec<u32> = []
+    for i in 0..n {
+        let id = le32(bytes, HEAD + i * 4)
+        if id.to_u64() >= e.tokenizer.count() { return false }
+        tokens.push(id)
+    }
+    let .Some(state) = bllama.model.Saved.read(e.model.config, n, bytes[HEAD + n * 4..]) else { return false }
+    s.session.restore(state)
+    s.tokens = tokens
+    true
+}
+
+fn le32(d: [u8], at: u64) -> u32 { d[at].to_u32() | d[at + 1].to_u32() << 8 | d[at + 2].to_u32() << 16 | d[at + 3].to_u32() << 24 }
+
+/// Forgets the slot's conversation, and returns how many tokens it had.
+pub fn Slot.erase(mut s: Slot) -> u64 {
+    let n = s.tokens.len()
+    s.empty()
+    n
+}
+
+pub fn Slot.length(s: Slot) -> u64 { s.tokens.len() }
+
+/// Takes the slot with this ID if no request uses it.
+pub fn Rack.take_out(mut r: Rack, id: u64) -> std.Option<Slot> {
+    for i in 0..r.free.len() {
+        if r.free[i].id == id {
+            let .Ok(s) = try r.free.remove(i) else { return .None }
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Puts a slot back that `take_out` gave. That doesn't count as using it.
+pub fn Rack.put_back(mut r: Rack, move s: Slot) {
+    let at = r.free.len()
+    r.free.push(s)
+    while at > 0 && r.free[at - 1].id > r.free[at].id {
+        r.free.swap(at - 1, at)
+        at -= 1
+    }
+}
+
+/// Which of `slots` slots an ID means. As in llama-server, other IDs wrap around, negative ones from 2^64.
+pub fn slot_place(id: i64, slots: u64) -> u64 {
+    if id >= 0 { return id.to_u64() % slots }
+    let last = 18446744073709551615u64 % slots
+    (last + slots - (-(id + 1)).to_u64() % slots) % slots
+}
+
+/// The answer to `save` or `restore`, with the ID that was asked for. `ns` is how long it took.
+pub fn moved_json(action: SlotAction, id: i64, name: str, tokens: u64, bytes: u64, ns: u64) -> str {
+    let (count, size, time) = if action == .Save { ("n_saved", "n_written", "save_ms") } else { ("n_restored", "n_read", "restore_ms") }
+    "{\"id_slot\":$id,\"filename\":${bllama.json.quoted(name)},\"$count\":$tokens,\"$size\":$bytes,\"timings\":{\"$time\":${(ns / 1000).to_f64() / 1000.0}}}"
+}
+
+pub fn erased_json(id: i64, tokens: u64) -> str { "{\"id_slot\":$id,\"n_erased\":$tokens}" }

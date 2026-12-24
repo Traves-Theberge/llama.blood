@@ -16,7 +16,7 @@ const MODELS: u32 = 3
 const MODELS_V1: u32 = 4
 const PROPS: u32 = 5
 const ADAPTERS: u32 = 6
-const NO_METRICS: u32 = 7
+const METRICS: u32 = 7
 const NOT_ALLOWED: u32 = 8
 const SLOTS: u32 = 10
 const NO_STREAM: u32 = 11
@@ -37,7 +37,7 @@ const COUNT_MESSAGE: u32 = 2000
 const RESPONSE: u32 = 2100
 const COUNT_RESPONSE: u32 = 2200
 const NO_PROPS: u32 = 1100
-const NO_SLOTS: u32 = 1200
+const SLOT: u32 = 1200
 const NO_EMBEDDINGS: u32 = 1300
 const NO_RANKS: u32 = 1400
 const NO_EARS: u32 = 1500
@@ -47,11 +47,14 @@ const NO_DECISIONS: u32 = 1700
 /// Most bytes handed to a connection at once.
 const MAX_SEND: u64 = 65536
 
-@derive(Copy)
 struct Options {
     port: u16, slots: u64, queue: u64, timeout_ns: u64, max_body: u64,
     /// See `bllama.server.Rack`.
     room: bllama.server.Room, likeness: f32,
+    /// Whether `/metrics` answers.
+    metrics: bool,
+    /// The directory for saved conversations, or empty.
+    slot_files: str,
 }
 
 /// A request in progress, and the part of its stream that has not been sent.
@@ -77,18 +80,25 @@ struct Desk {
     room: std.sync.Channel<bool>,
     /// What each slot does, for `/slots`.
     seats: std.sync.Mutex<Vec<bllama.server.Seat>>,
+    metrics: std.sync.Mutex<bllama.server.Metrics>,
+    slot_files: str,
+    slots: u64,
 }
 
-fn Desk.new(e: bllama.server.Engine, o: Options) -> Desk {
+fn Desk.new(e: bllama.server.Engine, o: Options) -> Desk needs { std.sys.Clock } {
     let rack = std.sync.Mutex.new(bllama.server.Rack.new(e, o.slots, o.room, o.likeness))
     let calls = std.sync.Mutex.new(Calls { open: [], gone: [], stopping: false })
     let seats: Vec<bllama.server.Seat> = []
     for i in 0..o.slots { seats.push(bllama.server.Seat.new(i)) }
-    Desk { calls, jobs: std.sync.Channel.new(std.num.max(o.queue, 1)), rack, room: std.sync.Channel.new(1), seats: std.sync.Mutex.new(seats) }
+    Desk {
+        calls, jobs: std.sync.Channel.new(std.num.max(o.queue, 1)), rack, room: std.sync.Channel.new(1), seats: std.sync.Mutex.new(seats),
+        metrics: std.sync.Mutex.new(bllama.server.Metrics.new(std.sys.Clock.now())), slot_files: o.slot_files.clone(), slots: o.slots,
+    }
 }
 
 fn Desk.release(move d: Desk) {
-    let Desk { calls, jobs, rack, room, seats } = move d
+    let Desk { calls, jobs, rack, room, seats, metrics, slot_files: _, slots: _ } = move d
+    let _ = metrics.into_inner()
     let _ = calls.into_inner()
     let _ = seats.into_inner()
     let _ = rack.into_inner()
@@ -129,7 +139,7 @@ fn Desk.end(d: Desk, id: u64, started: bool) {
 fn Desk.wanted(d: Desk, id: u64) -> bool { d.calls.with({ mut c => !c.stopping && c.find(id).is_some() }) }
 
 /// The reply to `GET /slots`. With `needs_room` it's an error that all of them are busy.
-fn Desk.show(d: Desk, ctx: u64, needs_room: bool) -> http.Response {
+fn Desk.show_slots(d: Desk, ctx: u64, needs_room: bool) -> http.Response {
     let (idle, text) = d.seats.with({ mut seats =>
         let idle = false
         let all: Vec<str> = []
@@ -141,6 +151,25 @@ fn Desk.show(d: Desk, ctx: u64, needs_room: bool) -> http.Response {
     })
     if needs_room && !idle { refuse(bllama.server.unavailable("no slot available")) } else { json(200, text) }
 }
+
+/// The reply to `GET /metrics`.
+fn Desk.show_metrics(d: Desk) -> http.Response {
+    let busy = d.busy()
+    let (since, text) = d.metrics.with({ mut m => (m.start_time(), m.show(busy)) })
+    http.Response.text(200, text).with_content_type("text/plain; version=0.0.4").with_header("Process-Start-Time-Unix", since)
+}
+
+/// How many slots work.
+fn Desk.busy(d: Desk) -> u64 {
+    d.seats.with({ mut seats =>
+        let n: u64 = 0
+        for s in seats { if s.busy { n += 1 } }
+        n
+    })
+}
+
+/// Counts a request that waits for a slot, or no longer does.
+fn Desk.wait(d: Desk, starts: bool) { d.metrics.with({ mut m => if starts { m.waiting += 1 } else { m.waiting -= 1 } }) }
 
 /// Makes every computation end before its next token, and the decoders with them.
 fn Desk.stop(d: Desk) {
@@ -228,6 +257,7 @@ impl bllama.server.Listener for Caller {
         }
     }
     fn done(mut c: Caller, index: u64, e: bllama.server.Ending, verbose: str) fails { bllama.server.ApiError } {
+        c.desk.seats.with({ mut seats => seats[e.slot].follow(e) })
         if c.stream.clone() is .Some(reply) {
             c.desk.append(c.handle, c.id, reply.last_events(index, e, mut c.turns[index], c.include_usage, verbose)?, false)
         }
@@ -239,7 +269,16 @@ fn compute(e: bllama.server.Engine, work: bllama.server.Job, mut c: Caller) -> V
 needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.GenerateError } {
     let slots = take_slots(c, work)?
     defer {
-        c.desk.seats.with({ mut seats => for i in 0..slots.len() { seats[slots[i].id].leave(slots[i].held()) } })
+        let busy = c.desk.busy()
+        for i in 0..slots.len() {
+            let held = slots[i].held()
+            let reached = c.desk.seats.with({ mut seats =>
+                let ending = seats[slots[i].id].reached()
+                seats[slots[i].id].leave(held)
+                ending
+            })
+            c.desk.metrics.with({ mut m => m.add(reached, i == 0, busy) })
+        }
         c.desk.rack.with({ mut rack => rack.give(std.mem.take(mut slots)) })
         let _ = c.desk.room.try_send(true)
     }
@@ -254,9 +293,15 @@ fn check(c: Caller) needs { std.sys.Clock } fails { bllama.server.GenerateError 
 
 /// A request gets all of its slots at once. Two that each had some would wait forever.
 fn take_slots(c: Caller, work: bllama.server.Job) -> Vec<bllama.server.Slot> needs { std.sys.Clock } fails { bllama.server.GenerateError } {
+    let waits = false
+    defer { if waits { c.desk.wait(false) } }
     loop {
         check(c)?
         if c.desk.rack.with({ mut rack => rack.take(work.prompt, work.request.replies, work.request.slot) }) is .Some(slots) { return slots }
+        if !waits {
+            waits = true
+            c.desk.wait(true)
+        }
         // Waits briefly, so that a client that leaves the queue is noticed.
         let _ = c.desk.room.recv_timeout(SECOND / 50)
     }
@@ -275,6 +320,7 @@ needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } {
 fn decode(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle)
 needs { std.sys.Clock, bllama.backend.ComputeBackend } {
     while (try d.jobs.recv()).ok() is .Some(job) {
+        d.wait(false)
         let caller = Caller.new(d, handle, job.id, job.deadline, job.work, job.reply, true)
         let last = try {
             let jobs: view Vec<bllama.server.Job> = job.work.jobs
@@ -303,17 +349,72 @@ fn json(status: u16, text: str) -> http.Response { http.Response.text(status, te
 
 /// Answers requests with a body on the worker tasks.
 layer ApiWorker(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle, timeout_ns: u64): http.WorkerHandler
-needs { std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend } {
+needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if !d.begin(meta.request_id) { return .Abort }
         try {
             let page = meta.route_id / 100 * 100
             match page {
                 CHAT | COMPLETION | TEXT | INFILL | MESSAGE | RESPONSE => generate(e, d, handle, page, meta.request_id, meta.start_ns + timeout_ns, req.body_bytes())?,
+                SLOT => .Reply(json(200, move_slot(e, d, meta.request_id, meta.start_ns + timeout_ns, req)?)),
                 _ => .Reply(json(200, answer(e, d, page, req.body_bytes())?)),
             }
         } catch { why => .Reply(refuse(why)) }
     }
+}
+
+/// Saves a slot's conversation to a file, reads one, or forgets it. Waits until no request uses the slot.
+fn move_slot(e: bllama.server.Engine, d: Desk, call: u64, deadline: u64, req: http.Request) -> str
+needs { std.sys.Fs, std.sys.Clock } fails { bllama.server.ApiError } {
+    if d.slot_files.is_empty() { fail bllama.server.unsupported_page("/slots") }
+    let number = bllama.server.slot_number(decoded(req.param(0) ?? ""))?
+    let action = bllama.server.slot_action(query_value(req.query(), "action"))?
+    let name = if action == .Erase { "" } else { bllama.server.slot_file_name(req.body_bytes())? }
+    let place = bllama.server.slot_place(number, d.slots)
+    let slot = loop {
+        if !d.wanted(call) { fail bllama.server.unavailable("The request was cancelled") }
+        if std.sys.Clock.now() >= deadline { fail bllama.server.timed_out() }
+        if d.rack.with({ mut rack => rack.take_out(place) }) is .Some(slot) { break slot }
+        let _ = d.room.recv_timeout(SECOND / 50)
+    }
+    let start = std.sys.Clock.now()
+    let answer = try {
+        let path = "${d.slot_files}/$name"
+        match action {
+            .Save => {
+                let .Some(bytes) = slot.to_file(e.mark()) else { fail bllama.server.internal("Unable to save slot") }
+                std.sys.Fs.write_atomic(path, bytes) catch { _ => fail bllama.server.internal("Unable to save slot") }
+                bllama.server.moved_json(action, number, name, slot.length(), bytes.len(), std.sys.Clock.now() - start)
+            },
+            .Restore => {
+                let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+                if !slot.from_file(e, e.mark(), bytes) {
+                    fail bllama.server.invalid("Unable to restore slot: No available space in KV cache or invalid slot save file")
+                }
+                bllama.server.moved_json(action, number, name, slot.length(), bytes.len(), std.sys.Clock.now() - start)
+            },
+            .Erase => bllama.server.erased_json(number, slot.erase()),
+        }
+    }
+    let held = slot.length()
+    d.seats.with({ mut seats => seats[place].leave(held) })
+    d.rack.with({ mut rack => rack.put_back(slot) })
+    let _ = d.room.try_send(true)
+    answer?
+}
+
+/// The last value of `name` in a query, or nothing.
+fn query_value(query: [u8], name: str) -> str {
+    let value = ""
+    for part in std.text.from_utf8_lossy(query).split("&") { if part.starts_with("$name=") { value = part[name.len() + 1..].clone() } }
+    decoded(value)
+}
+
+/// Text from an address, in which `%20` is a space.
+fn decoded(text: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, text)
+    out
 }
 
 /// The reply to a request that generates nothing.
@@ -333,7 +434,6 @@ fn answer(e: bllama.server.Engine, d: Desk, page: u32, body: [u8]) -> str needs 
         // Streams aren't kept for clients that come back.
         NO_STREAMS => "[]",
         NO_PROPS => fail bllama.server.unsupported_page("/props"),
-        NO_SLOTS => fail bllama.server.unsupported_page("/slots"),
         NO_EMBEDDINGS => fail bllama.server.unsupported_page("/embeddings"),
         NO_RANKS => fail bllama.server.unsupported_page("/rerank"),
         NO_EARS => fail bllama.server.unsupported_page("/audio/transcriptions"),
@@ -358,7 +458,11 @@ needs { std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend } fails { b
     let reply = bllama.server.Reply.new(e.name, now(), random[0..32], work.jobs[0])
     if stream {
         let job = Job { id, work, reply, deadline }
-        if d.jobs.try_send(move job) is .Err(_) { fail bllama.server.unavailable("Too many requests are waiting") }
+        d.wait(true)
+        if d.jobs.try_send(move job) is .Err(_) {
+            d.wait(false)
+            fail bllama.server.unavailable("Too many requests are waiting")
+        }
         return .Pull { head: http.ResponseHead.sse() }
     }
     let caller = Caller.new(d, handle, id, deadline, work, reply, false)
@@ -376,7 +480,7 @@ needs { std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend } fails { b
 fn now() -> u64 needs { std.sys.Clock } { std.time.wall_ns().to_u64() / SECOND }
 
 /// Routes requests, answers the cheap ones, and sends the streams.
-layer Site(e: bllama.server.Engine, d: Desk, slots: u64, max_body: u64): http.Exchange needs { std.sys.Clock } {
+layer Site(e: bllama.server.Engine, d: Desk, slots: u64, max_body: u64, metrics: bool): http.Exchange needs { std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let plain = http.RoutePolicy { body_plan: .Discard }
         b.add(.Get, "/health", HEALTH, plain)?
@@ -387,7 +491,7 @@ layer Site(e: bllama.server.Engine, d: Desk, slots: u64, max_body: u64): http.Ex
         b.add(.Get, "/slots", SLOTS, plain)?
         b.add(.Get, "/v1/stream", NO_STREAM, plain)?
         b.add(.Get, "/lora-adapters", ADAPTERS, plain)?
-        b.add(.Get, "/metrics", NO_METRICS, plain)?
+        b.add(.Get, "/metrics", METRICS, plain)?
         b.add(.Get, "/tools", NOT_ALLOWED, plain)?
         b.add(.Get, "/cors-proxy", NOT_ALLOWED + 1, plain)?
         let worker = http.RoutePolicy { body_plan: .Worker { max_bytes: .Some(max_body) } }
@@ -395,7 +499,7 @@ layer Site(e: bllama.server.Engine, d: Desk, slots: u64, max_body: u64): http.Ex
             (CHAT, ["/chat/completions", "/v1/chat/completions"]), (COMPLETION, ["/completion", "/completions"]), (TEXT, ["/v1/completions"]),
             (INFILL, ["/infill"]), (TOKENIZE, ["/tokenize"]), (DETOKENIZE, ["/detokenize"]), (TEMPLATE, ["/apply-template"]),
             (COUNT, ["/chat/completions/input_tokens", "/v1/chat/completions/input_tokens"]), (SET_ADAPTERS, ["/lora-adapters"]),
-            (CONTROL, ["/v1/chat/completions/control"]), (NO_PROPS, ["/props"]), (NO_SLOTS, ["/slots/{id}"]),
+            (CONTROL, ["/v1/chat/completions/control"]), (NO_PROPS, ["/props"]), (SLOT, ["/slots/{id}", "/slots/"]),
             (NO_EMBEDDINGS, ["/embedding", "/embeddings", "/v1/embeddings"]), (NO_RANKS, ["/rerank", "/reranking", "/v1/rerank", "/v1/reranking"]),
             (NO_EARS, ["/audio/transcriptions", "/v1/audio/transcriptions"]), (NO_VOICE, ["/tts", "/audio/speech", "/v1/audio/speech"]),
             (MESSAGE, ["/v1/messages"]), (COUNT_MESSAGE, ["/v1/messages/count_tokens"]), (RESPONSE, ["/responses", "/v1/responses"]),
@@ -407,11 +511,11 @@ layer Site(e: bllama.server.Engine, d: Desk, slots: u64, max_body: u64): http.Ex
         .Reply(match meta.route_id {
             HEALTH | HEALTH_V1 => json(200, "{\"status\":\"ok\"}"),
             MODELS | MODELS_V1 => json(200, e.models_json(now())),
-            PROPS => json(200, e.props_json(slots)),
-            SLOTS => d.show(e.ctx, asks_for_room(req.query())),
+            PROPS => json(200, e.props_json(slots, metrics)),
+            SLOTS => d.show_slots(e.ctx, !query_value(req.query(), "fail_on_no_slot").is_empty()),
             ADAPTERS => json(200, "[]"),
             NO_STREAM => refuse(bllama.server.invalid("Missing conversation id in path")),
-            NO_METRICS => refuse(bllama.server.unsupported_page("/metrics")),
+            METRICS => if metrics { d.show_metrics() } else { refuse(bllama.server.unsupported_page("/metrics")) },
             _ => refuse(if meta.route_id == NOT_ALLOWED || meta.route_id == NOT_ALLOWED + 1 { bllama.server.disabled() } else { bllama.server.not_found() }),
         })
     }
@@ -424,12 +528,6 @@ layer Site(e: bllama.server.Engine, d: Desk, slots: u64, max_body: u64): http.Ex
     }
 }
 
-/// Whether `query` has a value for `fail_on_no_slot`.
-fn asks_for_room(query: [u8]) -> bool {
-    for part in std.text.from_utf8_lossy(query).split("&") { if part.starts_with("fail_on_no_slot=") && part.len() > 16 { return true } }
-    false
-}
-
 /// Opens the port. Only programs on this computer can connect.
 fn bind(o: Options) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
     // The tick makes sure that no stream waits long if a wake-up is missed.
@@ -440,7 +538,7 @@ fn bind(o: Options) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net
 fn serve(
     e: bllama.server.Engine, o: Options, move server: http.BoundServer, handle: http.ServerHandle, signals: std.sys.SignalWatcher,
 ) needs {
-    std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
     std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
 } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     let most = o.slots + o.queue
@@ -461,7 +559,7 @@ fn run_tasks(
     e: bllama.server.Engine, o: Options, move server: http.BoundServer, handle: http.ServerHandle, signals: std.sys.SignalWatcher,
     desk: Desk, pool: http.WorkerPool,
 ) needs {
-    std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
     std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
 } fails { std.sys.IoError, http.RouteConflict } {
     scope {
@@ -473,7 +571,7 @@ fn run_tasks(
             move workers.join_ok()
             move decoders.join_ok()
         }
-        provide { http.WorkerLane.FromPool(pool), Site(e, desk, o.slots, o.max_body), http.Ticker.None, http.PipeLane.None } {
+        provide { http.WorkerLane.FromPool(pool), Site(e, desk, o.slots, o.max_body, o.metrics), http.Ticker.None, http.PipeLane.None } {
             server.run_on_signals(signals)?
         }
     }
