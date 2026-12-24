@@ -24,7 +24,7 @@
 
 ## Quick start
 
-You need Linux or WSL, Clang and lld, and [Blood](https://github.com/anomalyco/blood) 0.0.19 in `~/.blood/bin`.
+You need Linux or WSL, Clang and lld, and [Blood](https://github.com/anomalyco/blood) 0.0.21 in `~/.blood/bin`.
 
 ```sh
 git clone https://github.com/Traves-Theberge/llama.blood
