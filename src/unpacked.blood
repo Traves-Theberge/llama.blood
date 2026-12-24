@@ -1,0 +1,150 @@
+/// Rows unpacked once for a whole group of vectors: Checklist Item #12.
+///
+/// A K-quant row takes nearly as long to unpack as to multiply with a tile of vectors. When there are
+/// more tiles, its weights are kept as whole numbers here, already times their scales. The sums stay
+/// exact and the F32 operations are those of the kernels in `quant.blood`, so results have the same bits.
+namespace bllama.quant
+
+/// A few rows of Q4_K or Q6_K blocks, one after another.
+pub struct Unpacked {
+    /// Blocks per row.
+    blocks: u64,
+    /// 256 weights per block, each times the scale of its part: from 0 to 945 for Q4_K, and at most
+    /// 8,064 from zero for Q6_K, where they are 32 scales too large. A block's products with
+    /// activations of at most 127 therefore add up to less than 2^29.
+    weights: Vec<i16>,
+    /// 16 numbers per block that go with the sums of 16 activations: minimums, or scales for Q6_K.
+    sides: Vec<i16>,
+    /// The scale of each block, and that of its minimums.
+    scale: Vec<f32>,
+    min_scale: Vec<f32>,
+}
+
+pub fn Unpacked.new() -> Unpacked { Unpacked { blocks: 0, weights: [], sides: [], scale: [], min_scale: [] } }
+
+/// Whether `Unpacked` has kernels for rows of this type.
+pub fn is_unpackable(kind: u32, interleaved: bool) -> bool { kind == Q6_K || (kind == Q4_K && interleaved) }
+
+/// Unpacks `rows`, each `row_bytes` long.
+pub fn Unpacked.set(mut u: Unpacked, kind: u32, rows: [u8], row_bytes: u64) {
+    let bytes: u64 = if kind == Q4_K { 144 } else { 210 }
+    let blocks = rows.len() / bytes
+    u.blocks = row_bytes / bytes
+    while u.scale.len() < blocks {
+        u.scale.push(0.0)
+        u.min_scale.push(0.0)
+        for _i in 0..16u64 { u.sides.push(0) }
+        for _i in 0..256u64 { u.weights.push(0) }
+    }
+    for b in 0..blocks {
+        let block = rows[b * bytes..(b + 1) * bytes]
+        if kind == Q4_K {
+            unpack_q4_k(block, mut u.weights.slice_mut(b * 256, (b + 1) * 256))
+            let head = halves(block, 0)
+            u.scale[b] = head.lane(0)
+            u.min_scale[b] = head.lane(1)
+            std.simd.i16x16.store_slice(mins_q4_k(block), mut u.sides, b * 16)
+        } else {
+            unpack_q6_k(block, mut u.weights.slice_mut(b * 256, (b + 1) * 256))
+            // The scale is the block's last two bytes, so load the 16 bytes that end with it.
+            u.scale[b] = halves(block, 194).lane(7)
+            std.simd.i16x16.store_slice(std.simd.i16x16.widen_i8(std.simd.i8x16.load(block, 192)), mut u.sides, b * 16)
+        }
+    }
+}
+
+fn unpack_q4_k(block: [u8], mut out: [i16]) {
+    let (scales, _) = scales_mins_k4(block)
+    for pair in 0..4u64 {
+        let w = weights_q4_k(block, scales, pair)
+        for i in 0..4u64 { std.simd.i16x16.store_slice(w[i], mut out, pair * 64 + i * 16) }
+    }
+}
+
+fn unpack_q6_k(block: [u8], mut out: [i16]) {
+    for j in 0..8u64 {
+        for side in 0..2u64 {
+            let w = std.simd.i16x16.widen_u8(q6_k_half(block, j, side * 16))
+            let scale = std.simd.i16x16.splat(block[192 + j * 2 + side].to_i8().to_i16())
+            std.simd.i16x16.store_slice(times(w, scale), mut out, j * 32 + side * 16)
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn times(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { a * b }
+
+/// `dot_many` with row `at` of those that `u` holds.
+pub fn Activations.dot_unpacked(a: Activations, kind: u32, u: Unpacked, at: u64) -> [f32; 4] {
+    let (from, to) = (at * u.blocks, (at + 1) * u.blocks)
+    let (weights, sides) = (u.weights[from * 256..to * 256], u.sides[from * 16..to * 16])
+    if kind == Q4_K { a.dot_unpacked_q4_k(weights, sides, u.scale[from..to], u.min_scale[from..to]) }
+    else { a.dot_unpacked_q6_k(weights, sides, u.scale[from..to]) }
+}
+
+/// For each vector of a tile, products with a block's weights: sums of neighbouring pairs over the first
+/// and over the second 16 of every 32 values.
+@inline(always)
+@overflow(wrap)
+fn block_pairs(w: [i16], q: [i16]) -> ([simd<i32, 8>; 4], [simd<i32, 8>; 4]) {
+    let low: [simd<i32, 8>; 4] = [std.simd.i32x8.splat(0); 4]
+    let high: [simd<i32, 8>; 4] = [std.simd.i32x8.splat(0); 4]
+    for j in 0..8u64 {
+        let first = std.simd.i16x16.load_slice(w, j * 32)
+        let second = std.simd.i16x16.load_slice(w, j * 32 + 16)
+        for k in 0..4u64 {
+            low[k] = low[k] + madd(first, q, k * 256 + j * 32)
+            high[k] = high[k] + madd(second, q, k * 256 + j * 32 + 16)
+        }
+    }
+    (low, high)
+}
+
+/// The sum of each of four vectors, then four zeros. The compiler turns pairwise sums of all four at once
+/// into many more instructions than these.
+@inline(always)
+fn sum_four(a: simd<i32, 8>, b: simd<i32, 8>, c: simd<i32, 8>, d: simd<i32, 8>) -> simd<f32, 8> {
+    std.simd.i32x8.from_array([a.reduce_add(), b.reduce_add(), c.reduce_add(), d.reduce_add(), 0, 0, 0, 0]).to_f32()
+}
+
+@inline(never)
+@overflow(wrap)
+fn Activations.dot_unpacked_q4_k(a: Activations, weights: [i16], minimums: [i16], scale: [f32], min_scale: [f32]) -> [f32; 4] {
+    let total = std.simd.f32x8.splat(0.0)
+    let min_total = std.simd.f32x8.splat(0.0)
+    for b in 0..scale.len() {
+        let w = weights[b * 256..(b + 1) * 256]
+        let q = a.q[b * 1024..(b + 1) * 1024]
+        let sums = a.sums[b * 64..(b + 1) * 64]
+        let s = a.scale[b * 4..(b + 1) * 4]
+        let by = std.simd.f32x8.from_array([s[0], s[1], s[2], s[3], 0.0, 0.0, 0.0, 0.0])
+        let (low, high) = block_pairs(w, q)
+        let mins = std.simd.i16x16.load_slice(minimums, b * 16)
+        let ints = sum_four(low[0] + high[0], low[1] + high[1], low[2] + high[2], low[3] + high[3])
+        let less = sum_four(madd(mins, sums, 0), madd(mins, sums, 16), madd(mins, sums, 32), madd(mins, sums, 48))
+        total = bllama.fma.x8(ints, std.simd.f32x8.splat(scale[b]) * by, total)
+        min_total = bllama.fma.x8(less, std.simd.f32x8.splat(min_scale[b]) * by, min_total)
+    }
+    let v = std.simd.f32x8.to_array(total - min_total)
+    [v[0], v[1], v[2], v[3]]
+}
+
+@inline(never)
+@overflow(wrap)
+fn Activations.dot_unpacked_q6_k(a: Activations, weights: [i16], group_scales: [i16], scale: [f32]) -> [f32; 4] {
+    let acc: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    for b in 0..scale.len() {
+        let w = weights[b * 256..(b + 1) * 256]
+        let q = a.q[b * 1024..(b + 1) * 1024]
+        let sums = a.sums[b * 64..(b + 1) * 64]
+        let by = a.scale[b * 4..(b + 1) * 4]
+        let (low, high) = block_pairs(w, q)
+        let sides = std.simd.i16x16.load_slice(group_scales, b * 16)
+        for k in 0..4u64 {
+            let ints = add_neighbours(low[k], high[k]) - (in_quads_order(madd(sides, sums, k * 16)) << std.simd.i32x8.splat(5))
+            acc[k] = bllama.fma.x8(std.simd.f32x8.splat(scale[b] * by[k]), ints.to_f32(), acc[k])
+        }
+    }
+    totals_of(acc, Four {})
+}

@@ -243,6 +243,7 @@ fn check(kind: u32, lengths: [u64]) needs { std.test.Asserts } {
     let state: u32 = 20261223
     let one = bllama.quant.Activations.new()
     let many = bllama.quant.Activations.new()
+    let unpacked = bllama.quant.Unpacked.new()
     for n in lengths {
         let x: Vec<f32> = []
         // One more than a multiple of four, so that shapes meet different neighbours.
@@ -254,6 +255,14 @@ fn check(kind: u32, lengths: [u64]) needs { std.test.Asserts } {
                 for first in [0u64, 4] {
                     many.set_many(kind, x[first * n..(first + 4) * n], 4)
                     let got = many.dot_many(kind, interleaved, row)
+                    let has_unpacked = bllama.quant.is_unpackable(kind, interleaved)
+                    if has_unpacked {
+                        // As the second of three rows.
+                        let rows = row_of(mut state, 0, kind, n)
+                        for _i in 0..2u64 { for byte in row { rows.push(byte) } }
+                        unpacked.set(kind, rows, row.len())
+                    }
+                    let from_unpacked = if has_unpacked { many.dot_unpacked(kind, unpacked, 1) } else { got }
                     for k in 0..4u64 {
                         let v = x[(first + k) * n..(first + k + 1) * n]
                         let want = if kind == 0 || kind == 1 || kind == 30 { floats(kind, row, v) } else { quantized(kind, interleaved, row, v) }
@@ -261,6 +270,7 @@ fn check(kind: u32, lengths: [u64]) needs { std.test.Asserts } {
                         let what = "kind $kind, $n values, row $shape, vector ${first + k}, interleaved $interleaved"
                         std.test.assert_eq("$what, alone", one.dot(kind, interleaved, row).to_bits(), want.to_bits())
                         std.test.assert_eq("$what, together", got[k].to_bits(), want.to_bits())
+                        std.test.assert_eq("$what, unpacked", from_unpacked[k].to_bits(), want.to_bits())
                     }
                 }
             }

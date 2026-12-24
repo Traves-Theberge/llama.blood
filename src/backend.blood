@@ -55,6 +55,9 @@ pub struct HeadCache { pub keys: Vec<f32>, pub values: Vec<f32> }
 /// A token attends to the first `cells` cache cells, except `holes`.
 pub struct Reach { pub cells: u64, pub holes: Vec<u64> }
 
+/// Bytes of rows that `multiply` works on at a time.
+const ROWS_IN_CACHE: u64 = 12288
+
 /// `ComputeBackend.matmul` on the calling thread.
 pub fn multiply(
     mut out: [f32], mut scratch: Vec<bllama.quant.Activations>, file: [u8], m: bllama.weights.Matrix, x: [f32], count: u64,
@@ -73,14 +76,28 @@ pub fn multiply(
     let w = bllama.weights.bytes(file, m.span)
     let row_bytes = w.len() / rows
     let interleaved = m.interleaved
-    // One row with every vector, so that each row is read from memory once.
-    for r in 0..rows {
-        let row = w[r * row_bytes..(r + 1) * row_bytes]
+    // Taking a tile to a few rows before the next tile keeps both in the CPU's first cache. All tiles
+    // together would fill it.
+    let unpack = tiles > 1 && bllama.quant.is_unpackable(m.kind, interleaved)
+    let few = std.num.max(1u64, ROWS_IN_CACHE / (if unpack { cols * 2 } else { row_bytes }))
+    let unpacked = bllama.quant.Unpacked.new()
+    let start: u64 = 0
+    while start < rows {
+        let end = std.num.min(rows, start + few)
+        if unpack { unpacked.set(m.kind, w[start * row_bytes..end * row_bytes], row_bytes) }
         for t in 0..tiles {
-            let four = scratch[t].dot_many(m.kind, interleaved, row)
-            for i in 0..bllama.quant.TILE { out[(t * bllama.quant.TILE + i) * rows + r] = four[i] }
+            for r in start..end {
+                let four = if unpack { scratch[t].dot_unpacked(m.kind, unpacked, r - start) }
+                    else { scratch[t].dot_many(m.kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes]) }
+                for i in 0..bllama.quant.TILE { out[(t * bllama.quant.TILE + i) * rows + r] = four[i] }
+            }
         }
-        for k in alone..count { out[k * rows + r] = scratch[tiles + k - alone].dot(m.kind, interleaved, row) }
+        for k in alone..count {
+            for r in start..end {
+                out[k * rows + r] = scratch[tiles + k - alone].dot(m.kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes])
+            }
+        }
+        start = end
     }
 }
 

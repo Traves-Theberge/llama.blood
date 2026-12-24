@@ -315,6 +315,10 @@ pub layer Shared(crew: Crew): bllama.backend.ComputeBackend needs { std.tasks.Ta
             groups[0].project(file, w, c, rope, start) { mut out, mut scratch, m, x, _ => crew.multiply(mut out, mut scratch, file, m, x) }
             return
         }
+        if crew.size == 1 {
+            bllama.backend.project_in_turn(mut groups, file, w, c, rope, start)
+            return
+        }
         // Each thread takes the next group when it is done with one, but only `size` work at a time.
         let turns = std.sync.Semaphore.new(crew.size)
         std.tasks.par_for_chunks_mut(mut groups, 1) { _, mut one =>
@@ -330,6 +334,10 @@ pub layer Shared(crew: Crew): bllama.backend.ComputeBackend needs { std.tasks.Ta
         if groups.len() == 1 && groups[0].count == 1 {
             if !crew.attend(file, mut groups[0], c, mut cache, reach[0]) { groups[0].attend(c, cache, reach) }
             groups[0].finish(file, w, c) { mut out, mut scratch, m, x, _ => crew.multiply(mut out, mut scratch, file, m, x) }
+            return
+        }
+        if crew.size == 1 {
+            bllama.backend.finish_in_turn(mut groups, file, w, c, cache, reach)
             return
         }
         // Each thread takes the next group when it is done with one, but only `size` work at a time.

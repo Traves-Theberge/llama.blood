@@ -12,17 +12,33 @@ pub layer SingleThread: ComputeBackend {
         mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
         rope: bllama.backend.Rope, start: u64,
     ) -> () {
-        for g in mut groups {
-            g.project(file, w, c, rope, start) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
-        }
+        project_in_turn(mut groups, file, w, c, rope, start)
     }
     fn finish(
         mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
         mut cache: [bllama.backend.HeadCache], reach: [bllama.backend.Reach],
     ) -> () {
-        for g in mut groups {
-            g.attend(c, cache, reach)
-            g.finish(file, w, c) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
-        }
+        finish_in_turn(mut groups, file, w, c, cache, reach)
+    }
+}
+
+/// `ComputeBackend.project` on the calling thread.
+pub fn project_in_turn(
+    mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
+    rope: bllama.backend.Rope, start: u64,
+) {
+    for g in mut groups {
+        g.project(file, w, c, rope, start) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+    }
+}
+
+/// `ComputeBackend.finish` on the calling thread.
+pub fn finish_in_turn(
+    mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
+    cache: [bllama.backend.HeadCache], reach: [bllama.backend.Reach],
+) {
+    for g in mut groups {
+        g.attend(c, cache, reach)
+        g.finish(file, w, c) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
     }
 }
