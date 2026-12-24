@@ -34,7 +34,7 @@ test "sounds have the same samples as in llama.cpp" {
 }
 
 test "an audio model gives the same vectors as in llama.cpp, on any number of threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
         let file = bllama.testing_tests.model("arch/hearing.gguf")?
         let seen: u64 = 0
         for threads in [1u64, 2, 5] {
@@ -78,7 +78,7 @@ test "audio models with something wrong are refused" {
 }
 
 test "damaged audio models never crash" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
         let whole = bllama.testing_tests.model("arch/hearing.gguf")?
         let header = bllama.loader.open_vision(whole)?.header_end
         let random = bllama.mt19937.Random.new(11)

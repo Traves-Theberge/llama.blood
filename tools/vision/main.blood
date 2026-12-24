@@ -21,7 +21,7 @@ struct Args {
 
 pub fn main() -> ()
 fails { cli.Usage, std.sys.IoError, std.Malformed, bllama.vision.SenseError, bllama.image.ImageError, bllama.sound.SoundError, bllama.model.ModelError, bllama.loader.LoadError, bllama.vision.PromptError, bllama.tokenizer.TokenizerError } {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
         let a = cli.parse<Args>(std.os.args())?
         let paths = std.sys.Fs.read_text(a.pictures)?
         let out: Vec<u8> = []
@@ -74,7 +74,7 @@ fn write_sound(mut out: Vec<u8>, bytes: [u8]) {
 }
 
 /// A tile's pixels, or the vectors for it.
-fn write_tile(mut out: Vec<u8>, encoder: bllama.vision.Encoder, file: [u8], tile: bllama.image.Picture, mode: str) needs { std.tasks.Tasks } {
+fn write_tile(mut out: Vec<u8>, encoder: bllama.vision.Encoder, file: [u8], tile: bllama.image.Picture, mode: str) needs { std.tasks.Tasks, bllama.backend.ComputeBackend } {
     if mode == "tiles" { return out.push_bytes(tile.rgb) }
     write_numbers(mut out, encoder.encode(file, tile))
 }

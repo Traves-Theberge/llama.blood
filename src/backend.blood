@@ -27,6 +27,9 @@ pub shareable service ComputeBackend {
         m: bllama.model.Model, file: [u8], mut groups: [bllama.model.Group], mut cache: [bllama.backend.HeadCache],
         rope: bllama.backend.Rope, batch: bllama.model.Batch, mut logits: [f32],
     ) -> u64
+    /// Runs all layers of a vision or audio model if this backend does that all by itself, and returns whether it did. If not,
+    /// `x` hasn't changed.
+    fn tower(t: bllama.vision.Tower, file: [u8], mut x: [f32]) -> bool
 }
 
 /// How a vector is divided among attention heads.

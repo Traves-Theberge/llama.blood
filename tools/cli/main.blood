@@ -303,7 +303,7 @@ pub fn main() -> u8 {
 /// `run_with` with a card, which holds what is in the GPU's memory.
 fn run_on(crew: bllama.crew.Crew, a: Args, file: [u8]) -> ()
 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks, bllama.gpu.Accelerator } fails { std.sys.IoError, Failure } {
-    let card = bllama.gpu.Card.new(1, a.gpu_layers)
+    let card = bllama.gpu.Card.new(1, a.gpu_layers, if a.mmproj.is_empty() { 0 } else { std.sys.Fs.stat(a.mmproj)?.len })
     defer card.release()
     run_with(crew, card, a, file)?
 }

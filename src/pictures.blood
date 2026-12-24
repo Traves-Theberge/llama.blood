@@ -90,7 +90,7 @@ pub fn Sense.vectors(s: Sense) -> u64 { match s { .Sight { encoder, .. } => enco
 pub fn Sense.hears(s: Sense) -> bool { s is .Hearing { .. } }
 
 /// Turns a piece of a prompt into vectors for the text model. `file` is what the model was read from.
-pub fn Sense.encode(s: Sense, file: [u8], piece: Piece) -> Vec<f32> needs { std.tasks.Tasks } {
+pub fn Sense.encode(s: Sense, file: [u8], piece: Piece) -> Vec<f32> needs { std.tasks.Tasks, bllama.backend.ComputeBackend } {
     match (s, piece) {
         (.Sight { encoder, .. }, .Tile(tile)) => encoder.encode(file, tile),
         (.Hearing { listener }, .Sound(sound)) => listener.encode(file, sound),

@@ -30,7 +30,7 @@ test "pictures have the same pixels as in llama.cpp" {
 }
 
 test "a vision model gives the same vectors as in llama.cpp, on any number of threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
         let file = bllama.testing_tests.model("arch/vision.gguf")?
         let seen: u64 = 0
         for threads in [1u64, 2, 5] {
@@ -77,7 +77,7 @@ test "vision models with something wrong are refused" {
 }
 
 test "damaged vision models never crash" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
         let whole = bllama.testing_tests.model("arch/vision.gguf")?
         let header = bllama.loader.open_vision(whole)?.header_end
         let p = bllama.image.Picture { width: 40, height: 9, rgb: std.Vec.filled(40 * 9 * 3, 90u8) }

@@ -52,7 +52,7 @@ pub fn Listener.vectors(l: Listener) -> u64 { (bllama.sound.MOMENTS + l.stack - 
 pub fn Listener.pieces(l: Listener, sound: [f32]) -> Vec<Vec<f32>> { l.pitches.of(sound) }
 
 /// Turns one of `pieces` into vectors for the text model. `file` is what the listener was opened with.
-pub fn Listener.encode(l: Listener, file: [u8], piece: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+pub fn Listener.encode(l: Listener, file: [u8], piece: [f32]) -> Vec<f32> needs { std.tasks.Tasks, bllama.backend.ComputeBackend } {
     let t = l.tower
     let (moments, count) = (bllama.sound.MOMENTS, l.pitches.count)
     let turned: Vec<f32> = Vec.with_capacity(piece.len())

@@ -35,7 +35,7 @@ pub layer Absent(): Accelerator {
 fn missing() -> GpuError { GpuError { why: "there is no GPU" } }
 
 /// Every program that `Accelerator` has to know.
-pub fn programs() -> str { "${bllama.ptx.HEAD}${bllama.ptx.dots()}${bllama.ptx.tiles()}${bllama.ptx.layers()}${bllama.ptx.limits_and_experts()}" }
+pub fn programs() -> str { "${bllama.ptx.HEAD}${bllama.ptx.dots()}${bllama.ptx.tiles()}${bllama.ptx.layers()}${bllama.ptx.limits_and_experts()}${bllama.ptx.tower()}" }
 
 /// A matrix in the GPU's memory.
 @derive(Copy)
@@ -65,32 +65,46 @@ struct Board {
     work: u64,
     work_bytes: u64,
     mirrors: Vec<Mirror>,
+    /// The layers of a vision or audio model, which has a board of its own, and other things to give back in the end.
+    tower: Option<TowerAt>,
+    kept: Vec<u64>,
     /// How many vectors were rounded last, from where, and to what kind of block. Until those change, they can be used again.
     last: (u64, u64),
     /// Whether the GPU has failed, so that the CPU does everything from now on.
     broken: bool,
 }
 
-/// A GPU for one model.
+/// Bytes that a vision or audio model may need besides its file.
+const SENSES_WORK: u64 = 512 * 1048576
+
+/// A GPU for one model, and the vision or audio model that belongs to it.
 pub struct Card {
     /// Empty while a batch is using it.
     board: std.sync.Mutex<Option<Board>>,
+    /// The same for the vision or audio model.
+    senses: std.sync.Mutex<Option<Board>>,
     turn: std.sync.Semaphore,
     /// How many sessions to leave memory for.
     sessions: u64,
-    /// Most layers to run.
+    /// Most layers to run. If that isn't 0, a vision or audio model runs too.
     most: u64,
+    /// Bytes to leave for that model.
+    beside: u64,
 }
 
 fn Board.new() -> Board {
     Board {
         model: 0, matrices: [], layers: [], output: .None, gelu: 0, settled: false, work: 0, work_bytes: 0, mirrors: [],
-        last: (0, 0), broken: false,
+        tower: .None, kept: [], last: (0, 0), broken: false,
     }
 }
 
-pub fn Card.new(sessions: u64, most: u64) -> Card {
-    Card { board: std.sync.Mutex.new(.Some(Board.new())), turn: std.sync.Semaphore.new(1), sessions, most }
+/// `other` is how large the vision or audio model's file is, or 0.
+pub fn Card.new(sessions: u64, most: u64, other: u64) -> Card {
+    Card {
+        board: std.sync.Mutex.new(.Some(Board.new())), senses: std.sync.Mutex.new(.Some(Board.new())), turn: std.sync.Semaphore.new(1),
+        sessions, most, beside: if other == 0 { 0 } else { other + SENSES_WORK },
+    }
 }
 
 /// Layers that the GPU runs, once it has run a batch.
@@ -116,8 +130,13 @@ fn Card.put(c: Card, move b: Board) {
 
 /// Gives the GPU's memory back.
 pub fn Card.release(move c: Card) needs { Accelerator } {
-    let Card { board, .. } = move c
-    let .Some(b) = std.sync.Mutex.into_inner(move board) else { return }
+    let Card { board, senses, .. } = move c
+    if std.sync.Mutex.into_inner(move board) is .Some(b) { b.release() }
+    if std.sync.Mutex.into_inner(move senses) is .Some(b) { b.release() }
+}
+
+fn Board.release(b: Board) needs { Accelerator } {
+    for at in b.kept { Accelerator.release(at) }
     for m in b.matrices { Accelerator.release(m.numbers) }
     for m in b.mirrors { Accelerator.release(m.keys) }
     for at in [b.work, b.gelu] { if at != 0 { Accelerator.release(at) } }

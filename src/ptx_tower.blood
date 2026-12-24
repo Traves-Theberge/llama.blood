@@ -1,0 +1,218 @@
+/// GPU programs for vision and audio models, which round differently from text models: see `bllama.vision.products`.
+///
+/// Attention looks at `CELLS` cells at a time. Each group's weights are relative to the largest score so far, so what was added up
+/// before is scaled down when a larger one comes.
+namespace bllama.ptx
+
+/// Every program of this file.
+pub fn tower() -> str {
+    let out = "${erf_table()}${copy()}${center()}${halve()}${turn()}${look()}${judge()}${collect()}${bend_table()}${bend_exact()}"
+    for kind in [bllama.quant.F32, bllama.quant.F16] {
+        out.push(single_tile(kind))
+        for odd in [false, true] { out.push(single(kind, odd)) }
+    }
+    out
+}
+
+/// Cells in a group.
+pub const CELLS: u64 = 64
+
+/// The program that multiplies a matrix of single numbers with vectors of `cols` values.
+pub fn single_name(kind: u32, cols: u64) -> str { "single_$kind${if cols % 4 == 0 { "" } else { ODD }}" }
+
+/// `center(x, scale, shift, vectors, values, eps)`: see `bllama.vision.normalize`. Vectors have a multiple of 8 values.
+fn center() -> str {
+    let b = "${place("%r3", "1")}mul.lo.u32 %r25, %r20, %r4;\n${address("%d20", "%d0", "%r25", "4")}mov.u64 %d21, %d20;\nmov.u64 %d22, %d20;\nshr.u32 %r26, %r4, 3;\nmov.u32 %r27, %r26;\nmov.u32 %r28, %r26;\n"
+    let sum = load_floats(0, 8, "%d20", 0)
+    for i in 0..8u64 { sum.push("cvt.f64.f32 %g1, %f$i;\nadd.rn.f64 %g0, %g0, %g1;\n") }
+    b.push("mov.f64 %g0, 0d0000000000000000;\n${repeat("sum", "%r26", "${sum}add.u64 %d20, %d20, 32;\n")}cvt.rn.f32.f64 %f40, %g0;\ncvt.rn.f32.u32 %f41, %r4;\ndiv.rn.f32 %f40, %f40, %f41;\n")
+    let square = load_floats(0, 8, "%d21", 0)
+    for i in 0..8u64 { square.push("sub.rn.f32 %f$i, %f$i, %f40;\nmul.rn.f32 %f${8 + i}, %f$i, %f$i;\n") }
+    b.push("mov.f64 %g0, 0d0000000000000000;\n${repeat("square", "%r27", "$square${store_floats(0, 8, "%d21")}${sum8(8)}cvt.f64.f32 %g1, %f8;\nadd.rn.f64 %g0, %g0, %g1;\nadd.u64 %d21, %d21, 32;\n")}")
+    b.push("cvt.rn.f64.u32 %g1, %r4;\ndiv.rn.f64 %g0, %g0, %g1;\ncvt.rn.f32.f64 %f40, %g0;\nmov.b32 %f41, %r5;\nadd.rn.f32 %f40, %f40, %f41;\nsqrt.rn.f32 %f40, %f40;\ndiv.rn.f32 %f40, ${float(1.0)}, %f40;\n")
+    let last = "${load_floats(0, 8, "%d22", 0)}${load_floats(8, 8, "%d1", 0)}${load_floats(16, 8, "%d2", 0)}"
+    for i in 0..8u64 { last.push("mul.rn.f32 %f$i, %f$i, %f40;\nmul.rn.f32 %f$i, %f$i, %f${8 + i};\n${add(i, i, 16 + i)}") }
+    b.push(repeat("scale", "%r28", "$last${store_floats(0, 8, "%d22")}add.u64 %d22, %d22, 32;\nadd.u64 %d1, %d1, 32;\nadd.u64 %d2, %d2, 32;\n"))
+    kernel("center", 6, b)
+}
+
+/// Stores `count` F32 values, a multiple of 4.
+fn store_floats(first: u64, count: u64, to: str) -> str {
+    let out = ""
+    for i in 0..count / 4 { out.push("st.global.v4.f32 [$to+${i * 16}], {%f${first + i * 4}, %f${first + i * 4 + 1}, %f${first + i * 4 + 2}, %f${first + i * 4 + 3}};\n") }
+    out
+}
+
+/// `single_*(out, rows, vectors, vectors' count, rows' count, values, bytes from row to row)`. Each product has 8 running totals,
+/// which also take the last values.
+fn single(kind: u32, odd: bool) -> str {
+    let b = "${place("%r3", "%r4")}${address("%d20", "%d1", "%r21", "%r6")}mul.lo.u32 %r25, %r20, %r5;\n${address("%d22", "%d2", "%r25", "4")}"
+    b.push("mad.lo.u32 %r25, %r20, %r4, %r21;\n${address("%d25", "%d0", "%r25", "4")}")
+    let size: u64 = if kind == bllama.quant.F32 { 4 } else { 2 }
+    let eight = "${if size == 4 { load_floats(8, 8, "%d20", 0) } else { load_words(40, 4, "%d20", 0) }}${load_vector(odd, 16, 8)}"
+    for i in 0..8u64 {
+        if size == 2 {
+            eight.push(if i % 2 == 0 { "cvt.u16.u32 %h$i, %r${40 + i / 2};\n" } else { "shr.u32 %r60, %r${40 + i / 2}, 16;\ncvt.u16.u32 %h$i, %r60;\n" })
+            eight.push("cvt.f32.f16 %f${8 + i}, %h$i;\n")
+        }
+        eight.push("fma.rn.f32 %f$i, %f${8 + i}, %f${16 + i}, %f$i;\n")
+    }
+    eight.push("add.u64 %d20, %d20, ${size * 8};\nadd.u64 %d22, %d22, 32;\n")
+    b.push("${clear_floats(0, 8)}shr.u32 %r25, %r5, 5;\n${repeat("block", "%r25", "$eight$eight$eight$eight")}shr.u32 %r25, %r5, 3;\nand.b32 %r25, %r25, 3;\n${repeat("eight", "%r25", eight)}and.b32 %r26, %r5, 7;\n")
+    for i in 0..7u64 {
+        b.push("setp.le.u32 %p3, %r26, $i;\n@%p3 bra whole;\n")
+        b.push(if size == 4 { "ld.global.f32 %f8, [%d20+${i * 4}];\n" } else { "ld.global.b16 %h0, [%d20+${i * 2}];\ncvt.f32.f16 %f8, %h0;\n" })
+        b.push("ld.global.f32 %f16, [%d22+${i * 4}];\nfma.rn.f32 %f$i, %f8, %f16, %f$i;\n")
+    }
+    kernel("single_$kind${if odd { ODD } else { "" }}", 7, "${b}whole:\n${sum8(0)}st.global.f32 [%d25], %f0;\n")
+}
+
+/// `copy(out, x, count)`.
+fn copy() -> str {
+    kernel("copy", 3, "${place("%r2", "1")}${address("%d20", "%d0", "%r20", "4")}${address("%d21", "%d1", "%r20", "4")}ld.global.f32 %f0, [%d21];\nst.global.f32 [%d20], %f0;\n")
+}
+
+/// `single_*` for `TOGETHER` vectors and as many rows in each thread, which loads them once for all of their products. Rows have a
+/// multiple of 8 values.
+fn single_tile(kind: u32) -> str {
+    let b = "add.u32 %r30, %r3, ${TOGETHER - 1};\ndiv.u32 %r30, %r30, $TOGETHER;\nshr.u32 %r31, %r4, 2;\n${place("%r30", "%r31")}shl.b32 %r32, %r21, 2;\n${tokens(20, 3)}"
+    for i in 0..TOGETHER {
+        b.push("add.u32 %r29, %r32, $i;\n${address("%d${30 + i}", "%d1", "%r29", "%r6")}mul.lo.u32 %r28, %r${40 + i}, %r5;\n${address("%d${40 + i}", "%d2", "%r28", "4")}")
+        b.push("mad.lo.u32 %r28, %r${40 + i}, %r4, %r32;\n${address("%d${20 + i}", "%d0", "%r28", "4")}")
+    }
+    let size: u64 = if kind == bllama.quant.F32 { 4 } else { 2 }
+    let eight = ""
+    for r in 0..TOGETHER {
+        if size == 4 { eight.push(load_floats(130 + r * 8, 8, "%d${30 + r}", 0)) } else {
+            eight.push(load_words(50, 4, "%d${30 + r}", 0))
+            for l in 0..8u64 {
+                eight.push(if l % 2 == 0 { "cvt.u16.u32 %h0, %r${50 + l / 2};\n" } else { "shr.u32 %r60, %r${50 + l / 2}, 16;\ncvt.u16.u32 %h0, %r60;\n" })
+                eight.push("cvt.f32.f16 %f${130 + r * 8 + l}, %h0;\n")
+            }
+        }
+        eight.push("${load_floats(170 + r * 8, 8, "%d${40 + r}", 0)}add.u64 %d${30 + r}, %d${30 + r}, ${size * 8};\nadd.u64 %d${40 + r}, %d${40 + r}, 32;\n")
+    }
+    for v in 0..TOGETHER { for r in 0..TOGETHER { for l in 0..8u64 {
+        let f = (v * 4 + r) * 8 + l
+        eight.push("fma.rn.f32 %f$f, %f${130 + r * 8 + l}, %f${170 + v * 8 + l}, %f$f;\n")
+    } } }
+    b.push("${clear_floats(0, 128)}shr.u32 %r25, %r5, 3;\n${repeat("eight", "%r25", eight)}")
+    for v in 0..TOGETHER { for r in 0..TOGETHER { b.push("${sum8((v * 4 + r) * 8)}st.global.f32 [%d${20 + v}+${r * 4}], %f${(v * 4 + r) * 8};\n") } }
+    kernel("single_tile_$kind", 7, b)
+}
+
+/// `halve(x, count)` rounds numbers to F16.
+fn halve() -> str {
+    kernel("halve", 2, "${place("%r1", "1")}${address("%d20", "%d0", "%r20", "4")}ld.global.f32 %f0, [%d20];\ncvt.rn.f16.f32 %h0, %f0;\ncvt.f32.f16 %f0, %h0;\nst.global.f32 [%d20], %f0;\n")
+}
+
+/// `turn(out, x, values, vectors, cells)` rounds numbers to F16 and puts those with the same place in each vector after each other.
+/// Vectors that are missing to fill the last group are zero.
+fn turn() -> str {
+    let b = "${place("%r2", "%r4")}mov.f32 %f0, 0f00000000;\nsetp.ge.u32 %p3, %r21, %r3;\n@%p3 bra missing;\nmad.lo.u32 %r25, %r21, %r2, %r20;\n${address("%d20", "%d1", "%r25", "4")}"
+    b.push("ld.global.f32 %f0, [%d20];\ncvt.rn.f16.f32 %h0, %f0;\ncvt.f32.f16 %f0, %h0;\nmissing:\nmad.lo.u32 %r25, %r20, %r4, %r21;\n${address("%d21", "%d0", "%r25", "4")}st.global.f32 [%d21], %f0;\n")
+    kernel("turn", 5, b)
+}
+
+/// `look(scores, q, keys, queries, heads, values in a head, cells, vectors, scale)`: the products of queries and keys, for each query,
+/// head and cell. Cells beyond the vectors get minus infinity. Each thread takes `TOGETHER` queries and as many cells.
+fn look() -> str {
+    let b = "add.u32 %r30, %r3, ${TOGETHER - 1};\ndiv.u32 %r30, %r30, $TOGETHER;\nmul.lo.u32 %r30, %r30, %r4;\nshr.u32 %r31, %r6, 2;\n${place("%r31", "%r30")}"
+    b.push("div.u32 %r26, %r21, %r4;\nrem.u32 %r27, %r21, %r4;\n${tokens(26, 3)}shl.b32 %r32, %r20, 2;\nmul.lo.u32 %r33, %r4, %r5;\nmov.b32 %f100, %r8;\n")
+    for i in 0..TOGETHER {
+        b.push("mad.lo.u32 %r28, %r${40 + i}, %r4, %r27;\nmad.lo.u32 %r29, %r28, %r6, %r32;\n${address("%d${20 + i}", "%d0", "%r29", "4")}mul.lo.u32 %r29, %r28, %r5;\n${address("%d${30 + i}", "%d1", "%r29", "4")}")
+        // Cells that are missing get the last vector's key first, and minus infinity later.
+        b.push("add.u32 %r${50 + i}, %r32, $i;\nsub.u32 %r29, %r7, 1;\nmin.u32 %r28, %r${50 + i}, %r29;\nmul.lo.u32 %r28, %r28, %r33;\nmad.lo.u32 %r28, %r27, %r5, %r28;\n${address("%d${40 + i}", "%d2", "%r28", "4")}")
+    }
+    let eight = ""
+    for i in 0..TOGETHER { eight.push("${load_floats(20 + i * 8, 8, "%d${30 + i}", 0)}${load_floats(60 + i * 8, 8, "%d${40 + i}", 0)}add.u64 %d${30 + i}, %d${30 + i}, 32;\nadd.u64 %d${40 + i}, %d${40 + i}, 32;\n") }
+    for l in 0..8u64 { for i in 0..TOGETHER { for c in 0..TOGETHER { eight.push("fma.rn.f32 %f${i * 4 + c}, %f${60 + c * 8 + l}, %f${20 + i * 8 + l}, %f${i * 4 + c};\n") } } }
+    b.push("${clear_floats(0, 16)}shr.u32 %r25, %r5, 3;\n${repeat("eight", "%r25", eight)}")
+    for c in 0..TOGETHER {
+        b.push("setp.ge.u32 %p3, %r${50 + c}, %r7;\n")
+        for i in 0..TOGETHER { b.push("mul.rn.f32 %f${i * 4 + c}, %f${i * 4 + c}, %f100;\nselp.f32 %f${i * 4 + c}, 0fFF800000, %f${i * 4 + c}, %p3;\n") }
+    }
+    for i in 0..TOGETHER { b.push(store_floats(i * 4, 4, "%d${20 + i}")) }
+    kernel("look", 9, b)
+}
+
+/// `judge(scores, factors, totals, rows, groups)` turns each row's scores into weights. `factors` says what to multiply the results
+/// so far by before each group, and `totals` what to multiply all of them by in the end.
+fn judge() -> str {
+    let b = "${place("%r3", "1")}mul.lo.u32 %r25, %r20, %r4;\n${address("%d20", "%d0", "%r25", "${CELLS * 4}")}${address("%d21", "%d1", "%r25", "4")}${address("%d22", "%d2", "%r20", "4")}"
+    // The largest score so far, and the sum of the weights.
+    b.push("mov.f32 %f200, 0fFF800000;\nmov.f32 %f201, 0f00000000;\nmov.u32 %r26, %r4;\n")
+    let group = "${load_floats(0, CELLS, "%d20", 0)}mov.f32 %f202, %f200;\n"
+    for i in 0..CELLS { group.push("max.f32 %f202, %f202, %f$i;\n") }
+    group.push("sub.rn.f32 %f203, %f200, %f202;\n${libm_exp(204, 203)}setp.gt.f32 %p3, %f202, %f200;\nselp.f32 %f204, %f204, ${float(1.0)}, %p3;\n")
+    group.push("mul.rn.f32 %f201, %f201, %f204;\nmov.f32 %f200, %f202;\nst.global.f32 [%d21], %f204;\nmov.f64 %g0, 0d0000000000000000;\n")
+    for i in 0..CELLS { group.push("sub.rn.f32 %f$i, %f$i, %f202;\n${exp(i, i)}") }
+    group.push(store_floats(0, CELLS, "%d20"))
+    for i in 0..CELLS / 8 { group.push("${sum8(i * 8)}cvt.f64.f32 %g1, %f${i * 8};\nadd.rn.f64 %g0, %g0, %g1;\n") }
+    group.push("cvt.f64.f32 %g1, %f201;\nadd.rn.f64 %g1, %g1, %g0;\ncvt.rn.f32.f64 %f201, %g1;\nadd.u64 %d20, %d20, ${CELLS * 4};\nadd.u64 %d21, %d21, 4;\n")
+    kernel("judge", 5, "$b${repeat("group", "%r26", group)}div.rn.f32 %f201, ${float(1.0)}, %f201;\nst.global.f32 [%d22], %f201;\n")
+}
+
+/// `collect(out, weights, factors, totals, values, queries, heads, values in a head, cells, groups)` adds up the values that `turn`
+/// made, as `judge` says. Each thread takes `TOGETHER` queries and as many values of a head.
+fn collect() -> str {
+    let b = "mul.lo.u32 %r30, %r6, %r7;\nshr.u32 %r31, %r30, 2;\nadd.u32 %r33, %r5, ${TOGETHER - 1};\ndiv.u32 %r33, %r33, $TOGETHER;\n${place("%r31", "%r33")}shl.b32 %r32, %r20, 2;\ndiv.u32 %r26, %r32, %r7;\n${tokens(21, 5)}"
+    for i in 0..TOGETHER {
+        b.push("mad.lo.u32 %r25, %r${40 + i}, %r30, %r32;\n${address("%d${20 + i}", "%d0", "%r25", "4")}mad.lo.u32 %r28, %r${40 + i}, %r6, %r26;\nmul.lo.u32 %r27, %r28, %r9;\n")
+        b.push("${address("%d${24 + i}", "%d2", "%r27", "4")}${address("%d${30 + i}", "%d1", "%r27", "${CELLS * 4}")}${address("%d${34 + i}", "%d3", "%r28", "4")}")
+        b.push("add.u32 %r27, %r32, $i;\nmul.lo.u32 %r27, %r27, %r8;\n${address("%d${40 + i}", "%d4", "%r27", "4")}")
+    }
+    let group = ""
+    for i in 0..TOGETHER {
+        group.push("ld.global.f32 %f100, [%d${24 + i}];\nadd.u64 %d${24 + i}, %d${24 + i}, 4;\n")
+        for c in 0..TOGETHER { group.push("mul.rn.f32 %f${i * 4 + c}, %f${i * 4 + c}, %f100;\n") }
+    }
+    for eight in 0..CELLS / 8 {
+        for i in 0..TOGETHER { group.push("${load_floats(20 + i * 8, 8, "%d${30 + i}", eight * 32)}${load_floats(60 + i * 8, 8, "%d${40 + i}", eight * 32)}") }
+        for l in 0..8u64 { for i in 0..TOGETHER { for c in 0..TOGETHER { group.push("fma.rn.f32 %f${i * 4 + c}, %f${60 + c * 8 + l}, %f${20 + i * 8 + l}, %f${i * 4 + c};\n") } } }
+    }
+    for i in 0..TOGETHER { group.push("add.u64 %d${30 + i}, %d${30 + i}, ${CELLS * 4};\nadd.u64 %d${40 + i}, %d${40 + i}, ${CELLS * 4};\n") }
+    b.push("${clear_floats(0, 16)}mov.u32 %r25, %r9;\n${repeat("group", "%r25", group)}")
+    for i in 0..TOGETHER {
+        b.push("ld.global.f32 %f100, [%d${34 + i}];\n")
+        for c in 0..TOGETHER { b.push("mul.rn.f32 %f${i * 4 + c}, %f${i * 4 + c}, %f100;\n") }
+        b.push(store_floats(i * 4, 4, "%d${20 + i}"))
+    }
+    kernel("collect", 10, b)
+}
+
+/// `bend_table(x, count, table)`: see `bllama.vision.gelu`.
+fn bend_table() -> str {
+    let b = "${place("%r1", "1")}${address("%d20", "%d0", "%r20", "4")}ld.global.f32 %f0, [%d20];\ncvt.rn.f16.f32 %h0, %f0;\ncvt.u32.u16 %r25, %h0;\n${address("%d22", "%d2", "%r25", "2")}"
+    b.push("ld.global.b16 %h1, [%d22];\ncvt.f32.f16 %f2, %h1;\nsetp.ge.f32 %p3, %f0, ${float(10.0)};\nselp.f32 %f2, %f0, %f2, %p3;\nsetp.le.f32 %p3, %f0, ${float(-10.0)};\nselp.f32 %f2, 0f00000000, %f2, %p3;\nst.global.f32 [%d20], %f2;\n")
+    kernel("bend_table", 3, b)
+}
+
+fn erf_table() -> str {
+    let all: Vec<str> = []
+    for v in bllama.mathf.ERF { all.push("${v.to_bits()}") }
+    ".global .align 8 .u64 bends[${all.len()}] = {${std.text.join(all, ", ")}};\n"
+}
+
+/// `%g<to> = (%g<a> + d * %g<a + 1>) + d * d * (%g<a + 2> + d * %g<a + 3>)`, where `d` is `%g2` and its square `%g3`.
+fn cubic(to: u64, a: u64) -> str {
+    "mul.rn.f64 %g$to, %g2, %g${a + 1};\nadd.rn.f64 %g$to, %g$a, %g$to;\nmul.rn.f64 %g15, %g2, %g${a + 3};\nadd.rn.f64 %g15, %g${a + 2}, %g15;\nmul.rn.f64 %g15, %g3, %g15;\nadd.rn.f64 %g$to, %g$to, %g15;\n"
+}
+
+/// `bend_exact(x, count)`: GELU with `bllama.mathf.erf`.
+fn bend_exact() -> str {
+    let near: [f64; 8] = [
+        1.1283791670955126, -0.3761263890317818, 0.1128379167034242, -0.026866170388309935,
+        0.0052239723351509325, -0.0008547734406051549, 0.00012018447509482211, -1.3721145267025539e-05,
+    ]
+    let b = "${place("%r1", "1")}${address("%d20", "%d0", "%r20", "4")}ld.global.f32 %f0, [%d20];\nmul.rn.f32 %f1, %f0, ${float(0.70710678118654752440)};\nabs.f32 %f2, %f1;\ncvt.f64.f32 %g0, %f2;\n"
+    b.push("setp.lt.f32 %p4, %f1, 0f00000000;\nmov.f64 %g12, ${double(1.0)};\nmov.b32 %r25, %f2;\nsetp.gt.u32 %p3, %r25, 0x407ad444;\n@%p3 bra known;\nsetp.lt.f64 %p3, %g0, ${double(0.4375)};\n@%p3 bra near;\n")
+    b.push("mul.rn.f64 %g1, %g0, ${double(16.0)};\ncvt.rmi.f64.f64 %g1, %g1;\ncvt.rzi.u32.f64 %r25, %g1;\nsub.u32 %r25, %r25, 7;\nmov.u64 %d21, bends;\n${address("%d22", "%d21", "%r25", "64")}")
+    b.push("sub.rn.f64 %g2, %g0, ${double(0.03125)};\nmul.rn.f64 %g1, %g1, ${double(0.0625)};\nsub.rn.f64 %g2, %g2, %g1;\nmov.f64 %g14, ${double(1.0)};\n")
+    for i in 0..8u64 { b.push("ld.global.f64 %g${4 + i}, [%d22+${i * 8}];\n") }
+    b.push("bra add;\nnear:\nmul.rn.f64 %g2, %g0, %g0;\nmov.f64 %g14, %g0;\n")
+    for i in 0..8u64 { b.push("mov.f64 %g${4 + i}, ${double(near[i])};\n") }
+    b.push("add:\nmul.rn.f64 %g3, %g2, %g2;\n${cubic(12, 4)}${cubic(13, 8)}mul.rn.f64 %g1, %g3, %g3;\nmul.rn.f64 %g1, %g1, %g13;\nadd.rn.f64 %g12, %g12, %g1;\nmul.rn.f64 %g12, %g12, %g14;\n")
+    b.push("known:\ncvt.rn.f32.f64 %f1, %g12;\nneg.f32 %f2, %f1;\nselp.f32 %f1, %f2, %f1, %p4;\nmul.rn.f32 %f0, %f0, ${float(0.5)};\nadd.rn.f32 %f1, %f1, ${float(1.0)};\nmul.rn.f32 %f0, %f0, %f1;\nst.global.f32 [%d20], %f0;\n")
+    kernel("bend_exact", 2, b)
+}

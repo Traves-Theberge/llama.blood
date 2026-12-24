@@ -78,6 +78,7 @@ Check off items only after passing their corresponding parity gate in `docs/HAND
   - Passed 2026-12-23 (WebAssembly; no GPU backend): `node tools/web/check.mjs` finds every logit bit-identical to llama.cpp over 32 greedy tokens for stories15M F32 (1,024,000 logits), stories15M Q4_0 (1,024,000) and SmolLM2 Q4_K_M (1,572,864). SmolLM2 also answered a chat message in Chrome
   - GPU passed 2026-12-24 (NVIDIA RTX 5070 Laptop, `tools/cuda`): with `--gpu-layers 999`, `parity-suite --tier exact` reports `max_abs_diff 0.0` on 65 of 65 models. 33 of them ran every layer on the GPU; the others have formats or parts that it leaves to the CPU. The command line and the server gave the same text and log probabilities with and without the GPU
   - Every format and architecture on the GPU, passed 2026-12-24: `parity-suite --tier exact` with `--gpu-layers 999` reports `max_abs_diff 0.0` on 65 of 65 models, and all 65 ran every layer on the GPU, including Gemma 2 and three mixtures of experts. The limit on Gemma 2's scores gives the CPU's bits for every F32 value from 2^-31 to 22
+  - Image and audio models on the GPU, passed 2026-12-24: with SmolVLM 256M (vision model in Q8_0 and in F16) and Llama 3.2 1B with Ultravox's audio model, `bllama-cli --logits-out` writes the same bytes with `--gpu-layers` 0 and 99. A sound of up to 30 seconds takes 2.9 s instead of 11.6 s
 
 ## 7. Wider Coverage
 

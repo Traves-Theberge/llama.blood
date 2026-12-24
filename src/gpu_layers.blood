@@ -144,12 +144,12 @@ fn Board.place_layer(mut b: Board, file: [u8], c: bllama.model.Config, w: bllama
     }
 }
 
-/// Decides which layers the GPU runs: as many as fit besides the caches of `sessions` sessions of `ctx` tokens.
-fn Board.settle(mut b: Board, file: [u8], m: bllama.model.Model, sessions: u64, most: u64, ctx: u64) needs { Accelerator } {
+/// Decides which layers the GPU runs: as many as fit besides what the card leaves room for, with `ctx` tokens for each session.
+fn Board.settle(mut b: Board, file: [u8], m: bllama.model.Model, card: Card, ctx: u64) needs { Accelerator } {
     b.settled = true
     let c: view bllama.model.Config = m.config
     let supported: u64 = 0
-    while supported < std.num.min(most, c.layers) && is_supported(c, m.layers[supported]) { supported += 1 }
+    while supported < std.num.min(card.most, c.layers) && is_supported(c, m.layers[supported]) { supported += 1 }
     if supported == 0 { return }
     let shelf = Shelf { at: 0 }
     let _ = desk(mut shelf, m, supported, ctx)
@@ -162,7 +162,7 @@ fn Board.settle(mut b: Board, file: [u8], m: bllama.model.Model, sessions: u64, 
             Accelerator.write(b.gelu, table)?
         }
         // Held while the layers are placed, so that they leave this much.
-        Accelerator.reserve(mirror_bytes(c, supported, ctx) * sessions + MARGIN)?
+        Accelerator.reserve(mirror_bytes(c, supported, ctx) * card.sessions + card.beside + MARGIN)?
     }
     let .Ok(held) = held else { return }
     for l in 0..supported {
@@ -460,7 +460,7 @@ pub fn Card.run(
     let b = card.take()
     let ctx = groups_of_32(batch.ctx)
     if b.model == 0 { b.model = m.id }
-    if b.model == m.id && !b.settled { b.settle(file, m, card.sessions, card.most, ctx) }
+    if b.model == m.id && !b.settled { b.settle(file, m, card, ctx) }
     let ready = b.model == m.id && !b.broken && !b.layers.is_empty()
     let done = try { if ready { b.run(m, mut groups, mut cache, rope, batch, ctx, mut logits)? } else { 0 } }
     b.broken = b.broken || done is .Err(_)
@@ -549,5 +549,6 @@ pub layer GpuBackend(card: Card): bllama.backend.ComputeBackend needs { bllama.b
     ) -> u64 {
         card.run(m, file, mut groups, mut cache, rope, batch, mut logits)
     }
+    fn tower(t: bllama.vision.Tower, file: [u8], mut x: [f32]) -> bool { card.run_tower(t, file, mut x) }
     ..
 }

@@ -4,17 +4,21 @@ namespace bllama.vision
 /// Most layers, so that a file can't ask for absurd amounts of work.
 const MOST_LAYERS: u64 = 256
 
-struct Norm { scale: Vec<f32>, shift: Vec<f32> }
+pub struct Norm { scale: Vec<f32>, shift: Vec<f32> }
 
 /// A matrix, and what is added to each of its results, if anything.
-struct Dense { m: bllama.weights.Matrix, cols: u64, rows: u64, shift: Vec<f32> }
+pub struct Dense { m: bllama.weights.Matrix, cols: u64, rows: u64, shift: Vec<f32> }
 
-struct Layer { before: Norm, q: Dense, k: Dense, v: Dense, out: Dense, between: Norm, up: Dense, down: Dense }
+pub struct Layer { before: Norm, q: Dense, k: Dense, v: Dense, out: Dense, between: Norm, up: Dense, down: Dense }
 
 /// ggml's two ways to compute GELU.
-enum Gelu { Table(Vec<u16>), Exact }
+pub enum Gelu { Table(Vec<u16>), Exact }
 
-struct Tower { width: u64, heads: u64, eps: f32, layers: Vec<Layer>, after: Norm, gelu: Gelu, threads: u64 }
+pub struct Tower {
+    /// Different for every model that is loaded.
+    id: u64,
+    width: u64, heads: u64, eps: f32, layers: Vec<Layer>, after: Norm, gelu: Gelu, threads: u64,
+}
 
 /// Reads the layers of a model whose settings and tensors have these names, such as "vision" and "v".
 fn Tower.load(file: [u8], info: gguf.Info, kind: str, prefix: str, move gelu: Gelu, biased_keys: bool, threads: u64) -> Tower
@@ -40,11 +44,12 @@ fails { bllama.model.ModelError } {
             down: dense(file, info, "$name.$second", hidden, width)?,
         })
     }
-    Tower { width, heads, eps, layers, after: norm(file, info, "$prefix.post_ln", width)?, gelu, threads: std.num.max(threads, 1) }
+    Tower { id: std.sync.next_unique_id(), width, heads, eps, layers, after: norm(file, info, "$prefix.post_ln", width)?, gelu, threads: std.num.max(threads, 1) }
 }
 
 /// Runs all layers. `x` has the vectors after each other.
-fn Tower.run(t: Tower, file: [u8], mut x: [f32]) needs { std.tasks.Tasks } {
+fn Tower.run(t: Tower, file: [u8], mut x: [f32]) needs { std.tasks.Tasks, bllama.backend.ComputeBackend } {
+    if bllama.backend.ComputeBackend.tower(t, file, mut x) { return }
     for l in t.layers {
         let y = x.to_vec()
         t.normalize(mut y, l.before)

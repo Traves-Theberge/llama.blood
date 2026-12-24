@@ -64,7 +64,7 @@ fn three(file: [u8], name: str) -> [f32; 3] fails { bllama.model.ModelError } {
 }
 
 /// Turns a tile into vectors for the text model. `file` is what the encoder was opened with.
-pub fn Encoder.encode(e: Encoder, file: [u8], tile: bllama.image.Picture) -> Vec<f32> needs { std.tasks.Tasks } {
+pub fn Encoder.encode(e: Encoder, file: [u8], tile: bllama.image.Picture) -> Vec<f32> needs { std.tasks.Tasks, bllama.backend.ComputeBackend } {
     assert(tile.width == e.side && tile.height == e.side)
     let x = e.tower.apply(file, e.patches, e.cut_patches(tile))
     for i in 0..x.len() { x[i] += e.positions[i] }

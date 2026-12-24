@@ -1,0 +1,177 @@
+/// Runs the layers of a vision or audio model on a GPU, with the results of `bllama.vision.Tower.run`.
+namespace bllama.gpu
+
+@derive(Copy)
+struct NormAt { scale: u64, shift: u64 }
+
+/// See `bllama.vision.Dense`.
+@derive(Copy)
+struct DenseAt { m: Placed, cols: u64, shift: u64 }
+
+@derive(Copy)
+struct TowerLayerAt { before: NormAt, q: DenseAt, k: DenseAt, v: DenseAt, out: DenseAt, between: NormAt, up: DenseAt, down: DenseAt }
+
+struct TowerAt {
+    /// Whose layers these are.
+    id: u64,
+    layers: Vec<TowerLayerAt>,
+    after: NormAt,
+    /// ggml's table for GELU, or 0.
+    table: u64,
+}
+
+/// Where the vectors are on their way through the layers.
+@derive(Copy)
+struct TowerDesk {
+    rounded: Rounded,
+    x: u64, y: u64, q: u64, k: u64, v: u64, mixed: u64, wide: u64,
+    values: u64, scores: u64, factors: u64, totals: u64,
+}
+
+/// `ComputeBackend.tower` on the GPU. Whatever goes wrong, the CPU does it from then on.
+pub fn Card.run_tower(card: Card, t: bllama.vision.Tower, file: [u8], mut x: [f32]) -> bool needs { Accelerator } {
+    if card.most == 0 || x.is_empty() { return false }
+    card.turn.acquire(1)
+    let b = card.senses.with { mut b => b.take() } ?? Board.new()
+    let done = try { if b.broken { false } else { b.run_tower(t, file, mut x)? } }
+    if done is .Err(_) {
+        b.release()
+        b = Board.new()
+        b.broken = true
+    }
+    card.senses.with { mut old => old = .Some(move b) }
+    card.turn.release(1)
+    if done is .Ok(ok) { ok } else { false }
+}
+
+/// Whether a vision or audio model is in the GPU's memory.
+pub fn Card.has_tower(c: Card) -> bool {
+    c.turn.acquire(1)
+    let has = c.senses.with { mut b => if b is .Some(b) { b.tower.is_some() } else { false } }
+    c.turn.release(1)
+    has
+}
+
+/// Copies numbers to the GPU for as long as the board is there.
+fn Board.keep(mut b: Board, numbers: [f32]) -> u64 needs { Accelerator } fails { GpuError } {
+    if numbers.is_empty() { return 0 }
+    let at = Accelerator.reserve(numbers.len() * 4)?
+    b.kept.push(at)
+    Accelerator.write_floats(at, numbers)?
+    at
+}
+
+fn Board.keep_norm(mut b: Board, n: bllama.vision.Norm) -> NormAt needs { Accelerator } fails { GpuError } {
+    NormAt { scale: b.keep(n.scale)?, shift: b.keep(n.shift)? }
+}
+
+fn Board.keep_dense(mut b: Board, file: [u8], d: bllama.vision.Dense) -> DenseAt needs { Accelerator } fails { GpuError } {
+    DenseAt { m: b.place(file, d.m, d.rows)?, cols: d.cols, shift: b.keep(d.shift)? }
+}
+
+fn Board.place_tower(mut b: Board, t: bllama.vision.Tower, file: [u8]) -> TowerAt needs { Accelerator } fails { GpuError } {
+    let layers: Vec<TowerLayerAt> = []
+    for l in t.layers {
+        layers.push(TowerLayerAt {
+            before: b.keep_norm(l.before)?, q: b.keep_dense(file, l.q)?, k: b.keep_dense(file, l.k)?, v: b.keep_dense(file, l.v)?,
+            out: b.keep_dense(file, l.out)?, between: b.keep_norm(l.between)?, up: b.keep_dense(file, l.up)?, down: b.keep_dense(file, l.down)?,
+        })
+    }
+    let table: u64 = 0
+    if t.gelu is .Table(values) {
+        let bytes: Vec<u8> = Vec.with_capacity(values.len() * 2)
+        for v in values { bytes.push_u16_le(v) }
+        table = Accelerator.reserve(bytes.len())?
+        b.kept.push(table)
+        Accelerator.write(table, bytes)?
+    }
+    TowerAt { id: t.id, layers: move layers, after: b.keep_norm(t.after)?, table }
+}
+
+/// Queries whose attention is worked out at the same time.
+fn queries_together(heads: u64, cells: u64, count: u64) -> u64 { std.num.clamp(SCORES / (heads * cells * 4), 1, count) }
+
+fn tower_desk(mut s: Shelf, t: bllama.vision.Tower, count: u64, cells: u64) -> TowerDesk {
+    let hidden: u64 = 0
+    for l in t.layers { hidden = std.num.max(hidden, l.up.rows) }
+    let size = count * t.width * 4
+    let rows = queries_together(t.heads, cells, count) * t.heads
+    TowerDesk {
+        rounded: s.rounded(std.num.max(t.width, hidden), count), x: s.take(size), y: s.take(size), q: s.take(size), k: s.take(size), v: s.take(size),
+        mixed: s.take(size), wide: s.take(count * hidden * 4), values: s.take(cells * t.width * 4), scores: s.take(rows * cells * 4),
+        factors: s.take(rows * cells / bllama.ptx.CELLS * 4), totals: s.take(rows * 4),
+    }
+}
+
+fn center(x: u64, n: NormAt, count: u64, len: u64, eps: f32) needs { Accelerator } fails { GpuError } {
+    Accelerator.start("center", (groups(count, 32), 1), (32, 1), [x, n.scale, n.shift, count, len, bits(eps)])?
+}
+
+/// See `bllama.vision.Tower.apply`.
+fn Board.apply(mut b: Board, out: u64, d: DenseAt, x: u64, count: u64, r: Rounded) needs { Accelerator } fails { GpuError } {
+    if bllama.ptx.block_size(d.m.kind) == .Some(0) {
+        let args = [out, d.m.numbers, x, count, d.m.rows, d.cols, d.m.stride]
+        if d.cols % 8 == 0 && d.m.rows % bllama.ptx.TOGETHER == 0 {
+            Accelerator.start("single_tile_${d.m.kind}", (groups(groups(count, bllama.ptx.TOGETHER), 16), groups(d.m.rows / bllama.ptx.TOGETHER, 8)), (16, 8), args)?
+        } else {
+            Accelerator.start(bllama.ptx.single_name(d.m.kind, d.cols), (groups(count, 32), groups(d.m.rows, 4)), (32, 4), args)?
+        }
+    } else {
+        b.last = (0, 0)
+        b.product(out, d.m, x, d.cols, count, r)?
+    }
+    add(out, d.shift, count * d.m.rows, d.m.rows)?
+}
+
+fn Board.run_tower(mut b: Board, t: bllama.vision.Tower, file: [u8], mut x: [f32]) -> bool needs { Accelerator } fails { GpuError } {
+    let count = x.len() / t.width
+    let parts = groups(count, bllama.ptx.CELLS)
+    let cells = parts * bllama.ptx.CELLS
+    let shelf = Shelf { at: 0 }
+    let _ = tower_desk(mut shelf, t, count, cells)
+    if b.tower.is_none() { b.tower = .Some(b.place_tower(t, file)?) }
+    b.fit(shelf.at)?
+    shelf.at = b.work
+    let d = tower_desk(mut shelf, t, count, cells)
+    let .Some(at) = b.tower.take() else { return false }
+    if at.id != t.id {
+        b.tower = .Some(move at)
+        return false
+    }
+    Accelerator.write_floats(d.x, x)?
+    let size = count * t.width
+    let dim = t.width / t.heads
+    let most = queries_together(t.heads, cells, count)
+    for l in at.layers {
+        each("copy", size, [d.y, d.x, size])?
+        center(d.y, l.before, count, t.width, t.eps)?
+        b.apply(d.q, l.q, d.y, count, d.rounded)?
+        b.apply(d.k, l.k, d.y, count, d.rounded)?
+        b.apply(d.v, l.v, d.y, count, d.rounded)?
+        each("halve", size, [d.k, size])?
+        grid("turn", t.width, cells, [d.values, d.v, t.width, count, cells])?
+        let first: u64 = 0
+        while first < count {
+            let some = std.num.min(most, count - first)
+            let rows = some * t.heads
+            let tiles = groups(some, bllama.ptx.TOGETHER)
+            grid("look", cells / bllama.ptx.TOGETHER, tiles * t.heads, [d.scores, d.q + first * t.width * 4, d.k, some, t.heads, dim, cells, count, bits(1.0f32 / std.f32.sqrt(dim.to_f32()))])?
+            each("judge", rows, [d.scores, d.factors, d.totals, rows, parts])?
+            grid("collect", t.width / bllama.ptx.TOGETHER, tiles, [d.mixed + first * t.width * 4, d.scores, d.factors, d.totals, d.values, some, t.heads, dim, cells, parts])?
+            first += some
+        }
+        b.apply(d.y, l.out, d.mixed, count, d.rounded)?
+        add(d.x, d.y, size, size)?
+        each("copy", size, [d.y, d.x, size])?
+        center(d.y, l.between, count, t.width, t.eps)?
+        b.apply(d.wide, l.up, d.y, count, d.rounded)?
+        let wide = count * l.up.m.rows
+        if at.table == 0 { each("bend_exact", wide, [d.wide, wide])? } else { each("bend_table", wide, [d.wide, wide, at.table])? }
+        b.apply(d.y, l.down, d.wide, count, d.rounded)?
+        add(d.x, d.y, size, size)?
+    }
+    center(d.x, at.after, count, t.width, t.eps)?
+    b.tower = .Some(move at)
+    Accelerator.read_floats(mut x, d.x)?
+    true
+}

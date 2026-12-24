@@ -104,7 +104,7 @@ fn compare_products() needs { bllama.gpu.Accelerator, std.test.Asserts } {
             if cols % 256 != 0 && !whole && bllama.ptx.block_size(kind) == .Some(256) { continue }
             let file = rows_of(kind, cols, rows, mut random)
             let m = bllama.weights.Matrix { span: gguf.Span { offset: 0, len: file.len() }, kind, interleaved: bllama.quant.is_interleaved(kind, rows), stride: file.len() / rows }
-            let card = bllama.gpu.Card.new(1, 0)
+            let card = bllama.gpu.Card.new(1, 0, 0)
             for count in [1u64, 2, 37] {
                 let x = values(cols * count, mut random)
                 // A vector of zeros has no scale.
@@ -170,6 +170,78 @@ fn compare_limits() needs { bllama.gpu.Accelerator, std.test.Asserts } fails { b
     bllama.gpu.Accelerator.release(at)
 }
 
+test "a GPU sees and hears like the CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
+        let .Some(cuda) = open() else { return }
+        provide { Nvidia(cuda) } {
+            let card = bllama.gpu.Card.new(1, 1, 0)
+            defer card.release()
+            compare_sight(card)?
+        }
+        provide { Nvidia(cuda) } {
+            let card = bllama.gpu.Card.new(1, 1, 0)
+            defer card.release()
+            compare_hearing(card)?
+        }
+        provide { Nvidia(cuda) } { compare_bends()? }
+    } }
+}
+
+fn compare_vectors(want: [f32], got: [f32]) needs { std.test.Asserts } {
+    let wrong: u64 = 0
+    for i in 0..want.len() { if want[i].to_bits() != got[i].to_bits() { wrong += 1 } }
+    expect(wrong == 0 && want.len() == got.len(), "$wrong of ${want.len()} numbers differ, first ${want[0]} and ${got[0]}")
+}
+
+fn compare_sight(card: bllama.gpu.Card) needs { bllama.gpu.Accelerator, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.test.Asserts }
+fails { std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError } {
+    let file = bllama.testing_tests.model("arch/vision.gguf")?
+    let e = bllama.vision.Encoder.load(file, bllama.loader.open_vision(file)?, 4)?
+    let random = bllama.mt19937.Random.new(5)
+    let rgb: Vec<u8> = []
+    for _ in 0..e.side * e.side * 3 { rgb.push((random.next() & 255).to_u8()) }
+    let tile = bllama.image.Picture { width: e.side, height: e.side, rgb }
+    provide { bllama.backend.SingleThread } {
+        let want = e.encode(file, tile)
+        provide { bllama.gpu.GpuBackend(card) } { compare_vectors(want, e.encode(file, tile)) }
+    }
+    expect(card.has_tower(), "the GPU doesn't run the vision model")
+}
+
+fn compare_hearing(card: bllama.gpu.Card) needs { bllama.gpu.Accelerator, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.test.Asserts }
+fails { std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError } {
+    let file = bllama.testing_tests.model("arch/hearing.gguf")?
+    let l = bllama.vision.Listener.load(file, bllama.loader.open_vision(file)?, 4)?
+    let random = bllama.mt19937.Random.new(6)
+    let sound: Vec<f32> = []
+    for _ in 0..90000u64 { sound.push(random.next_f32() - 0.5) }
+    provide { bllama.backend.SingleThread } {
+        for piece in l.pieces(sound) {
+            let want = l.encode(file, piece)
+            provide { bllama.gpu.GpuBackend(card) } { compare_vectors(want, l.encode(file, piece)) }
+        }
+    }
+    expect(card.has_tower(), "the GPU doesn't run the audio model")
+}
+
+/// Tries GELU with numbers of every size.
+fn compare_bends() needs { bllama.gpu.Accelerator, std.test.Asserts } fails { bllama.gpu.GpuError } {
+    let x: Vec<f32> = []
+    let next: u32 = 0
+    while next < 0x41800000 {
+        x.push(std.f32.from_bits(if x.len() % 2 == 0 { next } else { next | 0x80000000 }))
+        next += 1021
+    }
+    let at = bllama.gpu.Accelerator.reserve(x.len() * 4)?
+    bllama.gpu.Accelerator.write_floats(at, x)?
+    bllama.gpu.Accelerator.start("bend_exact", ((x.len() + 127) / 128, 1), (128, 1), [at, x.len()])?
+    let got: Vec<f32> = Vec.filled(x.len(), 0.0f32)
+    bllama.gpu.Accelerator.read_floats(mut got, at)?
+    for v in mut x { v = 0.5 * v * (1.0 + bllama.mathf.erf(v * 0.70710678118654752440)) }
+    compare_vectors(x, got)
+    bllama.gpu.Accelerator.release(at)
+}
+
 /// Checks that two sessions are the same after the same tokens.
 fn check_same(what: str, a: bllama.model.Session, b: bllama.model.Session) needs { std.test.Asserts } {
     let wrong: u64 = 0
@@ -229,7 +301,7 @@ fn compare_file(name: str) needs { bllama.gpu.Accelerator, std.tasks.Tasks, std.
     let file = bllama.testing_tests.model(name)?
     let crew = bllama.crew.Crew.new(4)
     defer crew.release()
-    let card = bllama.gpu.Card.new(1, 1000)
+    let card = bllama.gpu.Card.new(1, 1000, 0)
     scope {
         let helpers = fork { crew.help(file) }
         defer {

@@ -101,7 +101,7 @@ needs {
     std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs,
     std.tasks.Tasks, http.SseHub, bllama.gpu.Accelerator,
 } fails { std.sys.IoError, Failure } {
-    let card = bllama.gpu.Card.new(a.parallel, a.gpu_layers)
+    let card = bllama.gpu.Card.new(a.parallel, a.gpu_layers, if engine.senses is .Some(s) { s.file.len() } else { 0 })
     defer card.release()
     run_with(crew, card, a, engine, signals)?
 }
