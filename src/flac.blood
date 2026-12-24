@@ -1,0 +1,400 @@
+/// FLAC files. Damaged frames are left out where llama.cpp's reader (dr_flac, in miniaudio) leaves them out.
+namespace bllama.sound
+
+const FLAC_RATES: [u64; 12] = [0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000]
+const FLAC_DEPTHS: [u64; 8] = [0, 8, 12, 0, 16, 20, 24, 32]
+/// What predicts a sample from the ones before it, by how many of them are used.
+const FIXED: [[i64; 4]; 5] = [[0, 0, 0, 0], [1, 0, 0, 0], [2, -1, 0, 0], [3, -3, 1, 0], [4, -6, 4, -1]]
+
+const LEFT_SIDE: u64 = 8
+const SIDE_RIGHT: u64 = 9
+const MID_SIDE: u64 = 10
+
+/// Why a frame could not be read.
+enum Halt {
+    /// Reading ends here, unless this is asked for again.
+    Stop,
+    /// Its checksum is wrong. The next one may be fine.
+    Mismatch,
+}
+
+/// Reads bits, highest first. The next `have` bits are at the top of `cache`, and nothing is below them.
+struct Bits { d: [u8], at: u64, cache: u64, have: u64 }
+
+fn Bits.fill(mut b: Bits) {
+    while b.have <= 56 && b.at < b.d.len() {
+        b.cache |= b.d[b.at].to_u64() << (56 - b.have).to_u32()
+        b.at += 1
+        b.have += 8
+    }
+}
+
+/// The next `count` bits, up to 56.
+fn Bits.take(mut b: Bits, count: u64) -> u64 fails { Halt } {
+    if count == 0 { return 0 }
+    if b.have < count { b.fill() }
+    if b.have < count {
+        b.drop_all()
+        fail .Stop
+    }
+    let v = b.cache >> (64 - count).to_u32()
+    b.cache = b.cache << count.to_u32()
+    b.have -= count
+    v
+}
+
+/// The next `count` bits as a number that can be negative.
+fn Bits.signed(mut b: Bits, count: u64) -> i64 fails { Halt } {
+    let v = b.take(count)?
+    if count > 0 && v >> (count - 1).to_u32() == 1 { v.to_i64() - (1i64 << count.to_i64()) } else { v.to_i64() }
+}
+
+/// How many zeros there are before the next one, which is skipped.
+fn Bits.zeros(mut b: Bits) -> u64 fails { Halt } {
+    let n: u64 = 0
+    loop {
+        if b.have == 0 {
+            b.fill()
+            if b.have == 0 { fail .Stop }
+        }
+        let some = b.cache.leading_zeros()
+        if some < b.have {
+            // In two steps, because all 64 bits may go.
+            b.cache = b.cache << some.to_u32() << 1u32
+            b.have -= some + 1
+            return n + some
+        }
+        n += b.have
+        b.cache = 0
+        b.have = 0
+    }
+}
+
+fn Bits.drop_all(mut b: Bits) {
+    b.at = b.d.len()
+    b.cache = 0
+    b.have = 0
+}
+
+/// Skips to the next whole byte, and returns where it is in the file.
+fn Bits.align(mut b: Bits) -> u64 {
+    let extra = b.have % 8
+    b.cache = b.cache << extra.to_u32()
+    b.have -= extra
+    b.at - b.have / 8
+}
+
+struct Flac {
+    bits: Bits,
+    channels: u64, depth: u64,
+    /// The frame that was read last, one channel after the other.
+    samples: Vec<i64>,
+    count: u64,
+    /// How many moments of that frame are used.
+    shown: u64,
+    /// How the channels were changed to make them smaller, and how many low bits of each are zero and left out.
+    joined: u64,
+    zeroed: [u64; 8],
+    /// How many bits the header of the frame says samples have.
+    bits_said: u64,
+    sums: [u64; 256],
+    /// How many samples were read, with those of damaged frames.
+    work: u64,
+}
+
+struct FrameHeader { start: u64, count: u64, joined: u64, depth: u64 }
+
+fn read_flac(d: [u8]) -> Recording fails { SoundError } {
+    let at: u64 = 0
+    while starts(d, at, "ID3") {
+        if d.len() < at + 10 { fail .Unknown }
+        let size: u64 = 0
+        for i in 6..10u64 { size = size << 7 | (d[at + i] & 127).to_u64() }
+        at += 10 + size + (if d[at + 5] & 16 != 0 { 10 } else { 0 })
+    }
+    if !starts(d, at, "fLaC") || d.len() < at + 42 || d[at + 4] & 127 != 0 || big(d, at + 5, 3) != 34 { fail .Unknown }
+    let last = d[at + 4] >= 128
+    let about = big(d, at + 18, 8)
+    let (rate, channels, depth, frames) = (about >> 44, (about >> 41 & 7) + 1, (about >> 36 & 31) + 1, about & 0xfffffffff)
+    let first: std.Option<u64> = if last { .Some(at + 42) } else { after_blocks(d)? }
+    let sums: [u64; 256] = [0; 256]
+    for i in 0..256u64 {
+        let sum = i << 8
+        for _k in 0..8 { sum = if sum & 0x8000 != 0 { (sum << 1 ^ 0x8005) & 0xffff } else { sum << 1 } }
+        sums[i] = sum
+    }
+    let bits = Bits { d, at: first ?? 42, cache: 0, have: 0 }
+    let f = Flac { bits, channels, depth, samples: [], count: 0, shown: 0, joined: 0, zeroed: [0; 8], bits_said: depth, sums, work: 0 }
+    // After damaged blocks, there must be a frame.
+    if first.is_none() && !f.next()? { fail .Unknown }
+    if rate == 0 { fail damaged("its rate is 0") }
+    if frames * channels > MOST_SAMPLES { fail .TooLong }
+    let samples: Vec<f32> = []
+    let steps = Steps.new(channels, rate, frames, .None)
+    let count = steps.next(0)
+    while count > 0 { count = steps.next(f.some(mut samples, count)) }
+    if f.work > MOST_SAMPLES { fail .TooLong }
+    Recording { rate, channels, frames, samples }
+}
+
+/// Adds the samples of up to `count` moments to `out`, and returns how many moments it added.
+fn Flac.some(mut f: Flac, mut out: Vec<f32>, count: u64) -> u64 {
+    let left = count
+    while left > 0 {
+        if f.shown == f.count && !(f.next() ?? false) { break }
+        let some = std.num.min(left, f.count - f.shown)
+        f.push(mut out, some)
+        f.shown += some
+        left -= some
+    }
+    count - left
+}
+
+fn big(d: [u8], at: u64, count: u64) -> u64 {
+    let n: u64 = 0
+    for i in at..at + count { n = n << 8 | d[i].to_u64() }
+    n
+}
+
+/// Where the frames start after the blocks that describe the file, or nothing if those are damaged.
+fn after_blocks(d: [u8]) -> std.Option<u64> fails { SoundError } {
+    // Even if a tag comes first.
+    let at: u64 = 42
+    loop {
+        if d.len() < at + 4 { fail .Unknown }
+        let (kind, size) = (d[at] & 127, big(d, at + 1, 3))
+        let last = d[at] >= 128
+        at += 4
+        if size > d.len() - at { return .None }
+        let good = match kind {
+            2 => size >= 4,
+            3 => size % 18 == 0,
+            5 => size >= 396,
+            6 => size >= 32,
+            127 => false,
+            _ => true,
+        }
+        if !good { return .None }
+        at += size
+        if last { return .Some(at) }
+    }
+}
+
+/// Reads the next good frame, if there is one.
+fn Flac.next(mut f: Flac) -> bool fails { SoundError } {
+    loop {
+        if f.work > MOST_SAMPLES { fail .TooLong }
+        let good = try { f.frame()? }
+        match good {
+            .Ok(_) => return true,
+            .Err(.Mismatch) => continue,
+            .Err(.Stop) => return false,
+        }
+    }
+}
+
+fn Flac.frame(mut f: Flac) fails { Halt } {
+    f.count = 0
+    f.shown = 0
+    let h = f.bits.header(f.depth)?
+    if (if h.joined < 8 { h.joined + 1 } else { 2 }) != f.channels { fail .Stop }
+    f.joined = h.joined
+    f.bits_said = h.depth
+    f.work += h.count * f.channels
+    f.samples = std.Vec.filled(h.count * f.channels, 0i64)
+    for c in 0..f.channels {
+        let from = c * h.count
+        f.zeroed[c] = read_channel(mut f.bits, mut f.samples[from..from + h.count], c, h, f.depth == 32)?
+    }
+    let end = f.bits.align()
+    let sum: u64 = 0
+    for i in h.start..end { sum = (sum << 8 & 0xffff) ^ f.sums[(sum >> 8 ^ f.bits.d[i].to_u64()) & 255] }
+    if f.bits.take(16)? != sum { fail .Mismatch }
+    f.count = h.count
+}
+
+/// Finds the next header whose checksum is right. Samples have `usual` bits if it doesn't say.
+fn Bits.header(mut b: Bits, usual: u64) -> FrameHeader fails { Halt } {
+    loop {
+        let start = b.align()
+        if b.take(8)? != 0xff { continue }
+        let found = false
+        loop {
+            let low = b.take(6)?
+            if low == 0x3e {
+                found = true
+                break
+            }
+            if (low << 2 | b.take(2)?) != 0xff { break }
+            start += 1
+        }
+        if !found { continue }
+        if b.take(1)? == 1 { continue }
+        b.take(1)?
+        let size = b.take(4)?
+        if size == 0 { continue }
+        let rate = b.take(4)?
+        let joined = b.take(4)?
+        if joined > MID_SIDE { continue }
+        let depth = b.take(3)?
+        if depth == 3 { continue }
+        if b.take(1)? == 1 { continue }
+        // The number of the frame, written like a character in UTF-8. It isn't needed.
+        let lead = b.take(8)?
+        if lead >= 0x80 {
+            if lead < 0xc0 || lead == 0xff { continue }
+            let more = (lead << 56 ^ std.u64.MAX).leading_zeros() - 1
+            for _i in 0..more { b.take(8)? }
+        }
+        let count: u64 = if size == 1 { 192 }
+            else if size <= 5 { 576u64 << (size - 2).to_u32() }
+            else if size == 6 { b.take(8)? + 1 }
+            else if size == 7 { b.take(16)? + 1 }
+            else { 256u64 << (size - 8).to_u32() }
+        if count == 65536 { fail .Stop }
+        if rate == 15 { continue }
+        if rate == 12 { b.take(8)? } else if rate > 12 { b.take(16)? } else { 0 }
+        let bits = if depth == 0 { usual } else { FLAC_DEPTHS[depth] }
+        if (bits == 32) != (usual == 32) { fail .Stop }
+        let end = b.align()
+        let sum: u64 = 0
+        for i in start..end {
+            sum ^= b.d[i].to_u64()
+            for _k in 0..8 { sum = if sum & 128 != 0 { (sum << 1 ^ 7) & 255 } else { sum << 1 } }
+        }
+        if b.take(8)? != sum { continue }
+        return FrameHeader { start, count, joined, depth: bits }
+    }
+}
+
+/// Reads the samples of channel `c`, and returns how many low bits were left out.
+fn read_channel(mut b: Bits, mut x: [i64], c: u64, h: FrameHeader, full: bool) -> u64 fails { Halt } {
+    let lead = b.take(8)?
+    if lead >= 128 { fail .Stop }
+    let kind = lead >> 1
+    let (order, fixed): (u64, bool) = if kind < 2 { (0, false) }
+        else if kind & 32 != 0 { ((kind & 31) + 1, false) }
+        else if kind & 8 != 0 && kind & 7 <= 4 { (kind & 7, true) }
+        else { fail .Stop }
+    let zeroed = if lead & 1 == 1 { ((b.zeros()? & 255) + 1) & 255 } else { 0 }
+    let side = (h.joined == LEFT_SIDE || h.joined == MID_SIDE) && c == 1 || h.joined == SIDE_RIGHT && c == 0
+    let depth = h.depth + (if side { 1 } else { 0 })
+    if zeroed >= depth { fail .Stop }
+    depth -= zeroed
+    if depth > (if full { 33 } else { 32 }) || h.count < order { fail .Stop }
+
+    if kind == 0 {
+        let v = b.signed(depth)?
+        for i in 0..h.count { x[i] = v }
+        return zeroed
+    }
+    if kind == 1 {
+        for i in 0..h.count { x[i] = b.signed(depth)? }
+        return zeroed
+    }
+    for i in 0..order { x[i] = b.signed(depth)? }
+    let p = Predictor { order, shift: 0, wide: false, limit: if full { 1i64 << (depth - 1).to_i64() } else { 0 }, factors: [0; 32] }
+    let precision: u64 = 4
+    if fixed { for i in 0..4u64 { p.factors[i] = FIXED[order][i] } } else {
+        precision = b.take(4)? + 1
+        if precision == 16 { fail .Stop }
+        let shift = b.signed(5)?
+        if shift < 0 { fail .Stop }
+        p.shift = shift
+        for i in 0..order { p.factors[i] = b.signed(precision)? }
+    }
+    p.wide = depth + precision + 64 - order.leading_zeros() > 32
+    p.rest(mut b, mut x)?
+    zeroed
+}
+
+/// Guesses a sample from the `order` samples before it.
+struct Predictor {
+    order: u64, shift: i64,
+    /// Whether the sum may need more than 32 bits.
+    wide: bool,
+    /// For samples of 32 bits, what they must stay below. The others wrap around at 32 bits.
+    limit: i64,
+    factors: [i64; 32],
+}
+
+@overflow(wrap)
+fn Predictor.guess(p: Predictor, x: [i64], at: u64) -> i64 {
+    let sum: i64 = 0
+    for j in 0..p.order { sum += p.factors[j] * x[at - 1 - j] }
+    if p.wide || p.limit != 0 { sum >> p.shift } else { sum.to_i32().to_i64() >> p.shift }
+}
+
+/// Sets the sample at `at` to what was guessed and `more`.
+@overflow(wrap)
+fn Predictor.put(p: Predictor, mut x: [i64], at: u64, more: i64) fails { Halt } {
+    let v = p.guess(x, at) + more
+    if p.limit == 0 { v = v.to_i32().to_i64() } else if v < -p.limit || v >= p.limit { fail .Stop }
+    x[at] = v
+}
+
+/// Reads how far the samples after the first `order` are from what was guessed.
+fn Predictor.rest(p: Predictor, mut b: Bits, mut x: [i64]) fails { Halt } {
+    let method = b.take(2)?
+    if method > 1 { fail .Stop }
+    let parts = 1u64 << b.take(4)?.to_u32()
+    if x.len() % parts != 0 || x.len() / parts < p.order { fail .Stop }
+    let at = p.order
+    for i in 0..parts {
+        let end = (i + 1) * (x.len() / parts)
+        let low = b.take(4 + method)?
+        if low == (if method == 0 { 15 } else { 31 }) {
+            let depth = b.take(5)?
+            while at < end {
+                let more = b.signed(depth)?
+                p.put(mut x, at, more)?
+                at += 1
+            }
+            continue
+        }
+        while at < end {
+            let high = b.zeros()?
+            if p.limit != 0 && high > 0xffffffff >> low.to_u32() { fail .Stop }
+            let v = (high << low.to_u32() | b.take(low)?) & 0xffffffff
+            if p.limit != 0 && v == 0xffffffff { fail .Stop }
+            let half = (v >> 1).to_i64()
+            p.put(mut x, at, if v & 1 == 1 { -half - 1 } else { half })?
+            at += 1
+        }
+    }
+}
+
+/// Adds the next `count` moments of the frame to `out`.
+@overflow(wrap)
+fn Flac.push(f: Flac, mut out: Vec<f32>, count: u64) {
+    let whole = f.depth == 32
+    let low: i64 = if whole { 0 } else { 32 - f.bits_said.to_i64() }
+    // dr_flac leaves the lowest 8 bits out for two channels, so what doesn't fit in 24 bits is kept.
+    let spare: i64 = if f.channels == 2 && !whole && f.bits_said <= 24 { 8 } else { 0 }
+    low -= spare
+    let scale: f32 = if spare == 8 { 1.0 / 8388608.0 } else { 1.0 / 2147483648.0 }
+    if f.joined < 8 {
+        for i in f.shown..f.shown + count { for c in 0..f.channels { out.push(level(f.samples[c * f.count + i] << f.zeroed[c].to_i64() << low, scale)) } }
+        return
+    }
+    for i in f.shown..f.shown + count {
+        let (a, b) = (f.samples[i] << f.zeroed[0].to_i64(), f.samples[f.count + i] << f.zeroed[1].to_i64())
+        if f.joined == LEFT_SIDE {
+            out.push(level(a << low, scale))
+            out.push(level(a - b << low, scale))
+        } else if f.joined == SIDE_RIGHT {
+            out.push(level(a + b << low, scale))
+            out.push(level(b << low, scale))
+        } else {
+            let twice = a << 1 | b & 1
+            for both in [twice + b, twice - b] {
+                let fitting = if spare == 8 { both.to_i32().to_i64() } else { both }
+                out.push(level(fitting >> 1 << low, scale))
+            }
+        }
+    }
+}
+
+/// The number whose lowest 32 bits are those of `v`, times `scale`.
+@overflow(wrap)
+fn level(v: i64, scale: f32) -> f32 { v.to_i32().to_f32() * scale }

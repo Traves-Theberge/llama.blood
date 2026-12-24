@@ -140,8 +140,8 @@ fn any_object(schema: bllama.json.Json) -> bllama.json.Json {
     if schema.is_object() && schema.is_empty() { .Object([bllama.json.Field { key: "type", value: .Text("object") }]) } else { schema.clone() }
 }
 
-/// The messages of a request, and the files in them, for which `marker` is written. If that is empty, there can't be any.
-pub fn messages_of(body: bllama.json.Json, marker: str) -> (Vec<bllama.template.Message>, Vec<Vec<u8>>) fails { ApiError } {
+/// The messages of a request, and the files in them, which `allowed` limits.
+pub fn messages_of(body: bllama.json.Json, allowed: Allowed) -> (Vec<bllama.template.Message>, Vec<Vec<u8>>) fails { ApiError } {
     let .Some(messages) = body.get("messages") else { fail invalid("'messages' is required") }
     let files: Vec<Vec<u8>> = []
     let .List(items) = messages.to_owned() else { fail invalid("Expected 'messages' to be an array") }
@@ -158,7 +158,7 @@ pub fn messages_of(body: bllama.json.Json, marker: str) -> (Vec<bllama.template.
             .Text(_) | .Null => {},
             .List(given) => {
                 let parts = given.clone()
-                take_files(mut parts, mut files, marker)?
+                take_files(mut parts, mut files, allowed)?
                 items[i].set("content", .List(parts))
             },
             _ => fail invalid("Expected 'content' to be a string or an array"),
@@ -223,7 +223,7 @@ fn Engine.read_chat(e: Engine, body: bllama.json.Json, now: bllama.strftime.Mome
     values.set("stop", if stop is .Text(_) { .List([stop.clone()]) } else { stop.clone() })
     let schema = schema_of(body)?
 
-    let (messages, files) = messages_of(body, e.marker())?
+    let (messages, files) = messages_of(body, e.allowed())?
     let r = bllama.template.Request.new(messages)
     r.tools = bllama.template.read_tools(tools) catch { e => fail told(e) }
     r.choice = bllama.template.read_choice(choice) catch { e => fail told(e) }

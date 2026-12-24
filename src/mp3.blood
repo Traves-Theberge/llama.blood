@@ -1,0 +1,1051 @@
+/// MP3 files, and MPEG audio of layers 1 and 2. Every step rounds like dr_mp3, which llama.cpp uses through
+/// miniaudio, in its version for SSE2.
+namespace bllama.sound
+
+/// The most bytes that a frame can leave for the next ones, and the most that one can have.
+const KEPT: u64 = 511
+const MOST_FRAME: u64 = 2304
+
+/// The first four bytes of a frame.
+@derive(Copy)
+struct Mark { a: u64, b: u64, c: u64, d: u64 }
+
+fn Mark.at(d: [u8], at: u64) -> Mark { Mark { a: d[at].to_u64(), b: d[at + 1].to_u64(), c: d[at + 2].to_u64(), d: d[at + 3].to_u64() } }
+
+fn Mark.valid(h: Mark) -> bool {
+    h.a == 0xff && (h.b & 0xf0 == 0xf0 || h.b & 0xfe == 0xe2) && h.b & 6 != 0 && h.c >> 4 != 15 && h.c & 12 != 12
+}
+
+/// Whether a frame that starts with `o` can follow.
+fn Mark.fits(h: Mark, o: Mark) -> bool {
+    o.valid() && (h.b ^ o.b) & 0xfe == 0 && (h.c ^ o.c) & 12 == 0 && (h.c & 0xf0 == 0) == (o.c & 0xf0 == 0)
+}
+
+fn Mark.layer(h: Mark) -> u64 { 4 - (h.b >> 1 & 3) }
+/// Whether this is MPEG 1, and not 2 or 2.5.
+fn Mark.first(h: Mark) -> bool { h.b & 8 != 0 }
+fn Mark.channels(h: Mark) -> u64 { if h.d >= 0xc0 { 1 } else { 2 } }
+fn Mark.checked(h: Mark) -> bool { h.b & 1 == 0 }
+fn Mark.by_strength(h: Mark) -> bool { h.d & 0x10 != 0 }
+/// Whether the two channels are their sum and their difference.
+fn Mark.by_sum(h: Mark) -> bool { h.d & 0xe0 == 0x60 }
+fn Mark.samples(h: Mark) -> u64 { if h.layer() == 1 { 384 } else if h.b & 14 == 2 { 576 } else { 1152 } }
+fn Mark.padding(h: Mark) -> u64 { if h.c & 2 == 0 { 0 } else if h.layer() == 1 { 4 } else { 1 } }
+
+fn Mark.rate(h: Mark) -> u64 {
+    let rates: [u64; 3] = [44100, 48000, 32000]
+    rates[h.c >> 2 & 3] / (if h.first() { 1 } else { 2 }) / (if h.b & 16 != 0 { 1 } else { 2 })
+}
+
+fn Mark.kilobits(h: Mark) -> u64 {
+    let halves: [u8; 15] = match (h.first(), h.layer()) {
+        (false, 1) => [0, 16, 24, 28, 32, 40, 48, 56, 64, 72, 80, 88, 96, 112, 128],
+        (false, _) => [0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 80],
+        (true, 1) => [0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224],
+        (true, 2) => [0, 16, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192],
+        _ => [0, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160],
+    }
+    halves[h.c >> 4].to_u64() * 2
+}
+
+/// How long the frame is without padding, or `free` if it doesn't say.
+fn Mark.bytes(h: Mark, free: u64) -> u64 {
+    let n = h.samples() * h.kilobits() * 125 / h.rate()
+    if h.layer() == 1 { n = n / 4 * 4 }
+    if n == 0 { free } else { n }
+}
+
+/// Which bands there are. There are 8 kinds, for 9 rates.
+fn Mark.bands(h: Mark) -> u64 {
+    let n = h.rate_kind()
+    if n == 0 { 0 } else { n - 1 }
+}
+
+fn Mark.rate_kind(h: Mark) -> u64 { (h.c >> 2 & 3) + ((h.b >> 3 & 1) + (h.b >> 4 & 1)) * 3 }
+
+/// Where a frame starts, and its length. The length is 0 if there is none; then `free` is unknown again.
+fn find_frame(d: [u8], mut free: u64) -> (u64, u64) {
+    let i: u64 = 0
+    while i + 4 < d.len() {
+        let h = Mark.at(d, i)
+        if !h.valid() {
+            i += 1
+            continue
+        }
+        let size = h.bytes(free)
+        let whole = size + h.padding()
+        let k: u64 = 4
+        while size == 0 && k < MOST_FRAME && i + 2 * k + 4 < d.len() {
+            let next = Mark.at(d, i + k)
+            if h.fits(next) {
+                let some = k - h.padding()
+                let end = i + k + some + next.padding()
+                if end + 4 <= d.len() && h.fits(Mark.at(d, end)) {
+                    whole = k
+                    size = some
+                    free = some
+                }
+            }
+            k += 1
+        }
+        if size != 0 && i + whole <= d.len() && followed(d[i..], size) || i == 0 && whole == d.len() { return (i, whole) }
+        free = 0
+        i += 1
+    }
+    (d.len(), 0)
+}
+
+/// Whether more frames of the same kind follow the first.
+fn followed(d: [u8], free: u64) -> bool {
+    let h = Mark.at(d, 0)
+    let at: u64 = 0
+    for seen in 0..10 {
+        let this = Mark.at(d, at)
+        at += this.bytes(free) + this.padding()
+        if at + 4 > d.len() { return seen > 0 }
+        if !h.fits(Mark.at(d, at)) { return false }
+    }
+    true
+}
+
+/// Reads bits, highest first. After the end there are only zeros.
+struct Packed { at: u64, end: u64 }
+
+fn Packed.take(mut b: Packed, d: [u8], count: u64) -> u64 {
+    let from = b.at
+    b.at += count
+    if b.at > b.end || count == 0 { return 0 }
+    let v: u64 = 0
+    for i in from / 8..(b.at + 7) / 8 { v = v << 8 | d[i].to_u64() }
+    v >> ((8 - b.at % 8) % 8).to_u32() & (1u64 << count.to_u32()) - 1
+}
+
+/// What layer 3 says about one channel in half a frame.
+@derive(Copy)
+struct Part {
+    bits: u64, pairs: u64, gain: u64, sizes: u64,
+    /// The kind of block: 2 is short, 3 ends short ones. A mixed one starts with long bands.
+    kind: u64, mixed: bool, long: u64, short: u64,
+    tables: [u64; 3], regions: [u64; 3], quieter: [u64; 3],
+    boosted: bool, coarse: u64, fours: bool, shared: u64,
+    /// Which bands it has.
+    rate: u64,
+}
+
+fn Part.new() -> Part {
+    Part {
+        bits: 0, pairs: 0, gain: 0, sizes: 0, kind: 0, mixed: false, long: 0, short: 0, tables: [0; 3], regions: [0; 3], quieter: [0; 3],
+        boosted: false, coarse: 0, fours: false, shared: 0, rate: 0,
+    }
+}
+
+/// How many samples the band `i` has, or 0 after the last.
+fn Part.band(p: Part, i: u64) -> u64 {
+    (if p.short == 0 { LONG_BANDS[p.rate * 23 + i] } else if p.long == 0 { SHORT_BANDS[p.rate * 40 + i] } else { MIXED_BANDS[p.rate * 40 + i] }).to_u64()
+}
+
+/// Reads all parts of a frame, and how many bytes of earlier frames they need.
+fn read_parts(mut b: Packed, d: [u8], h: Mark, mut parts: [Part; 4]) -> std.Option<u64> {
+    let (mono, first) = (h.channels() == 1, h.first())
+    let count = h.channels()
+    let (needed, shared, sum): (u64, u64, u64) = (0, 0, 0)
+    if first {
+        count *= 2
+        needed = b.take(d, 9)
+        shared = b.take(d, 7 + count)
+    } else { needed = b.take(d, 8 + count) >> count.to_u32() }
+    for i in 0..count {
+        if mono { shared = shared << 4 }
+        let p = parts[i]
+        p.bits = b.take(d, 12)
+        sum += p.bits
+        p.pairs = b.take(d, 9)
+        if p.pairs > 288 { return .None }
+        p.gain = b.take(d, 8)
+        p.sizes = b.take(d, if first { 4 } else { 9 })
+        p.rate = h.bands()
+        p.long = 22
+        p.short = 0
+        let tables: u64 = 0
+        if b.take(d, 1) == 1 {
+            p.kind = b.take(d, 2)
+            if p.kind == 0 { return .None }
+            p.mixed = b.take(d, 1) == 1
+            p.regions[0] = 7
+            p.regions[1] = 255
+            if p.kind == 2 {
+                shared &= 0x0f0f
+                if p.mixed {
+                    p.long = if first { 8 } else { 6 }
+                    p.short = 30
+                } else {
+                    p.regions[0] = 8
+                    p.long = 0
+                    p.short = 39
+                }
+            }
+            tables = b.take(d, 10) << 5
+            for k in 0..3u64 { p.quieter[k] = b.take(d, 3) }
+        } else {
+            p.kind = 0
+            p.mixed = false
+            tables = b.take(d, 15)
+            p.regions = [b.take(d, 4), b.take(d, 3), 255]
+        }
+        p.tables = [tables >> 10, tables >> 5 & 31, tables & 31]
+        p.boosted = if first { b.take(d, 1) == 1 } else { p.sizes >= 500 }
+        p.coarse = b.take(d, 1)
+        p.fours = b.take(d, 1) == 1
+        p.shared = shared >> 12 & 15
+        shared = shared << 4
+        parts[i] = p
+    }
+    if sum + b.at > b.end + needed * 8 { return .None }
+    .Some(needed)
+}
+
+/// Halves `y` for every 4 in `quarters`.
+fn quieter(from: f32, quarters: u64) -> f32 {
+    let y = from
+    let steps: [f32; 4] = [9.31322575e-10, 7.83145814e-10, 6.58544508e-10, 5.53767716e-10]
+    let left = quarters
+    loop {
+        let e = std.num.min(left, 120)
+        y *= steps[e & 3] * (1u64 << 30 >> (e >> 2).to_u32()).to_f32()
+        left -= e
+        if left == 0 { return y }
+    }
+}
+
+fn power(x: u64) -> f32 {
+    if x < 129 { return POWERS[16 + x] }
+    let (n, scale): (u64, f32) = if x < 1024 { (x << 3, 16.0) } else { (x, 256.0) }
+    let up = 2 * n & 64
+    let part = ((n & 63).to_i64() - up.to_i64()).to_f32() / (n / 64 * 64 + up).to_f32()
+    POWERS[16 + (n + up >> 6)] * (1.0f32 + part * (4.0f32 / 3.0f32 + part * (2.0f32 / 9.0f32))) * scale
+}
+
+/// Reads codes: the next bits are at the top of `cache`, and `gone` is how many more than 24 are used up, less 32.
+struct Codes { at: u64, cache: u32, gone: i64 }
+
+fn byte_at(d: [u8], at: u64) -> u32 { if at < d.len() { d[at].to_u32() } else { 0 } }
+
+fn Codes.new(d: [u8], bit: u64) -> Codes {
+    let at = bit / 8
+    let four = byte_at(d, at) << 24 | byte_at(d, at + 1) << 16 | byte_at(d, at + 2) << 8 | byte_at(d, at + 3)
+    Codes { at: at + 4, cache: four << (bit % 8).to_u32(), gone: (bit % 8).to_i64() - 8 }
+}
+
+fn Codes.peek(c: Codes, count: u64) -> u64 { (c.cache >> (32 - count).to_u32()).to_u64() }
+
+fn Codes.drop(mut c: Codes, count: u64) {
+    c.cache = c.cache << count.to_u32()
+    c.gone += count.to_i64()
+}
+
+fn Codes.fill(mut c: Codes, d: [u8]) {
+    while c.gone >= 0 {
+        c.cache |= byte_at(d, c.at) << c.gone.to_u32()
+        c.at += 1
+        c.gone -= 8
+    }
+}
+
+fn Codes.negative(c: Codes) -> bool { c.cache >> 31 == 1 }
+
+/// Turns the sum and the difference of two channels into both.
+fn split(mut x: [f32], from: u64, count: u64) {
+    for i in from..from + count {
+        let (a, b) = (x[i], x[576 + i])
+        x[i] = a + b
+        x[576 + i] = a - b
+    }
+}
+
+fn smooth(mut x: [f32], count: u64) {
+    for b in 0..count {
+        for i in 0..8u64 {
+            let (u, d) = (x[b * 18 + 18 + i], x[b * 18 + 17 - i])
+            x[b * 18 + 18 + i] = u * SMOOTH[i] - d * SMOOTH[8 + i]
+            x[b * 18 + 17 - i] = u * SMOOTH[8 + i] + d * SMOOTH[i]
+        }
+    }
+}
+
+fn nine(y: [f32; 9]) -> [f32; 9] {
+    let (s0, s2, s4, s6, s8) = (y[0], y[2], y[4], y[6], y[8])
+    let t0 = s0 + s6 * 0.5
+    s0 -= s6
+    let t4 = (s4 + s2) * 0.93969262
+    let t2 = (s8 + s2) * 0.76604444
+    s6 = (s4 - s8) * 0.17364818
+    s4 += s8 - s2
+    s2 = s0 - s4 * 0.5
+    let middle = s4 + s0
+    s8 = t0 - t2 + s6
+    s0 = t0 - t4 + t2
+    s4 = t0 + t4 - s6
+    let (s1, s3, s5, s7) = (y[1], y[3], y[5], y[7])
+    s3 *= 0.86602540
+    t0 = (s5 + s1) * 0.98480775
+    t4 = (s5 - s7) * 0.34202014
+    t2 = (s1 + s7) * 0.64278761
+    s1 = (s1 - s5 - s7) * 0.86602540
+    s5 = t0 - s3 - t2
+    s7 = t4 - s3 - t0
+    s3 = t4 + s3 - t2
+    [s4 - s7, s2 + s1, s0 - s3, s8 + s5, middle, s8 - s5, s0 + s3, s2 - s1, s4 + s7]
+}
+
+fn three(x0: f32, x1: f32, x2: f32) -> [f32; 3] {
+    let (m, a) = (x1 * 0.86602540, x0 - x2 * 0.5)
+    [a + m, x0 + x2, a - m]
+}
+
+/// The same for one of three short blocks: the six samples, and what overlaps with the next.
+fn short_block(x: [f32; 18], at: u64, mut rest: [f32]) -> [f32; 6] {
+    let co = three(-x[at], x[at + 6] + x[at + 3], x[at + 12] + x[at + 9])
+    let si = three(x[at + 15], x[at + 12] - x[at + 9], x[at + 6] - x[at + 3])
+    si[1] = -si[1]
+    let out: [f32; 6] = [0.0; 6]
+    for i in 0..3u64 {
+        let old = rest[i]
+        let sum = co[i] * TURNS_3[3 + i] + si[i] * TURNS_3[i]
+        rest[i] = co[i] * TURNS_3[i] - si[i] * TURNS_3[3 + i]
+        out[i] = old * TURNS_3[2 - i] - sum * TURNS_3[5 - i]
+        out[5 - i] = old * TURNS_3[5 - i] + sum * TURNS_3[2 - i]
+    }
+    out
+}
+
+/// A cosine transform of the 32 bands, for each of the first `count` moments.
+fn cosines(mut y: [f32], count: u64) {
+    for k in 0..count {
+        let t: [f32; 32] = [0.0; 32]
+        for i in 0..8u64 {
+            let (x0, x1, x2, x3) = (y[k + i * 18], y[k + (15 - i) * 18], y[k + (16 + i) * 18], y[k + (31 - i) * 18])
+            let (t0, t1) = (x0 + x3, x1 + x2)
+            let (t2, t3) = ((x1 - x2) * SECANTS[3 * i], (x0 - x3) * SECANTS[3 * i + 1])
+            t[i] = t0 + t1
+            t[8 + i] = (t0 - t1) * SECANTS[3 * i + 2]
+            t[16 + i] = t3 + t2
+            t[24 + i] = (t3 - t2) * SECANTS[3 * i + 2]
+        }
+        for i in 0..4u64 {
+            let a = i * 8
+            let (x0, x1, x2, x3, x4, x5, x6, x7) = (t[a], t[a + 1], t[a + 2], t[a + 3], t[a + 4], t[a + 5], t[a + 6], t[a + 7])
+            let xt = x0 - x7
+            x0 += x7
+            x7 = x1 - x6
+            x1 += x6
+            x6 = x2 - x5
+            x2 += x5
+            x5 = x3 - x4
+            x3 += x4
+            x4 = x0 - x3
+            x0 += x3
+            x3 = x1 - x2
+            x1 += x2
+            t[a] = x0 + x1
+            t[a + 4] = (x0 - x1) * 0.70710677
+            x5 += x6
+            x6 = (x6 + x7) * 0.70710677
+            x7 += xt
+            x3 = (x3 + x4) * 0.70710677
+            x5 -= x7 * 0.198912367
+            x7 += x5 * 0.382683432
+            x5 -= x7 * 0.198912367
+            x0 = xt - x6
+            xt += x6
+            t[a + 1] = (xt + x7) * 0.50979561
+            t[a + 2] = (x4 + x3) * 0.54119611
+            t[a + 3] = (x0 - x5) * 0.60134488
+            t[a + 5] = (x0 + x5) * 0.89997619
+            t[a + 6] = (x4 - x3) * 1.30656302
+            t[a + 7] = (xt - x7) * 2.56291556
+        }
+        for i in 0..8u64 {
+            let at = k + i * 72
+            let sum = if i < 7 { t[24 + i] + t[25 + i] } else { t[31] }
+            y[at] = t[i]
+            y[at + 18] = t[16 + i] + sum
+            y[at + 36] = if i < 7 { t[8 + i] + t[9 + i] } else { t[15] }
+            y[at + 54] = if i < 7 { t[17 + i] + sum } else { t[31] }
+        }
+    }
+}
+
+fn clipped(x: f32) -> i16 {
+    if x >= 32766.5 { return 32767 }
+    if x <= -32767.5 { return -32768 }
+    let n = (x + 0.5f32).to_i32()
+    (if n < 0 { n - 1 } else { n }).to_i16()
+}
+
+/// The nearest whole number, or the even one of two.
+fn nearest(x: f32) -> i16 {
+    let high = if x < 32767.0 { x } else { 32767.0f32 }
+    let v = if high > -32768.0 { high } else { -32768.0f32 }
+    // Above this number there is no room for a fraction.
+    (v + 12582912.0f32 - 12582912.0f32).to_i32().to_i16()
+}
+
+/// The two samples in the middle, from the rows of `z` that start at `at`.
+fn middle(z: [f32], at: u64) -> (i16, i16) {
+    let a = (z[at + 14 * 64] - z[at]) * 29.0
+    a += (z[at + 64] + z[at + 13 * 64]) * 213.0
+    a += (z[at + 12 * 64] - z[at + 2 * 64]) * 459.0
+    a += (z[at + 3 * 64] + z[at + 11 * 64]) * 2037.0
+    a += (z[at + 10 * 64] - z[at + 4 * 64]) * 5153.0
+    a += (z[at + 5 * 64] + z[at + 9 * 64]) * 6574.0
+    a += (z[at + 8 * 64] - z[at + 6 * 64]) * 37489.0
+    a += z[at + 7 * 64] * 75038.0
+    let b = z[at + 2 + 14 * 64] * 104.0
+    b += z[at + 2 + 12 * 64] * 1567.0
+    b += z[at + 2 + 10 * 64] * 9727.0
+    b += z[at + 2 + 8 * 64] * 64019.0
+    b += z[at + 2 + 6 * 64] * -9975.0
+    b += z[at + 2 + 4 * 64] * -45.0
+    b += z[at + 2 + 2 * 64] * 146.0
+    b += z[at + 2] * -5.0
+    (clipped(a), clipped(b))
+}
+
+struct Mp3 {
+    /// How far the file was read.
+    at: u64,
+    /// Where the last frame started.
+    found: u64,
+    /// The last frame's mark, if the next one can go on from it.
+    last: std.Option<Mark>,
+    free: u64,
+    /// Bytes that earlier frames left for later ones, and a frame's bytes after those.
+    kept: Vec<u8>, main: Vec<u8>,
+    parts: [Part; 4], places: Vec<u8>,
+    /// The frequencies of both channels, what overlaps with the next part, and the state of the last step.
+    x: Vec<f32>, rest: Vec<f32>, state: Vec<f32>, rows: Vec<f32>,
+    /// The samples of the last frame.
+    pcm: Vec<i16>, channels: u64, used: u64, left: u64,
+}
+
+fn Mp3.new() -> Mp3 {
+    let m = Mp3 {
+        at: 0, found: 0, last: .None, free: 0, kept: [], main: [], parts: [Part.new(); 4], places: [], x: [], rest: [], state: [], rows: [],
+        pcm: std.Vec.filled(4608, 0i16), channels: 1, used: 0, left: 0,
+    }
+    m.forget()
+    m
+}
+
+/// Starts over, as after a gap.
+fn Mp3.forget(mut m: Mp3) {
+    m.last = .None
+    m.free = 0
+    m.kept = []
+    m.main = std.Vec.filled(KEPT + MOST_FRAME, 0u8)
+    m.parts = [Part.new(); 4]
+    m.places = std.Vec.filled(80, 0u8)
+    m.x = std.Vec.filled(1152, 0.0f32)
+    m.rest = std.Vec.filled(576, 0.0f32)
+    m.state = std.Vec.filled(960, 0.0f32)
+    m.rows = std.Vec.filled(33 * 64, 0.0f32)
+}
+
+/// Finds the next frame and reads it, or only looks at it unless `sounds`. Returns how many samples it has
+/// for each channel, which is 0 if it can't be used, and how many bytes were passed.
+fn Mp3.frame(mut m: Mp3, file: [u8], sounds: bool) -> (u64, u64) {
+    let d = file[m.at..]
+    let (from, size): (u64, u64) = (0, 0)
+    if m.last is .Some(last) && d.len() > 4 && last.fits(Mark.at(d, 0)) {
+        let h = Mark.at(d, 0)
+        size = h.bytes(m.free) + h.padding()
+        if size != d.len() && (size + 4 > d.len() || !h.fits(Mark.at(d, size))) { size = 0 }
+    }
+    if size == 0 {
+        m.forget()
+        let found = find_frame(d, mut m.free)
+        from = found.0
+        size = found.1
+        if size == 0 || from + size > d.len() { return (0, from) }
+    }
+    let h = Mark.at(d, from)
+    let passed = from + size
+    m.last = .Some(h)
+    m.found = m.at + from
+    m.channels = h.channels()
+    let body = d[from + 4..passed]
+    let b = Packed { at: 0, end: body.len() * 8 }
+    if h.checked() { b.take(body, 16) }
+    let good = if h.layer() == 3 { m.layer_3(mut b, body, h, sounds) } else { !sounds || m.layer_1_or_2(mut b, body, h) }
+    (if good { h.samples() } else { 0 }, passed)
+}
+
+fn Mp3.layer_3(mut m: Mp3, mut b: Packed, d: [u8], h: Mark, sounds: bool) -> bool {
+    let needed = read_parts(mut b, d, h, mut m.parts)
+    if needed is .Some(needed) && b.at <= b.end {
+        let have = std.num.min(m.kept.len(), needed)
+        let more = d[b.at / 8..]
+        for i in 0..have { m.main[i] = m.kept[m.kept.len() - have + i] }
+        for i in 0..more.len() { m.main[have + i] = more[i] }
+        let main = Packed { at: 0, end: (have + more.len()) * 8 }
+        let good = have == needed
+        if good && sounds {
+            for half in 0..(if h.first() { 2u64 } else { 1 }) { m.half(mut main, h, half) }
+        }
+        let from = (main.at + 7) / 8
+        let end = main.end / 8
+        if end > from + KEPT { from = end - KEPT }
+        m.kept = if from < end { m.main[from..end].to_vec() } else { [] }
+        return good
+    }
+    m.last = .None
+    false
+}
+
+/// Half a frame of layer 3.
+fn Mp3.half(mut m: Mp3, mut b: Packed, h: Mark, half: u64) {
+    let channels = h.channels()
+    for i in 0..1152u64 { m.x[i] = 0.0 }
+    let first = half * channels
+    for c in 0..channels {
+        let p = m.parts[first + c]
+        let limit = b.at + p.bits
+        let scales: [f32; 40] = [0.0; 40]
+        m.read_scales(mut b, h, p, c, mut scales)
+        m.read_numbers(c, b.at, p, scales, limit)
+        b.at = limit
+    }
+    let (left, step) = (m.parts[first], m.parts[first + 1].sizes & 1)
+    if h.by_strength() { m.spread(left, h, step) }
+    else if h.by_sum() { split(mut m.x, 0, 576) }
+    for c in 0..channels {
+        let p = m.parts[first + c]
+        let long: u64 = if !p.mixed { 0 } else if h.rate_kind() == 2 { 4 } else { 2 }
+        let (from, to) = (c * 576, (c + 1) * 576)
+        let smoothed: u64 = 31
+        if p.short != 0 {
+            smoothed = if long == 0 { 0 } else { long - 1 }
+            m.reorder(from + long * 18, p)
+        }
+        smooth(mut m.x[from..to], smoothed)
+        m.long_blocks(c, 0, 0, long)
+        if p.kind == 2 { m.short_blocks(c, long) }
+        else { m.long_blocks(c, if p.kind == 3 { 18 } else { 0 }, long, 32) }
+        for band in 0..16u64 { for i in 0..9u64 { m.x[from + band * 36 + 19 + i * 2] = -m.x[from + band * 36 + 19 + i * 2] } }
+    }
+    m.synthesize(18, channels, half * 576)
+}
+
+/// Turns two moments of all bands, from `at` in `m.x`, into 64 samples of each channel. The 15 rows before start
+/// at `rows`.
+fn Mp3.two_moments(mut m: Mp3, at: u64, to: u64, channels: u64, rows: u64) {
+    let l = at
+    let r = at + 576 * (channels - 1)
+    let row = rows + 15 * 64
+    for (i, from) in [(60u64, 288u64), (61, 288), (62, 0), (63, 0)] { m.rows[row + i] = m.x[(if i % 2 == 0 { l } else { r }) + from] }
+    for (i, from) in [(124u64, 289u64), (125, 289), (126, 1), (127, 1)] { m.rows[row + i] = m.x[(if i % 2 == 0 { l } else { r }) + from] }
+    for c in 0..channels {
+        for half in 0..2u64 {
+            let (first, second) = middle(m.rows, rows + 60 + 64 * half + c)
+            m.pcm[to + 32 * half * channels + c] = first
+            m.pcm[to + (32 * half + 16) * channels + c] = second
+        }
+    }
+    for turn in 0..15u64 {
+        let i = 14 - turn
+        let (high, low) = (18 * (31 - i), 18 * (1 + i))
+        let n = row + 4 * i
+        m.rows[n] = m.x[l + high]
+        m.rows[n + 1] = m.x[r + high]
+        m.rows[n + 2] = m.x[l + 1 + high]
+        m.rows[n + 3] = m.x[r + 1 + high]
+        m.rows[n + 64] = m.x[l + 1 + low]
+        m.rows[n + 65] = m.x[r + 1 + low]
+        m.rows[n - 62] = m.x[l + low]
+        m.rows[n - 61] = m.x[r + low]
+        for lane in 0..4u64 {
+            if channels == 1 && lane % 2 == 1 { continue }
+            let (a, b): (f32, f32) = (0.0, 0.0)
+            for k in 0..8u64 {
+                let (w0, w1) = (SYNTHESIS[turn * 16 + 2 * k], SYNTHESIS[turn * 16 + 2 * k + 1])
+                let (vz, vy) = (m.rows[n + lane - 64 * k], m.rows[n + lane - 64 * (15 - k)])
+                let up = vz * w1 + vy * w0
+                let down = if k % 2 == 0 { vz * w0 - vy * w1 } else { vy * w1 - vz * w0 }
+                a = if k == 0 { down } else { a + down }
+                b = if k == 0 { up } else { b + up }
+            }
+            let c = lane % 2
+            let half = lane / 2 * 32
+            m.pcm[to + (half + 15 - i) * channels + c] = nearest(a)
+            m.pcm[to + (half + 17 + i) * channels + c] = nearest(b)
+        }
+    }
+}
+
+/// Reads how loud each band is. `m.places` keeps what was read for parts that share it.
+fn Mp3.read_scales(mut m: Mp3, mut b: Packed, h: Mark, p: Part, channel: u64, mut scales: [f32; 40]) {
+    let sizes: [u64; 4] = [0; 4]
+    let group = (if p.short != 0 { 1 } else { 0 }) + (if p.long == 0 { 1u64 } else { 0 })
+    let from = group * 28
+    let shared = p.shared
+    let first = h.first()
+    if first {
+        let pairs: [u64; 16] = [0, 1, 2, 3, 12, 5, 6, 7, 9, 10, 11, 13, 14, 15, 18, 19]
+        let both = pairs[p.sizes]
+        sizes = [both >> 2, both >> 2, both & 3, both & 3]
+    } else {
+        let mods: [u64; 24] = [5, 5, 4, 4, 5, 5, 4, 1, 4, 3, 1, 1, 5, 6, 6, 1, 4, 4, 4, 1, 4, 3, 1, 1]
+        let halved = h.by_strength() && channel == 1
+        let left = if halved { p.sizes >> 1 } else { p.sizes }
+        let k: u64 = if halved { 12 } else { 0 }
+        loop {
+            let all: u64 = 1
+            for i in 0..4u64 {
+                sizes[3 - i] = left / all % mods[k + 3 - i]
+                all *= mods[k + 3 - i]
+            }
+            k += 4
+            if left < all { break }
+            left -= all
+        }
+        from += k
+        shared = 0
+    }
+    let raw: [u8; 40] = [0; 40]
+    let at: u64 = 0
+    for i in 0..4u64 {
+        let count = PARTS[from + i].to_u64()
+        if count == 0 { break }
+        let copied = shared >> (3 - i).to_u32() & 1 == 1
+        for k in at..at + count {
+            if copied {
+                raw[k] = m.places[channel * 40 + k]
+                continue
+            }
+            let v = b.take(m.main, sizes[i])
+            raw[k] = v.to_u8()
+            m.places[channel * 40 + k] = if !first && sizes[i] != 0 && v == (1u64 << sizes[i].to_u32()) - 1 { 255 } else { v.to_u8() }
+        }
+        at += count
+    }
+    for k in at..at + 3 { raw[k] = 0 }
+    let shift = p.coarse + 1
+    if p.short != 0 {
+        for i in 0..p.short { raw[p.long + i] = (raw[p.long + i].to_u64() + (p.quieter[i % 3] << (3 - shift).to_u32())).to_u8() }
+    } else if p.boosted {
+        let more: [u8; 10] = [1, 1, 1, 1, 2, 2, 3, 3, 3, 2]
+        for i in 0..10u64 { raw[11 + i] = (raw[11 + i].to_u64() + more[i].to_u64()).to_u8() }
+    }
+    let gain = quieter(2048.0, 44 + 214 + (if h.by_sum() { 2 } else { 0 }) - p.gain)
+    for i in 0..p.long + p.short { scales[i] = quieter(gain, raw[i].to_u64() << shift.to_u32()) }
+}
+
+/// Reads the numbers of a part, which ends at bit `limit`, and scales them.
+fn Mp3.read_numbers(mut m: Mp3, channel: u64, from: u64, p: Part, scales: [f32; 40], limit: u64) {
+    let c = Codes.new(m.main, from)
+    let (at, band, stage): (u64, u64, u64) = (channel * 576, 0, 0)
+    let left = p.pairs.to_i64()
+    let scale: f32 = 0.0
+    while left > 0 {
+        let table = PAIR_TABLES[p.tables[stage]].to_u64()
+        let extra = EXTRA_BITS[p.tables[stage]].to_u64()
+        let bands = p.regions[stage]
+        stage += 1
+        loop {
+            let pairs = p.band(band) / 2
+            scale = scales[band]
+            band += 1
+            for _i in 0..std.num.min(left.to_u64(), pairs) {
+                let width: u64 = 5
+                let leaf = PAIRS[table + c.peek(width)].to_i64()
+                while leaf < 0 {
+                    c.drop(width)
+                    width = (leaf & 7).to_u64()
+                    leaf = PAIRS[table + c.peek(width) + (-(leaf >> 3)).to_u64()].to_i64()
+                }
+                let pair = leaf.to_u64()
+                c.drop(pair >> 8)
+                for _j in 0..2 {
+                    let n = pair & 15
+                    if n == 15 && extra != 0 {
+                        n += c.peek(extra)
+                        c.drop(extra)
+                        c.fill(m.main)
+                        m.x[at] = scale * power(n) * (if c.negative() { -1.0f32 } else { 1.0f32 })
+                    } else { m.x[at] = POWERS[if c.negative() { n } else { 16 + n }] * scale }
+                    if n != 0 { c.drop(1) }
+                    at += 1
+                    pair = pair >> 4
+                }
+                c.fill(m.main)
+            }
+            left -= pairs.to_i64()
+            if left <= 0 || bands == 0 { break }
+            bands -= 1
+        }
+    }
+    // After the pairs come fours of 0, 1 and -1.
+    let pairs = 1 - left
+    loop {
+        let leaf = if p.fours { FOURS_B[c.peek(4)].to_u64() } else { FOURS_A[c.peek(4)].to_u64() }
+        if leaf & 8 == 0 {
+            let more = (c.cache << 4 >> (32 - (leaf & 3)).to_u32()).to_u64() + (leaf >> 3)
+            leaf = if p.fours { FOURS_B[more].to_u64() } else { FOURS_A[more].to_u64() }
+        }
+        c.drop(leaf & 7)
+        if c.at.to_i64() * 8 - 24 + c.gone > limit.to_i64() { return }
+        for i in 0..4u64 {
+            if i % 2 == 0 {
+                pairs -= 1
+                if pairs == 0 {
+                    pairs = (p.band(band) / 2).to_i64()
+                    if pairs == 0 { return }
+                    scale = scales[band]
+                    band += 1
+                }
+            }
+            if leaf & (128u64 >> i.to_u32()) != 0 {
+                m.x[at + i] = if c.negative() { -scale } else { scale }
+                c.drop(1)
+            }
+        }
+        c.fill(m.main)
+        at += 4
+    }
+}
+
+/// Makes the second channel from the first where it is empty at the end, louder or quieter as `m.places` says.
+fn Mp3.spread(mut m: Mp3, p: Part, h: Mark, step: u64) {
+    let count = p.long + p.short
+    let top: [i64; 3] = [-1; 3]
+    let at: u64 = 0
+    for i in 0..count {
+        for k in at..at + p.band(i) { if m.x[576 + k] != 0.0 { top[i % 3] = i.to_i64() } }
+        at += p.band(i)
+    }
+    if p.long != 0 {
+        let most = std.num.max(std.num.max(top[0], top[1]), top[2])
+        top = [most, most, most]
+    }
+    let kinds: u64 = if p.short != 0 { 3 } else { 1 }
+    for i in 0..kinds {
+        let last = count - kinds + i
+        m.places[40 + last] = if top[i] >= (last - kinds).to_i64() { if h.first() { 3 } else { 0 } } else { m.places[40 + last - kinds] }
+    }
+    let pan: [f32; 14] = [0.0, 1.0, 0.21132487, 0.78867513, 0.36602540, 0.63397460, 0.5, 0.5, 0.63397460, 0.36602540, 0.78867513, 0.21132487, 1.0, 0.0]
+    let i: u64 = 0
+    let summed = h.d & 0x20 != 0
+    at = 0
+    while p.band(i) != 0 {
+        let size = p.band(i)
+        let place = m.places[40 + i].to_u64()
+        if i.to_i64() > top[i % 3] && place < (if h.first() { 7 } else { 64 }) {
+            let (left, right): (f32, f32) = (1.0, 1.0)
+            if h.first() {
+                left = pan[2 * place]
+                right = pan[2 * place + 1]
+            } else {
+                let less = quieter(1.0, (place + 1 >> 1) << step.to_u32())
+                if place & 1 == 1 { left = less } else { right = less }
+            }
+            let both: f32 = if summed { 1.41421356 } else { 1.0 }
+            left *= both
+            right *= both
+            for k in at..at + size {
+                m.x[576 + k] = m.x[k] * right
+                m.x[k] = m.x[k] * left
+            }
+        } else if summed { split(mut m.x, at, size) }
+        at += size
+        i += 1
+    }
+}
+
+/// Puts the samples of three short blocks next to each other. They start at `start`.
+fn Mp3.reorder(mut m: Mp3, start: u64, p: Part) {
+    let (from, n): (u64, u64) = (start, 0)
+    let band = p.long
+    while p.band(band) != 0 {
+        let size = p.band(band)
+        for i in 0..size {
+            for k in 0..3u64 { m.rows[n + k] = m.x[from + i + k * size] }
+            n += 3
+        }
+        from += 3 * size
+        band += 3
+    }
+    for i in 0..n { m.x[start + i] = m.rows[i] }
+}
+
+/// Turns the frequencies of one channel into samples, for long bands. `m.rest` overlaps with the next part.
+fn Mp3.long_blocks(mut m: Mp3, channel: u64, window: u64, from: u64, to: u64) {
+    for b in from..to {
+        let (g, o) = (channel * 576 + b * 18, channel * 288 + b * 9)
+        let (co, si): ([f32; 9], [f32; 9]) = ([0.0; 9], [0.0; 9])
+        co[0] = -m.x[g]
+        si[0] = m.x[g + 17]
+        for i in 0..4u64 {
+            let (p, q, r, s) = (m.x[g + 4 * i + 1], m.x[g + 4 * i + 2], m.x[g + 4 * i + 3], m.x[g + 4 * i + 4])
+            si[8 - 2 * i] = p - q
+            co[1 + 2 * i] = p + q
+            si[7 - 2 * i] = s - r
+            co[2 + 2 * i] = -(r + s)
+        }
+        let (c, s) = (nine(co), nine(si))
+        for i in 0..9u64 {
+            let t = if i % 2 == 1 { -s[i] } else { s[i] }
+            let old = m.rest[o + i]
+            let sum = c[i] * TURNS_9[9 + i] + t * TURNS_9[i]
+            m.rest[o + i] = c[i] * TURNS_9[i] - t * TURNS_9[9 + i]
+            m.x[g + i] = old * WINDOWS[window + i] - sum * WINDOWS[window + 9 + i]
+            m.x[g + 17 - i] = old * WINDOWS[window + 9 + i] + sum * WINDOWS[window + i]
+        }
+    }
+}
+
+fn Mp3.short_blocks(mut m: Mp3, channel: u64, from: u64) {
+    for b in from..32 {
+        let (g, o) = (channel * 576 + b * 18, channel * 288 + b * 9)
+        let old: [f32; 18] = [0.0; 18]
+        for i in 0..18u64 { old[i] = m.x[g + i] }
+        for i in 0..6u64 { m.x[g + i] = m.rest[o + i] }
+        for k in 0..3u64 {
+            let six = short_block(old, k, mut m.rest[o + 6..o + 9])
+            for i in 0..6u64 { if k < 2 { m.x[g + 6 + k * 6 + i] = six[i] } else { m.rest[o + i] = six[i] } }
+        }
+    }
+}
+
+/// Turns the first `count` moments in `x` into samples, which go after `done` others.
+fn Mp3.synthesize(mut m: Mp3, count: u64, channels: u64, done: u64) {
+    for c in 0..channels { cosines(mut m.x[c * 576..(c + 1) * 576], count) }
+    for i in 0..960u64 { m.rows[i] = m.state[i] }
+    let i: u64 = 0
+    while i < count {
+        let to = (done + 32 * i) * channels
+        m.two_moments(i, to, channels, i * 64)
+        i += 2
+    }
+    for i in 0..960u64 { if channels == 2 || i % 2 == 0 { m.state[i] = m.rows[count * 64 + i] } }
+}
+
+/// How the bands of layers 1 and 2 are stored: from where their codes are in `LEVEL_CODES`, how many bits
+/// choose one, and for how many bands. Also how many bands there are.
+fn level_groups(h: Mark) -> (Vec<(u64, u64, u64)>, u64) {
+    if h.layer() == 1 { return ([(76, 4, 32)], 32) }
+    if !h.first() { return ([(60, 4, 4), (44, 3, 7), (44, 2, 19)], 30) }
+    let given = h.kilobits() / h.channels()
+    let kilobits = if given == 0 { 192 } else { given }
+    let rate = h.c >> 2 & 3
+    if kilobits < 56 { return ([(44, 4, 2), (44, 3, 10)], if rate == 2 { 12 } else { 8 }) }
+    ([(0, 4, 3), (16, 4, 8), (32, 3, 12), (40, 2, 7)], if kilobits >= 96 && rate != 1 { 30 } else { 27 })
+}
+
+fn Mp3.layer_1_or_2(mut m: Mp3, mut b: Packed, d: [u8], h: Mark) -> bool {
+    let (groups, bands) = level_groups(h)
+    let mode = h.d >> 6
+    let apart = std.num.min(if mode == 3 { 0 } else if mode == 1 { (h.d >> 4 & 3) * 4 + 4 } else { 32 }, bands)
+    let levels: [u64; 64] = [0; 64]
+    let (group, end) = (0u64, groups[0].2)
+    for i in 0..bands {
+        if i == end {
+            group += 1
+            end += groups[group].2
+        }
+        let (from, width, _) = groups[group]
+        let level = LEVEL_CODES[from + b.take(d, width)].to_u64()
+        levels[2 * i] = level
+        if i < apart { level = LEVEL_CODES[from + b.take(d, width)].to_u64() }
+        levels[2 * i + 1] = if apart != 0 { level } else { 0 }
+    }
+    let which: [u64; 64] = [6; 64]
+    for i in 0..2 * bands { if levels[i] != 0 { which[i] = if h.layer() == 1 { 2 } else { b.take(d, 2) } } }
+    let scales: [f32; 192] = [0.0; 192]
+    for i in 0..2 * bands {
+        let some = if levels[i] == 0 { 0 } else { 4 + (19u64 >> which[i].to_u32() & 3) }
+        let scale: f32 = 0.0
+        for k in 0..3u64 {
+            if some & (4u64 >> k.to_u32()) != 0 {
+                let v = b.take(d, 6)
+                let steps = if levels[i] < 17 { (1u64 << levels[i].to_u32()) - 1 } else { (2u64 << (levels[i] - 17).to_u32()) + 1 }
+                let bases: [f32; 3] = [9.53674316e-07, 7.56931807e-07, 6.00777173e-07]
+                scale = bases[v % 3] / steps.to_f32() * (1u64 << 21 >> (v / 3).to_u32()).to_f32()
+            }
+            scales[i * 3 + k] = scale
+        }
+    }
+    for i in apart..bands { levels[2 * i + 1] = 0 }
+
+    for i in 0..1152u64 { m.x[i] = 0.0 }
+    let size: u64 = if h.layer() == 1 { 1 } else { 3 }
+    let (at, done): (u64, u64) = (0, 0)
+    for turn in 0..3u64 {
+        for j in 0..4u64 {
+            for i in 0..2 * bands {
+                let to = at + size * j + i / 2 * 18 + i % 2 * 576
+                let level = levels[i]
+                if level == 0 { continue }
+                if level < 17 {
+                    let half = (1i64 << (level - 1).to_i64()) - 1
+                    for k in 0..size { m.x[to + k] = (b.take(d, level).to_i64() - half).to_f32() }
+                    continue
+                }
+                let steps = (2u64 << (level - 17).to_u32()) + 1
+                let code = b.take(d, steps + 2 - steps / 8)
+                for k in 0..size {
+                    m.x[to + k] = ((code % steps).to_i64() - (steps / 2).to_i64()).to_f32()
+                    code /= steps
+                }
+            }
+        }
+        at += size * 4
+        if at == 12 {
+            at = 0
+            for i in apart * 18..bands * 18 { m.x[576 + i] = m.x[i] }
+            for i in 0..bands {
+                for k in 0..12u64 {
+                    m.x[i * 18 + k] = m.x[i * 18 + k] * scales[i * 6 + turn]
+                    m.x[576 + i * 18 + k] = m.x[576 + i * 18 + k] * scales[i * 6 + 3 + turn]
+                }
+            }
+            m.synthesize(12, h.channels(), done)
+            done += 384
+            for i in 0..1152u64 { m.x[i] = 0.0 }
+        }
+        if b.at > b.end {
+            m.last = .None
+            return false
+        }
+    }
+    true
+}
+
+/// Goes to the next good frame. Returns how many samples it has, and how many bytes the last step passed.
+fn Mp3.next(mut m: Mp3, d: [u8], sounds: bool) -> (u64, u64) {
+    loop {
+        let (count, passed) = m.frame(d, sounds)
+        m.at += passed
+        if count > 0 {
+            m.used = 0
+            m.left = count
+        }
+        if count > 0 || passed == 0 { return (count, passed) }
+    }
+}
+
+/// What a first frame without sound can say about the file.
+/// If they are cut short, the frame is played too.
+struct Notes { frames: std.Option<u64>, delay: u64, padding: u64, whole: bool }
+
+/// Reads the notes in the frame `d`, if it has any.
+fn read_notes(d: [u8]) -> std.Option<Notes> {
+    let h = Mark.at(d, 0)
+    let b = Packed { at: 0, end: (d.len() - 4) * 8 }
+    if h.checked() { b.take(d[4..], 16) }
+    let parts = [Part.new(); 4]
+    if read_parts(mut b, d[4..], h, mut parts).is_none() { return .None }
+    let at = 4 + b.at / 8
+    if d.len() < at + 8 || !starts(d, at, "Xing") && !starts(d, at, "Info") { return .None }
+    let flags = d[at + 7]
+    at += 8
+    let n = Notes { frames: .None, delay: 0, padding: 0, whole: false }
+    for (flag, size) in [(1u8, 4u64), (2, 4), (4, 100), (8, 4)] {
+        if flags & flag == 0 { continue }
+        if d.len() < at + size { return .Some(n) }
+        if flag == 1 { n.frames = .Some(big(d, at, 4)) }
+        at += size
+    }
+    if d.len() <= at || d[at] != 0 && d.len() < at + 36 { return .Some(n) }
+    n.whole = true
+    if d[at] == 0 { return .Some(n) }
+    n.delay = big(d, at + 21, 3) / 4096 + 529
+    n.padding = std.num.max(big(d, at + 21, 3) % 4096, 529) - 529
+    .Some(n)
+}
+
+fn read_mp3(given: [u8]) -> Recording fails { SoundError } {
+    // Tags at the end are not part of the sound.
+    let end = given.len()
+    if end > 128 && starts(given, end - 128, "TAG") { end -= 128 }
+    if end > 32 && starts(given, end - 32, "APETAGEX") {
+        let size = 32 + le(given, end - 8, 4) & 0xffffffff
+        if size < end { end -= size }
+    }
+    let d = given[..end]
+    if d.len() < 10 { fail .Unknown }
+    let start: u64 = 0
+    if starts(d, 0, "ID3") {
+        for i in 6..10u64 { start = start << 7 | (d[i] & 127).to_u64() }
+        start += if d[5] & 16 != 0 { 20 } else { 10 }
+        if start > d.len() { fail .Unknown }
+    }
+    let m = Mp3.new()
+    m.at = start
+    let (first, passed) = m.next(d, true)
+    if first == 0 { fail .Unknown }
+    let (channels, rate) = (m.channels, (m.last ?? Mark.at(d, 0)).rate())
+    // Like miniaudio, look where the search for this frame began, even if that was a damaged one.
+    let notes = read_notes(d[m.at - passed..m.at])
+    let (all, delay, padding): (std.Option<u64>, u64, u64) = (.None, 0, 0)
+    if notes is .Some(n) {
+        if n.whole {
+            m.left = 0
+            m.last = .None
+            start += passed
+        }
+        delay = n.delay
+        padding = n.padding
+        if n.frames is .Some(count) { if count != 0xffffffff { all = .Some(count * first) } }
+    }
+    let frames: u64 = 0
+    if all is .Some(count) {
+        frames = count
+        if frames >= delay { frames -= delay }
+        if frames >= padding { frames -= padding }
+    } else {
+        m.at = start
+        m.last = .None
+        loop {
+            let (count, _) = m.next(d, false)
+            if count == 0 { break }
+            frames += count
+        }
+        m.at = start
+        m.left = 0
+        m.last = .None
+    }
+    if frames * channels > MOST_SAMPLES { fail .TooLong }
+    let player = Player { d, m, channels, delay, end: if all is .Some(n) && n > padding { n - padding } else { std.u64.MAX }, at: 0 }
+    let samples: Vec<f32> = []
+    let steps = Steps.new(channels, rate, frames, .Some(2304))
+    let count = steps.next(0)
+    while count > 0 { count = steps.next(player.some(mut samples, count)) }
+    Recording { rate, channels, frames, samples }
+}
+
+struct Player { d: [u8], m: Mp3, channels: u64, delay: u64, end: u64, at: u64 }
+
+/// Adds the samples of up to `count` moments to `out`, and returns how many moments it added.
+fn Player.some(mut p: Player, mut out: Vec<f32>, count: u64) -> u64 {
+    let done: u64 = 0
+    while done < count {
+        if p.at < p.delay {
+            let skipped = std.num.min(p.m.left, p.delay - p.at)
+            p.at += skipped
+            p.m.used += skipped
+            p.m.left -= skipped
+        }
+        if p.at >= p.end { break }
+        let some = std.num.min(std.num.min(p.m.left, count - done), p.end - p.at)
+        let from = p.m.used * p.m.channels
+        for i in 0..some * p.channels { out.push(p.m.pcm[from + i].to_f32() * 0.000030517578125f32) }
+        p.at += some
+        p.m.used += some
+        p.m.left -= some
+        done += some
+        if done == count || p.at >= p.end { break }
+        let (more, _) = p.m.next(p.d, true)
+        if more == 0 { break }
+    }
+    done
+}

@@ -1,0 +1,188 @@
+/// What vision and audio models have in common: layers in which every vector looks at all others.
+namespace bllama.vision
+
+/// Most layers, so that a file can't ask for absurd amounts of work.
+const MOST_LAYERS: u64 = 256
+
+struct Norm { scale: Vec<f32>, shift: Vec<f32> }
+
+/// A matrix, and what is added to each of its results, if anything.
+struct Dense { m: bllama.weights.Matrix, cols: u64, rows: u64, shift: Vec<f32> }
+
+struct Layer { before: Norm, q: Dense, k: Dense, v: Dense, out: Dense, between: Norm, up: Dense, down: Dense }
+
+/// ggml's two ways to compute GELU.
+enum Gelu { Table(Vec<u16>), Exact }
+
+struct Tower { width: u64, heads: u64, eps: f32, layers: Vec<Layer>, after: Norm, gelu: Gelu, threads: u64 }
+
+/// Reads the layers of a model whose settings and tensors have these names, such as "vision" and "v".
+fn Tower.load(file: [u8], info: gguf.Info, kind: str, prefix: str, move gelu: Gelu, biased_keys: bool, threads: u64) -> Tower
+fails { bllama.model.ModelError } {
+    let (width, heads) = (setting(file, kind, "embedding_length")?, setting(file, kind, "attention.head_count")?)
+    let (hidden, count) = (setting(file, kind, "feed_forward_length")?, setting(file, kind, "block_count")?)
+    let .Some(eps) = gguf.get_f32(file, "clip.$kind.attention.layer_norm_epsilon") else { fail .MissingKey }
+    if count > MOST_LAYERS || width % heads != 0 || width / heads % 8 != 0 || width > 65536 { fail .Unsupported }
+    let layers: Vec<Layer> = []
+    for l in 0..count {
+        let name = "$prefix.blk.$l"
+        // Many files call these two by each other's names. As in llama.cpp, the shape tells.
+        let .Some(down) = gguf.find_tensor(file, info, "$name.ffn_down.weight") else { fail .MissingTensor }
+        let (first, second) = if down.dims[0] == width { ("ffn_down", "ffn_up") } else { ("ffn_up", "ffn_down") }
+        layers.push(Layer {
+            before: norm(file, info, "$name.ln1", width)?,
+            q: dense(file, info, "$name.attn_q", width, width)?,
+            k: if biased_keys { dense(file, info, "$name.attn_k", width, width)? } else { plain(file, info, "$name.attn_k.weight", width, width)? },
+            v: dense(file, info, "$name.attn_v", width, width)?,
+            out: dense(file, info, "$name.attn_out", width, width)?,
+            between: norm(file, info, "$name.ln2", width)?,
+            up: dense(file, info, "$name.$first", width, hidden)?,
+            down: dense(file, info, "$name.$second", hidden, width)?,
+        })
+    }
+    Tower { width, heads, eps, layers, after: norm(file, info, "$prefix.post_ln", width)?, gelu, threads: std.num.max(threads, 1) }
+}
+
+/// Runs all layers. `x` has the vectors after each other.
+fn Tower.run(t: Tower, file: [u8], mut x: [f32]) needs { std.tasks.Tasks } {
+    for l in t.layers {
+        let y = x.to_vec()
+        t.normalize(mut y, l.before)
+        let (q, k, v) = (t.apply(file, l.q, y), t.apply(file, l.k, y), t.apply(file, l.v, y))
+        y = t.apply(file, l.out, t.attend(q, k, v))
+        for i in 0..x.len() { x[i] += y[i] }
+        y = x.to_vec()
+        t.normalize(mut y, l.between)
+        let wide = t.apply(file, l.up, y)
+        t.bend(mut wide, l.up.rows)
+        y = t.apply(file, l.down, wide)
+        for i in 0..x.len() { x[i] += y[i] }
+    }
+    t.normalize(mut x, t.after)
+}
+
+/// GELU of vectors with `width` numbers.
+fn Tower.bend(t: Tower, mut x: [f32], width: u64) needs { std.tasks.Tasks } {
+    let few = t.each(x.len() / width, 1)
+    std.tasks.par_for_chunks_mut(mut x, few * width) { _, mut part =>
+        match t.gelu {
+            .Table(table) => gelu(mut part, table),
+            .Exact => for v in mut part { v = 0.5 * v * (1.0 + bllama.mathf.erf(v * 0.70710678118654752440)) },
+        }
+    }
+}
+
+fn setting(file: [u8], kind: str, name: str) -> u64 fails { bllama.model.ModelError } {
+    let .Some(n) = gguf.get_u32(file, "clip.$kind.$name") else { fail .MissingKey }
+    if n == 0 { fail .Unsupported }
+    n.to_u64()
+}
+
+/// Whether ggml multiplies this format without rounding the vectors to whole numbers.
+fn is_exact(kind: u32) -> bool { kind == bllama.quant.F32 || kind == bllama.quant.F16 }
+
+fn matrix(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> bllama.weights.Matrix fails { bllama.model.ModelError } {
+    let m = bllama.weights.matrix(file, info, name, cols, rows)?
+    if m.kind == bllama.quant.BF16 || is_exact(m.kind) && rows % ROWS != 0 { fail .Unsupported }
+    // llama.cpp only interleaves the rows of text models.
+    bllama.weights.Matrix { span: m.span, kind: m.kind, interleaved: false, stride: m.stride }
+}
+
+fn dense(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Dense fails { bllama.model.ModelError } {
+    Dense { m: matrix(file, info, "$name.weight", cols, rows)?, cols, rows, shift: numbers(file, info, "$name.bias", rows, 1)? }
+}
+
+/// A matrix without anything to add.
+fn plain(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Dense fails { bllama.model.ModelError } {
+    Dense { m: matrix(file, info, name, cols, rows)?, cols, rows, shift: [] }
+}
+
+/// A convolution whose kernels are a matrix with a row for each number that they give. In the file they have
+/// the size `dims`.
+fn kernels(file: [u8], info: gguf.Info, name: str, dims: [u64; 4], rows: u64) -> Dense fails { bllama.model.ModelError } {
+    let .Some(k) = gguf.find_tensor(file, info, "$name.weight") else { fail .MissingTensor }
+    if k.dims[0] != dims[0] || k.dims[1] != dims[1] || k.dims[2] != dims[2] || k.dims[3] != dims[3] { fail .BadShape }
+    if !is_exact(k.elem_type) || rows % ROWS != 0 { fail .Unsupported }
+    let .Some(span) = gguf.tensor_data_span(info, k) else { fail .BadShape }
+    let m = bllama.weights.Matrix { span, kind: k.elem_type, interleaved: false, stride: span.len / rows }
+    Dense { m, cols: dims[0] * dims[1] * dims[2] * dims[3] / rows, rows, shift: [] }
+}
+
+fn norm(file: [u8], info: gguf.Info, name: str, len: u64) -> Norm fails { bllama.model.ModelError } {
+    Norm { scale: numbers(file, info, "$name.weight", len, 1)?, shift: numbers(file, info, "$name.bias", len, 1)? }
+}
+
+/// A tensor that is small enough to keep decoded.
+fn numbers(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Vec<f32> fails { bllama.model.ModelError } {
+    let m = bllama.weights.matrix(file, info, name, cols, rows)?
+    if !is_exact(m.kind) { fail .Unsupported }
+    decoded(file, m, cols * rows)
+}
+
+fn decoded(file: [u8], m: bllama.weights.Matrix, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = std.Vec.filled(count, 0.0f32)
+    bllama.quant.decode_row(m.kind, bllama.weights.bytes(file, m.span), mut out)
+    out
+}
+
+/// How many of `count` vectors each thread gets, in whole groups.
+fn Tower.each(t: Tower, count: u64, group: u64) -> u64 {
+    std.num.max((count + t.threads * group - 1) / (t.threads * group), 1u64) * group
+}
+
+fn Tower.normalize(t: Tower, mut x: [f32], n: Norm) needs { std.tasks.Tasks } {
+    let few = t.each(x.len() / t.width, 1)
+    std.tasks.par_for_chunks_mut(mut x, few * t.width) { _, mut part =>
+        for i in 0..part.len() / t.width { normalize(mut part[i * t.width..(i + 1) * t.width], n.scale, n.shift, t.eps) }
+    }
+}
+
+fn Tower.apply(t: Tower, file: [u8], d: Dense, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = t.multiply(file, d.m, d.cols, d.rows, x)
+    if !d.shift.is_empty() { for i in 0..out.len() { out[i] += d.shift[i % d.rows] } }
+    out
+}
+
+/// Every vector in `x` times a matrix.
+fn Tower.multiply(t: Tower, file: [u8], m: bllama.weights.Matrix, cols: u64, rows: u64, x: [f32]) -> Vec<f32>
+needs { std.tasks.Tasks } {
+    let count = x.len() / cols
+    let out: Vec<f32> = std.Vec.filled(count * rows, 0.0f32)
+    let few = t.each(count, 12)
+    let exact = is_exact(m.kind)
+    let w = if exact { decoded(file, m, cols * rows) } else { [] }
+    std.tasks.par_for_chunks_mut(mut out, few * rows) { i, mut part =>
+        let n = part.len() / rows
+        let some = x[i * few * cols..(i * few + n) * cols]
+        if exact {
+            multiply_single(mut part, w, some, cols)
+        } else {
+            let scratch: Vec<bllama.quant.Activations> = []
+            bllama.backend.multiply(mut part, mut scratch, file, m, some, n)
+        }
+    }
+    out
+}
+
+/// Attention between all vectors.
+fn Tower.attend(t: Tower, q: [f32], k: [f32], v: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let dim = t.width / t.heads
+    let scale = 1.0f32 / std.f32.sqrt(dim.to_f32())
+    let heads: Vec<Head> = []
+    for h in 0..t.heads { heads.push(Head.new(k, v, h, dim, t.width)) }
+    let out: Vec<f32> = std.Vec.filled(q.len(), 0.0f32)
+    let few = t.each(q.len() / t.width, ROWS)
+    std.tasks.par_for_chunks_mut(mut out, few * t.width) { i, mut part =>
+        let some: Vec<f32> = std.Vec.filled(ROWS * dim, 0.0f32)
+        let result: Vec<f32> = std.Vec.filled(ROWS * dim, 0.0f32)
+        let start = i * few * t.width
+        for h in 0..t.heads {
+            for four in 0..part.len() / t.width / ROWS {
+                for j in 0..ROWS * dim { some[j] = q[start + (four * ROWS + j / dim) * t.width + h * dim + j % dim] }
+                heads[h].attend(mut result, some, dim, scale)
+                for j in 0..ROWS * dim { part[(four * ROWS + j / dim) * t.width + h * dim + j % dim] = result[j] }
+            }
+        }
+    }
+    out
+}

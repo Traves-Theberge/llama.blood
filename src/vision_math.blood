@@ -63,6 +63,20 @@ fn products(w: [f32], x: [f32], count: u64) -> [f32; 12] {
     out
 }
 
+/// One product, with the same rounding.
+pub fn dot_single(w: [f32], x: [f32]) -> f32 {
+    let total = std.simd.f32x8.splat(0.0)
+    let whole = w.len() / 8 * 8
+    let i: u64 = 0
+    while i < whole {
+        total = bllama.fma.x8(std.simd.f32x8.load_slice(w, i), std.simd.f32x8.load_slice(x, i), total)
+        i += 8
+    }
+    let lanes = total.to_array()
+    for j in whole..w.len() { lanes[j - whole] = std.f32.fma(w[j], x[j], lanes[j - whole]) }
+    bllama.mathf.sum8(lanes)
+}
+
 /// Every vector in `x` times every row of `w`. Each of `x`'s vectors has `cols` values.
 fn multiply_single(mut out: [f32], w: [f32], x: [f32], cols: u64) {
     let (rows, count) = (w.len() / cols, x.len() / cols)

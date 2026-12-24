@@ -1,6 +1,6 @@
 # Third-party notices
 
-`src/backend.blood`, `src/quant.blood`, `src/mathf.blood`, `src/sampler.blood`, `src/chat.blood`, `src/server.blood`, `src/grammar.blood`, `src/schema.blood`, `src/resize.blood`, `src/vision.blood`, `src/vision_math.blood`, `src/pictures.blood` and `src/media.blood` port algorithms from ggml / llama.cpp:
+`src/backend.blood`, `src/quant.blood`, `src/mathf.blood`, `src/sampler.blood`, `src/chat.blood`, `src/server.blood`, `src/grammar.blood`, `src/schema.blood`, `src/resize.blood`, `src/vision.blood`, `src/vision_math.blood`, `src/pictures.blood`, `src/media.blood`, `src/tower.blood`, `src/hearing.blood` and `src/mel.blood` port algorithms from ggml / llama.cpp:
 
 ```text
 MIT License
@@ -53,6 +53,10 @@ SOFTWARE.
 `number` and its table in `src/json.blood` port the Grisu2 implementation of JSON for Modern C++ by Niels Lohmann, which is based on work by Florian Loitsch. Both are under the MIT License: see [docs/licenses/nlohmann-json.txt](docs/licenses/nlohmann-json.txt).
 
 `src/png.blood` and `src/jpeg.blood` follow [stb_image](https://github.com/nothings/stb) by Sean Barrett and others, which is in the public domain.
+
+`src/wav.blood`, `src/flac.blood`, `src/mp3.blood`, `src/mp3_tables.blood` and `src/sound.blood` follow [miniaudio](https://github.com/mackron/miniaudio) and its dr_wav, dr_flac and dr_mp3 by David Reid, which are in the public domain. dr_mp3 is based on [minimp3](https://github.com/lieff/minimp3), which is under CC0.
+
+`erf` in `src/mathf.blood` ports `erff` from [CORE-MATH](https://core-math.gitlabpages.inria.fr) by Alexei Sibidanov, under the MIT License: see [docs/licenses/core-math.txt](docs/licenses/core-math.txt).
 
 `Picture.resized` in `src/resize.blood` follows Pillow's `Resample.c`, by way of llama.cpp:
 

@@ -11,7 +11,7 @@ fn refusal(body: str) -> str {
     try {
         let j = bllama.server.read_body(std.bytes.of_str(body))?
         let _ = bllama.server.schema_of(j)?
-        let _ = bllama.server.messages_of(j, "")?
+        let _ = bllama.server.messages_of(j, bllama.server.Allowed { images: false, sound: false, marker: "" })?
         let _ = bllama.server.Request.read(j, 7, 2, .Deepseek)?
         ""
     } catch { bllama.server.ApiError { message, .. } => message }

@@ -8,10 +8,12 @@ struct Args {
     model: str,
     @cli.Command(short: "p", help: "Text to continue")
     prompt: str,
-    @cli.Command(help: "Path to the vision model that belongs to the model (mmproj), to use --image", default: "")
+    @cli.Command(help: "Path to the vision or audio model that belongs to the model (mmproj), for --image or --audio", default: "")
     mmproj: str,
     @cli.Command(help: "PNG or JPEG files, separated by commas. They go where the prompt says <__media__>, or else before it", default: "")
     image: str,
+    @cli.Command(help: "WAV, FLAC or MP3 files for an audio model, given like --image", default: "")
+    audio: str,
     @cli.Command(help: "Send the prompt as a chat message, in the model's own chat format")
     chat: bool,
     @cli.Command(help: "System message to start the chat with", default: "")
@@ -95,7 +97,7 @@ const MAX_CTX: u64 = 1048576
 /// A failure to show the user.
 struct Failure { message: str }
 
-/// Stands for an image in the prompt.
+/// Stands for a file in the prompt.
 const MARKER: str = "<__media__>"
 
 /// The text to start from: the prompt itself, or a chat that ends with it.
@@ -121,33 +123,34 @@ fn prompt_text(a: Args, prompt: str, file: [u8], t: bllama.tokenizer.Tokenizer) 
     templates.prompt(move messages, now) catch { e => fail Failure { message: "cannot use the chat template: ${e.why}" } }
 }
 
-/// The images that the prompt has, and what turns them into vectors.
-struct Sight { file: Vec<u8>, encoder: bllama.vision.Encoder, images: Vec<Vec<u8>> }
+/// The images or sounds that the prompt has, and what turns them into vectors.
+struct Media { model: Vec<u8>, sense: bllama.vision.Sense, files: Vec<Vec<u8>> }
 
-fn sight(a: Args, dim: u64) -> std.Option<Sight> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
-    if a.image.is_empty() { return .None }
-    if a.mmproj.is_empty() { fail Failure { message: "--image needs a vision model; give one with --mmproj" } }
-    let file = std.sys.Fs.read(a.mmproj)?
-    let info = bllama.loader.open_vision(file) catch { e => fail Failure { message: "cannot load the vision model: $e" } }
-    let encoder = bllama.vision.Encoder.load(file, info, bllama.crew.threads(a.threads, std.tasks.Tasks.width())) catch {
-        e => fail Failure { message: "cannot use the vision model: $e" }
+fn media(a: Args, t: bllama.tokenizer.Tokenizer, dim: u64) -> std.Option<Media> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
+    if a.image.is_empty() && a.audio.is_empty() { return .None }
+    if !a.image.is_empty() && !a.audio.is_empty() { fail Failure { message: "use either --image or --audio" } }
+    let (option, paths) = if a.image.is_empty() { ("--audio", a.audio.clone()) } else { ("--image", a.image.clone()) }
+    if a.mmproj.is_empty() { fail Failure { message: "$option needs a model for it; give one with --mmproj" } }
+    let model = std.sys.Fs.read(a.mmproj)?
+    let sense = bllama.vision.Sense.load(model, t, dim, bllama.crew.threads(a.threads, std.tasks.Tasks.width())) catch {
+        e => fail Failure { message: "cannot use the model in --mmproj: $e" }
     }
-    if encoder.out_width != dim { fail Failure { message: "the vision model belongs to another model" } }
-    let images: Vec<Vec<u8>> = []
-    for path in a.image.split(",") { images.push(std.sys.Fs.read(path)?) }
-    .Some(Sight { file, encoder, images })
+    if sense.hears() == a.audio.is_empty() { fail Failure { message: "the model in --mmproj is not for $option" } }
+    let files: Vec<Vec<u8>> = []
+    for path in paths.split(",") { files.push(std.sys.Fs.read(path)?) }
+    .Some(Media { model, sense, files })
 }
 
-/// The prompt's tokens, with places for the images.
-fn read_prompt(a: Args, seen: std.Option<Sight>, file: [u8], t: bllama.tokenizer.Tokenizer) -> bllama.vision.Prompt
+/// The prompt's tokens, with places for the files.
+fn read_prompt(a: Args, given: std.Option<Media>, file: [u8], t: bllama.tokenizer.Tokenizer) -> bllama.vision.Prompt
 needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
-    let .Some(s) = seen else { return bllama.vision.Prompt { tokens: t.encode(prompt_text(a, a.prompt, file, t)?, a.chat), media: [] } }
+    let .Some(m) = given else { return bllama.vision.Prompt { tokens: t.encode(prompt_text(a, a.prompt, file, t)?, a.chat), media: [] } }
     let prompt = a.prompt.clone()
-    if !prompt.contains(MARKER) { for _i in s.images { prompt = "$MARKER$prompt" } }
-    let frame = bllama.vision.Frame.find(t) catch { _ => fail Failure { message: "the model has no tokens for images" } }
-    s.encoder.prompt(t, frame, prompt_text(a, prompt, file, t)?, MARKER, s.images) catch {
+    if !prompt.contains(MARKER) { for _i in m.files { prompt = "$MARKER$prompt" } }
+    m.sense.prompt(t, prompt_text(a, prompt, file, t)?, MARKER, m.files) catch {
         bllama.vision.PromptError.Unreadable { why } => fail Failure { message: "cannot read an image: $why" },
-        _ => fail Failure { message: "the prompt must say $MARKER once for each image" },
+        bllama.vision.PromptError.Unclear { why } => fail Failure { message: "cannot read a sound: $why" },
+        _ => fail Failure { message: "the prompt must say $MARKER once for each file" },
     }
 }
 
@@ -209,8 +212,8 @@ fails { std.sys.IoError, Failure } {
     }
     sampler.grammar = grammar(a, tokenizer)?
 
-    let seen = sight(a, model.config.dim)?
-    let prompt = read_prompt(a, seen, file, tokenizer)?
+    let given = media(a, tokenizer, model.config.dim)?
+    let prompt = read_prompt(a, given, file, tokenizer)?
     let dump = TokenDump { prompt_tokens: prompt.tokens.clone(), generated_tokens: [] }
     let prompt_len = dump.prompt_tokens.len()
     if prompt_len > ctx - 4 {
@@ -220,17 +223,23 @@ fails { std.sys.IoError, Failure } {
     let logits = std.bytes.Bytes.new()
     for id in dump.prompt_tokens { if !bllama.vision.is_place(id) { sampler.accept(id) } }
     if prompt_len > 0 {
-        let last = dump.prompt_tokens[prompt_len - 1]
         let start: u64 = 0
-        if seen is .Some(s) {
+        if given is .Some(g) {
             for m in prompt.media {
                 feed(model, file, mut session, dump.prompt_tokens[start..m.at])?
-                model.feed_vectors(file, mut session, s.encoder.encode(s.file, m.tile)) catch { e => fail Failure { message: "cannot run the model: $e" } }
-                start = m.at + s.encoder.vectors()
+                let vectors = g.sense.encode(g.model, m.piece)
+                start = m.at + g.sense.vectors()
+                let last = if start == prompt_len { vectors.len() - model.config.dim } else { vectors.len() }
+                model.feed_vectors(file, mut session, vectors[..last]) catch { e => fail Failure { message: "cannot run the model: $e" } }
+                if last < vectors.len() {
+                    model.forward_vector(file, mut session, vectors[last..]) catch { e => fail Failure { message: "cannot run the model: $e" } }
+                }
             }
         }
-        feed(model, file, mut session, dump.prompt_tokens[start..prompt_len - 1])?
-        step(model, file, mut session, last)?
+        if start < prompt_len {
+            feed(model, file, mut session, dump.prompt_tokens[start..prompt_len - 1])?
+            step(model, file, mut session, dump.prompt_tokens[prompt_len - 1])?
+        }
     }
 
     let text = bllama.tokenizer.StreamDecoder.new()
@@ -244,8 +253,8 @@ fails { std.sys.IoError, Failure } {
         std.sys.Stdio.write_out(text.push(tokenizer, id) catch { e => fail Failure { message: "cannot decode token $id: $e" } })?
         if dump.generated_tokens.len() == a.max_tokens { break }
         if bllama.kv.completion_shift(session.pos, ctx, 1, prompt_len, a.keep, tokenizer.add_bos) is .Some(shift) {
-            // A context with images can't be cut.
-            if !a.context_shift || seen.is_some() { break }
+            // A context with images or sound can't be cut.
+            if !a.context_shift || given.is_some() { break }
             session.shift(shift.keep, shift.discard)
         }
         step(model, file, mut session, id)?

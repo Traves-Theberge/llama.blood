@@ -20,7 +20,7 @@ pub fn Slot.new(e: Engine, id: u64) -> Slot { Slot { id, session: bllama.model.S
 fn Slot.rewind(mut s: Slot, prompt: [u32], reuse: bool) -> u64 {
     let n = if reuse { std.num.min(shared(s.tokens, prompt), prompt.len() - 1) } else { 0 }
     // A picture is kept whole or not at all.
-    if n < s.tokens.len() && bllama.vision.is_place(prompt[n]) { while n > 0 && bllama.vision.is_place(prompt[n - 1]) { n -= 1 } }
+    while n > 0 && bllama.vision.is_inside(prompt[n]) { n -= 1 }
     if !s.session.can_continue(n) { n = 0 }
     s.tokens.truncate(n)
     s.session.truncate(n)

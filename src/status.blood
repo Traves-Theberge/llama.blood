@@ -103,11 +103,12 @@ pub fn Engine.props_json(e: Engine, slots: u64, metrics: bool) -> str {
     let name = bllama.json.quoted(e.name)
     let out = "{\"default_generation_settings\":{\"params\":${default_settings()},\"n_ctx\":${e.ctx}},\"total_slots\":$slots,"
     out.push("\"model_alias\":$name,\"model_ftype\":${bllama.json.quoted(file_type_name(gguf.get_u32(e.file, "general.file_type")))},")
-    let marker = if e.eyes.is_some() { e.marker() } else { "<__media__>" }
+    let allowed = e.allowed()
+    let marker = if e.senses.is_some() { allowed.marker.clone() } else { "<__media__>" }
     // Not the whole path, which is nobody's business.
-    out.push("\"model_path\":$name,\"modalities\":{\"vision\":${e.eyes.is_some()},\"video\":false,\"audio\":false},\"media_marker\":${bllama.json.quoted(marker)},")
+    out.push("\"model_path\":$name,\"modalities\":{\"vision\":${allowed.images},\"video\":false,\"audio\":${allowed.sound}},\"media_marker\":${bllama.json.quoted(marker)},")
     out.push("\"endpoint_slots\":true,\"endpoint_props\":false,\"endpoint_metrics\":$metrics,\"ui\":false,\"ui_settings\":{},")
-    out.push("\"chat_template\":${bllama.json.quoted(t.source)},\"chat_template_caps\":{")
+    out.push("\"chat_template\":${bllama.json.quoted(bllama.jinja.tidy(t.source))},\"chat_template_caps\":{")
     let all = [
         ("object_arguments", caps.object_arguments), ("parallel_tool_calls", caps.parallel_tool_calls), ("preserve_reasoning", caps.preserve_reasoning),
         ("reasoning_effort", caps.reasoning_effort), ("string_content", caps.string_content), ("system_role", caps.system_role),
@@ -117,7 +118,7 @@ pub fn Engine.props_json(e: Engine, slots: u64, metrics: bool) -> str {
     out.push("\"reasoning_effort_levels\":${quoted_list(caps.levels)},\"reasoning_effort_rejected\":${quoted_list(caps.rejected)}},")
     out.push("\"bos_token\":${e.special_json(e.tokenizer.bos)},\"eos_token\":${e.special_json(e.tokenizer.eos)},")
     out.push("\"build_info\":\"$FINGERPRINT\",\"is_sleeping\":false,\"cors_proxy_enabled\":false")
-    if e.chat.jinja && !t.tool_source.is_empty() { out.push(",\"chat_template_tool_use\":${bllama.json.quoted(t.tool_source)}") }
+    if e.chat.jinja && !t.tool_source.is_empty() { out.push(",\"chat_template_tool_use\":${bllama.json.quoted(bllama.jinja.tidy(t.tool_source))}") }
     out.push("}")
     out
 }

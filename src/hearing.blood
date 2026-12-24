@@ -1,0 +1,107 @@
+/// Audio models: sound turned into vectors that a text model reads like tokens.
+///
+/// The kind supported here is Whisper's encoder with the projector of Ultravox.
+namespace bllama.vision
+
+const MOST_STACK: u64 = 64
+
+pub struct Listener {
+    pitches: bllama.sound.Pitches,
+    first: Dense, second: Dense, positions: Vec<f32>, tower: Tower,
+    /// How many vectors in a row become one.
+    stack: u64,
+    /// The projector: two matrices with a gate between them, and what scales the vectors before each.
+    before: Vec<f32>, wide: Dense, middle: Vec<f32>, narrow: Dense,
+    pub out_width: u64,
+}
+
+/// Reads the settings of an `mmproj` file, which `bllama.loader.open_vision` checked, and finds its tensors.
+pub fn Listener.load(file: [u8], info: gguf.Info, threads: u64) -> Listener fails { bllama.model.ModelError } {
+    let kind = gguf.get_str(file, "clip.audio.projector_type") ?? (gguf.get_str(file, "clip.projector_type") ?? "")
+    if !(gguf.get_bool(file, "clip.has_audio_encoder") ?? false) || kind != "ultravox" { fail .Unsupported }
+    let count = setting(file, "audio", "num_mel_bins")?
+    let stack = setting(file, "audio", "projector.stack_factor")?
+    if count > 1024 || stack > MOST_STACK { fail .Unsupported }
+
+    let tower = Tower.load(file, info, "audio", "a", .Exact, false, threads)?
+    let width = tower.width
+    let first = kernels(file, info, "a.conv1d.1", [3, count, width, 1], width)?
+    first.shift = numbers(file, info, "a.conv1d.1.bias", 1, width)?
+    let second = kernels(file, info, "a.conv1d.2", [3, width, width, 1], width)?
+    second.shift = numbers(file, info, "a.conv1d.2.bias", 1, width)?
+    let .Some(gate) = gguf.find_tensor(file, info, "mm.a.mlp.1.weight") else { fail .MissingTensor }
+    let .Some(end) = gguf.find_tensor(file, info, "mm.a.mlp.2.weight") else { fail .MissingTensor }
+    let (gated, out_width) = (gate.dims[1], end.dims[1])
+    if gated % 2 != 0 { fail .BadShape }
+    Listener {
+        pitches: bllama.sound.Pitches.new(count), first, second,
+        positions: numbers(file, info, "a.position_embd.weight", width, bllama.sound.MOMENTS / 2)?,
+        tower, stack,
+        before: numbers(file, info, "mm.a.norm_pre.weight", width * stack, 1)?,
+        wide: plain(file, info, "mm.a.mlp.1.weight", width * stack, gated)?,
+        middle: numbers(file, info, "mm.a.norm_mid.weight", gated / 2, 1)?,
+        narrow: plain(file, info, "mm.a.mlp.2.weight", gated / 2, out_width)?,
+        out_width,
+    }
+}
+
+/// How many vectors each piece of sound turns into. A last one that is only partly full is left out.
+pub fn Listener.vectors(l: Listener) -> u64 { (bllama.sound.MOMENTS + l.stack - 1) / l.stack / 2 }
+
+/// The pieces of 30 seconds that a sound is cut into.
+pub fn Listener.pieces(l: Listener, sound: [f32]) -> Vec<Vec<f32>> { l.pitches.of(sound) }
+
+/// Turns one of `pieces` into vectors for the text model. `file` is what the listener was opened with.
+pub fn Listener.encode(l: Listener, file: [u8], piece: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let t = l.tower
+    let (moments, count) = (bllama.sound.MOMENTS, l.pitches.count)
+    let turned: Vec<f32> = Vec.with_capacity(piece.len())
+    for m in 0..moments { for p in 0..count { turned.push(piece[p * moments + m]) } }
+    let y = t.apply(file, l.first, neighbours(turned, count, 1))
+    t.bend(mut y, t.width)
+    let x = t.apply(file, l.second, neighbours(y, t.width, 2))
+    t.bend(mut x, t.width)
+    for i in 0..x.len() { x[i] += l.positions[i] }
+    t.run(file, mut x)
+
+    let long = t.width * l.stack
+    while x.len() % long != 0 { x.push(0.0) }
+    for i in 0..x.len() / long { rescale(mut x[i * long..(i + 1) * long], l.before) }
+    let gated = t.apply(file, l.wide, x)
+    let half = l.wide.rows / 2
+    let kept: Vec<f32> = Vec.with_capacity(gated.len() / 2)
+    for i in 0..gated.len() / l.wide.rows {
+        // The second half opens and closes the first.
+        let gate = gated[(i * 2 + 1) * half..(i * 2 + 2) * half].to_vec()
+        bllama.backend.gate_silu(mut gate, gated[i * 2 * half..(i * 2 + 1) * half])
+        rescale(mut gate, l.middle)
+        for v in gate { kept.push(v) }
+    }
+    let out = t.apply(file, l.narrow, kept)
+    out.truncate(l.vectors() * l.out_width)
+    out
+}
+
+/// For every `step`th vector: it, the one before it and the one after it, one channel at a time. Beyond the
+/// ends there are zeros. ggml rounds them to F16.
+fn neighbours(x: [f32], width: u64, step: u64) -> Vec<f32> {
+    let count = x.len() / width
+    let out: Vec<f32> = Vec.with_capacity(count / step * width * 3)
+    let at: u64 = 0
+    while at < count {
+        for c in 0..width {
+            for k in 0..3u64 { out.push(if at + k == 0 || at + k > count { 0.0 } else { x[(at + k - 1) * width + c].to_f16().to_f32() }) }
+        }
+        at += step
+    }
+    out
+}
+
+/// Moves the mean of `x`'s squares to 1, and then scales it.
+fn rescale(mut x: [f32], scale: [f32]) {
+    let sum: f64 = 0.0
+    for v in x { sum += (v * v).to_f64() }
+    let mean = (sum / x.len().to_f64()).to_f32()
+    let factor = 1.0f32 / std.f32.sqrt(mean + 1e-6)
+    for i in 0..x.len() { x[i] = x[i] * factor * scale[i] }
+}

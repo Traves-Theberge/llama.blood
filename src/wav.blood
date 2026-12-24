@@ -1,0 +1,279 @@
+/// WAV files: whole numbers, floats, A-law, mu-law, and the ADPCM of Microsoft and of IMA.
+namespace bllama.sound
+
+const PCM: u64 = 1
+const MS_ADPCM: u64 = 2
+const FLOAT: u64 = 3
+const A_LAW: u64 = 6
+const MU_LAW: u64 = 7
+const IMA_ADPCM: u64 = 0x11
+/// The kind is in a longer header.
+const EXTENSIBLE: u64 = 0xfffe
+
+@derive(Copy)
+struct Wav { kind: u64, channels: u64, rate: u64, block: u64, bits: u64 }
+
+fn le(d: [u8], at: u64, count: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..count { n |= d[at + i].to_u64() << (i * 8).to_u32() }
+    n
+}
+
+fn signed16(n: u64) -> i64 { if n >= 0x8000 { n.to_i64() - 0x10000 } else { n.to_i64() } }
+
+fn read_wav(d: [u8]) -> Recording fails { SoundError } {
+    if !starts(d, 0, "RIFF") || !starts(d, 8, "WAVE") { fail .Unknown }
+    let found: std.Option<Wav> = .None
+    let promised: u64 = 0
+    let at: u64 = 12
+    while at + 8 <= d.len() {
+        let size = le(d, at + 4, 4)
+        let start = at + 8
+        if starts(d, at, "data") {
+            let .Some(w) = found else { fail damaged("its sound comes before its format") }
+            return w.samples(d, start, std.num.min(size, d.len() - start), promised)?
+        }
+        if starts(d, at, "fmt ") {
+            found = .Some(read_format(d, start, size)?)
+        } else if starts(d, at, "fact") {
+            if size < 4 || start + 4 > d.len() { fail damaged("its length is cut short") }
+            promised = le(d, start, 4)
+        }
+        at = start + size + size % 2
+    }
+    fail damaged("it has no sound")
+}
+
+fn read_format(d: [u8], start: u64, size: u64) -> Wav fails { SoundError } {
+    if size < 16 || start + size > d.len() { fail damaged("its format is cut short") }
+    let w = Wav { kind: le(d, start, 2), channels: le(d, start + 2, 2), rate: le(d, start + 4, 4), block: le(d, start + 12, 2), bits: le(d, start + 14, 2) }
+    let sub: u64 = 0
+    if size > 16 {
+        if size < 18 { fail damaged("its format is cut short") }
+        let more = le(d, start + 16, 2)
+        if size < 18 + more || w.kind == EXTENSIBLE && more != 0 && more != 22 { fail damaged("its format has a wrong length") }
+        if w.kind == EXTENSIBLE && more == 22 { sub = le(d, start + 24, 2) }
+    }
+    if w.kind == EXTENSIBLE { w.kind = sub }
+    w
+}
+
+/// Bytes that a frame takes. For kinds with blocks, this is a block.
+fn Wav.frame(w: Wav) -> u64 { if w.bits % 8 == 0 { w.bits * w.channels / 8 } else { w.block } }
+
+fn Wav.samples(w: Wav, d: [u8], start: u64, size: u64, promised: u64) -> Recording fails { SoundError } {
+    if w.rate == 0 || w.rate > 384000 || w.channels == 0 || w.channels > MOST_CHANNELS || w.bits == 0 || w.bits > 64 || w.block == 0 {
+        fail damaged("its format makes no sense")
+    }
+    let frame = w.frame()
+    if frame == 0 { fail damaged("its format makes no sense") }
+    if w.kind == MS_ADPCM || w.kind == IMA_ADPCM {
+        if w.channels > 2 { fail damaged("it has too many channels") }
+        // Two samples in each byte after the header of a block. IMA's headers have a sample too.
+        let blocks = (size + w.block - 1) / w.block
+        let headers = blocks * w.channels * if w.kind == MS_ADPCM { 6 } else { 4 }
+        let frames = if promised != 0 && w.kind == MS_ADPCM {
+            promised
+        } else {
+            if headers >= size { fail damaged("it has no samples") }
+            (size - headers) * 2 / w.channels + if w.kind == IMA_ADPCM { blocks } else { 0 }
+        }
+        if frames * w.channels > MOST_SAMPLES { fail .TooLong }
+        let a = Adpcm { d, w, at: start, left: 0, ready: [], shown: 0, frames: 0, total: frames, voices: [Voice.new(); 2] }
+        let samples: Vec<f32> = []
+        let steps = Steps.new(w.channels, w.rate, frames, .Some(2048))
+        let count = steps.next(0)
+        while count > 0 { count = steps.next(a.some(mut samples, count)) }
+        return Recording { rate: w.rate, channels: w.channels, frames, samples }
+    }
+    if size / frame * w.channels > MOST_SAMPLES { fail .TooLong }
+    if (w.kind == A_LAW || w.kind == MU_LAW) && frame != w.channels { fail damaged("its format makes no sense") }
+    let width = frame / w.channels
+    if width == 0 || frame % w.channels != 0 { fail damaged("its samples are not whole bytes") }
+    // Miniaudio reads uncommon sizes through a buffer of this size, and gives up if not even one frame fits.
+    if frame > 4096 { fail damaged("its samples are too large") }
+    let samples: Vec<f32> = Vec.with_capacity(size / frame * w.channels)
+    for i in 0..size / frame * w.channels { samples.push(w.sample(d, start + i * width, width)?) }
+    Recording { rate: w.rate, channels: w.channels, frames: size / frame, samples }
+}
+
+fn Wav.sample(w: Wav, d: [u8], at: u64, width: u64) -> f32 fails { SoundError } {
+    if w.kind == A_LAW { return from_a_law(d[at].to_u64()) }
+    if w.kind == MU_LAW { return from_mu_law(d[at].to_u64()) }
+    if w.kind == FLOAT {
+        if width == 4 { return std.f32.from_bits(le(d, at, 4).to_u32()) }
+        if width == 8 { return std.f64.from_bits(le(d, at, 8)).to_f32() }
+        return 0.0
+    }
+    if w.kind != PCM { fail damaged("bllama can't read its kind of samples") }
+    if width == 1 { return (d[at].to_f32() - 128.0) * 0.0078125 }
+    if width > 8 { return 0.0 }
+    // All the way up in 64 bits, for the sign.
+    let n = std.u64.cast_signed(le(d, at, width) << (64 - width * 8).to_u32())
+    if width <= 4 { return ((n >> (64 - width * 8).to_i64()).to_f64() / (1u64 << (width * 8 - 1).to_u32()).to_f64()).to_f32() }
+    (n.to_f64() / 9223372036854775807.0f64).to_f32()
+}
+
+fn from_a_law(byte: u64) -> f32 {
+    let b = byte ^ 0x55
+    let (power, low) = (b >> 4 & 7, (b & 15) << 4)
+    let size = if power == 0 { low + 8 } else { low + 0x108 << (power - 1).to_u32() }
+    let value = size.to_f32() / 32768.0
+    if b >= 128 { value } else { -value }
+}
+
+fn from_mu_law(byte: u64) -> f32 {
+    let b = 255 - byte
+    let size = ((((b & 15) << 3) + 0x84 << (b >> 4 & 7).to_u32()) - 0x84).to_i64()
+    // There is no zero with a sign.
+    (if b >= 128 { -size } else { size }).to_f32() / 32768.0
+}
+
+/// What one channel's next sample is predicted from.
+@derive(Copy)
+struct Voice { kind: u64, step: i64, older: i64, newer: i64 }
+
+fn Voice.new() -> Voice { Voice { kind: 0, step: 0, older: 0, newer: 0 } }
+
+const CHANGES: [i64; 16] = [230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230]
+const NEWER_SHARE: [i64; 7] = [256, 512, 0, 192, 240, 460, 392]
+const OLDER_SHARE: [i64; 7] = [0, -256, 0, 64, 0, -208, -232]
+const STEPS: [i64; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173,
+    190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818,
+    18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]
+
+/// Samples of 4 bits, each the difference from what the ones before it suggest.
+struct Adpcm {
+    d: [u8], w: Wav, at: u64,
+    /// Bytes left in this block. It wraps around at 32 bits when a block is shorter than its header.
+    left: u64,
+    /// Samples that are decoded, and how many of them are used.
+    ready: Vec<i64>, shown: u64,
+    frames: u64, total: u64, voices: [Voice; 2],
+}
+
+/// The next bytes, or nothing if there aren't enough. Then the rest of the file is used up.
+fn Adpcm.take(mut a: Adpcm, count: u64) -> std.Option<u64> {
+    if a.d.len() - a.at < count {
+        a.at = a.d.len()
+        return .None
+    }
+    a.at += count
+    .Some(a.at - count)
+}
+
+/// Adds the samples of up to `count` moments to `out`, and returns how many moments it added.
+fn Adpcm.some(mut a: Adpcm, mut out: Vec<f32>, count: u64) -> u64 {
+    let before = out.len()
+    a.decode(mut out, before + count * a.w.channels)
+    (out.len() - before) / a.w.channels
+}
+
+fn wrap(n: u64, less: u64) -> u64 { (n + 0x100000000 - less) & 0xffffffff }
+
+/// Decodes until `out` has `end` samples, or something is wrong with the file.
+fn Adpcm.decode(mut a: Adpcm, mut out: Vec<f32>, end: u64) {
+    let (channels, ms) = (a.w.channels, a.w.kind == MS_ADPCM)
+    while a.frames < a.total {
+        if a.shown == a.ready.len() && a.left == 0 { if !(if ms { a.ms_header() } else { a.ima_header() }) { return } }
+        while out.len() < end && a.shown < a.ready.len() && a.frames < a.total {
+            for _c in 0..channels {
+                out.push(a.ready[a.shown].to_f32() / 32768.0)
+                a.shown += 1
+            }
+            a.frames += 1
+        }
+        if out.len() >= end { return }
+        if a.shown == a.ready.len() && a.left != 0 { if !(if ms { a.ms_samples() } else { a.ima_samples() }) { return } }
+    }
+}
+
+fn Adpcm.ms_header(mut a: Adpcm) -> bool {
+    let n = a.w.channels
+    let .Some(at) = a.take(7 * n) else { return false }
+    a.left = wrap(a.w.block, 7 * n)
+    let known = true
+    for c in 0..n {
+        let (step, newer, older) = (at + n + c * 2, at + 3 * n + c * 2, at + 5 * n + c * 2)
+        a.voices[c] = Voice {
+            kind: a.d[at + c].to_u64(), step: signed16(le(a.d, step, 2)),
+            newer: signed16(le(a.d, newer, 2)), older: signed16(le(a.d, older, 2)),
+        }
+        if a.voices[c].kind > 6 { known = false }
+    }
+    a.ready = []
+    a.shown = 0
+    for c in 0..n { a.ready.push(a.voices[c].older) }
+    for c in 0..n { a.ready.push(a.voices[c].newer) }
+    known
+}
+
+fn Adpcm.ms_samples(mut a: Adpcm) -> bool {
+    let .Some(at) = a.take(1) else { return false }
+    a.left = wrap(a.left, 1)
+    let byte = a.d[at].to_u64()
+    a.ready = []
+    a.shown = 0
+    let halves = [byte >> 4, byte & 15]
+    for i in 0..2u64 {
+        let bits = halves[i]
+        let c = i % a.w.channels
+        let v = a.voices[c]
+        if v.kind > 6 { return false }
+        let guess = (v.newer * NEWER_SHARE[v.kind] + v.older * OLDER_SHARE[v.kind]) >> 8
+        let value = std.num.clamp(guess + (if bits >= 8 { bits.to_i64() - 16 } else { bits.to_i64() }) * v.step, -32768i64, 32767i64)
+        a.voices[c] = Voice { kind: v.kind, step: std.num.clamp((CHANGES[bits] * v.step) >> 8, 16i64, 0x7fffffffi64), older: v.newer, newer: value }
+        a.ready.push(value)
+    }
+    true
+}
+
+fn Adpcm.ima_header(mut a: Adpcm) -> bool {
+    let n = a.w.channels
+    let .Some(at) = a.take(4 * n) else { return false }
+    a.left = wrap(a.w.block, 4 * n)
+    a.ready = []
+    a.shown = 0
+    for c in 0..n { if a.d[at + c * 4 + 2] >= 89 {
+        // On to the next block. This goes back if the block is shorter than its header.
+        let next = a.at + a.w.block - 4 * n
+        if next <= a.d.len() { a.at = next }
+        a.left = 0
+        return false
+    } }
+    for c in 0..n {
+        a.voices[c].newer = signed16(le(a.d, at + c * 4, 2))
+        a.voices[c].step = a.d[at + c * 4 + 2].to_i64()
+        a.ready.push(a.voices[c].newer)
+    }
+    true
+}
+
+fn Adpcm.ima_samples(mut a: Adpcm) -> bool {
+    let n = a.w.channels
+    a.ready = []
+    a.shown = 0
+    let values: Vec<i64> = std.Vec.filled(8 * n, 0i64)
+    for c in 0..n {
+        let .Some(at) = a.take(4) else { return false }
+        a.left = wrap(a.left, 4)
+        for i in 0..8u64 {
+            let bits = a.d[at + i / 2].to_u64() >> (i % 2 * 4).to_u32() & 15
+            let v = a.voices[c]
+            let step = STEPS[v.step.to_u64()]
+            let change = step >> 3
+            if bits & 1 != 0 { change += step >> 2 }
+            if bits & 2 != 0 { change += step >> 1 }
+            if bits & 4 != 0 { change += step }
+            v.newer = std.num.clamp(v.newer + if bits >= 8 { -change } else { change }, -32768i64, 32767i64)
+            v.step = std.num.clamp(v.step + if bits & 7 < 4 { -1i64 } else { ((bits & 7).to_i64() - 3) * 2 }, 0i64, 88i64)
+            a.voices[c] = v
+            values[i * n + c] = v.newer
+        }
+    }
+    a.ready = values
+    true
+}

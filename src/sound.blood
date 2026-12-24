@@ -1,0 +1,195 @@
+/// Sound from files, with the same samples as llama.cpp gets from miniaudio.
+///
+/// A file is not trusted: every length in it is checked against the bytes that are there before anything is
+/// read or allocated.
+namespace bllama.sound
+
+@derive(Show)
+pub enum SoundError {
+    /// Not a kind of sound file that bllama reads.
+    Unknown,
+    Damaged { why: str },
+    TooLong,
+}
+
+/// What speech models take: samples per second, in one channel.
+const RATE: u64 = 16000
+
+/// The most samples that a file may turn into, with all channels: an hour of stereo at 48 kHz.
+const MOST_SAMPLES: u64 = 345600000
+
+const MOST_CHANNELS: u64 = 254
+
+/// Sound as a file has it: at each moment, one sample for every channel. A file can promise more `frames`
+/// than it has.
+struct Recording { rate: u64, channels: u64, frames: u64, samples: Vec<f32> }
+
+/// Whether llama.cpp takes the file for sound, and not for an image.
+pub fn is_sound(d: [u8]) -> bool {
+    if d.len() < 12 { return false }
+    starts(d, 0, "RIFF") && starts(d, 8, "WAVE") || starts(d, 0, "ID3") || starts(d, 0, "fLaC") || d[0] == 0xff && d[1] >= 0xe0
+}
+
+/// The samples of a file, for `RATE` and one channel.
+pub fn read(d: [u8]) -> Vec<f32> fails { SoundError } {
+    if !is_sound(d) { fail .Unknown }
+    let r = decoded(d)?
+    if r.rate == 0 { fail damaged("its rate is 0") }
+    if r.samples.is_empty() { fail damaged("it has no samples") }
+    let count = resampled_count(r.frames, r.rate)
+    if count > MOST_SAMPLES { fail .TooLong }
+    let one = r.mixed()
+    if r.rate == RATE {
+        while one.len() < count { one.push(0.0) }
+        return one
+    }
+    resampled(one, r.rate, count)
+}
+
+/// Tries each kind of file, in miniaudio's order.
+fn decoded(d: [u8]) -> Recording fails { SoundError } {
+    let first = if starts(d, 0, "RIFF") { try { read_wav(d)? } } else { try { read_flac(d)? } }
+    let why = match first {
+        .Ok(r) => return r,
+        .Err(why) => why,
+    }
+    if why is .TooLong || starts(d, 0, "fLaC") { fail why }
+    let last = try { read_mp3(d)? }
+    match last {
+        .Ok(r) => r,
+        .Err(other) => fail if other is .Unknown { why } else { other },
+    }
+}
+
+fn damaged(why: str) -> SoundError { .Damaged { why: why.clone() } }
+
+fn starts(d: [u8], at: u64, mark: str) -> bool {
+    let bytes = std.bytes.of_str(mark)
+    d.len() >= at + bytes.len() && d[at..at + bytes.len()] == bytes
+}
+
+/// The average of the channels at each moment.
+fn Recording.mixed(r: Recording) -> Vec<f32> {
+    if r.channels == 1 { return r.samples.clone() }
+    let out: Vec<f32> = Vec.with_capacity(r.samples.len() / r.channels)
+    for i in 0..r.samples.len() / r.channels {
+        let sum: f32 = 0.0
+        for c in 0..r.channels { sum += r.samples[i * r.channels + c] }
+        out.push(sum / r.channels.to_f32())
+    }
+    out
+}
+
+/// The most samples that miniaudio converts at once.
+const CONVERTED: u64 = 1024
+
+/// How miniaudio reads a file: how many moments it asks for each time. This matters for damaged files. After a
+/// read that gets nothing it tries again, unless nothing was read since the last one that it tried again after.
+struct Steps {
+    channels: u64, rate: u64,
+    /// How many samples to make in the end, and how many moments fit in the buffer of the file's reader.
+    total: u64, buffer: std.Option<u64>,
+    /// How many moments were read, and where this call of the reader and this step began. The step goes to `end`.
+    done: u64, call: u64, start: u64, end: u64,
+}
+
+fn Steps.new(channels: u64, rate: u64, frames: u64, buffer: std.Option<u64>) -> Steps {
+    Steps { channels, rate, total: resampled_count(frames, rate), buffer, done: 0, call: 0, start: std.u64.MAX, end: 0 }
+}
+
+/// How many moments to read now that the last read got `got`, or 0 at the end.
+fn Steps.next(mut s: Steps, got: u64) -> u64 {
+    s.done += got
+    if s.done == s.end || got == 0 || s.buffer.is_none() {
+        if s.done == s.end || s.done == s.call {
+            // What needs no conversion is read in a single step.
+            if s.done == s.start || s.start == 0 && s.single() { return 0 }
+            s.start = s.done
+            s.end = s.done + s.size()
+        }
+        s.call = s.done
+    }
+    std.num.min(s.end - s.done, (s.buffer ?? std.u64.MAX) / s.channels)
+}
+
+fn Steps.single(s: Steps) -> bool { s.rate == RATE && s.channels == 1 }
+
+/// How many moments the next step has: not more than are needed for the missing samples, nor than those are.
+fn Steps.size(s: Steps) -> u64 {
+    if s.single() { return s.total - s.done }
+    let made = std.num.min(s.total, (s.done * RATE + s.rate - 1) / s.rate)
+    if made == s.total { return 0 }
+    let needed = (s.total - 1) * s.rate / RATE + 1 - s.done
+    std.num.min(std.num.min(s.total - made, needed), CONVERTED / s.channels)
+}
+
+/// How many samples miniaudio expects after changing the rate.
+fn resampled_count(frames: u64, rate: u64) -> u64 {
+    if rate == RATE || frames == 0 { return frames }
+    let count = frames * RATE / rate
+    // This is what miniaudio computes, though it doesn't seem to be what it meant.
+    if count * (rate % RATE) + count * (rate / RATE) / RATE <= frames { count + 1 } else { count }
+}
+
+/// A filter that keeps low frequencies, of the second order.
+struct Filter { b0: f32, b1: f32, b2: f32, a1: f32, a2: f32, r1: f32, r2: f32 }
+
+/// `cutoff` is a share of the samples per second, and `turn` one of the angles of a Butterworth filter.
+fn Filter.new(cutoff: f64, turn: f64) -> Filter {
+    let q = 1.0f64 / (2.0f64 * cosine(turn))
+    let w = 2.0f64 * std.f64.PI * cutoff
+    let (s, c) = (std.f64.sin(w), cosine(w))
+    let a = s / (2.0f64 * q)
+    let a0 = 1.0f64 + a
+    Filter {
+        b0: ((1.0f64 - c) / 2.0f64 / a0).to_f32(), b1: ((1.0f64 - c) / a0).to_f32(), b2: ((1.0f64 - c) / 2.0f64 / a0).to_f32(),
+        a1: (-2.0f64 * c / a0).to_f32(), a2: ((1.0f64 - a) / a0).to_f32(), r1: 0.0, r2: 0.0,
+    }
+}
+
+fn cosine(x: f64) -> f64 { std.f64.sin(std.f64.PI * 0.5f64 - x) }
+
+fn Filter.next(mut f: Filter, x: f32) -> f32 {
+    let y = f.b0 * x + f.r1
+    f.r1 = f.b1 * x - f.a1 * y + f.r2
+    f.r2 = f.b2 * x - f.a2 * y
+    y
+}
+
+/// Changes `x` from `rate` to `RATE`: straight lines between the samples, and a filter of the fourth order on
+/// the side with more samples. Where `x` ends too early, there is silence.
+fn resampled(x: [f32], rate: u64, count: u64) -> Vec<f32> {
+    let (a, b) = (rate, RATE)
+    while b != 0 {
+        let rest = a % b
+        a = b
+        b = rest
+    }
+    let (from, to) = (rate / a, RATE / a)
+    let cutoff = (std.num.min(from, to).to_f64() * 0.5f64) / std.num.max(from, to).to_f64()
+    let filters = [Filter.new(cutoff, std.f64.PI / 8.0f64), Filter.new(cutoff, 3.0f64 * (std.f64.PI / 8.0f64))]
+    let out: Vec<f32> = Vec.with_capacity(count)
+    let (before, after): (f32, f32) = (0.0, 0.0)
+    let (at, steps, part): (u64, u64, u64) = (0, 1, 0)
+    while out.len() < count {
+        while steps > 0 && at < x.len() {
+            before = after
+            after = x[at]
+            if from > to { for f in mut filters { after = f.next(after) } }
+            at += 1
+            steps -= 1
+        }
+        if steps > 0 { break }
+        let y = before + (after - before) * (part.to_f32() / to.to_f32())
+        if from < to { for f in mut filters { y = f.next(y) } }
+        out.push(y)
+        steps = from / to
+        part += from % to
+        if part >= to {
+            part -= to
+            steps += 1
+        }
+    }
+    while out.len() < count { out.push(0.0) }
+    out
+}

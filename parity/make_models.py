@@ -215,6 +215,47 @@ def write_vision(path: Path, dim: int, rng: np.random.Generator) -> None:
     w.close()
 
 
+def write_hearing(path: Path, dim: int, rng: np.random.Generator) -> None:
+    """A tiny audio model of the kind that Ultravox has, for a text model of size `dim`."""
+    pitches, width, heads, hidden, layers, stack, gated = 80, 40, 5, 52, 2, 8, 44
+    w = GGUFWriter(path, "clip")
+    w.add_type("mmproj")
+    w.add_bool("clip.has_audio_encoder", True)
+    w.add_string("clip.projector_type", "ultravox")
+    for key, value in {"num_mel_bins": pitches, "embedding_length": width, "feed_forward_length": hidden, "block_count": layers,
+                       "attention.head_count": heads, "projection_dim": dim, "projector.stack_factor": stack}.items():
+        w.add_uint32(f"clip.audio.{key}", value)
+    w.add_float32("clip.audio.attention.layer_norm_epsilon", 1e-5)
+
+    def tensor(key: str, *shape: int, scale: float = 1.0, offset: float = 0.0, kind: type = np.float32) -> None:
+        w.add_tensor(key, (rng.standard_normal(shape) * scale + offset).astype(kind))
+
+    tensor("a.conv1d.1.weight", width, pitches, 3, scale=0.05, kind=np.float16)
+    tensor("a.conv1d.1.bias", width, 1, scale=0.1)
+    tensor("a.conv1d.2.weight", width, width, 3, scale=0.1, kind=np.float16)
+    tensor("a.conv1d.2.bias", width, 1, scale=0.1)
+    tensor("a.position_embd.weight", 1500, width, scale=0.3)
+    tensor("a.post_ln.weight", width, scale=0.2, offset=1.0)
+    tensor("a.post_ln.bias", width, scale=0.1)
+    for i in range(layers):
+        for key in ("ln1", "ln2"):
+            tensor(f"a.blk.{i}.{key}.weight", width, scale=0.2, offset=1.0)
+            tensor(f"a.blk.{i}.{key}.bias", width, scale=0.1)
+        for key, rows, cols in (("attn_q", width, width), ("attn_k", width, width), ("attn_v", width, width), ("attn_out", width, width),
+                                ("ffn_up", hidden, width), ("ffn_down", width, hidden)):
+            tensor(f"a.blk.{i}.{key}.weight", rows, cols, scale=1.5 * cols**-0.5, kind=np.float16)
+            if key != "attn_k":
+                tensor(f"a.blk.{i}.{key}.bias", rows, scale=0.1)
+    tensor("mm.a.norm_pre.weight", width * stack, scale=0.2, offset=1.0)
+    tensor("mm.a.mlp.1.weight", gated, width * stack, scale=0.05, kind=np.float16)
+    tensor("mm.a.norm_mid.weight", gated // 2, scale=0.2, offset=1.0)
+    tensor("mm.a.mlp.2.weight", dim, gated // 2, scale=0.05, kind=np.float16)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
 def main() -> int:
     vocab, out = GGUFReader(sys.argv[1]), Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
@@ -222,6 +263,7 @@ def main() -> int:
         write(out / f"{name}.gguf", name, spec, vocab)
         print(name, (out / f"{name}.gguf").stat().st_size)
     write_vision(out / "vision.gguf", MODELS["llama-bias"].get("dim", BASE["dim"]), np.random.default_rng(5))
+    write_hearing(out / "hearing.gguf", MODELS["llama-bias"].get("dim", BASE["dim"]), np.random.default_rng(6))
     if len(sys.argv) > 3:
         out = Path(sys.argv[3])
         out.mkdir(parents=True, exist_ok=True)

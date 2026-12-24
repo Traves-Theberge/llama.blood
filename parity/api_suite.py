@@ -18,6 +18,7 @@ Other sets need other options on both servers:
                   quantized models; `embedding_suite.py` compares every bit
   --set ranks     `--reranking` and a reranking model such as `qwen3-rank.gguf` from `make_models.py`, otherwise like `vectors`
   --set images    `--mmproj` with a vision model, `-c 2048`, and LLAMA_MEDIA_MARKER=<__media__> in the environment; SmolVLM-256M-Instruct will do
+  --set audio     the same with an audio model: Ultravox, or a tiny one from `write_hearing` in `make_models.py`
   --set kept      `--metrics --slot-save-path DIR`, each server with its own empty directory
 """
 
@@ -27,6 +28,7 @@ import argparse
 import base64
 import struct
 import json
+import math
 import random
 import re
 import sys
@@ -558,7 +560,41 @@ IMAGE_CASES = [
     counted(claude([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": RED}}])), counted(claude([{"type": "image", "source": PIXEL}])), counted(respond([said("user", [{"type": "input_image", "image_url": WIDE}])])),
 ]
 
-SETS = {"images": IMAGE_CASES, "plain": CASES, "raw": RAW_CASES, "see": SEE, "kept": KEPT_CASES, "vectors": VECTOR_CASES, "ranks": RANK_CASES, "infill": INFILL_CASES, "messages": MESSAGE_CASES, "responses": RESPONSE_CASES, "chat": CHAT_CASES, "samplers": SAMPLER_CASES, "replies": REPLY_CASES, "progress": PROGRESS_CASES, "verbose": VERBOSE_CASES}
+def hummed(seconds: float, rate: int, seed: int) -> str:
+    """A WAV file with a few tones, as base64."""
+    values = [int(9000 * math.sin(i * seed / 40) * math.sin(i / 3000) + 4000 * math.sin(i * i * seed / 1e7)) for i in range(int(seconds * rate))]
+    data = struct.pack(f"<{len(values)}h", *values)
+    form = struct.pack("<HHIIHH", 1, 1, rate, rate * 2, 2, 16)
+    body = b"WAVEfmt " + struct.pack("<I", 16) + form + b"data" + struct.pack("<I", len(data)) + data
+    return base64.b64encode(b"RIFF" + struct.pack("<I", len(body)) + body).decode()
+
+
+def heard(data: Any, **more: Any) -> dict[str, Any]:
+    return {"type": "input_audio", "input_audio": {"data": data, "format": "wav", **more}}
+
+
+HUM, SONG = hummed(1.5, 16000, 7), hummed(32, 8000, 11)
+WHY = {"type": "text", "text": "What do you hear?"}
+SOUNDS = [
+    look(heard(HUM), WHY), look(WHY, heard(HUM)), look(heard(HUM)), look(heard(SONG), WHY), look(heard(HUM), heard(SONG), WHY), look(WHY, heard(HUM), WHY, heard(HUM)), look(heard("data:audio/wav;base64," + HUM), WHY), look(heard("data:text/plain;base64," + HUM), WHY), look(heard(HUM, format="mp3"), WHY),
+    # The start of these is in the cache, up to a sound or past it.
+    look(heard(HUM), {"type": "text", "text": "What was that?"}), look(heard(HUM), heard(HUM), WHY), {**look(), "messages": [*look(heard(HUM), WHY)["messages"], TOLD, {"role": "user", "content": "Go on."}]},
+    look(heard(HUM), WHY, temperature=1.0, seed=3), look(heard(HUM), WHY, repeat_penalty=1.5, dry_multiplier=0.8, max_tokens=24), look(heard(HUM), WHY, cache_prompt=False), look(heard(HUM), WHY, verbose=True), look(heard(HUM), WHY, n=2), look(WHY), ask("Hi"),
+    look({"type": "text", "text": "<__media__>"}, heard(HUM)), look({"type": "text", "text": "<__media__>"}),
+    look(heard("AAAA")), look(heard("")), look(heard("*")), look(heard(5)), look(heard(HUM[:40])), look(heard(HUM[:900])), look(heard("data:audio/wav;base64")), look(heard("data:audio/wav," + HUM)), look(heard("file:///etc/hostname")),
+    look({"type": "input_audio"}), look({"type": "input_audio", "input_audio": HUM}), look({"type": "input_audio", "input_audio": {}}), look({"type": "input_audio", "input_audio": {"url": "data:audio/wav;base64," + HUM}}), look({"type": "input_audio", "input_audio": {"url": HUM}}),
+    look(shown(SMALL), WHAT), look(shown("data:audio/wav;base64," + HUM), WHY), look(heard(RED), WHY), look(*[heard(SONG)] * 6), look({"type": "x"}, heard(HUM)),
+]
+LISTEN = "What is <__media__> this?"
+# No prompt ends with a sound: llama-server aborts on those.
+AUDIO_CASES = [
+    *SOUNDS, At("/apply-template", look(heard(HUM), WHY)), At("/props"), At("/v1/models"), At("/models"),
+    tell({"prompt_string": LISTEN, "multimodal_data": [HUM]}, n_probs=2), tell({"prompt_string": LISTEN, "multimodal_data": [HUM]}, verbose=True), tell({"prompt_string": "<__media__>.", "multimodal_data": [HUM]}), tell({"prompt_string": "<__media__>a<__media__> b", "multimodal_data": [HUM, SONG]}),
+    tell([{"prompt_string": LISTEN, "multimodal_data": [HUM]}, STORY]), tell({"prompt_string": LISTEN, "multimodal_data": []}), tell({"prompt_string": LISTEN, "multimodal_data": [RED]}), tell({"prompt_string": LISTEN, "multimodal_data": ["AAAA"]}),
+    counted(claude([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": RED}}])), respond([said("user", [{"type": "input_audio", "input_audio": {"data": HUM, "format": "wav"}}, {"type": "input_text", "text": "What is this?"}])]),
+]
+
+SETS = {"images": IMAGE_CASES, "audio": AUDIO_CASES, "plain": CASES, "raw": RAW_CASES, "see": SEE, "kept": KEPT_CASES, "vectors": VECTOR_CASES, "ranks": RANK_CASES, "infill": INFILL_CASES, "messages": MESSAGE_CASES, "responses": RESPONSE_CASES, "chat": CHAT_CASES, "samplers": SAMPLER_CASES, "replies": REPLY_CASES, "progress": PROGRESS_CASES, "verbose": VERBOSE_CASES}
 
 # These differ from run to run or name the program.
 VOLATILE = ("id", "created", "model", "system_fingerprint")

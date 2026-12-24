@@ -122,3 +122,9 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - Passed 2026-12-24 against `llama-server`: all 107 replies of `api_suite.py --set images` are identical for SmolVLM-256M with a Q8_0 and an F16 vision model, streamed or not. `llama-server` ran with flash attention in the vision model only, because its `-fa off`, which the text model needs here, would turn it off in both
   - Damaged pictures and vision models are read or refused without a crash (`tests/vision_tests.blood`)
   - Differences: images come only as `data:` URLs, because the server neither downloads them nor reads them from its disk (`--media-path`). There is no video, and `/embeddings` and `/rerank` refuse images. Attention is always computed the way of llama.cpp's flash attention, its default. Models that cut a tile into fewer than 64 patches are refused, because llama.cpp computes those in another way
+- [x] **Audio:** WAV, FLAC and MP3 files, and audio models with the Ultravox projector (`--mmproj`, `--audio`)
+  - Passed 2026-12-24: `sound_suite.py samples` finds the same samples as llama.cpp's miniaudio for 52,399 of 52,400 files: every format, up to 254 channels, and damaged copies. The other one is a small damaged file that claims 268 million samples. bllama refuses files with more than 345,600,000 samples over all channels, an hour of stereo at 48 kHz
+  - Passed 2026-12-24: `sound_suite.py encode` finds the same tokens and bit-identical vectors as llama.cpp for 9 sounds with Ultravox (F16, for Llama 3.2 1B), and for 44 with tiny models
+  - Passed 2026-12-24 against `llama-server`: all 94 replies of `api_suite.py --set audio` are identical, for a tiny audio model beside SmolLM2-135M and for Ultravox beside Llama-3.2-1B
+  - Damaged sounds and audio models are read or refused without a crash (`tests/sound_tests.blood`)
+  - Difference: `llama-server` ends with a failed assertion if a prompt ends with a sound. `bllama-server` answers

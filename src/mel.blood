@@ -1,0 +1,118 @@
+/// Sound as speech models see it: how strong each pitch is in each hundredth of a second.
+///
+/// Follows `log_mel_spectrogram` in llama.cpp's `tools/mtmd/mtmd-audio.cpp`, for models with Whisper's settings.
+namespace bllama.sound
+
+/// Samples that are looked at together, and from one time to the next.
+const WINDOW: u64 = 400
+const HOP: u64 = 160
+/// Frequencies that `WINDOW` samples can tell apart.
+const BINS: u64 = 201
+/// Moments that the model hears at once: 30 seconds.
+pub const MOMENTS: u64 = 3000
+/// Moments that llama.cpp computes together. In the last such part, the number of them decides how it rounds.
+const PART: u64 = 8192
+/// What silence counts as.
+const FLOOR: f32 = 5.960464477539063e-08
+
+/// How the strengths of frequencies turn into the strengths of `count` pitches.
+pub struct Pitches { count: u64, weights: Vec<f32>, waves: Vec<f32> }
+
+pub fn Pitches.new(count: u64) -> Pitches {
+    let hertz: Vec<f64> = Vec.with_capacity(count + 2)
+    let top = to_pitch(RATE.to_f64() * 0.5f64)
+    for i in 0..count + 2 { hertz.push(from_pitch(top * (i.to_f64() / (count + 1).to_f64()))) }
+    let weights: Vec<f32> = Vec.with_capacity(count * BINS)
+    for p in 0..count {
+        let (left, middle, right) = (hertz[p], hertz[p + 1], hertz[p + 2])
+        let share = 2.0f64 / std.f64.max(1e-30, right - left)
+        for k in 0..BINS {
+            let f = k.to_f64() * (RATE.to_f64() / WINDOW.to_f64())
+            let w = if f >= left && f <= middle { (f - left) / std.f64.max(1e-30, middle - left) }
+                else if f > middle && f <= right { (right - f) / std.f64.max(1e-30, right - middle) }
+                else { 0.0f64 }
+            weights.push((w * share).to_f32())
+        }
+    }
+    // A cosine and a sine for each frequency, with the window already in them.
+    let waves: Vec<f32> = std.Vec.filled(2 * BINS * WINDOW, 0.0f32)
+    for j in 0..WINDOW {
+        let (_, c) = bllama.mathf.sin_cos(angle(j))
+        let window = (0.5f64 * (1.0f64 - c.to_f64())).to_f32()
+        for k in 0..BINS {
+            let (sine, cosine) = bllama.mathf.sin_cos(angle(j * k % WINDOW))
+            waves[k * WINDOW + j] = window * cosine
+            waves[(BINS + k) * WINDOW + j] = window * sine
+        }
+    }
+    Pitches { count, weights, waves }
+}
+
+fn angle(i: u64) -> f32 { (2.0f64 * std.f64.PI * i.to_f64() / WINDOW.to_f64()).to_f32() }
+
+/// Slaney's scale: even steps up to 1000 Hz, and even proportions from there.
+fn to_pitch(hertz: f64) -> f64 {
+    if hertz < 1000.0 { hertz * (3.0f64 / 200.0f64) } else { 15.0f64 + std.f64.ln(hertz / 1000.0f64) / (std.f64.ln(6.4f64) / 27.0f64) }
+}
+
+fn from_pitch(pitch: f64) -> f64 {
+    if pitch < 15.0 { pitch / (3.0f64 / 200.0f64) } else { 1000.0f64 * std.f64.exp((pitch - 15.0f64) * (std.f64.ln(6.4f64) / 27.0f64)) }
+}
+
+/// Pieces of `MOMENTS` moments, each with all strengths of the first pitch, then of the second, and so on.
+/// The last piece ends with silence.
+pub fn Pitches.of(p: Pitches, sound: [f32]) -> Vec<Vec<f32>> {
+    let half = WINDOW / 2
+    let length = std.num.max(sound.len(), half + 1)
+    let total = (length + 30 * RATE) / HOP + 1
+    // The start is mirrored, and the end is silence.
+    let padded: Vec<f32> = std.Vec.filled(length + 30 * RATE + WINDOW, 0.0f32)
+    for i in 0..sound.len() { padded[half + i] = sound[i] }
+    for i in 0..half { padded[i] = padded[half + half - i] }
+
+    // Moments after the sound hear nothing at all.
+    let silence = bllama.mathf.log(FLOOR) * per_ten()
+    let heard = std.num.min((length + half + HOP - 1) / HOP, total)
+    let strengths: Vec<f32> = std.Vec.filled(heard * p.count, 0.0f32)
+    let powers: Vec<f32> = std.Vec.filled(BINS, 0.0f32)
+    for at in 0..heard {
+        let together = std.num.min(total - at / PART * PART, PART)
+        p.hear(mut strengths[at * p.count..(at + 1) * p.count], mut powers, padded[at * HOP..at * HOP + WINDOW], together % 4 == 0)
+    }
+
+    let loudest = silence.to_f64()
+    for v in strengths { loudest = std.f64.max(loudest, v.to_f64()) }
+    let least = loudest - 8.0f64
+    let out: Vec<Vec<f32>> = []
+    let start: u64 = 0
+    while start < (length - 1) / HOP + 1 && start + MOMENTS <= total {
+        let piece: Vec<f32> = Vec.with_capacity(MOMENTS * p.count)
+        for k in 0..p.count {
+            for at in start..start + MOMENTS { piece.push(leveled(if at < heard { strengths[at * p.count + k] } else { silence }, least)) }
+        }
+        out.push(piece)
+        start += MOMENTS
+    }
+    out
+}
+
+fn per_ten() -> f32 { 1.0f32 / bllama.mathf.log(10.0) }
+
+fn leveled(v: f32, least: f64) -> f32 {
+    let most = if v.to_f64() < least { least.to_f32() } else { v }
+    ((most.to_f64() + 4.0f64) / 4.0f64).to_f32()
+}
+
+/// The strengths of all pitches at one moment.
+fn Pitches.hear(p: Pitches, mut out: [f32], mut powers: [f32], samples: [f32], together: bool) {
+    for k in 0..BINS {
+        let c = bllama.backend.dot(p.waves[k * WINDOW..(k + 1) * WINDOW], samples)
+        let s = bllama.backend.dot(p.waves[(BINS + k) * WINDOW..(BINS + k + 1) * WINDOW], samples)
+        powers[k] = c * c + s * s
+    }
+    for i in 0..p.count {
+        let w = p.weights[i * BINS..(i + 1) * BINS]
+        let sum = if together { bllama.vision.dot_single(w, powers) } else { bllama.backend.dot(w, powers) }
+        out[i] = bllama.mathf.log(std.f32.max(sum, FLOOR)) * per_ten()
+    }
+}

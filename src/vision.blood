@@ -4,16 +4,8 @@
 /// with the projector of Idefics 3, as in SmolVLM.
 namespace bllama.vision
 
-/// Most tiles, layers and heads, so that a file can't ask for absurd amounts of work.
-const MOST_LAYERS: u64 = 256
+/// The longest side of a tile.
 const MOST_SIDE: u64 = 8192
-
-struct Norm { scale: Vec<f32>, shift: Vec<f32> }
-
-/// A matrix, and what is added to each of its results.
-struct Dense { m: bllama.weights.Matrix, cols: u64, rows: u64, shift: Vec<f32> }
-
-struct Layer { before: Norm, q: Dense, k: Dense, v: Dense, out: Dense, between: Norm, up: Dense, down: Dense }
 
 pub struct Encoder {
     /// Pixels along the side of a tile, and of a patch.
@@ -22,14 +14,11 @@ pub struct Encoder {
     /// What to stretch a picture's longer side to, or 0.
     pub longest: u64,
     mean: [f32; 3], spread: [f32; 3],
-    width: u64, heads: u64, eps: f32,
     /// Patches along the side of each square that becomes one vector.
     merge: u64,
     /// The size of the vectors, which must be that of the text model's.
     pub out_width: u64,
-    patches: Dense, positions: Vec<f32>, layers: Vec<Layer>, after: Norm, projector: bllama.weights.Matrix,
-    gelu: Vec<u16>,
-    threads: u64,
+    patches: Dense, positions: Vec<f32>, tower: Tower, projector: bllama.weights.Matrix,
 }
 
 /// Reads the settings of an `mmproj` file, which `bllama.loader.open_vision` checked, and finds its tensors.
@@ -38,54 +27,25 @@ pub fn Encoder.load(file: [u8], info: gguf.Info, threads: u64) -> Encoder fails 
     if !(gguf.get_bool(file, "clip.has_vision_encoder") ?? false) || kind != "idefics3" { fail .Unsupported }
     if !(gguf.get_bool(file, "clip.use_gelu") ?? false) { fail .Unsupported }
 
-    let (side, patch) = (setting(file, "image_size")?, setting(file, "patch_size")?)
-    let (width, heads) = (setting(file, "embedding_length")?, setting(file, "attention.head_count")?)
-    let (hidden, count) = (setting(file, "feed_forward_length")?, setting(file, "block_count")?)
+    let (side, patch) = (setting(file, "vision", "image_size")?, setting(file, "vision", "patch_size")?)
     let merge = (gguf.get_u32(file, "clip.vision.projector.scale_factor") ?? 1).to_u64()
     let longest = (gguf.get_u32(file, "clip.vision.preproc_image_size") ?? 0).to_u64()
-    let .Some(eps) = gguf.get_f32(file, "clip.vision.attention.layer_norm_epsilon") else { fail .MissingKey }
-    if side > MOST_SIDE || side % patch != 0 || count > MOST_LAYERS || longest > 65536 { fail .Unsupported }
+    if side > MOST_SIDE || side % patch != 0 || longest > 65536 { fail .Unsupported }
     let across = side / patch
     if merge == 0 || across % merge != 0 || across * across % ROWS != 0 { fail .Unsupported }
     // With fewer patches, ggml computes attention in another way.
     if across * across < CELLS { fail .Unsupported }
-    if width % heads != 0 || width / heads % 8 != 0 || width > 65536 { fail .Unsupported }
 
-    let (dim, area) = (width / heads, patch * patch * 3)
-    let layers: Vec<Layer> = []
-    for l in 0..count {
-        let name = "v.blk.$l"
-        // Many files call these two by each other's names. As in llama.cpp, the shape tells.
-        let .Some(down) = gguf.find_tensor(file, info, "$name.ffn_down.weight") else { fail .MissingTensor }
-        let (first, second) = if down.dims[0] == width { ("ffn_down", "ffn_up") } else { ("ffn_up", "ffn_down") }
-        layers.push(Layer {
-            before: norm(file, info, "$name.ln1", width)?,
-            q: dense(file, info, "$name.attn_q", width, width)?,
-            k: dense(file, info, "$name.attn_k", width, width)?,
-            v: dense(file, info, "$name.attn_v", width, width)?,
-            out: dense(file, info, "$name.attn_out", width, width)?,
-            between: norm(file, info, "$name.ln2", width)?,
-            up: dense(file, info, "$name.$first", width, hidden)?,
-            down: dense(file, info, "$name.$second", hidden, width)?,
-        })
-    }
+    let tower = Tower.load(file, info, "vision", "v", .Table(bllama.backend.gelu_table()), true, threads)?
+    let width = tower.width
     let .Some(end) = gguf.find_tensor(file, info, "mm.model.fc.weight") else { fail .MissingTensor }
     let out_width = end.dims[1]
-    // The kernels of the patches are a matrix with a row for each number that they give.
-    let .Some(kernels) = gguf.find_tensor(file, info, "v.patch_embd.weight") else { fail .MissingTensor }
-    if kernels.dims[0] != patch || kernels.dims[1] != patch || kernels.dims[2] != 3 || kernels.dims[3] != width { fail .BadShape }
-    if !is_exact(kernels.elem_type) { fail .Unsupported }
-    let .Some(span) = gguf.tensor_data_span(info, kernels) else { fail .BadShape }
-    let grid = bllama.weights.Matrix { span, kind: kernels.elem_type, interleaved: false, stride: span.len / width }
-
+    let patches = kernels(file, info, "v.patch_embd", [patch, patch, 3, width], width)?
+    patches.shift = numbers(file, info, "v.patch_embd.bias", width, 1)?
     Encoder {
         side, patch, longest, mean: three(file, "clip.vision.image_mean")?, spread: three(file, "clip.vision.image_std")?,
-        width, heads, eps, merge, out_width,
-        patches: Dense { m: grid, cols: area, rows: width, shift: numbers(file, info, "v.patch_embd.bias", width, 1)? },
-        positions: numbers(file, info, "v.position_embd.weight", width, across * across)?,
-        layers, after: norm(file, info, "v.post_ln", width)?,
-        projector: matrix(file, info, "mm.model.fc.weight", width * merge * merge, out_width)?,
-        gelu: bllama.backend.gelu_table(), threads: std.num.max(threads, 1),
+        merge, out_width, patches, positions: numbers(file, info, "v.position_embd.weight", width, across * across)?,
+        tower, projector: matrix(file, info, "mm.model.fc.weight", width * merge * merge, out_width)?,
     }
 }
 
@@ -93,12 +53,6 @@ pub fn Encoder.load(file: [u8], info: gguf.Info, threads: u64) -> Encoder fails 
 pub fn Encoder.vectors(e: Encoder) -> u64 {
     let across = e.side / e.patch / e.merge
     across * across
-}
-
-fn setting(file: [u8], name: str) -> u64 fails { bllama.model.ModelError } {
-    let .Some(n) = gguf.get_u32(file, "clip.vision.$name") else { fail .MissingKey }
-    if n == 0 { fail .Unsupported }
-    n.to_u64()
 }
 
 /// The first three numbers of a list.
@@ -109,58 +63,13 @@ fn three(file: [u8], name: str) -> [f32; 3] fails { bllama.model.ModelError } {
     [bllama.quant.f32_le(file, at), bllama.quant.f32_le(file, at + 4), bllama.quant.f32_le(file, at + 8)]
 }
 
-/// Whether ggml multiplies this format without rounding the vectors to whole numbers.
-fn is_exact(kind: u32) -> bool { kind == bllama.quant.F32 || kind == bllama.quant.F16 }
-
-fn matrix(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> bllama.weights.Matrix fails { bllama.model.ModelError } {
-    let m = bllama.weights.matrix(file, info, name, cols, rows)?
-    if m.kind == bllama.quant.BF16 || is_exact(m.kind) && rows % ROWS != 0 { fail .Unsupported }
-    // llama.cpp only interleaves the rows of text models.
-    bllama.weights.Matrix { span: m.span, kind: m.kind, interleaved: false, stride: m.stride }
-}
-
-fn dense(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Dense fails { bllama.model.ModelError } {
-    Dense { m: matrix(file, info, "$name.weight", cols, rows)?, cols, rows, shift: numbers(file, info, "$name.bias", rows, 1)? }
-}
-
-fn norm(file: [u8], info: gguf.Info, name: str, len: u64) -> Norm fails { bllama.model.ModelError } {
-    Norm { scale: numbers(file, info, "$name.weight", len, 1)?, shift: numbers(file, info, "$name.bias", len, 1)? }
-}
-
-/// A tensor that is small enough to keep decoded.
-fn numbers(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Vec<f32> fails { bllama.model.ModelError } {
-    let m = bllama.weights.matrix(file, info, name, cols, rows)?
-    if !is_exact(m.kind) { fail .Unsupported }
-    decoded(file, m, cols * rows)
-}
-
-fn decoded(file: [u8], m: bllama.weights.Matrix, count: u64) -> Vec<f32> {
-    let out: Vec<f32> = std.Vec.filled(count, 0.0f32)
-    bllama.quant.decode_row(m.kind, bllama.weights.bytes(file, m.span), mut out)
-    out
-}
-
 /// Turns a tile into vectors for the text model. `file` is what the encoder was opened with.
 pub fn Encoder.encode(e: Encoder, file: [u8], tile: bllama.image.Picture) -> Vec<f32> needs { std.tasks.Tasks } {
     assert(tile.width == e.side && tile.height == e.side)
-    let x = e.multiply(file, e.patches.m, e.patches.cols, e.patches.rows, e.cut_patches(tile))
-    for i in 0..x.len() { x[i] = x[i] + e.patches.shift[i % e.width] + e.positions[i] }
-    for l in e.layers {
-        let y = x.clone()
-        e.normalize(mut y, l.before)
-        let (q, k, v) = (e.apply(file, l.q, y), e.apply(file, l.k, y), e.apply(file, l.v, y))
-        y = e.apply(file, l.out, e.attend(q, k, v))
-        for i in 0..x.len() { x[i] += y[i] }
-        y = x.clone()
-        e.normalize(mut y, l.between)
-        let wide = e.apply(file, l.up, y)
-        let few = e.each(wide.len() / l.up.rows, 1)
-        std.tasks.par_for_chunks_mut(mut wide, few * l.up.rows) { _, mut part => gelu(mut part, e.gelu) }
-        y = e.apply(file, l.down, wide)
-        for i in 0..x.len() { x[i] += y[i] }
-    }
-    e.normalize(mut x, e.after)
-    e.multiply(file, e.projector, e.width * e.merge * e.merge, e.out_width, e.merged(x))
+    let x = e.tower.apply(file, e.patches, e.cut_patches(tile))
+    for i in 0..x.len() { x[i] += e.positions[i] }
+    e.tower.run(file, mut x)
+    e.tower.multiply(file, e.projector, e.tower.width * e.merge * e.merge, e.out_width, e.merged(x))
 }
 
 /// The pixels of each patch: all of its reds, then the greens and the blues. ggml rounds them to F16.
@@ -188,70 +97,8 @@ fn Encoder.merged(e: Encoder, x: [f32]) -> Vec<f32> {
     for y in 0..across / e.merge {
         for z in 0..across / e.merge {
             for i in 0..e.merge * e.merge {
-                let at = ((y * e.merge + i / e.merge) * across + z * e.merge + i % e.merge) * e.width
-                for v in x[at..at + e.width] { out.push(v) }
-            }
-        }
-    }
-    out
-}
-
-/// How many of `count` vectors each thread gets, in whole groups.
-fn Encoder.each(e: Encoder, count: u64, group: u64) -> u64 {
-    std.num.max((count + e.threads * group - 1) / (e.threads * group), 1u64) * group
-}
-
-fn Encoder.normalize(e: Encoder, mut x: [f32], n: Norm) needs { std.tasks.Tasks } {
-    let few = e.each(x.len() / e.width, 1)
-    std.tasks.par_for_chunks_mut(mut x, few * e.width) { _, mut part =>
-        for i in 0..part.len() / e.width { normalize(mut part[i * e.width..(i + 1) * e.width], n.scale, n.shift, e.eps) }
-    }
-}
-
-fn Encoder.apply(e: Encoder, file: [u8], d: Dense, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
-    let out = e.multiply(file, d.m, d.cols, d.rows, x)
-    for i in 0..out.len() { out[i] += d.shift[i % d.rows] }
-    out
-}
-
-/// Every vector in `x` times a matrix.
-fn Encoder.multiply(e: Encoder, file: [u8], m: bllama.weights.Matrix, cols: u64, rows: u64, x: [f32]) -> Vec<f32>
-needs { std.tasks.Tasks } {
-    let count = x.len() / cols
-    let out: Vec<f32> = std.Vec.filled(count * rows, 0.0f32)
-    let few = e.each(count, 12)
-    let exact = is_exact(m.kind)
-    let w = if exact { decoded(file, m, cols * rows) } else { [] }
-    std.tasks.par_for_chunks_mut(mut out, few * rows) { i, mut part =>
-        let n = part.len() / rows
-        let some = x[i * few * cols..(i * few + n) * cols]
-        if exact {
-            multiply_single(mut part, w, some, cols)
-        } else {
-            let scratch: Vec<bllama.quant.Activations> = []
-            bllama.backend.multiply(mut part, mut scratch, file, m, some, n)
-        }
-    }
-    out
-}
-
-/// Attention between all patches.
-fn Encoder.attend(e: Encoder, q: [f32], k: [f32], v: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
-    let dim = e.width / e.heads
-    let scale = 1.0f32 / std.f32.sqrt(dim.to_f32())
-    let heads: Vec<Head> = []
-    for h in 0..e.heads { heads.push(Head.new(k, v, h, dim, e.width)) }
-    let out: Vec<f32> = std.Vec.filled(q.len(), 0.0f32)
-    let few = e.each(q.len() / e.width, ROWS)
-    std.tasks.par_for_chunks_mut(mut out, few * e.width) { i, mut part =>
-        let some: Vec<f32> = std.Vec.filled(ROWS * dim, 0.0f32)
-        let result: Vec<f32> = std.Vec.filled(ROWS * dim, 0.0f32)
-        let start = i * few * e.width
-        for h in 0..e.heads {
-            for four in 0..part.len() / e.width / ROWS {
-                for j in 0..ROWS * dim { some[j] = q[start + (four * ROWS + j / dim) * e.width + h * dim + j % dim] }
-                heads[h].attend(mut result, some, dim, scale)
-                for j in 0..ROWS * dim { part[(four * ROWS + j / dim) * e.width + h * dim + j % dim] = result[j] }
+                let at = ((y * e.merge + i / e.merge) * across + z * e.merge + i % e.merge) * e.tower.width
+                for v in x[at..at + e.tower.width] { out.push(v) }
             }
         }
     }

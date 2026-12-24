@@ -1,30 +1,34 @@
-/// Pictures in requests.
+/// Pictures and sound in requests.
 ///
 /// Follows `handle_media` and `process_mtmd_prompt` in llama.cpp's `tools/server/server-common.cpp`.
 namespace bllama.server
 
-/// A vision model beside the text model.
-pub struct Eyes {
+/// A vision or audio model beside the text model.
+pub struct Senses {
     pub file: Vec<u8>,
-    pub encoder: bllama.vision.Encoder,
-    priv frame: bllama.vision.Frame,
-    /// Stands for a picture in the text of a prompt. Users must not know it when they write the other text.
+    pub sense: bllama.vision.Sense,
+    /// Stands for a file in the text of a prompt. Users must not know it when they write the other text.
     pub marker: str,
 }
 
-/// Lets the engine see, with the vision model in `file`.
-pub fn Engine.open_eyes(mut e: Engine, move file: Vec<u8>, marker: str, threads: u64) fails { EngineError } {
-    let info = bllama.loader.open_vision(file) catch { why => fail .File { why } }
-    let encoder = bllama.vision.Encoder.load(file, info, threads) catch { why => fail .Weights { why } }
-    if encoder.out_width != e.model.config.dim { fail .Weights { why: .BadShape } }
-    let frame = bllama.vision.Frame.find(e.tokenizer) catch { _ => fail .Vocabulary { why: .UnknownToken } }
+/// Lets the engine see or hear, with the model in `file`.
+pub fn Engine.add_senses(mut e: Engine, move file: Vec<u8>, marker: str, threads: u64) fails { EngineError } {
+    let sense = bllama.vision.Sense.load(file, e.tokenizer, e.model.config.dim, threads) catch { why => fail .Sense { why } }
     // A picture can't be cut in half.
     e.shift = false
-    e.eyes = .Some(Eyes { file, encoder, frame, marker: marker.clone() })
+    e.senses = .Some(Senses { file, sense, marker: marker.clone() })
 }
 
-/// What stands for a picture in the text of a prompt, or nothing without a vision model.
-fn Engine.marker(e: Engine) -> str { if e.eyes is .Some(eyes) { eyes.marker.clone() } else { "" } }
+/// What stands for a file in the text of a prompt, or nothing if the engine only reads.
+fn Engine.marker(e: Engine) -> str { if e.senses is .Some(s) { s.marker.clone() } else { "" } }
+
+/// Which kinds of files requests may have, and what stands for them in a text.
+pub struct Allowed { pub images: bool, pub sound: bool, pub marker: str }
+
+fn Engine.allowed(e: Engine) -> Allowed {
+    let hears = if e.senses is .Some(s) { s.sense.hears() } else { false }
+    Allowed { images: e.senses.is_some() && !hears, sound: hears, marker: e.marker() }
+}
 
 /// The bytes that Base64 stands for, up to the first character that doesn't belong there.
 pub fn from_base64(text: str) -> Vec<u8> {
@@ -49,7 +53,7 @@ pub fn from_base64(text: str) -> Vec<u8> {
 
 /// The file that a request gives as a data URL, or as Base64 alone.
 fn file_at(url: str) -> Vec<u8> fails { ApiError } {
-    if url.starts_with("http") { fail internal("bllama does not download images; send them as data: URLs") }
+    if url.starts_with("http") { fail internal("bllama does not download files; send them as data: URLs") }
     if url.starts_with("file://") { fail invalid("file:// URLs are not allowed unless --media-path is specified") }
     if url.starts_with("data:") {
         let parts = url.split(",")
@@ -65,43 +69,48 @@ fn file_at(url: str) -> Vec<u8> fails { ApiError } {
 }
 
 /// Takes the files out of a message's content, and puts markers in their places.
-fn take_files(mut parts: Vec<bllama.json.Json>, mut files: Vec<Vec<u8>>, marker: str) fails { ApiError } {
+fn take_files(mut parts: Vec<bllama.json.Json>, mut files: Vec<Vec<u8>>, allowed: Allowed) fails { ApiError } {
     for i in 0..parts.len() {
-        let media = match text_or(parts[i], "type", "") {
+        let (media, key, good) = match text_or(parts[i], "type", "") {
             "text" | "tool_reference" => continue,
-            "image_url" => "image",
-            "input_audio" => "audio",
-            "input_video" | "video_url" => "video",
+            "image_url" => ("image", "image_url", allowed.images),
+            "input_audio" => ("audio", "input_audio", allowed.sound),
+            "input_video" | "video_url" => ("video", "", false),
             _ => fail invalid("unsupported content[].type"),
         }
-        if marker.is_empty() || media != "image" {
+        if !good {
             fail internal("$media input is not supported - hint: if this is unexpected, you may need to provide the mmproj")
         }
-        files.push(file_at(text_or(object_of(parts[i], "image_url"), "url", ""))?)
+        let given = object_of(parts[i], key)
+        let url = text_or(given, "url", "")
+        files.push(file_at(if media == "audio" { text_or(given, "data", url) } else { url })?)
         parts[i].set("type", .Text("media_marker"))
-        parts[i].set("text", .Text(marker.clone()))
-        parts[i].remove("image_url")
+        parts[i].set("text", .Text(allowed.marker.clone()))
+        parts[i].remove(key)
     }
 }
 
-/// The tokens of a text, with places for pictures instead of its markers.
+/// The tokens of a text, with places for files instead of its markers.
 fn Engine.see(e: Engine, text: str, files: [Vec<u8>]) -> bllama.vision.Prompt fails { ApiError } {
-    let .Some(eyes) = e.eyes else { return bllama.vision.Prompt { tokens: e.tokenizer.encode(text, true), media: [] } }
-    eyes.encoder.prompt(e.tokenizer, eyes.frame, text, eyes.marker, files) catch {
-        bllama.vision.PromptError.Unreadable { .. } => fail invalid("Failed to load image or audio file"),
+    let .Some(s) = e.senses else { return bllama.vision.Prompt { tokens: e.tokenizer.encode(text, true), media: [] } }
+    s.sense.prompt(e.tokenizer, text, s.marker, files) catch {
+        bllama.vision.PromptError.Unreadable { .. } | bllama.vision.PromptError.Unclear { .. } => fail invalid("Failed to load image or audio file"),
         _ => fail invalid("Failed to tokenize prompt"),
     }
 }
 
-/// Runs the picture whose place in the prompt is at `at`, and returns where the prompt goes on.
+/// Runs the piece whose place in the prompt is at `at`, and returns where the prompt goes on.
 fn Engine.look(e: Engine, mut s: Slot, job: Job, at: u64) -> u64
 needs { std.tasks.Tasks, bllama.backend.ComputeBackend } fails { GenerateError } {
-    if e.eyes is .Some(eyes) {
+    if e.senses is .Some(senses) {
         for m in job.media {
             if m.at != at { continue }
-            let vectors = eyes.encoder.encode(eyes.file, m.tile)
-            e.model.feed_vectors(e.file, mut s.session, vectors) catch { why => fail unrunnable(why) }
-            let end = at + eyes.encoder.vectors()
+            let vectors = senses.sense.encode(senses.file, m.piece)
+            let end = at + senses.sense.vectors()
+            // llama-server stops working when a prompt ends like this.
+            let last = if end == job.prompt.len() { vectors.len() - e.model.config.dim } else { vectors.len() }
+            e.model.feed_vectors(e.file, mut s.session, vectors[..last]) catch { why => fail unrunnable(why) }
+            if last < vectors.len() { e.model.forward_vector(e.file, mut s.session, vectors[last..]) catch { why => fail unrunnable(why) } }
             for id in job.prompt[at..end] { s.tokens.push(id) }
             return end
         }

@@ -52,7 +52,7 @@ curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15
 | `--chat`, `--system` | Send the prompt as a chat message, optionally with a system message |
 | `--no-jinja`, `--chat-template-file` | Use a built-in chat format, or another chat template |
 | `--grammar`, `--grammar-file`, `--json-schema` | Only write text that follows a grammar or a JSON schema |
-| `--mmproj`, `--image` | A vision model, and the PNG or JPEG files to show it, separated by commas |
+| `--mmproj`, `--image`, `--audio` | A vision or audio model, and the PNG, JPEG, WAV, FLAC or MP3 files to give it, separated by commas |
 | `-n, --max-tokens` | Most tokens to generate (default 32) |
 | `--context-shift`, `--keep` | When the context is full, drop older tokens instead of stopping |
 | `-c, --ctx` | Context size in tokens (default: the model's own) |
@@ -89,7 +89,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 - **Several replies:** `n`, up to the number of slots that `--parallel` sets. `return_progress` tells how much of a long prompt has run.
 - **Many conversations:** a prompt gets the slot that already has most of it. Conversations that lose their slot stay in memory, up to `--cache-ram` MiB, and come back without running again. With `--slot-save-path DIR`, clients can also save a slot's conversation to a file, restore it and erase it (`POST /slots/ID?action=save`).
 - **Images:** with `--mmproj FILE`, chats and prompts can have PNG and JPEG images, sent as `data:` URLs. The server never downloads images.
-- **Not supported:** audio and video. Requests that need them get an error.
+- **Audio:** with an audio model as `--mmproj`, chats and prompts can have WAV, FLAC and MP3 files as `input_audio`.
+- **Not supported:** video and speech. Requests that need them get an error.
 
 ### In the browser
 
@@ -140,7 +141,7 @@ What "the same as llama.cpp" means here:
 - Layers with a sliding window (Gemma 2 and 3) follow llama.cpp's full-size cache (`--swa-full`).
 - The reference evaluates one token at a time. `bllama` gives the same bits however it splits a prompt, but llama.cpp uses different kernels for batches, so its own results change with batching: by up to 0.49 for one `Q4_K_M` logit.
 
-- Images give the same pixels, tokens and vectors as llama.cpp, bit for bit. `parity/vision_suite.py` compares them.
+- Images give the same pixels, tokens and vectors as llama.cpp, bit for bit. `parity/vision_suite.py` compares them. Sounds do too, compared by `parity/sound_suite.py`.
 - Seeded sampling picks the same tokens too, with two exceptions: llama.cpp leaves the order of exactly equal logits to the C++ library, and its typical sampler produces NaN scores when top-n-sigma has masked tokens.
 
 To run the comparison yourself, in a Python environment with `llama-cpp-python` and `numpy`:
@@ -194,7 +195,8 @@ It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in
 | OpenAI-compatible HTTP server | Done; chat completions with grammars, JSON schemas and log probabilities, tool calls and reasoning |
 | KV cache shift, truncate and clear | Done; bookkeeping proved correct for caches of up to 6 tokens |
 | Parser fuzzing | Done; 20 million generated files, no crashes |
-| Images | SmolVLM's kind of vision model; audio is not supported |
+| Images | SmolVLM's kind of vision model |
+| Audio | Ultravox's kind of audio model |
 | WebAssembly build | Done; the optional GPU backend is not |
 
 ## Development
@@ -218,7 +220,7 @@ The tests read these files from `models/`:
 | :--- | :--- |
 | `src/` | The engine: loader, tokenizer, kernels, model, CLI |
 | `tests/` | Blood tests |
-| `tools/parity/`, `tools/bench/`, `tools/vision/` | Run saved token sequences, speed measurements and pictures for the harness |
+| `tools/parity/`, `tools/bench/`, `tools/vision/` | Run saved token sequences, speed measurements, pictures and sounds for the harness |
 | `parity/` | Python harness, reference data and malformed files |
 | `docs/` | [Design and parity plan](docs/HANDOFF_AND_PARITY.md), [checklist](docs/CHECKLIST.md), [speed plan](docs/PERFORMANCE.md), [references](docs/UPSTREAM_REFERENCES.md) |
 | `AGENTS.md` | Rules for coding agents working here |

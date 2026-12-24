@@ -123,10 +123,15 @@ const OPERATORS: [(str, Sort); 34] = [
     ("=", .Equals), ("", .End),
 ]
 
+/// A template with plain line ends, and without the last one.
+pub fn tidy(text: str) -> str {
+    let out = text.replace("\r\n", "\n").replace("\r", "\n")
+    if text.ends_with("\n") { std.text.from_utf8_lossy(std.bytes.of_str(out)[..out.len() - 1]) } else { out }
+}
+
 fn tokenize(text: str) -> (Vec<Token>, str) fails { TemplateError } {
-    let l = Lexer { text: std.bytes.of_str(text.replace("\r\n", "\n").replace("\r", "\n")), original: text.clone(), at: 0 }
+    let l = Lexer { text: std.bytes.of_str(tidy(text)), original: text.clone(), at: 0 }
     let tokens: Vec<Token> = []
-    if text.ends_with("\n") { l.text.truncate(l.text.len() - 1) }
     // How many curly brackets are open. Going below 0 wraps around, as in llama.cpp.
     let curly: u64 = 0
     while l.at < l.text.len() {

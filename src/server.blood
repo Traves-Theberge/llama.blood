@@ -89,8 +89,8 @@ pub struct Engine {
     /// Whether a full context makes room by dropping old tokens instead of ending the reply.
     pub shift: bool,
     pub embedder: Embedder,
-    /// For pictures, if there is a vision model.
-    pub eyes: std.Option<Eyes>,
+    /// For pictures or sound, if there is a model for them.
+    pub senses: std.Option<Senses>,
     priv params: u64,
     priv size: u64,
 }
@@ -101,6 +101,7 @@ pub enum EngineError {
     Vocabulary { why: bllama.tokenizer.TokenizerError },
     Weights { why: bllama.model.ModelError },
     ChatTemplate { why: str },
+    Sense { why: bllama.vision.SenseError },
     Context,
 }
 
@@ -127,7 +128,7 @@ pub fn Engine.load(move file: Vec<u8>, name: str, ctx: u64, shift: bool, move ch
     }
     let wanted = if ctx == 0 { model.config.train_ctx } else { ctx }
     if wanted > MAX_CTX { fail .Context }
-    Engine { file, tokenizer, model, templates, built_in, chat, thinks, name: name.clone(), ctx: (wanted + 255) / 256 * 256, shift, embedder, eyes: .None, params, size }
+    Engine { file, tokenizer, model, templates, built_in, chat, thinks, name: name.clone(), ctx: (wanted + 255) / 256 * 256, shift, embedder, senses: .None, params, size }
 }
 
 /// The reply to `GET /v1/models`.
@@ -136,12 +137,14 @@ pub fn Engine.models_json(e: Engine, created: u64) -> str {
     let c: view bllama.model.Config = e.model.config
     let vocab_type: u64 = if (gguf.get_str(e.file, "tokenizer.ggml.model") ?? "") == "llama" { 1 } else { 2 }
     let ftype = bllama.json.quoted(file_type_name(gguf.get_u32(e.file, "general.file_type")))
+    let allowed = e.allowed()
+    let input = if allowed.images { ",\"image\"" } else if allowed.sound { ",\"audio\"" } else { "" }
     let out = "{\"models\":[{\"name\":$name,\"model\":$name,\"modified_at\":\"\",\"size\":\"\",\"digest\":\"\",\"type\":\"model\","
-    out.push("\"description\":\"\",\"tags\":[\"\"],\"capabilities\":[\"completion\"${if e.eyes.is_some() { ",\"multimodal\"" } else { "" }}],\"parameters\":\"\",")
+    out.push("\"description\":\"\",\"tags\":[\"\"],\"capabilities\":[\"completion\"${if e.senses.is_some() { ",\"multimodal\"" } else { "" }}],\"parameters\":\"\",")
     out.push("\"details\":{\"parent_model\":\"\",\"format\":\"gguf\",\"family\":\"\",\"families\":[\"\"],")
     out.push("\"parameter_size\":\"\",\"quantization_level\":\"\"}}],\"object\":\"list\",")
     out.push("\"data\":[{\"id\":$name,\"aliases\":[],\"tags\":[],\"object\":\"model\",")
-    out.push("\"architecture\":{\"input_modalities\":[\"text\"${if e.eyes.is_some() { ",\"image\"" } else { "" }}],\"output_modalities\":[\"text\"]},")
+    out.push("\"architecture\":{\"input_modalities\":[\"text\"$input],\"output_modalities\":[\"text\"]},")
     out.push("\"created\":$created,\"owned_by\":\"llamacpp\",\"meta\":{\"vocab_type\":$vocab_type,")
     out.push("\"n_vocab\":${c.vocab},\"n_ctx\":${e.ctx},\"n_ctx_train\":${c.train_ctx},\"n_embd\":${c.dim},")
     out.push("\"n_params\":${e.params},\"size\":${e.size},\"ftype\":$ftype}}]}")
@@ -468,7 +471,8 @@ needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { 
             let so_far = Ending { prompt_tokens: at, prompt_time: if at == cached { 0 } else { time }, ..Ending.start(cached) }
             listener.progress(job.first, Progress { total: prompt.len(), cached, processed: at, time }, if r.timings { .Some(so_far) } else { .None })
         }
-        if at + 1 >= prompt.len() { break }
+        if at == prompt.len() { return cached }
+        if at + 1 == prompt.len() && !bllama.vision.is_place(prompt[at]) { break }
         if listener.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
         if bllama.vision.is_place(prompt[at]) {
             at = e.look(mut s, job, at)?

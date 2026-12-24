@@ -350,6 +350,20 @@ pub fn Model.forward(m: Model, file: [u8], mut s: Session, token: u32) -> ()
 needs { bllama.backend.ComputeBackend } fails { ModelError } {
     m.check(s, [token])?
     m.run(file, mut s, [token], [])?
+    m.judge(file, mut s)
+}
+
+/// Like `forward`, but with a vector instead of a token.
+pub fn Model.forward_vector(m: Model, file: [u8], mut s: Session, vector: [f32]) -> ()
+needs { bllama.backend.ComputeBackend } fails { ModelError } {
+    if vector.len() != m.config.dim { fail .BadShape }
+    if s.cells.len() == s.ctx { fail .ContextFull }
+    m.run(file, mut s, [], vector)?
+    m.judge(file, mut s)
+}
+
+/// Updates `s.logits` after a batch of one.
+fn Model.judge(m: Model, file: [u8], mut s: Session) needs { bllama.backend.ComputeBackend } {
     s.groups[0].norm(bllama.weights.bytes(file, m.output_norm), m.config)
     bllama.backend.ComputeBackend.matmul(mut s.logits, mut s.groups[0].scratch, file, m.output, s.groups[0].normed, 1)
     add_bias(mut s.logits, file, m.output_bias)

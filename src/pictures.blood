@@ -1,22 +1,30 @@
-/// Prompts with pictures in them.
+/// Prompts with pictures or sound in them.
 ///
 /// Follows `mtmd_tokenizer` in llama.cpp's `tools/mtmd/mtmd.cpp`.
 namespace bllama.vision
 
-/// Marks the place in a prompt that a tile's vectors take. No vocabulary has tokens this high.
+/// Marks the place in a prompt that a picture's or a sound's vectors take. No vocabulary has tokens this high.
 const PLACE: u32 = 0x80000000
+/// Whether the place is the first of its piece.
+const FIRST: u32 = 0x40000000
 
-/// Whether this stands for one of a picture's vectors instead of a token.
+/// Whether this stands for a vector instead of a token.
 pub fn is_place(id: u32) -> bool { id >= PLACE }
 
-/// A tile, and where its vectors start in the prompt.
-pub struct Media { pub at: u64, pub tile: bllama.image.Picture }
+/// Whether this stands for a vector that needs the one before it, as both are made in one go.
+pub fn is_inside(id: u32) -> bool { is_place(id) && id & FIRST == 0 }
 
-/// A prompt whose pictures are cut into tiles. Each place of a tile holds a part of the picture's hash, so two
-/// prompts that start with the same numbers also start with the same pictures.
+/// What a model turns into vectors in one go: a tile of a picture, or up to 30 seconds of sound.
+pub enum Piece { Tile(bllama.image.Picture), Sound(Vec<f32>) }
+
+/// A piece, and where its vectors start in the prompt.
+pub struct Media { pub at: u64, pub piece: Piece }
+
+/// A prompt whose pictures and sounds are cut into pieces. Each place holds a part of the file's hash, so two
+/// prompts that start with the same numbers also start with the same files.
 pub struct Prompt { pub tokens: Vec<u32>, pub media: Vec<Media> }
 
-/// Whether a picture's vector goes at `i`. Requests may have invalid tokens that look like places.
+/// Whether a vector goes at `i`. Requests may have invalid tokens that look like places.
 pub fn Prompt.has_place(p: Prompt, i: u64) -> bool {
     if !is_place(p.tokens[i]) { return false }
     let first = i
@@ -27,11 +35,14 @@ pub fn Prompt.has_place(p: Prompt, i: u64) -> bool {
 
 @derive(Show)
 pub enum PromptError {
-    /// `number` is how many places the text has for pictures.
+    /// `number` is how many places the text has for files.
     WrongNumber { number: u64 },
     /// The text model's vocabulary lacks a token that goes around pictures.
     MissingToken { text: str },
     Unreadable { why: bllama.image.ImageError },
+    Unclear { why: bllama.sound.SoundError },
+    /// A picture for a model that only hears.
+    Blind,
 }
 
 /// The tokens around tiles.
@@ -50,18 +61,71 @@ fn find(t: bllama.tokenizer.Tokenizer, text: str) -> u32 fails { PromptError } {
     fail .MissingToken { text: text.clone() }
 }
 
+/// A model that comes beside a text model.
+pub enum Sense { Sight { encoder: Encoder, frame: Frame }, Hearing { listener: Listener } }
+
+@derive(Show)
+pub enum SenseError { File { why: bllama.loader.LoadError }, Model { why: bllama.model.ModelError }, Token { why: PromptError } }
+
+/// Reads an `mmproj` file for the text model that `t` belongs to, whose vectors have `dim` numbers.
+pub fn Sense.load(file: [u8], t: bllama.tokenizer.Tokenizer, dim: u64, threads: u64) -> Sense fails { SenseError } {
+    let info = bllama.loader.open_vision(file) catch { why => fail .File { why } }
+    let sense = if gguf.get_bool(file, "clip.has_audio_encoder") ?? false {
+        let listener = Listener.load(file, info, threads) catch { why => fail .Model { why } }
+        Sense.Hearing { listener }
+    } else {
+        let encoder = Encoder.load(file, info, threads) catch { why => fail .Model { why } }
+        let frame = Frame.find(t) catch { why => fail .Token { why } }
+        Sense.Sight { encoder, frame }
+    }
+    if sense.out_width() != dim { fail .Model { why: .BadShape } }
+    sense
+}
+
+fn Sense.out_width(s: Sense) -> u64 { match s { .Sight { encoder, .. } => encoder.out_width, .Hearing { listener } => listener.out_width } }
+
+/// How many vectors each piece turns into.
+pub fn Sense.vectors(s: Sense) -> u64 { match s { .Sight { encoder, .. } => encoder.vectors(), .Hearing { listener } => listener.vectors() } }
+
+pub fn Sense.hears(s: Sense) -> bool { s is .Hearing { .. } }
+
+/// Turns a piece of a prompt into vectors for the text model. `file` is what the model was read from.
+pub fn Sense.encode(s: Sense, file: [u8], piece: Piece) -> Vec<f32> needs { std.tasks.Tasks } {
+    match (s, piece) {
+        (.Sight { encoder, .. }, .Tile(tile)) => encoder.encode(file, tile),
+        (.Hearing { listener }, .Sound(sound)) => listener.encode(file, sound),
+        _ => [],
+    }
+}
+
 /// Splits up `text`, in which each `marker` is the place of the next one of `files`.
-pub fn Encoder.prompt(e: Encoder, t: bllama.tokenizer.Tokenizer, f: Frame, text: str, marker: str, files: [Vec<u8>]) -> Prompt fails { PromptError } {
+pub fn Sense.prompt(s: Sense, t: bllama.tokenizer.Tokenizer, text: str, marker: str, files: [Vec<u8>]) -> Prompt fails { PromptError } {
     let parts = text.split(marker)
     if parts.len() != files.len() + 1 { fail .WrongNumber { number: parts.len() - 1 } }
     let p = Prompt { tokens: [], media: [] }
     if t.add_bos { p.tokens.push(t.bos) }
     for i in 0..parts.len() {
-        if i > 0 { e.push_picture(mut p, t, f, files[i - 1])? }
+        if i > 0 {
+            let file = files[i - 1]
+            match s {
+                .Sight { encoder, frame } => encoder.push_picture(mut p, t, frame, file)?,
+                .Hearing { listener } => listener.push_sound(mut p, file)?,
+            }
+        }
         for id in t.encode_part(parts[i], true) { p.tokens.push(id) }
     }
     if t.add_eos { p.tokens.push(t.eos) }
     p
+}
+
+fn Listener.push_sound(l: Listener, mut p: Prompt, file: [u8]) fails { PromptError } {
+    if !bllama.sound.is_sound(file) {
+        let _ = bllama.image.read(file) catch { why => fail .Unreadable { why } }
+        fail .Blind
+    }
+    let sound = bllama.sound.read(file) catch { why => fail .Unclear { why } }
+    let hash = std.crypto.sha256(file)
+    for piece in l.pieces(sound) { push_places(mut p, hash, .Sound(piece.clone()), l.vectors()) }
 }
 
 fn Encoder.push_picture(e: Encoder, mut p: Prompt, t: bllama.tokenizer.Tokenizer, f: Frame, file: [u8]) fails { PromptError } {
@@ -72,18 +136,18 @@ fn Encoder.push_picture(e: Encoder, mut p: Prompt, t: bllama.tokenizer.Tokenizer
         let (x, y) = (i % tiles.across, i / tiles.across)
         if x == 0 && y > 0 { p.tokens.push(f.line) }
         for id in t.encode_part("<fake_token_around_image><row_${y + 1}_col_${x + 1}>", true) { p.tokens.push(id) }
-        e.push_tile(mut p, hash, tiles.tiles[i])
+        push_places(mut p, hash, .Tile(tiles.tiles[i].clone()), e.vectors())
     }
     for id in [f.blank, f.fake, f.whole] { p.tokens.push(id) }
-    e.push_tile(mut p, hash, tiles.overview)
+    push_places(mut p, hash, .Tile(tiles.overview.clone()), e.vectors())
     p.tokens.push(f.fake)
 }
 
-fn Encoder.push_tile(e: Encoder, mut p: Prompt, hash: [u8], tile: bllama.image.Picture) {
-    p.media.push(Media { at: p.tokens.len(), tile: tile.clone() })
-    for i in 0..e.vectors() {
+fn push_places(mut p: Prompt, hash: [u8], move piece: Piece, count: u64) {
+    p.media.push(Media { at: p.tokens.len(), piece })
+    for i in 0..count {
         let word: u32 = 0
         for b in hash[i % 8 * 4..(i % 8 + 1) * 4] { word = word << 8 | b.to_u32() }
-        p.tokens.push(word | PLACE)
+        p.tokens.push(if i == 0 { word | PLACE | FIRST } else { word & (FIRST - 1) | PLACE })
     }
 }

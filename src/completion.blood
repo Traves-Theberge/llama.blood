@@ -57,7 +57,7 @@ fn Engine.prompt_of(e: Engine, v: bllama.json.Json) -> bllama.vision.Prompt fail
         },
         .Object(_) => {
             let .Some(text) = v.get("prompt_string") else { fail invalid(PROMPT_KINDS) }
-            if v.get("multimodal_data") is .Some(given) && e.eyes.is_some() {
+            if v.get("multimodal_data") is .Some(given) && e.senses.is_some() {
                 let files: Vec<Vec<u8>> = []
                 if given is .List(items) {
                     for item in items {
@@ -81,8 +81,8 @@ fn Engine.prompt_of(e: Engine, v: bllama.json.Json) -> bllama.vision.Prompt fail
 fn Engine.prompts_of(e: Engine, body: bllama.json.Json, shape: Shape) -> Vec<bllama.vision.Prompt> fails { ApiError } {
     if !body.is_object() { fail invalid("[json.exception.type_error.304] cannot use at() with ${bllama.template.kind_of(body)}") }
     let .Some(prompt) = body.get("prompt") else { fail invalid(missing("prompt")) }
-    if shape == .Text && e.eyes.is_some() {
-        // With a vision model, llama-server takes only this here, and no pictures.
+    if shape == .Text && e.senses.is_some() {
+        // With a vision or audio model, llama-server takes only this here, and no files.
         let .Text(s) = prompt else { fail invalid(mistyped("string", prompt)) }
         return [e.see(s, [])?]
     }

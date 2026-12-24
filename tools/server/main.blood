@@ -6,7 +6,7 @@ namespace bllama_server
 struct Args {
     @cli.Command(short: "m", help: "Path to a GGUF model")
     model: str,
-    @cli.Command(help: "Path to the vision model that belongs to it (mmproj), to read images", default: "")
+    @cli.Command(help: "Path to the vision or audio model that belongs to it (mmproj)", default: "")
     mmproj: str,
     @cli.Command(help: "Port on 127.0.0.1; 0 picks a free one", default: "8080")
     port: u16,
@@ -137,7 +137,7 @@ fn chat_options(a: Args) -> bllama.server.ChatOptions needs { std.sys.Fs } fails
     o
 }
 
-/// What stands for an image in a prompt: LLAMA_MEDIA_MARKER, or else something that nobody can guess.
+/// What stands for a file in a prompt: LLAMA_MEDIA_MARKER, or else something that nobody can guess.
 fn media_marker() -> str needs { std.sys.Env, std.sys.Random } fails { Failure } {
     let given = std.sys.Env.var("LLAMA_MEDIA_MARKER") ?? ""
     if !given.is_empty() { return given }
@@ -156,8 +156,8 @@ fn load(a: Args) -> bllama.server.Engine needs { std.sys.Fs, std.sys.Clock, std.
     if !a.mmproj.is_empty() {
         let marker = media_marker()?
         let mmproj = std.sys.Fs.read(a.mmproj)?
-        engine.open_eyes(move mmproj, marker, bllama.crew.threads(a.threads, std.tasks.Tasks.width())) catch {
-            why => fail Failure { message: "cannot load the vision model: $why" }
+        engine.add_senses(move mmproj, marker, bllama.crew.threads(a.threads, std.tasks.Tasks.width())) catch {
+            why => fail Failure { message: "cannot load the model in --mmproj: $why" }
         }
     }
     engine.embedder.on = a.embeddings || a.reranking

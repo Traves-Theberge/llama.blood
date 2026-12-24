@@ -1,0 +1,149 @@
+/// Sound files and audio models, compared with what llama.cpp makes of them.
+namespace bllama.sound_tests
+
+@derive(std.Json)
+struct Case { name: str, file: str, count: u64, samples: str, vectors: str }
+
+fn cases() -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Vec<Case>>(std.sys.Fs.read_text("parity/fixtures/golden/ref_sound.json")?)?
+}
+
+fn hash(values: [f32]) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for v in values { bytes.push_u32_le(v.to_bits()) }
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+
+test "sounds have the same samples as in llama.cpp" {
+    provide { std.sys.Host } {
+        let (read, refused): (u64, u64) = (0, 0)
+        for c in cases()? {
+            match try { bllama.sound.read(bllama.server.from_base64(c.file))? } {
+                .Ok(x) => {
+                    assert x.len() == c.count && hash(x) == c.samples
+                    read += 1
+                },
+                .Err(_) => {
+                    assert c.count == 0
+                    refused += 1
+                },
+            }
+        }
+        assert read > 40 && refused > 0
+    }
+}
+
+test "an audio model gives the same vectors as in llama.cpp, on any number of threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let file = bllama.testing_tests.model("arch/hearing.gguf")?
+        let seen: u64 = 0
+        for threads in [1u64, 2, 5] {
+            let l = bllama.vision.Listener.load(file, bllama.loader.open_vision(file)?, threads)?
+            assert l.vectors() == 187 && l.out_width == 48
+            for c in cases()? {
+                if c.vectors.is_empty() { continue }
+                let all: Vec<f32> = []
+                for piece in l.pieces(bllama.sound.read(bllama.server.from_base64(c.file))?) { for v in l.encode(file, piece) { all.push(v) } }
+                assert hash(all) == c.vectors
+                seen += 1
+            }
+        }
+        assert seen == 6
+    }
+}
+
+/// Whether the file is refused, and not with a crash.
+fn is_refused(file: [u8]) -> bool {
+    let info = bllama.loader.open_vision(file) catch { _ => return true }
+    (try { let _ = bllama.vision.Listener.load(file, info, 2)? }) is .Err(_)
+}
+
+test "audio models with something wrong are refused" {
+    provide { std.sys.Host } {
+        let file = bllama.testing_tests.model("arch/hearing.gguf")?
+        assert !is_refused(file)
+        for name in ["clip.audio.num_mel_bins", "clip.audio.embedding_length", "clip.audio.attention.head_count", "clip.audio.feed_forward_length",
+            "clip.audio.block_count", "clip.audio.projector.stack_factor"] {
+            let at = std.bytes.find(file, 0, file.len(), std.bytes.of_str(name)) + name.len() + 4
+            assert at < file.len()
+            for value in [0u32, 1, 7, 64, 4096, 65536, 0x7fffffff, 0xffffffff] {
+                let changed = file.clone()
+                for i in 0..4u64 { changed[at + i] = (value >> (i * 8).to_u32() & 0xff).to_u8() }
+                assert is_refused(changed) || value == 1 && name.ends_with("block_count") || value == 1 && name.ends_with("head_count")
+            }
+        }
+        for n in [0u64, 4, 100, 1000, file.len() / 2, file.len() - 1] { assert is_refused(file[0..n]) }
+        assert is_refused(bllama.testing_tests.model("arch/llama-bias.gguf")?) && is_refused(bllama.testing_tests.model("arch/vision.gguf")?)
+    }
+}
+
+test "damaged audio models never crash" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let whole = bllama.testing_tests.model("arch/hearing.gguf")?
+        let header = bllama.loader.open_vision(whole)?.header_end
+        let random = bllama.mt19937.Random.new(11)
+        let ran: u64 = 0
+        for _i in 0..8000u32 {
+            let file = whole.clone()
+            for _j in 0..1 + random.next() % 3 { file[random.next().to_u64() % header] = (random.next() & 255).to_u8() }
+            let info = bllama.loader.open_vision(file) catch { _ => continue }
+            if try { bllama.vision.Listener.load(file, info, 1)? } is .Ok(l) {
+                if ran >= 30 { continue }
+                for piece in l.pieces([0.25f32, -0.5, 0.125]) { assert l.encode(file, piece).len() == l.vectors() * l.out_width }
+                ran += 1
+            }
+        }
+        assert ran > 20
+    }
+}
+
+test "damaged sounds never crash" {
+    provide { std.sys.Host } {
+        let all = cases()?
+        let random = bllama.mt19937.Random.new(3)
+        let read: u64 = 0
+        for _i in 0..6000u32 {
+            let bytes = bllama.server.from_base64(all[random.next().to_u64() % (all.len() - 1)].file)
+            for _j in 0..random.next() % 6 {
+                let reach = if random.next() % 2 == 0 { std.num.min(bytes.len(), 64u64) } else { bytes.len() }
+                bytes[random.next().to_u64() % reach] = (random.next() & 255).to_u8()
+            }
+            if random.next() % 4 == 0 { bytes.truncate(random.next().to_u64() % bytes.len()) }
+            // Headers that promise hours of sound are slow to follow, and nothing new.
+            if try { bllama.sound.read(bytes)? } is .Ok(x) {
+                assert !x.is_empty()
+                read += 1
+            }
+        }
+        assert read > 1000
+    }
+}
+
+struct Quiet { halted: bool }
+
+impl bllama.server.Listener for Quiet {
+    fn halt(q: Quiet, _now: u64) -> std.Option<bllama.server.Halt> { if q.halted { .Some(.Cancelled) } else { .None } }
+    fn hurry(mut _q: Quiet, _slot: u64) -> bool { false }
+    fn progress(mut _q: Quiet, _reply: u64, _p: bllama.server.Progress, _so_far: std.Option<bllama.server.Ending>) {}
+    fn done(mut _q: Quiet, _reply: u64, _e: bllama.server.Ending, _verbose: str) fails { bllama.server.ApiError } {}
+    fn text(mut _q: Quiet, _reply: u64, _piece: bllama.server.Piece) fails { bllama.server.ApiError } {}
+}
+
+test "a prompt can end with a sound, which llama-server can't answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
+        let now = bllama.strftime.Moment.now()
+        let e = bllama.server.Engine.load(bllama.testing_tests.model("arch/llama-bias.gguf")?, "bias", 512, false, bllama.server.ChatOptions.standard(), now)?
+        e.add_senses(bllama.testing_tests.model("arch/hearing.gguf")?, "<sound>", 1)?
+        let file = ""
+        for c in cases()? { if !c.vectors.is_empty() { file = c.file.clone() } }
+        let body = "{\"prompt\":{\"prompt_string\":\"Once<sound>\",\"multimodal_data\":[\"$file\"]},\"n_predict\":5,\"temperature\":0,\"ignore_eos\":true}"
+        let work = e.read_text(std.bytes.of_str(body), .Raw, 7, b"key")?
+        let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 0)]
+        let quiet = Quiet { halted: false }
+        let first = e.generate(mut s, work.jobs[0], mut quiet)?
+        assert first[0].ending.generated == 5 && first[0].ending.cached == 0
+        // The second time, the start is in the cache.
+        let again = e.generate(mut s, work.jobs[0], mut quiet)?
+        assert again[0].written.text == first[0].written.text && again[0].ending.cached > 0
+    }
+}
