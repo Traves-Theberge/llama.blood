@@ -1,0 +1,166 @@
+/// Text from models that see a whole text at once and guess its masked tokens, a few in each step.
+///
+/// Follows `examples/diffusion/diffusion.cpp` in llama.cpp, so the same seed gives the same text.
+namespace bllama.diffusion
+
+/// Which guesses to keep first.
+@derive(Copy, Eq, Show)
+pub enum Choice {
+    /// Any, by chance.
+    Origin,
+    /// Where the odds are spread out the most. llama.cpp means to do the opposite.
+    Entropy,
+    /// Where the best token leads the next one the most.
+    Margin,
+    /// Any, by chance, but as many as the schedule says.
+    Random,
+    /// The likeliest tokens.
+    Confidence,
+}
+
+/// Tokens whose logits are in memory at the same time. A text's logits can take gigabytes.
+const TOGETHER: u64 = 96
+
+pub const CHOICES: [Choice; 5] = [.Origin, .Entropy, .Margin, .Random, .Confidence]
+
+pub struct Plan {
+    pub steps: u64,
+    /// Tokens of the whole text, with the prompt.
+    pub length: u64,
+    pub choice: Choice,
+    pub seed: u32,
+    /// 0 or less leaves the odds as they are.
+    pub temp: f32,
+    pub top_k: i64,
+    pub top_p: f32,
+    /// How steps differ in how many tokens they fill in: this is for Dream and similar models, and usually 0.001.
+    pub eps: f32,
+    /// Fills in this many tokens after another instead, as for LLaDA. Then `eps` isn't used.
+    pub block: u64,
+    /// Whether to add noise to the logits. Like llama.cpp, this only changes those of the first token.
+    pub noisy: bool,
+}
+
+@derive(Show)
+pub enum PlanError {
+    /// The model doesn't see a whole text at once, or its file doesn't say which token stands for a masked one.
+    NotForThis,
+    /// The prompt is empty or leaves no room.
+    BadLength,
+    /// The text or the steps can't be divided evenly among the blocks.
+    BadBlocks,
+    BadSettings,
+    Model { why: bllama.model.ModelError },
+}
+
+/// The token that stands for one that isn't known yet.
+pub fn mask(file: [u8]) -> std.Option<u32> { gguf.get_u32(file, "tokenizer.ggml.mask_token_id") }
+
+/// Continues `prompt` up to `plan.length` tokens and returns all of them. `watch` gets the text before every step, in which `mask`
+/// still has the place of some tokens.
+pub fn generate(
+    m: bllama.model.Model, file: [u8], t: bllama.tokenizer.Tokenizer, plan: Plan, prompt: [u32], watch: |[u32], u64| -> (),
+) -> Vec<u32> needs { bllama.backend.ComputeBackend } fails { PlanError } {
+    let .Some(mask) = mask(file) else { fail .NotForThis }
+    if !m.config.sees_all || mask.to_u64() >= m.config.vocab { fail .NotForThis }
+    if prompt.is_empty() || prompt.len() >= plan.length { fail .BadLength }
+    let blocks = if plan.block == 0 { 1 } else { plan.length / plan.block }
+    if plan.steps == 0 || plan.block != 0 && (plan.length % plan.block != 0 || plan.steps % blocks != 0) { fail .BadBlocks }
+    let steps = plan.steps / blocks
+
+    let sampler = plan.sampler(t)?
+    let random = bllama.mt19937.Random.new(plan.seed)
+    // What each token's logits say is about the next one, unless the file says otherwise.
+    let shifts = gguf.get_bool(file, "diffusion.shift_logits") ?? true
+    let text = prompt.to_vec()
+    while text.len() < plan.length { text.push(mask) }
+    let session = bllama.model.Session.new(m.config, plan.length)
+    for b in 0..blocks {
+        let (from, to) = if plan.block == 0 { (0u64, plan.length) }
+            else { (prompt.len() + b * plan.block, std.num.min(prompt.len() + (b + 1) * plan.block, plan.length)) }
+        let hidden: u64 = 0
+        for i in from..to { if text[i] == mask { hidden += 1 } }
+        for step in 0..steps {
+            watch(text, b * steps + step)
+            let states = m.states(file, mut session, text, true) catch { e => fail .Model { why: e } }
+            let places: Vec<u64> = []
+            for i in from..to { if text[i] == mask { places.push(i) } }
+            if places.is_empty() { break }
+            let first: Vec<f32> = []
+            if plan.noisy && plan.temp > 0.0 {
+                first = m.guess(file, states, [0])
+                add_noise(mut first, plan.temp, mut random)
+            }
+            let count = if plan.block == 0 { due(step, steps, places.len(), plan.eps) } else { hidden / steps + (if step < hidden % steps { 1 } else { 0 }) }
+            if plan.choice == .Origin {
+                let share = count.to_f32() / places.len().to_f32()
+                places.retain({ _ => random.next_f32() < share })
+            }
+            let guesses: Vec<Guess> = []
+            let start: u64 = 0
+            while start < places.len() {
+                let some = places[start..std.num.min(start + TOGETHER, places.len())]
+                let sources: Vec<u64> = []
+                for i in some { sources.push(if shifts { i - 1 } else { i }) }
+                let logits = m.guess(file, states, sources)
+                for k in 0..some.len() {
+                    let own = logits[k * m.config.vocab..(k + 1) * m.config.vocab]
+                    let id = sampler.pick(if sources[k] == 0 && !first.is_empty() { first[..] } else { own })
+                    let trust = if plan.choice == .Random { random.next_f32() } else { trust(sampler.candidates, id, plan.choice) }
+                    guesses.push(Guess { place: some[k], id, trust })
+                }
+                start += TOGETHER
+            }
+            let kept = if plan.choice == .Origin { guesses.len() } else { std.num.min(count, guesses.len()) }
+            // Equal ones stay in the order of the text.
+            guesses.sort_by({ a, b => if a.trust > b.trust { .Less } else if a.trust < b.trust { .Greater } else { a.place.cmp(b.place) } })
+            for g in guesses[..kept] { text[g.place] = g.id }
+        }
+    }
+    text
+}
+
+struct Guess { place: u64, id: u32, trust: f32 }
+
+fn Plan.sampler(p: Plan, t: bllama.tokenizer.Tokenizer) -> bllama.sampler.Sampler fails { PlanError } {
+    let settings = bllama.sampler.Settings {
+        seed: p.seed, top_k: p.top_k, top_p: p.top_p, temp: if p.temp > 0.0 { p.temp } else { 1.0 }, ..bllama.sampler.Settings.standard()
+    }
+    let chain = bllama.sampler.Chain { steps: [.TopK, .TopP, .Temperature], min_keep: 1, ..bllama.sampler.Chain.standard() }
+    let s = bllama.sampler.Sampler.with(settings, chain, t) catch { _ => fail .BadSettings }
+    s.biases.clear()
+    s.weigh = true
+    s
+}
+
+/// How many of the `left` masked tokens to fill in now, if that depends on the time.
+fn due(step: u64, steps: u64, left: u64, eps: f32) -> u64 {
+    if step + 1 >= steps { return left }
+    let now = 1.0f32 - step.to_f32() / steps.to_f32() * (1.0f32 - eps)
+    let next = 1.0f32 - (step + 1).to_f32() / steps.to_f32() * (1.0f32 - eps)
+    std.num.max((left.to_f32() * (1.0f32 - next / now)).to_i64(), 0).to_u64()
+}
+
+/// How sure a guess is, by the odds of all candidates.
+fn trust(all: [bllama.sampler.Candidate], id: u32, choice: Choice) -> f32 {
+    match choice {
+        .Entropy => {
+            let sum: f32 = 0.0
+            for c in all { sum += c.p * bllama.mathf.log(c.p + 0.0000000001) }
+            -sum
+        },
+        .Margin => if all.len() > 1 { all[0].p - all[1].p } else { all[0].p },
+        _ => {
+            for c in all { if c.id == id { return c.p } }
+            0.0
+        },
+    }
+}
+
+/// Makes unlikely tokens win now and then.
+fn add_noise(mut logits: [f32], temp: f32, mut random: bllama.mt19937.Random) {
+    for v in mut logits {
+        let noise = std.num.max(random.next_f64(), 0.00000000000000000001)
+        v = (bllama.mathf.libm_exp(v).to_f64() / std.f64.pow(-bllama.mathf.log_f64(noise), temp.to_f64())).to_f32()
+    }
+}

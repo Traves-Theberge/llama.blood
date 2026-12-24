@@ -15,17 +15,19 @@ pub struct Matrix {
     pub kind: u32,
     /// See `bllama.quant.is_interleaved`.
     pub interleaved: bool,
+    /// Whether llama.cpp multiplies it by several vectors at once, which rounds sums differently. See `bllama.vision.multiply_batch`.
+    pub batched: bool,
     /// Bytes per row.
     pub stride: u64,
 }
 
 /// Stands for a matrix that a layer doesn't have.
-pub const NOTHING: Matrix = Matrix { span: gguf.Span { offset: 0, len: 0 }, kind: bllama.quant.F32, interleaved: false, stride: 0 }
+pub const NOTHING: Matrix = Matrix { span: gguf.Span { offset: 0, len: 0 }, kind: bllama.quant.F32, interleaved: false, batched: false, stride: 0 }
 
 /// `count` rows from `first` on, as a matrix that rounds sums like the whole one.
 pub fn Matrix.rows(m: Matrix, first: u64, count: u64) -> Matrix {
     let span = gguf.Span { offset: m.span.offset + first * m.stride, len: count * m.stride }
-    Matrix { span, kind: m.kind, interleaved: m.interleaved, stride: m.stride }
+    Matrix { span, kind: m.kind, interleaved: m.interleaved, batched: m.batched, stride: m.stride }
 }
 
 /// Finds a tensor and checks it has exactly `cols` by `rows` elements in a format we can read.
@@ -42,7 +44,7 @@ pub fn stack(
     if t.dims[0] != cols || t.dims[1] != rows || t.dims[2] != count || t.dims[3] != 1 { fail .BadShape }
     let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
     if rows == 0 || count == 0 { fail .BadShape }
-    Matrix { span, kind: t.elem_type, interleaved: bllama.quant.is_interleaved(t.elem_type, rows), stride: span.len / rows / count }
+    Matrix { span, kind: t.elem_type, interleaved: bllama.quant.is_interleaved(t.elem_type, rows), batched: false, stride: span.len / rows / count }
 }
 
 /// Finds a normalization vector, which ggml always stores as F32.

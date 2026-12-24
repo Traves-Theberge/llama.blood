@@ -107,6 +107,12 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
 - [x] **Tokenizers for them:** 91 of llama.cpp's 100 names of BPE pre-tokenizers, with the regular expressions that `parity/gen_splitters.py` takes from its source
   - Passed 2026-12-24: `text-suite --only split` finds all 156,000 random texts split into the same words, and `--only tokens` finds the same tokens for 2,752,432 texts in 16 real vocabularies: random ones, and every token on its own and between other words
   - Refused: `gemma4`, `granite-embed-multi-311m`, `mmbert`, `sarvam-moe`, `whitespace`, `domyn-small`, `kimi-k2`, `nemotron-3.5-embed` and `soprano`
+- [x] **4 architectures that fill in masked tokens:** `dream`, `llada`, `llada-moe` and `rnd1`, and `bllama-diffusion-cli`. They see the whole text at once, so they bring llama.cpp's products for several vectors at a time, which round differently from those for one
+  - Passed 2026-12-24: `parity-suite --tier exact` on all 178 models, on the CPU and with `--gpu-layers 999`, where the tiny `mpt` and these 4 had no layers on the GPU. All 211 tests and 13 GPU tests pass, and WebAssembly gives the same tokens for 3 models
+  - Passed 2026-12-24: with F32, F16 and Q8_0 weights, 240 of 240 texts have the same tokens as those of llama.cpp's `diffusion_generate`, over random settings: all 5 ways to choose tokens, both schedules, noise, and top-k, top-p and temperature. `tests/diffusion_tests.blood` keeps 60 more from `parity/ref_diffusion.cpp`
+  - Not the same: `Q4_K` and the other types that llama.cpp packs for several vectors may differ in the last digits here. No full-size model was tried
+- [x] **Tokenizers:** `bert` (WordPiece) and `t5` (unigrams, with SentencePiece's rules for normalizing text)
+  - Passed 2026-12-24: 356 texts have the same tokens as in llama.cpp, with and without special ones, for the vocabularies of BGE and of XLM-RoBERTa (Nomic Embed 2). `text-suite --only tokens` finds the same tokens for 601,140 more: random ones, and every token on its own and between other words
 - [x] **Mixture-of-experts models:** `qwen2moe`, `qwen3moe` and Mixtral's form of `llama`
   - Passed 2026-12-23: `parity-suite --tier exact` reports `max_abs_diff 0.0` over 384 steps for a tiny model of each kind, and context shifts match. No full-size model was tried
 - [x] **More tensor types:** `BF16`, `Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, the IQ types, `TQ1_0`, `TQ2_0` and `MXFP4`

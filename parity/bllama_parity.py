@@ -1964,6 +1964,10 @@ def cache_script(rng: random.Random, n_ctx: int, full: bool, short: bool) -> lis
     return steps
 
 
+# Architectures in which every token sees the whole text, so that there is no next token.
+SEES_ALL = {"dream", "llada", "llada-moe", "rnd1"}
+
+
 def cmd_dump_cache(args: argparse.Namespace) -> int:
     """Run context shifts, truncations and clears in llama.cpp and record a hash of the logits after each."""
     import llama_cpp  # type: ignore
@@ -1976,6 +1980,15 @@ def cmd_dump_cache(args: argparse.Namespace) -> int:
         llm = Llama(model_path=model, n_ctx=256, logits_all=True, type_k=0, type_v=0, verbose=False)
         memory = llama_cpp.llama_get_memory(llm.ctx)
         steps = []
+        if llm.metadata["general.architecture"] in SEES_ALL:
+            for count in (1, 2, 3, 33, 100, 256):
+                tokens = [rng.randrange(llm.n_vocab()) for _ in range(count)]
+                digest = hashlib.sha256(read_whole(llm, tokens).astype("<f4").tobytes())
+                steps.append({"op": "read", "a": 0, "b": 0, "tokens": tokens, "logits_sha256": digest.hexdigest()})
+            runs.append({"model": Path(model).as_posix().split("models/")[-1], "ctx": llm.n_ctx(), "steps": steps})
+            print(f"{Path(model).name}: {len(steps)} texts")
+            llm.close()
+            continue
         # llama.cpp divides by zero if it shifts a model with layers that have no keys, and refuses to shift some others.
         shifts = bool(llama_cpp.llama_memory_can_shift(memory))
         if shifts and Path(model).stat().st_size < 100_000_000:
@@ -2069,6 +2082,38 @@ SUITE_PROMPTS = [
 ]
 
 
+def read_whole(llm: Any, tokens: list[int]) -> Any:
+    """The logits of every token of a text evaluated as one batch. llama-cpp-python can't do it for models without a cache."""
+    import llama_cpp  # type: ignore
+    import numpy as np  # type: ignore
+
+    batch = llama_cpp.llama_batch_init(len(tokens), 0, 1)
+    batch.n_tokens = len(tokens)
+    for i, token in enumerate(tokens):
+        batch.token[i], batch.pos[i], batch.n_seq_id[i], batch.logits[i] = token, i, 1, 1
+        batch.seq_id[i][0] = 0
+    if llama_cpp.llama_decode(llm.ctx, batch) != 0:
+        raise ValueError("llama_decode failed")
+    llama_cpp.llama_batch_free(batch)
+    logits = np.ctypeslib.as_array(llama_cpp.llama_get_logits(llm.ctx), shape=(len(tokens), llm.n_vocab()))
+    return np.array(logits, dtype=np.float32)
+
+
+def whole_text_jobs(llm: Any, max_tokens: int) -> tuple[list[dict[str, Any]], list[Any]]:
+    """Texts of different lengths, and the logits of all their tokens."""
+    rng = random.Random(0)
+    jobs, refs = [], []
+    for index, prompt in enumerate(SUITE_PROMPTS):
+        tokens = llm.tokenize(prompt.encode("utf-8"), add_bos=True, special=False)
+        if not tokens:
+            continue
+        # The first two stay as short as they are, one with a single token. The others go on at random.
+        extra = [rng.randrange(llm.n_vocab()) for _ in range(min(index * max_tokens // 2 if index > 1 else 0, llm.n_ctx() - len(tokens)))]
+        refs.extend(read_whole(llm, tokens + extra))
+        jobs.append({"prompt": prompt, "prompt_tokens": tokens, "generated_tokens": extra})
+    return jobs, refs
+
+
 def cmd_parity_suite(args: argparse.Namespace) -> int:
     """Teacher-force llama.cpp's greedy tokens through bllama and compare logits at every step."""
     import numpy as np  # type: ignore
@@ -2078,7 +2123,10 @@ def cmd_parity_suite(args: argparse.Namespace) -> int:
         model_path=args.model, n_ctx=args.n_ctx, logits_all=True, type_k=0, type_v=0, verbose=False
     )
     jobs, refs = [], []
-    for prompt in SUITE_PROMPTS:
+    whole = llm.metadata["general.architecture"] in SEES_ALL
+    if whole:
+        jobs, refs = whole_text_jobs(llm, args.max_tokens)
+    for prompt in [] if whole else SUITE_PROMPTS:
         tokens = llm.tokenize(prompt.encode("utf-8"), add_bos=True, special=False)
         if not tokens:
             continue  # an empty prompt for a model without a BOS token: nothing to evaluate

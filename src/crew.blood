@@ -215,7 +215,8 @@ fn cells(n: u64) -> Vec<Cell> {
 pub fn Crew.multiply(
     c: Crew, mut out: [f32], mut scratch: Vec<bllama.quant.Activations>, file: [u8], m: bllama.weights.Matrix, x: [f32],
 ) {
-    let alone = c.size == 1 || x.len() > MAX_X || out.len() * x.len() < MIN_ELEMENTS
+    // The helpers only round like llama.cpp does for one vector.
+    let alone = c.size == 1 || m.batched || x.len() > MAX_X || out.len() * x.len() < MIN_ELEMENTS
     // Another conversation may be using the crew.
     if alone || c.taken.swap(true, .Acquire) {
         bllama.backend.multiply(mut out, mut scratch, file, m, x, 1)
@@ -311,7 +312,13 @@ pub layer Shared(crew: Crew): bllama.backend.ComputeBackend needs { std.tasks.Ta
         if count == 1 {
             crew.multiply(mut out, mut scratch, file, m, x)
         } else {
-            bllama.backend.multiply(mut out, mut scratch, file, m, x, count)
+            let (rows, cols) = (out.len() / count, x.len() / count)
+            let few = (count + crew.size * 12 - 1) / (crew.size * 12) * 12
+            std.tasks.par_for_chunks_mut(mut out, few * rows) { i, mut part =>
+                let n = part.len() / rows
+                let own: Vec<bllama.quant.Activations> = []
+                bllama.backend.multiply(mut part, mut own, file, m, x[i * few * cols..(i * few + n) * cols], n)
+            }
         }
     }
     fn rope(mut x: [f32], pos: i64, head_dim: u64, rope: bllama.backend.Rope) -> () { bllama.backend.rotate(mut x, pos, head_dim, rope) }

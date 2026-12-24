@@ -2,7 +2,7 @@
 namespace bllama.model
 
 @derive(Copy, Eq, Show)
-pub enum ModelError { MissingKey, Unsupported, BadShape, MissingTensor, ContextFull, UnknownToken }
+pub enum ModelError { MissingKey, Unsupported, BadShape, MissingTensor, ContextFull, UnknownToken, ReadsWhole }
 
 /// Most tokens that `Model.feed` runs through a layer before the next layer.
 pub const BATCH: u64 = 512
@@ -15,6 +15,8 @@ const GROUP: u64 = 32
 pub struct Norm { weights: Option<gguf.Span>, bias: Option<gguf.Span> }
 
 pub struct Layer {
+    /// Whether it is for several tokens of a model that sees all of a text at once. See `Layer.for_batch`.
+    batched: bool,
     heads: u64,
     kv_heads: u64,
     look: Look,
@@ -57,6 +59,29 @@ pub struct Layer {
     start_scale: f32,
     /// For the result of a round's last layer. See `Config.round`.
     round_norm: Option<Norm>,
+}
+
+/// The layer as llama.cpp computes it for several tokens at once. The experts are the same.
+fn Layer.for_batch(w: Layer) -> Layer {
+    let w = w.clone()
+    w.batched = true
+    w.q.batched = true
+    w.k.batched = true
+    w.v.batched = true
+    w.attn_out.batched = true
+    if w.network is .Some(n) {
+        let n = n.clone()
+        n.up.batched = true
+        n.down.batched = true
+        if n.gate is .Some(gate) { n.gate = .Some(bllama.weights.Matrix { batched: true, ..gate }) }
+        w.network = .Some(n)
+    }
+    if w.experts is .Some(e) {
+        let e = e.clone()
+        e.router.batched = true
+        w.experts = .Some(e)
+    }
+    w
 }
 
 /// Values in all of a token's queries.
@@ -155,7 +180,7 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
         embedding_norm: if arch == "bloom" || arch == "talkie" { .Some(read_norm(file, info, config, "token_embd_norm", dim)?) } else { .None },
         output_norm: read_norm(file, info, config, "output_norm", dim)?,
         output: if tied { embedding } else { bllama.weights.matrix(file, info, "output.weight", dim, config.vocab)? },
-        output_bias: bllama.weights.optional(file, info, "output.bias", config.vocab)?,
+        output_bias: if config.adds_all { bllama.weights.optional(file, info, "output.bias", config.vocab)? } else { .None },
     }
 }
 
@@ -332,6 +357,7 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         }
     }
     let layer = Layer {
+        batched: false,
         attn_norm: .None, ffn_norm: .None,
         q, k, v, packer,
         heads: size.heads, kv_heads: size.kv_heads, look,
@@ -343,7 +369,7 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         q_norm: .None, k_norm: .None, attn_late_norm: .None, attn_post_norm: .None, ffn_post_norm: .None,
         q_bias, k_bias, v_bias,
         // llama.cpp doesn't add this in layers that only multiply.
-        attn_out_bias: if look == .Attends { bllama.weights.optional(file, info, "blk.$l.attn_output.bias", dim)? } else { .None },
+        attn_out_bias: if look == .Attends && c.adds_all { bllama.weights.optional(file, info, "blk.$l.attn_output.bias", dim)? } else { .None },
         sinks: read_numbers(file, if c.has_sinks { .Some(bllama.weights.norm(file, info, "blk.$l.attn_sinks.weight", c.heads)?) } else { .None }),
         windowed: c.windowed[at],
         rotated: c.rotated[at],
@@ -408,9 +434,9 @@ fn read_network(file: [u8], info: gguf.Info, c: Config, l: u64, hidden: u64) -> 
         hidden,
         gate, up,
         down: bllama.weights.matrix(file, info, "blk.$l.ffn_down.weight", hidden, dim)?,
-        gate_bias: bllama.weights.optional(file, info, "blk.$l.ffn_gate.bias", hidden)?,
-        up_bias: bllama.weights.optional(file, info, "blk.$l.ffn_up.bias", hidden)?,
-        down_bias: bllama.weights.optional(file, info, "blk.$l.ffn_down.bias", dim)?,
+        gate_bias: if c.adds_all { bllama.weights.optional(file, info, "blk.$l.ffn_gate.bias", hidden)? } else { .None },
+        up_bias: if c.adds_all { bllama.weights.optional(file, info, "blk.$l.ffn_up.bias", hidden)? } else { .None },
+        down_bias: if c.adds_all { bllama.weights.optional(file, info, "blk.$l.ffn_down.bias", dim)? } else { .None },
         late_norm: if c.norms_late { .Some(read_norm(file, info, c, "blk.$l.ffn_sub_norm", hidden)?) } else { .None },
         curve: .None,
         limit: 0.0,
@@ -621,6 +647,7 @@ fn Session.divide(mut s: Session, c: Config, n: u64) {
 /// Runs one token through the model and updates `s.logits`.
 pub fn Model.forward(m: Model, file: [u8], mut s: Session, token: u32) -> ()
 needs { bllama.backend.ComputeBackend } fails { ModelError } {
+    if m.config.sees_all { fail .ReadsWhole }
     m.check(s, [token])?
     if !m.run(file, mut s, [token], [], true)? { m.judge(file, mut s) }
     m.finish(file, mut s.logits)
@@ -629,6 +656,7 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
 /// Like `forward`, but with a vector instead of a token.
 pub fn Model.forward_vector(m: Model, file: [u8], mut s: Session, vector: [f32]) -> ()
 needs { bllama.backend.ComputeBackend } fails { ModelError } {
+    if m.config.sees_all { fail .ReadsWhole }
     if vector.len() != m.config.dim { fail .BadShape }
     if m.room(s) == 0 { fail .ContextFull }
     if !m.run(file, mut s, [], vector, true)? { m.judge(file, mut s) }
@@ -654,6 +682,7 @@ fn Model.finish(m: Model, file: [u8], mut logits: [f32]) {
 /// or if they don't all fit.
 pub fn Model.feed(m: Model, file: [u8], mut s: Session, tokens: [u32]) -> ()
 needs { bllama.backend.ComputeBackend } fails { ModelError } {
+    if m.config.sees_all { fail .ReadsWhole }
     m.check(s, tokens)?
     let start: u64 = 0
     while start < tokens.len() {
@@ -668,6 +697,7 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
 pub fn Model.feed_vectors(m: Model, file: [u8], mut s: Session, vectors: [f32]) -> ()
 needs { bllama.backend.ComputeBackend } fails { ModelError } {
     let dim = m.config.dim
+    if m.config.sees_all { fail .ReadsWhole }
     if vectors.len() % dim != 0 { fail .BadShape }
     let count = vectors.len() / dim
     if count > m.room(s) { fail .ContextFull }
@@ -731,6 +761,7 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
             window_reach.push(bllama.backend.Reach { cells: s.window_cells.end(), holes: s.window_cells.hidden(pos), gaps: [] })
         }
     }
+    if c.sees_all { for r in mut reach { r.cells = s.cells.end() } }
     s.divide(c, count)
 
     let row_bytes = m.embedding.span.len / c.vocab
@@ -764,8 +795,10 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     let room = if judges { s.logits.len() } else { 0 }
     let done = bllama.backend.ComputeBackend.layers(m, file, mut s.groups, mut s.cache, s.rope, batch, mut s.logits.slice_mut(0, room))
     if done == 0 { s.edits += 1 }
+    let batched: Vec<Layer> = []
+    if c.sees_all && count > 1 { for w in m.layers { batched.push(w.for_batch()) } }
     for l in done..c.layers {
-        let w: view Layer = m.layers[l]
+        let w: view Layer = if batched.is_empty() { m.layers[l] } else { batched[l] }
         let kind: u64 = if w.windowed { 1 } else { 0 }
         let sight: view Sight = batch.sights[kind]
         bllama.backend.ComputeBackend.project(mut s.groups, file, w, c, if w.windowed { c.window_rope } else { s.rope }, start)
@@ -979,7 +1012,8 @@ fn normalize_all(mut x: [f32], file: [u8], norm: Option<Norm>, c: Config, len: u
 /// Attention, once the cache holds the whole batch.
 pub fn Group.attend(mut g: Group, w: Layer, c: Config, cache: [bllama.backend.HeadCache], reach: [bllama.backend.Reach]) {
     if w.look != .Attends { return }
-    bllama.backend.attend(mut g.attn, g.q, cache, c.shape(w.heads, w.kv_heads), w.sinks, reach[g.first..g.first + g.count])
+    let (shape, some) = (c.shape(w.heads, w.kv_heads), reach[g.first..g.first + g.count])
+    if w.batched { bllama.backend.attend_batch(mut g.attn, g.q, cache, shape, w.sinks, some) } else { bllama.backend.attend(mut g.attn, g.q, cache, shape, w.sinks, some) }
 }
 
 /// The rest of a layer after `attend`: its last matrix and the feed-forward network.

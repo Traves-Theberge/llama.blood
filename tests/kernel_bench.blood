@@ -55,7 +55,7 @@ fn run_matrix(mut b: std.perf.Bencher, kind: u32, row_bytes: u64) -> u64 {
     let scratch: Vec<bllama.quant.Activations> = []
     let m = bllama.weights.Matrix {
         kind: kind.black_box(), span: gguf.Span { offset: 0, len: file.len() },
-        interleaved: bllama.quant.is_interleaved(kind, 768), stride: row_bytes,
+        interleaved: bllama.quant.is_interleaved(kind, 768), batched: false, stride: row_bytes,
     }
     while b.step() { bllama.backend.multiply(mut out, mut scratch, file, m, x, 32) }
     out[0].to_bits().to_u64()

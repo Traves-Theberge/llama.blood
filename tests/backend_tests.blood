@@ -20,7 +20,7 @@ test "matvec covers whole blocks and the tail" {
             for r in 0..3u64 { for c in 0..cols { w.push(((r + 1) * c).to_f32()) } }
             let out: [f32; 3] = [9.0, 9.0, 9.0]
             let file = le(w)
-            let m = bllama.weights.Matrix { span: gguf.Span { offset: 0, len: file.len() }, kind: bllama.quant.F32, interleaved: false, stride: cols * 4 }
+            let m = bllama.weights.Matrix { span: gguf.Span { offset: 0, len: file.len() }, kind: bllama.quant.F32, interleaved: false, batched: false, stride: cols * 4 }
             bllama.backend.ComputeBackend.matmul(mut out, mut [], file, m, x, 1)
             for r in 0..3u64 { assert out[r] == ((r + 1) * sum).to_f32() }
         }

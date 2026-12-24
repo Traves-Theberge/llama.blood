@@ -1,0 +1,220 @@
+/// The vocabularies of T5, XLM-RoBERTa and similar models (`t5` in GGUF files): of all ways to split a text into tokens, they
+/// use the one whose scores add up to the most. And a way to look up which tokens a text starts with.
+namespace bllama.unigram
+
+/// What a token that isn't in the vocabulary scores below the worst one that is.
+const PENALTY: f32 = 10.0
+
+/// The longest text, in bytes, that one normalized character may turn into. Real ones need 33 at most.
+const MAX_REPLACEMENT: u64 = 1024
+
+const ESCAPED_SPACE: str = "\u{2581}"
+
+/// Some tokens in the order of their texts, so that those with the same start are next to each other.
+pub struct Prefixes { order: Vec<u32> }
+
+/// The tokens that start with what was read so far.
+@derive(Copy)
+struct Range { from: u64, to: u64 }
+
+pub fn Prefixes.new(pieces: [str], move ids: Vec<u32>) -> Prefixes {
+    ids.sort_by({ a, b => pieces[a.to_u64()].cmp(pieces[b.to_u64()]) })
+    Prefixes { order: ids }
+}
+
+/// Of the tokens in `r`, which have the same first `depth` bytes, those that go on with `b`.
+fn Prefixes.narrow(p: Prefixes, pieces: [str], r: Range, depth: u64, b: u8) -> Range {
+    Range { from: p.first(pieces, r, depth, b.to_u32()), to: p.first(pieces, r, depth, b.to_u32() + 1) }
+}
+
+/// Where the tokens in `r` that go on with at least `least` start.
+fn Prefixes.first(p: Prefixes, pieces: [str], r: Range, depth: u64, least: u32) -> u64 {
+    let low = r.from
+    let high = r.to
+    while low < high {
+        let mid = (low + high) / 2
+        let piece: view str = pieces[p.order[mid].to_u64()]
+        // One that ends here comes first.
+        if piece.len() == depth || piece.byte(depth).to_u32() < least { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// The token with exactly the `depth` bytes that all in `r` start with.
+fn Prefixes.whole(p: Prefixes, pieces: [str], r: Range, depth: u64) -> std.Option<u32> {
+    if r.from < r.to && pieces[p.order[r.from].to_u64()].len() == depth { .Some(p.order[r.from]) } else { .None }
+}
+
+/// The longest token that `text` starts with.
+pub fn Prefixes.longest(p: Prefixes, pieces: [str], text: [u8]) -> std.Option<u32> {
+    let best: std.Option<u32> = .None
+    let r = Range { from: 0, to: p.order.len() }
+    for i in 0..text.len() {
+        r = p.narrow(pieces, r, i, text[i])
+        if r.from == r.to { break }
+        if p.whole(pieces, r, i + 1) is .Some(id) { best = .Some(id) }
+    }
+    best
+}
+
+pub struct Unigram {
+    tokens: Prefixes,
+    /// Tokens that users added, which stay as they are.
+    added: Prefixes,
+    unknown: u32,
+    unknown_score: f32,
+    /// How to normalize characters: a trie in SentencePiece's packed form, and the texts it leads to.
+    trie: Vec<u32>,
+    texts: Vec<u8>,
+    composes: bool,
+    adds_space: bool,
+    merges_spaces: bool,
+}
+
+/// `charsmap` is empty or what the file has as `tokenizer.ggml.precompiled_charsmap`. `None` if it's broken.
+pub fn Unigram.new(
+    pieces: [str], normal: [f32], move tokens: Vec<u32>, move added: Vec<u32>, unknown: u32, charsmap: [u8],
+    composes: bool, adds_space: bool, merges_spaces: bool,
+) -> std.Option<Unigram> {
+    let trie: Vec<u32> = []
+    let texts: Vec<u8> = []
+    if !charsmap.is_empty() {
+        let r = std.bytes.Reader.new(charsmap)
+        let size = (r.u32_le()?).to_u64()
+        if size + 4 >= charsmap.len() { return .None }
+        for _i in 0..size / 4 { trie.push(r.u32_le()?) }
+        texts = charsmap[4 + size..].to_vec()
+        if texts[texts.len() - 1] != 0 { return .None }
+        let run: u64 = 0
+        for b in texts {
+            run = if b == 0 { 0 } else { run + 1 }
+            if run > MAX_REPLACEMENT { return .None }
+        }
+    }
+    let least = std.f32.MAX
+    for score in normal { least = std.num.min(least, score) }
+    .Some(Unigram {
+        tokens: Prefixes.new(pieces, move tokens), added: Prefixes.new(pieces, move added), unknown, unknown_score: least - PENALTY,
+        trie, texts, composes, adds_space, merges_spaces,
+    })
+}
+
+fn Unigram.node(u: Unigram, i: u32) -> u32 { if i.to_u64() < u.trie.len() { u.trie[i.to_u64()] } else { 0 } }
+
+/// Where the children of a node are.
+fn base(node: u32) -> u32 { node >> 10 << ((node & 512) >> 6) }
+
+/// Finds the longest start of `text` that has a replacement: its length and where the replacement is.
+fn Unigram.replaced(u: Unigram, text: [u8]) -> (u64, u64) {
+    let found: (u64, u64) = (0, 0)
+    if u.trie.is_empty() { return found }
+    let at = base(u.node(0))
+    for i in 0..text.len() {
+        let c = text[i].to_u32()
+        if c == 0 { break }
+        at = at ^ c
+        let node = u.node(at)
+        if node & 0x800000FF != c { break }
+        at = at ^ base(node)
+        if node >> 8 & 1 == 1 { found = (i + 1, (u.node(at) & 0x7FFFFFFF).to_u64()) }
+    }
+    found
+}
+
+fn Unigram.normalize(u: Unigram, pieces: [str], text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let marks = u.adds_space || u.merges_spaces
+    let started = false
+    let in_word = false
+    let at: u64 = 0
+    while at < text.len() {
+        let rest = text[at..]
+        let used = char_len(rest[0])
+        let part: Vec<u8> = []
+        if u.added.longest(pieces, rest) is .Some(id) {
+            part.push_str(pieces[id.to_u64()])
+            used = part.len()
+        } else {
+            let (len, to) = u.replaced(rest)
+            if len > 0 {
+                used = len
+                let end = to
+                while end < u.texts.len() && u.texts[end] != 0 { end += 1 }
+                if to < end { part.push_bytes(u.texts[to..end]) }
+            } else {
+                used = std.num.min(used, rest.len())
+                part.push_bytes(rest[..used])
+            }
+        }
+        for b in part {
+            if b != ' ' {
+                if !in_word && marks && (!started || u.merges_spaces) {
+                    out.push_str(ESCAPED_SPACE)
+                    started = true
+                }
+                in_word = true
+                out.push(b)
+            } else {
+                in_word = false
+                if !u.merges_spaces { out.push_str(ESCAPED_SPACE) }
+            }
+        }
+        at += used
+    }
+    out
+}
+
+/// Bytes of the character that starts with `b`.
+fn char_len(b: u8) -> u64 { if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 } }
+
+/// The best way to reach a place in the text: the last token and where it starts.
+@derive(Copy)
+struct Best { id: u32, from: u64, score: f64 }
+
+/// Appends the tokens of `text`. `score` gives a token's score.
+pub fn Unigram.push(u: Unigram, pieces: [str], score: |u32| -> f64, text: str, mut out: Vec<u32>) {
+    let plain = std.bytes.of_str(text)
+    if u.composes {
+        let codes: Vec<u32> = []
+        for c: u32 in text.chars() { codes.push(c) }
+        let whole = std.bytes.Bytes.new()
+        for c in bllama.letters.composed(codes) { whole.push_str(std.text.from_scalar(std.text.Char(c))) }
+        plain = whole.into_vec()
+    }
+    let text = u.normalize(pieces, plain)
+    if text.is_empty() { return }
+    let best: Vec<Best> = Vec.filled(text.len() + 1, Best { id: u.unknown, from: 0, score: -std.f64.MAX })
+    best[0].score = 0.0
+    let at: u64 = 0
+    while at < text.len() {
+        let len = std.num.min(char_len(text[at]), text.len() - at)
+        let known = false
+        let so_far = best[at].score
+        let r = Range { from: 0, to: u.tokens.order.len() }
+        for end in at + 1..=text.len() {
+            r = u.tokens.narrow(pieces, r, end - at - 1, text[end - 1])
+            if r.from == r.to { break }
+            if u.tokens.whole(pieces, r, end - at) is .Some(id) {
+                if end - at == len { known = true }
+                let sum = so_far + score(id)
+                if sum > best[end].score { best[end] = Best { id, from: at, score: sum } }
+            }
+        }
+        if !known {
+            let sum = so_far + u.unknown_score.to_f64()
+            if sum > best[at + len].score { best[at + len] = Best { id: u.unknown, from: at, score: sum } }
+        }
+        at += len
+    }
+
+    let found: Vec<u32> = []
+    let end = text.len()
+    loop {
+        let b = best[end]
+        // Unknown tokens after one another count as one.
+        if b.id != u.unknown || found.is_empty() || found[found.len() - 1] != u.unknown { found.push(b.id) }
+        if b.from == 0 { break }
+        end = b.from
+    }
+    for i in 0..found.len() { out.push(found[found.len() - 1 - i]) }
+}

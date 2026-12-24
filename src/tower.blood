@@ -90,7 +90,7 @@ fn matrix(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> bllam
     let m = bllama.weights.matrix(file, info, name, cols, rows)?
     if m.kind == bllama.quant.BF16 || is_exact(m.kind) && rows % ROWS != 0 { fail .Unsupported }
     // llama.cpp only interleaves the rows of text models.
-    bllama.weights.Matrix { span: m.span, kind: m.kind, interleaved: false, stride: m.stride }
+    bllama.weights.Matrix { span: m.span, kind: m.kind, interleaved: false, batched: false, stride: m.stride }
 }
 
 fn dense(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Dense fails { bllama.model.ModelError } {
@@ -109,7 +109,7 @@ fn kernels(file: [u8], info: gguf.Info, name: str, dims: [u64; 4], rows: u64) ->
     if k.dims[0] != dims[0] || k.dims[1] != dims[1] || k.dims[2] != dims[2] || k.dims[3] != dims[3] { fail .BadShape }
     if !is_exact(k.elem_type) || rows % ROWS != 0 { fail .Unsupported }
     let .Some(span) = gguf.tensor_data_span(info, k) else { fail .BadShape }
-    let m = bllama.weights.Matrix { span, kind: k.elem_type, interleaved: false, stride: span.len / rows }
+    let m = bllama.weights.Matrix { span, kind: k.elem_type, interleaved: false, batched: false, stride: span.len / rows }
     Dense { m, cols: dims[0] * dims[1] * dims[2] * dims[3] / rows, rows, shift: [] }
 }
 

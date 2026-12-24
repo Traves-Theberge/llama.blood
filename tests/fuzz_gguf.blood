@@ -183,6 +183,24 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
         let settings = any_settings(mut t)
         try { samplers.push(bllama.sampler.Sampler.new(settings, words)?) } catch { e => std.test.fail_msg("settings refused: $e") }
     }
+    if model.config.sees_all {
+        for _i in 0..1 + t.pick(3) {
+            let text: Vec<u32> = []
+            for _k in 0..1 + t.pick(ctx + 1) { text.push(if t.pick(16) == 15 { t.draw<u32>() } else { t.pick(model.config.vocab).to_u32() }) }
+            let result = try {
+                let logits = model.read(file, mut session, text)?
+                assert logits.len() == text.len() * model.config.vocab
+                "ok"
+            } catch { e => "$e" }
+            seen.add("read: $result")
+        }
+        let refused = try {
+            model.forward(file, mut session, 0)?
+            "ok"
+        } catch { e => "$e" }
+        assert refused == "ModelError.ReadsWhole"
+        return
+    }
     for _i in 0..1 + t.pick(8) {
         let change = t.pick(8)
         if change == 5 { session.shift(t.pick(3), t.pick(3)) }
@@ -305,6 +323,7 @@ test "fuzz: valid" {
         let seen = fuzz(.Valid, 4000)?
         reached(seen, [
             "tokenizer: llama", "tokenizer: gpt2", "forward: ok", "forward: ModelError.ContextFull", "forward: ModelError.UnknownToken",
+            "read: ok", "read: ModelError.ContextFull", "read: ModelError.UnknownToken",
             "chat: ok", "chat: unknown template", "sample: ok", "server: ok",
         ])
         for name in seen.counts.keys() {

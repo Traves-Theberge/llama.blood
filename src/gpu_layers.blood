@@ -144,7 +144,7 @@ fn can_multiply(all: [bllama.weights.Matrix]) -> bool {
 
 fn Board.place_vector(mut b: Board, file: [u8], span: Option<gguf.Span>) -> u64 needs { Accelerator } fails { GpuError } {
     let .Some(span) = span else { return 0 }
-    let m = bllama.weights.Matrix { span, kind: bllama.quant.F32, interleaved: false, stride: span.len }
+    let m = bllama.weights.Matrix { span, kind: bllama.quant.F32, interleaved: false, batched: false, stride: span.len }
     b.place(file, m, 1)?.numbers
 }
 
@@ -759,6 +759,8 @@ pub fn Card.run(
     card: Card, m: bllama.model.Model, file: [u8], mut groups: [bllama.model.Group], mut cache: [bllama.backend.HeadCache],
     rope: bllama.backend.Rope, batch: bllama.model.Batch, mut logits: [f32],
 ) -> u64 needs { Accelerator } {
+    // The kernels round like llama.cpp does for one token at a time.
+    if m.config.sees_all { return 0 }
     let b = card.take()
     let ctx = groups_of_32(batch.ctx)
     if b.model == 0 { b.model = m.id }

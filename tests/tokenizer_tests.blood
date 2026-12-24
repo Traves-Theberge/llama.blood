@@ -32,6 +32,14 @@ test "Phi-3 SentencePiece matches llama.cpp" {
     provide { std.sys.Host } { check_model("arch/phi3.gguf", "ref_tokenizer_phi3.json")? }
 }
 
+test "BERT's WordPiece matches llama.cpp" {
+    provide { std.sys.Host } { check_model("vocab/bert-bge.gguf", "ref_tokenizer_bert.json")? }
+}
+
+test "XLM-RoBERTa's unigrams match llama.cpp" {
+    provide { std.sys.Host } { check_model("vocab/nomic-bert-moe.gguf", "ref_tokenizer_t5.json")? }
+}
+
 fn check_model(model: str, reference: str) -> ()
 needs { std.sys.Env, std.sys.Fs, std.test.Asserts }
 fails { std.sys.IoError, std.json.Bad, std.Malformed, bllama.tokenizer.TokenizerError } {
@@ -57,7 +65,7 @@ fails { std.sys.IoError, std.json.Bad, std.Malformed, bllama.tokenizer.Tokenizer
     for id in golden.end_tokens { assert t.is_end(id) }
     let ends: u64 = 0
     // More IDs than any of these vocabularies has.
-    for id in 0..200000u32 { if t.is_end(id) { ends += 1 } }
+    for id in 0..300000u32 { if t.is_end(id) { ends += 1 } }
     assert ends == golden.end_tokens.len()
 }
 

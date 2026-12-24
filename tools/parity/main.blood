@@ -92,6 +92,12 @@ fails {
         // As large as the harness makes llama.cpp's, since some models scale rotations by the context's size.
         let ctx = std.num.max(job.prompt_tokens.len() + job.generated_tokens.len(), 256)
         let s = bllama.model.Session.new(model.config, ctx)
+        if model.config.sees_all {
+            let tokens = job.prompt_tokens.clone()
+            for id in job.generated_tokens { tokens.push(id) }
+            for v in model.read(file, mut s, tokens)? { out.push_u32_le(v.to_bits()) }
+            continue
+        }
         let n = job.prompt_tokens.len()
         model.feed(file, mut s, job.prompt_tokens[0..n - 1])?
         model.forward(file, mut s, job.prompt_tokens[n - 1])?

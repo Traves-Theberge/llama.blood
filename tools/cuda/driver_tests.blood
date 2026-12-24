@@ -103,7 +103,7 @@ fn compare_products() needs { bllama.gpu.Accelerator, std.test.Asserts } {
             if cols % 32 != 0 && !whole { continue }
             if cols % 256 != 0 && !whole && bllama.ptx.block_size(kind) == .Some(256) { continue }
             let file = rows_of(kind, cols, rows, mut random)
-            let m = bllama.weights.Matrix { span: gguf.Span { offset: 0, len: file.len() }, kind, interleaved: bllama.quant.is_interleaved(kind, rows), stride: file.len() / rows }
+            let m = bllama.weights.Matrix { span: gguf.Span { offset: 0, len: file.len() }, kind, interleaved: bllama.quant.is_interleaved(kind, rows), batched: false, stride: file.len() / rows }
             let card = bllama.gpu.Card.new(1, 0, 0)
             for count in [1u64, 2, 37] {
                 let x = values(cols * count, mut random)

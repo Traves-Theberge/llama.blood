@@ -130,6 +130,12 @@ test "models with experts beside a network, LongRoPE or windows" {
     provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["arctic", "phimoe", "gpt-oss", "jais2", "plamo3", "plamo3-plain"] { arch(name)? } }
 }
 
+test "models that read a whole text at once" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["dream", "dream-odd", "dream-one", "dream-f16", "dream-bf16", "dream-q8", "llada", "llada-moe", "rnd1"] { arch(name)? }
+    }
+}
+
 fn arch(name: str) -> ()
 needs { std.sys.Env, std.sys.Fs, std.test.Asserts, bllama.backend.ComputeBackend }
 fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, bllama.model.ModelError } {
@@ -147,7 +153,7 @@ fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, b
         let file = bllama.testing_tests.model(run.model)?
         let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
         // llama.cpp refuses to shift only these.
-        assert model.config.shifts != name.starts_with("arch/step35")
+        assert model.config.shifts != (name.starts_with("arch/step35") || model.config.sees_all)
         let s = bllama.model.Session.new(model.config, run.ctx)
         for i in 0..run.steps.len() {
             let step: view Step = run.steps[i]
@@ -155,6 +161,12 @@ fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, b
                 "clear" => s.clear(),
                 "truncate" => s.truncate(step.a),
                 "shift" => s.shift(step.a, step.b),
+                "read" => {
+                    let bytes = std.bytes.Bytes.new()
+                    for v in model.read(file, mut s, step.tokens)? { bytes.push_u32_le(v.to_bits()) }
+                    std.test.assert_eq("step $i", hex(std.crypto.sha256(bytes)), step.logits_sha256)
+                    evals += step.tokens.len()
+                },
                 _ => {
                     let hash = std.crypto.Sha256.new()
                     for id in step.tokens {

@@ -1,0 +1,66 @@
+/// The vocabularies of BERT and similar models (`bert` in GGUF files): each word is split into the longest tokens it starts with.
+namespace bllama.wordpiece
+
+pub struct WordPiece {
+    tokens: bllama.unigram.Prefixes,
+    unknown: u32,
+    lowers: bool,
+    strips_accents: bool,
+}
+
+pub fn WordPiece.new(pieces: [str], unknown: u32, lowers: bool, strips_accents: bool) -> WordPiece {
+    let all: Vec<u32> = []
+    for id in 0..pieces.len() { all.push(id.to_u32()) }
+    WordPiece { tokens: bllama.unigram.Prefixes.new(pieces, move all), unknown, lowers, strips_accents }
+}
+
+fn is_chinese(c: u32) -> bool {
+    c >= 0x4E00 && c <= 0x9FFF || c >= 0x3400 && c <= 0x4DBF || c >= 0x20000 && c <= 0x2A6DF || c >= 0x2A700 && c <= 0x2B73F
+        || c >= 0x2B740 && c <= 0x2B81F || c >= 0x2B920 && c <= 0x2CEAF || c >= 0xF900 && c <= 0xFAFF || c >= 0x2F800 && c <= 0x2FA1F
+}
+
+/// Splits `text` into words, with each punctuation mark and Chinese character as its own.
+fn WordPiece.words(w: WordPiece, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for code: u32 in text.chars() {
+        let c = if w.strips_accents { bllama.letters.base(code) } else { code }
+        let kind = bllama.unicode.kind_of(c)
+        let alone = kind == bllama.unicode.PUNCTUATION || c < 0x7F && kind == bllama.unicode.SYMBOL || is_chinese(c)
+        if kind != bllama.unicode.SPACE {
+            if c == 0 || c == 0xFFFD || kind == bllama.unicode.CONTROL { continue }
+            if w.strips_accents && kind == bllama.unicode.MARK { continue }
+        }
+        if (alone || kind == bllama.unicode.SPACE) && !word.is_empty() {
+            out.push(word)
+            word = ""
+        }
+        if kind == bllama.unicode.SPACE { continue }
+        word.push(std.text.from_scalar(std.text.Char(if w.lowers { bllama.letters.lower(c) } else { c })))
+        if alone {
+            out.push(word)
+            word = ""
+        }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// Appends the tokens of `text`. A word with a part that no token starts with is one unknown token.
+pub fn WordPiece.push(w: WordPiece, pieces: [str], text: str, mut out: Vec<u32>) {
+    for word in w.words(text) {
+        // The first token of a word starts with this mark.
+        let left = std.bytes.of_str("\u{2581}$word")
+        let before = out.len()
+        let at: u64 = 0
+        while at < left.len() {
+            let .Some(id) = w.tokens.longest(pieces, left[at..]) else {
+                out.truncate(before)
+                break
+            }
+            out.push(id)
+            at += pieces[id.to_u64()].len()
+        }
+        if out.len() == before { out.push(w.unknown) }
+    }
+}

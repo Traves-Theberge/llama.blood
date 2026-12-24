@@ -79,19 +79,72 @@ pub fn dot_single(w: [f32], x: [f32]) -> f32 {
 
 /// Every vector in `x` times every row of `w`. Each of `x`'s vectors has `cols` values.
 fn multiply_single(mut out: [f32], w: [f32], x: [f32], cols: u64) {
-    let (rows, count) = (w.len() / cols, x.len() / cols)
+    let rows = w.len() / cols
     let r: u64 = 0
     while r < rows {
-        let four = w[r * cols..(r + ROWS) * cols]
-        let k: u64 = 0
-        while k < count {
-            let n = std.num.min(VECTORS, count - k)
-            let results = products(four, x[k * cols..(k + n) * cols], n)
-            for i in 0..n * ROWS { out[(k + i / ROWS) * rows + r + i % ROWS] = results[i] }
-            k += n
-        }
+        multiply_rows(mut out, w[r * cols..(r + ROWS) * cols], x, cols, rows, r)
         r += ROWS
     }
+}
+
+/// The part of `multiply_single` for the `ROWS` rows from `r` on, which `four` has.
+fn multiply_rows(mut out: [f32], four: [f32], x: [f32], cols: u64, rows: u64, r: u64) {
+    let count = x.len() / cols
+    let k: u64 = 0
+    while k < count {
+        let n = std.num.min(VECTORS, count - k)
+        let results = products(four, x[k * cols..(k + n) * cols], n)
+        for i in 0..n * ROWS { out[(k + i / ROWS) * rows + r + i % ROWS] = results[i] }
+        k += n
+    }
+}
+
+/// Whether llama.cpp uses these kernels for a matrix when it multiplies several vectors at once.
+pub fn takes_batch(kind: u32, rows: u64) -> bool {
+    rows % ROWS == 0 && (kind == bllama.quant.F32 || kind == bllama.quant.F16 || kind == bllama.quant.BF16)
+}
+
+/// Like `multiply_single`, with a matrix as it is in the file, for which `takes_batch` holds.
+pub fn multiply_batch(mut out: [f32], w: [u8], kind: u32, x: [f32], cols: u64) {
+    let rows = out.len() / (x.len() / cols)
+    let stride = w.len() / rows
+    // ggml multiplies F16 by the vectors as they are, but rounds them for BF16.
+    let rounded: Vec<f32> = []
+    if kind == bllama.quant.BF16 { for v in x { rounded.push(bllama.quant.to_bf16(v)) } }
+    let four: Vec<f32> = std.Vec.filled(ROWS * cols, 0.0f32)
+    let r: u64 = 0
+    while r < rows {
+        for i in 0..ROWS {
+            bllama.quant.decode_row(kind, w[(r + i) * stride..(r + i + 1) * stride], mut four.slice_mut(i * cols, (i + 1) * cols))
+        }
+        multiply_rows(mut out, four, if rounded.is_empty() { x } else { rounded[..] }, cols, rows, r)
+        r += ROWS
+    }
+}
+
+/// `out[i]` is the sum over all `t` of `scores[t] * values[t * out.len() + i]`, rounded like a product here.
+pub fn mix_batch(mut out: [f32], scores: [f32], values: [f32]) {
+    let width = out.len()
+    let start: u64 = 0
+    while start + 8 <= width {
+        let acc: [simd<f32, 8>; 8] = [std.simd.f32x8.splat(0.0); 8]
+        for t in 0..scores.len() {
+            acc[t % 8] = bllama.fma.x8(std.simd.f32x8.splat(scores[t]), std.simd.f32x8.load_slice(values, t * width + start), acc[t % 8])
+        }
+        std.simd.f32x8.store_slice(sum_lanes(acc), mut out, start)
+        start += 8
+    }
+    for i in start..width {
+        let acc: [f32; 8] = [0.0; 8]
+        for t in 0..scores.len() { acc[t % 8] = std.f32.fma(scores[t], values[t * width + i], acc[t % 8]) }
+        out[i] = bllama.mathf.sum8(acc)
+    }
+}
+
+/// `bllama.mathf.sum8` of 8 vectors, for each place in them.
+fn sum_lanes(v: [simd<f32, 8>; 8]) -> simd<f32, 8> {
+    let even = std.simd.f32x8.add(std.simd.f32x8.add(v[0], v[4]), std.simd.f32x8.add(v[2], v[6]))
+    std.simd.f32x8.add(even, std.simd.f32x8.add(std.simd.f32x8.add(v[1], v[5]), std.simd.f32x8.add(v[3], v[7])))
 }
 
 /// Adds to each of the `ROWS` rows of `out` the rows of `b`, weighted by a row of `a`. `width` is a multiple of 8.

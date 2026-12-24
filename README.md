@@ -99,8 +99,18 @@ With `--gpu-layers 99`, the command line and the server run a model's layers on 
 
 - **What you need:** NVIDIA's driver on 64-bit Linux or WSL. There is nothing else to install: `bllama` writes the GPU programs itself and finds the driver when it starts.
 - **On the GPU:** every matrix format and nearly every model architecture that runs on the CPU, including mixtures of experts, whose experts the CPU chooses, and the layers of image and audio models. The less common formats are unpacked to a byte for each weight, so they take more of the GPU's memory than of the file.
-- **On the CPU:** mixtures of experts, Gemma 2, and the image and audio models.
+- **On the CPU:** text diffusion models, and choosing the experts of a mixture.
 - **When it helps:** long prompts, and larger models. On a laptop's RTX 5070, limited to 30 W, Llama 3.2 1B (`Q4_K_M`) read prompts about 7 times as fast as on 8 CPU threads and generated about twice as fast. SmolLM2 135M generated faster on the CPU.
+
+### Text diffusion
+
+Models such as Dream and LLaDA read the whole text at every step and fill in some of its masked tokens. `bllama-diffusion-cli` runs them. It takes the settings of llama.cpp's `llama-diffusion-cli`, and the same seed picks the same tokens.
+
+```sh
+./blood.sh build bllama_diffusion.main --release -o "$HOME/bllama-diffusion-cli"
+~/bllama-diffusion-cli -m dream.gguf -p "Why is the sky blue?" --length 256 --diffusion-eps 0.001
+~/bllama-diffusion-cli -m llada.gguf -p "Why is the sky blue?" --length 256 --diffusion-block-length 32
+```
 
 ### In the browser
 
@@ -117,10 +127,11 @@ Its logits are bit for bit the same as llama.cpp's too, but it runs on one threa
 
 - **Architectures:** `llama` (Llama 1 to 3.3, Mistral, SmolLM), `mistral3`, `qwen`, `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3`, `phi3`, `smollm3`, `olmo2` (OLMo 2 and 3), `granite`, `exaone`, `exaone4`, `internlm2`, `ernie4_5`, `hunyuan-dense`, `seed_oss`, `minicpm`, `minicpm3`, `arcee`, `baichuan`, `xverse`, `maincoder`, `pangu-embedded`, `gpt2`, `starcoder`, `starcoder2`, `codeshell`, `falcon`, `gptneox`, `phi2`, `stablelm`, `orion`, `olmo`, `nemotron`, `command-r`, `cohere2`, `chatglm`, `glm4`, `plamo`, `plamo3`, `plm`, `openelm`, `deci`, `apertus`, `nanbeige`, `spark2_5`, `talkie`, `bitnet`, `bloom`, `mpt`, `refact`, `jais` and `jais2`.
 - **Mixtures of experts:** `llama` (Mixtral), `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `hunyuan-moe`, `hy_v3`, `dbrx`, `gpt-oss`, `deepseek` (the first one), `glm4moe`, `minimax-m2`, `ernie4_5-moe`, `exaone-moe`, `dots1`, `bailingmoe`, `bailingmoe2`, `phimoe`, `arctic`, `deepseek2` (DeepSeek 2, 3 and R1), `cohere2moe`, `grok`, `afmoe`, `smallthinker`, `mistral4`, `granite_swa`, `mellum`, `laguna`, `flint`, `maion-coder` and `step35`.
+- **Text diffusion:** `dream`, `llada`, `llada-moe` and `rnd1`, which fill in masked tokens instead of adding one after another. They have [their own program](#text-diffusion) and run on the CPU only.
 - **RoPE scaling:** linear, YaRN, LongRoPE and Llama 3's frequency factors. Other kinds are refused, not ignored.
 - **Vision models:** SmolVLM and others with the Idefics 3 projector, from an `mmproj` file. Other kinds are refused.
 - **Tensor types:** `F32`, `F16`, `BF16`, `Q8_0`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `Q2_K` to `Q6_K`, every IQ type from `IQ1_S` to `IQ4_XS`, `TQ1_0`, `TQ2_0` and `MXFP4`, mixed freely within a file.
-- **Tokenizer:** SentencePiece, and byte-level BPE with 91 of llama.cpp's 100 pre-tokenizers. The others, such as Gemma 4's and Kimi K2's, are refused.
+- **Tokenizer:** SentencePiece (pairs and unigrams), BERT's WordPiece, and byte-level BPE with 91 of llama.cpp's 100 pre-tokenizers. The others, such as Gemma 4's and Kimi K2's, are refused.
 - **Chat templates:** the Jinja template in the model file runs as in llama.cpp. With `--no-jinja`, one of the 55 formats that llama.cpp has built in is used instead.
 
 ## Parity with llama.cpp
@@ -143,7 +154,7 @@ Each model gets 8 prompts (7 for SmolLM2 and Qwen, which can't take an empty one
 | Qwen3-0.6B | Q8_0 | 0.0 | 100% |
 | Gemma-3-270m-it | Q8_0 | 0.0 | 100% |
 | SmolLM2-135M-Instruct | Q2_K, Q3_K_S, Q3_K_M, Q3_K_L, Q5_K_S, Q5_K_M, IQ3_XS, IQ3_M, IQ4_XS | 0.0 | 100% |
-| 123 tiny random models, covering all 85 architectures and every RoPE scaling | F32 | 0.0 | 100% |
+| 132 tiny random models, covering all 89 architectures and every RoPE scaling | F32 | 0.0 | 100% |
 | 24 tiny random models, one for each tensor type | all but F32 | 0.0 | 100% |
 
 What "the same as llama.cpp" means here:
@@ -197,8 +208,8 @@ It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in
 | Part | State |
 | :--- | :--- |
 | GGUF v3 loader | Done |
-| Tokenizers | Done; 16 vocabularies match llama.cpp on every token and thousands of random texts |
-| Transformer for 85 architectures, KV cache, multithreaded CPU backend | Done |
+| Tokenizers | Done; 18 vocabularies match llama.cpp on every token and thousands of random texts |
+| Transformer for 89 architectures, KV cache, multithreaded CPU backend | Done |
 | Streaming CLI | Done |
 | Quantized models | Done; 22 formats |
 | Chat templates | Done; Jinja, and all 55 of llama.cpp's built-in formats |
@@ -226,7 +237,7 @@ The tests read these files from `models/`:
 - `stories15M.gguf`, from the quick start
 - `SmolLM2-135M-Instruct-Q4_K_M.gguf`, from [unsloth/SmolLM2-135M-Instruct-GGUF](https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF)
 - `arch/*.gguf`, tiny random models for every architecture: `python3 parity/make_models.py models/stories15M.gguf models/arch`, with llama.cpp's `gguf-py` on `PYTHONPATH`
-- `vocab/gpt-2.gguf`, `vocab/llama-bpe.gguf` and `vocab/qwen2.gguf`: llama.cpp's [`models/ggml-vocab-*.gguf`](https://github.com/ggml-org/llama.cpp/tree/master/models) without the `ggml-vocab-` prefix
+- `vocab/gpt-2.gguf`, `vocab/llama-bpe.gguf`, `vocab/qwen2.gguf`, `vocab/bert-bge.gguf` and `vocab/nomic-bert-moe.gguf`: llama.cpp's [`models/ggml-vocab-*.gguf`](https://github.com/ggml-org/llama.cpp/tree/master/models) without the `ggml-vocab-` prefix
 
 | Path | Contents |
 | :--- | :--- |

@@ -261,6 +261,16 @@ MODELS: dict[str, dict] = {
                "ints": {**SWA, "expert_feed_forward_length": 36, "expert_shared_feed_forward_length": 36}},
     "step35-plain": {"arch": "step35", "own_output": True, "ints": {**SWA, "expert_feed_forward_length": 36}, "lists": {"attention.sliding_window_pattern": [False, True, False]}},
     "talkie": {"arch": "talkie", "own_output": True, "pre": [], "norms": False, "starts": True, "floats": {"logit_scale": 0.3}},
+    # These read a whole text at once. llama.cpp then uses other kernels, except for matrices whose rows aren't a multiple of 4.
+    "dream": {"arch": "dream", "own_output": True, "output_bias": True, "bias": "qkv", "strs": {"rope.scaling.type": "linear"}, "floats": {"rope.scaling.factor": 2.0}},
+    "dream-odd": {"arch": "dream", "dim": 56, "head_dim": 14, "hidden": 77},
+    "dream-one": {"arch": "dream", "heads": 1, "kv": 1, "head_dim": 48, "bias": "qkv"},
+    "dream-f16": {"arch": "dream", "bias": "qkv", "kind": GGMLQuantizationType.F16},
+    "dream-bf16": {"arch": "dream", "bias": "qkv", "kind": GGMLQuantizationType.BF16},
+    "dream-q8": {"arch": "dream", "dim": 64, "head_dim": 16, "hidden": 96, "bias": "qkv", "kind": GGMLQuantizationType.Q8_0},
+    "llada": {"arch": "llada", "head_dim": 16, "own_output": True, "bias": "ogud", "factors": {"rope_freqs": (1.0, 8.0)}},
+    "llada-moe": {"arch": "llada-moe", "own_output": True, "qk_norm": True, "experts": (8, 3), "ints": {"expert_feed_forward_length": 36}},
+    "rnd1": {"arch": "rnd1", "head_dim": 16, "qk_norm": True, "experts": (8, 3), "ints": {"expert_feed_forward_length": 36}},
     "smallthinker-plain": {"arch": "smallthinker", "own_output": True, "experts": (8, 3), "ints": {"expert_feed_forward_length": 36, "expert_gating_func": 1}},
 }
 
@@ -360,6 +370,8 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     w.add_token_types([int(p[0]) for p in field("tokenizer.ggml.token_type")[:keep]] + [3] * len(SPECIAL))
     w.add_bos_token_id(1)
     w.add_eos_token_id(2)
+    if m["arch"] in ("dream", "llada", "llada-moe", "rnd1"):
+        w.add_mask_token_id(keep)
 
     def tensor(key: str, *shape: int, scale: float = 1.0, offset: float = 0.0) -> None:
         values = (rng.standard_normal(shape) * scale + offset).astype(np.float32)

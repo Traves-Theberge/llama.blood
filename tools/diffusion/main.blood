@@ -1,0 +1,144 @@
+/// The `bllama-diffusion-cli` program: text from models that fill in masked tokens instead of adding one after another.
+namespace bllama_diffusion
+
+/// Generates text with a diffusion language model such as Dream or LLaDA. Use either --diffusion-eps or --diffusion-block-length.
+@derive(cli.Command)
+struct Args {
+    @cli.Command(short: "m", help: "Path to a GGUF model")
+    model: str,
+    @cli.Command(short: "p", help: "What the model answers")
+    prompt: str,
+    @cli.Command(help: "System message to start the chat with", default: "")
+    system: str,
+    @cli.Command(help: "Continue the prompt as it is, without the model's chat template")
+    no_chat: bool,
+    @cli.Command(help: "Tokens of the whole text, with the prompt", default: "512")
+    length: u64,
+    @cli.Command(short: "t", help: "Threads that do the maths; 0 uses half of the CPUs, and some CPUs always stay free", default: "0")
+    threads: u64,
+    @cli.Command(short: "s", help: "Random seed; -1 picks one", default: "-1")
+    seed: i64,
+    @cli.Command(help: "Temperature", default: "0.8")
+    temp: f32,
+    @cli.Command(help: "Choose among this many tokens; 0 means all", default: "40")
+    top_k: i64,
+    @cli.Command(help: "Choose among the likeliest tokens that reach this probability; 1 means all", default: "0.95")
+    top_p: f32,
+    @cli.Command(help: "How many times the model reads the text", default: "128")
+    diffusion_steps: u64,
+    @cli.Command(help: "Fill in tokens anywhere, as Dream does; 0.001 is usual", default: "0")
+    diffusion_eps: f32,
+    @cli.Command(help: "Fill in this many tokens after another, as LLaDA does; 32 is usual", default: "0")
+    diffusion_block_length: u64,
+    @cli.Command(help: "Which guesses to keep first: 0 any, by chance; 1 by entropy; 2 by lead; 3 random; 4 the likeliest", default: "4")
+    diffusion_algorithm: u64,
+    @cli.Command(help: "Add noise to the logits")
+    diffusion_add_gumbel_noise: bool,
+    @cli.Command(help: "Show the text after every step")
+    diffusion_visual: bool,
+    @cli.Command(help: "Write the IDs of all tokens here as JSON", default: "")
+    tokens_out: str,
+}
+
+@derive(std.Json)
+struct TokenDump { prompt_tokens: Vec<u32>, generated_tokens: Vec<u32> }
+
+const MAX_LENGTH: u64 = 1048576
+
+/// A failure to show the user.
+struct Failure { message: str }
+
+fn prompt_text(a: Args, file: [u8], t: bllama.tokenizer.Tokenizer) -> str needs { std.sys.Clock } fails { Failure } {
+    if a.no_chat { return a.prompt.clone() }
+    let .Some((usual, tools)) = bllama.chat.sources(file) else { fail Failure { message: "the chat template is not valid UTF-8" } }
+    let now = bllama.strftime.Moment.now()
+    let templates = bllama.template.Templates.read(usual, tools, t, now) catch { e => fail Failure { message: "cannot use the chat template: ${e.why}" } }
+    let messages: Vec<bllama.template.Message> = []
+    if !a.system.is_empty() { messages.push(bllama.template.Message.new("system", a.system)) }
+    messages.push(bllama.template.Message.new("user", a.prompt))
+    templates.prompt(move messages, now) catch { e => fail Failure { message: "cannot use the chat template: ${e.why}" } }
+}
+
+fn plan(a: Args) -> bllama.diffusion.Plan needs { std.sys.Random, std.sys.Stdio } fails { Failure } {
+    if a.seed < -1 || a.seed > std.u32.MAX.to_i64() { fail Failure { message: "the seed must fit in 32 bits" } }
+    if (a.diffusion_eps == 0.0) == (a.diffusion_block_length == 0) { fail Failure { message: "use either --diffusion-eps or --diffusion-block-length" } }
+    if !(a.diffusion_eps >= 0.0 && a.diffusion_eps <= 1.0) { fail Failure { message: "--diffusion-eps must be between 0 and 1" } }
+    if a.diffusion_algorithm >= bllama.diffusion.CHOICES.len() { fail Failure { message: "--diffusion-algorithm must be from 0 to 4" } }
+    if a.length > MAX_LENGTH { fail Failure { message: "the text can have at most $MAX_LENGTH tokens" } }
+    let seed: u32 = if a.seed >= 0 {
+        a.seed.to_u32()
+    } else {
+        let r = std.bytes.Reader.new(std.sys.Random.bytes(4) catch { _ => fail Failure { message: "no random numbers" } })
+        r.u32_le() ?? 0
+    }
+    if a.seed < 0 { std.sys.Stdio.eprintln("seed: $seed") }
+    bllama.diffusion.Plan {
+        steps: a.diffusion_steps, length: a.length, choice: bllama.diffusion.CHOICES[a.diffusion_algorithm], seed,
+        temp: a.temp, top_k: a.top_k, top_p: a.top_p, eps: a.diffusion_eps, block: a.diffusion_block_length, noisy: a.diffusion_add_gumbel_noise,
+    }
+}
+
+fn run(a: Args, file: [u8]) -> ()
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, bllama.backend.ComputeBackend }
+fails { std.sys.IoError, Failure } {
+    let info = bllama.loader.open(file) catch { e => fail Failure { message: "cannot load the model: $e" } }
+    let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch { e => fail Failure { message: "cannot use the vocabulary: $e" } }
+    let model = bllama.model.Model.load(file, info) catch { e => fail Failure { message: "cannot use the weights: $e" } }
+    let plan = plan(a)?
+    let prompt = tokenizer.encode(prompt_text(a, file, tokenizer)?, true)
+    let mask = bllama.diffusion.mask(file) ?? 0
+    let text = bllama.diffusion.generate(model, file, tokenizer, plan, prompt, { text, step =>
+        if a.diffusion_visual {
+            let shown: Vec<u32> = []
+            for id in text[prompt.len()..] { if id != mask { shown.push(id) } }
+            let left = text.len() - prompt.len() - shown.len()
+            std.sys.Stdio.eprintln("step $step of ${plan.steps}, $left tokens left: ${std.text.from_utf8_lossy(tokenizer.plain_text_of(shown))}")
+        }
+    }) catch {
+        bllama.diffusion.PlanError.NotForThis => fail Failure { message: "this model doesn't fill in masked tokens; use bllama-cli for it" },
+        bllama.diffusion.PlanError.BadLength => fail Failure { message: "the prompt has ${prompt.len()} tokens, which must be from 1 to ${a.length - std.num.min(a.length, 1)}, or --length larger" },
+        bllama.diffusion.PlanError.BadBlocks => fail Failure { message: "--diffusion-block-length must divide --length evenly, and the number of blocks must divide --diffusion-steps" },
+        bllama.diffusion.PlanError.BadSettings => fail Failure { message: "cannot use these sampling settings" },
+        bllama.diffusion.PlanError.Model { why } => fail Failure { message: "cannot run the model: $why" },
+    }
+    let made = text[prompt.len()..].to_vec()
+    std.sys.Stdio.write_out(std.text.from_utf8_lossy(tokenizer.plain_text_of(made)))?
+    std.sys.Stdio.write_out("\n")?
+    if !a.tokens_out.is_empty() { std.sys.write_text(a.tokens_out, std.json.encode(TokenDump { prompt_tokens: prompt, generated_tokens: made }))? }
+}
+
+/// `run` with the crew's helpers working beside it.
+fn run_with(crew: bllama.crew.Crew, a: Args, file: [u8]) -> ()
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+fails { std.sys.IoError, Failure } {
+    scope {
+        let helpers = fork { crew.help(file) }
+        defer {
+            crew.stop()
+            move helpers.join_ok()
+        }
+        provide { bllama.crew.Shared(crew) } { run(a, file)? }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let a = cli.parse<Args>(std.os.args())?
+            let file = std.sys.Fs.read(a.model)?
+            let crew = bllama.crew.Crew.new(bllama.crew.threads(a.threads, std.tasks.Tasks.width()))
+            defer crew.release()
+            run_with(crew, a, file)?
+            0
+        } catch {
+            std.sys.IoError { .. } => report("could not read or write a file"),
+            Failure { message } => report(message),
+            u => cli.report(u),
+        }
+    }
+}
+
+fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bllama-diffusion-cli: $message")
+    1
+}

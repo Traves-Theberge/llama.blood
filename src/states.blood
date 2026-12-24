@@ -3,15 +3,17 @@
 /// Follows `llm_graph_context::build_pooling` in llama.cpp's `src/llama-graph.cpp`.
 namespace bllama.model
 
-/// Like `Model.feed`, but returns the last layer's normalized state of the last token, or of `all` tokens in turn.
+/// Like `Model.feed`, but returns the last layer's normalized state of the last token, or of `all` tokens in turn. If the model sees all
+/// of a text at once, `tokens` are all of it, and whatever the session had is forgotten.
 pub fn Model.states(m: Model, file: [u8], mut s: Session, tokens: [u32], all: bool) -> Vec<f32>
 needs { bllama.backend.ComputeBackend } fails { ModelError } {
+    if m.config.sees_all { s.clear() }
     m.check(s, tokens)?
     let dim = m.config.dim
     let out: Vec<f32> = Vec.with_capacity(if all { tokens.len() * dim } else { dim })
     let start: u64 = 0
     while start < tokens.len() {
-        let most = std.num.min(BATCH, tokens.len() - start)
+        let most = if m.config.sees_all { tokens.len() } else { std.num.min(BATCH, tokens.len() - start) }
         let end = start + (if m.config.window == 0 { most } else { s.window_cells.free_run(most) })
         m.run(file, mut s, tokens[start..end], [], false)?
         for g in mut s.groups {
@@ -21,6 +23,34 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         }
         start = end
     }
+    out
+}
+
+/// What a model that sees all of a text at once has for each of its tokens: the logits for what should be there.
+pub fn Model.read(m: Model, file: [u8], mut s: Session, tokens: [u32]) -> Vec<f32>
+needs { bllama.backend.ComputeBackend } fails { ModelError } {
+    let states = m.states(file, mut s, tokens, true)?
+    m.guesses(file, states, tokens.len() > 1)
+}
+
+/// The logits for only some tokens, those at `places`, from the `states` of all. They are the same as in `read`.
+pub fn Model.guess(m: Model, file: [u8], states: [f32], places: [u64]) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+    let dim = m.config.dim
+    let some: Vec<f32> = Vec.with_capacity(places.len() * dim)
+    for at in places { for v in states[at * dim..(at + 1) * dim] { some.push(v) } }
+    m.guesses(file, some, states.len() > dim)
+}
+
+/// Logits for some normalized states. `batched` says whether the text has more than one token.
+fn Model.guesses(m: Model, file: [u8], states: [f32], batched: bool) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+    let vocab = m.config.vocab
+    let count = states.len() / m.config.dim
+    let states = states.to_vec()
+    scale(mut states, m.config.state_scale)
+    let out = zeros(count * vocab)
+    let scratch: Vec<bllama.quant.Activations> = []
+    bllama.backend.ComputeBackend.matmul(mut out, mut scratch, file, bllama.weights.Matrix { batched, ..m.output }, states, count)
+    for i in 0..count { m.finish(file, mut out.slice_mut(i * vocab, (i + 1) * vocab)) }
     out
 }
 

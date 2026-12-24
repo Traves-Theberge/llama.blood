@@ -93,6 +93,10 @@ pub fn multiply(
 ) {
     let rows = out.len() / count
     let cols = x.len() / count
+    if m.batched && bllama.vision.takes_batch(m.kind, rows) {
+        bllama.vision.multiply_batch(mut out, bllama.weights.bytes(file, m.span), m.kind, x, cols)
+        return
+    }
     let tiles = count / bllama.quant.TILE
     // Whatever doesn't fill a tile goes one vector at a time, after the tiles.
     let alone = tiles * bllama.quant.TILE
@@ -161,6 +165,28 @@ pub fn attend(mut out: [f32], q: [f32], cache: [HeadCache], heads: Heads, sinks:
             let at = k * dim + (h * shared + i % shared) * heads.dim
             let to = k * width + (h * shared + i % shared) * heads.value_dim
             attend_shared(mut out[to..to + heads.value_dim], mut scores, q[at..at + heads.dim], cache[h], heads, sinks, h * shared + i % shared, reach[k])
+        }
+    }
+}
+
+/// `attend` for a model that llama.cpp gives a whole text at once: it multiplies the values with other kernels then, and the keys too
+/// if there is just one head.
+pub fn attend_batch(mut out: [f32], q: [f32], cache: [HeadCache], heads: Heads, sinks: [f32], reach: [Reach]) {
+    let (dim, wide) = (heads.count * heads.dim, heads.count * heads.value_dim)
+    let shared = heads.count / heads.kv_count
+    for i in 0..reach.len() {
+        let r: view Reach = reach[i]
+        let scores: Vec<f32> = Vec.filled(r.cells, 0.0f32)
+        for h in 0..heads.count {
+            let held: view HeadCache = cache[h / shared]
+            let some = q[i * dim + h * heads.dim..i * dim + (h + 1) * heads.dim]
+            if heads.count == 1 { for t in 0..r.cells { scores[t] = bllama.vision.dot_single(some, held.keys[t * heads.dim..(t + 1) * heads.dim]) } }
+            else { for t in 0..r.cells { scores[t] = dot(some, held.keys[t * heads.dim..(t + 1) * heads.dim]) } }
+            weigh(mut scores, r, heads, heads.slope(h), if sinks.is_empty() { .None } else { .Some(sinks[h]) })
+            let at = i * wide + h * heads.value_dim
+            let values = held.values[0..r.cells * heads.value_dim]
+            if heads.value_dim % 4 == 0 { bllama.vision.mix_batch(mut out[at..at + heads.value_dim], scores, values) }
+            else { mix(mut out[at..at + heads.value_dim], scores, values) }
         }
     }
 }
@@ -385,12 +411,17 @@ fn attend_cells(
 ) {
     let n = q.len()
     for t in 0..scores.len() { scores[t] = dot(q, keys[t * n..(t + 1) * n]) }
+    weigh(mut scores, reach, heads, slope, sink)
+    mix(mut out, scores, values)
+}
+
+/// Turns the products of a query with the keys into how much of each value it gets.
+fn weigh(mut scores: [f32], reach: Reach, heads: Heads, slope: f32, sink: Option<f32>) {
     if heads.cap != 0.0 { soften(mut scores, heads.squeeze, heads.cap) }
     for s in mut scores { s *= heads.scale }
     for t in 0..reach.gaps.len() { scores[t] = std.f32.fma(slope, reach.gaps[t], scores[t]) }
     for t in reach.holes { scores[t] = std.f32.NEG_INFINITY }
     softmax_beside(mut scores, true, sink)
-    mix(mut out, scores, values)
 }
 
 /// Vectors of 8 values that `mix` works on at once.
