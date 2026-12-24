@@ -82,7 +82,9 @@ pub struct Fim {
 }
 
 struct Bpe {
-    splitter: bllama.bpe.Splitter,
+    rules: Vec<bllama.bpe.Rule>,
+    /// Whether a word that is a token needs no merging.
+    keeps_whole_words: bool,
     /// Rank of each `left right` pair; lower ranks merge first.
     ranks: std.SecureMap<str, u32>,
     byte_chars: Vec<str>,
@@ -181,14 +183,22 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
         for id in words(file, "tokenizer.ggml.suppress_tokens", .Int32, info.count)? { if id.to_u64() < count { suppressed.push(id) } }
     }
 
-    let bpe: std.Option<Bpe> = if is_bpe { .Some(load_bpe(file)?) } else { .None }
-    let bos_by_default = if bpe is .Some(b) { b.splitter == .Llama3 } else { true }
+    let bpe: std.Option<Bpe> = .None
+    let bos_by_default = true
+    let cleans_by_default = false
+    if is_bpe {
+        // Wrong rules give slightly wrong tokens, so refuse the ones we don't know.
+        let .Some(rules) = bllama.splitters.rules(gguf.get_str(file, "tokenizer.ggml.pre") ?? "default") else { fail .Unsupported }
+        bos_by_default = rules.adds_bos
+        cleans_by_default = rules.cleans_spaces
+        bpe = .Some(load_bpe(file, rules)?)
+    }
     Tokenizer {
         pieces, scores, kinds, ids, byte_ids, bpe, special, strips, bos, eos, ends,
         add_bos: gguf.get_bool(file, "tokenizer.ggml.add_bos_token") ?? bos_by_default,
         add_eos: gguf.get_bool(file, "tokenizer.ggml.add_eos_token") ?? false,
         add_space_prefix: gguf.get_bool(file, "tokenizer.ggml.add_space_prefix") ?? !is_bpe,
-        clean_spaces: gguf.get_bool(file, "tokenizer.ggml.clean_spaces") ?? (is_bpe && bllama.bpe.cleans_spaces(gguf.get_str(file, "tokenizer.ggml.pre") ?? "")),
+        clean_spaces: gguf.get_bool(file, "tokenizer.ggml.clean_spaces") ?? cleans_by_default,
         suppressed, fim,
     }
 }
@@ -206,9 +216,12 @@ fn marker(file: [u8], ids: std.SecureMap<str, u32>, mut kinds: Vec<u32>, key: st
     .None
 }
 
-fn load_bpe(file: [u8]) -> Bpe fails { TokenizerError } {
-    // A wrong splitter gives slightly wrong tokens, so refuse the ones we don't know.
-    let .Some(splitter) = bllama.bpe.splitter(gguf.get_str(file, "tokenizer.ggml.pre") ?? "") else { fail .Unsupported }
+fn load_bpe(file: [u8], kind: bllama.splitters.Rules) -> Bpe fails { TokenizerError } {
+    let rules: Vec<bllama.bpe.Rule> = []
+    for pattern in kind.patterns {
+        let .Some(rule) = bllama.bpe.rule(pattern) else { fail .Unsupported }
+        rules.push(rule)
+    }
     let merges = strings(file, "tokenizer.ggml.merges")?
     let ranks: std.SecureMap<str, u32> = std.SecureMap.with_key(hash_key(merges))
     let rank: u32 = 0
@@ -218,7 +231,7 @@ fn load_bpe(file: [u8]) -> Bpe fails { TokenizerError } {
     }
     // Ranks are compared as F32, which is exact up to 2^24.
     if rank > 16777216 { fail .BadVocab }
-    Bpe { splitter, ranks, byte_chars: bllama.bpe.byte_chars() }
+    Bpe { rules, keeps_whole_words: kind.keeps_whole_words, ranks, byte_chars: bllama.bpe.byte_chars() }
 }
 
 /// Whether a BPE token of this kind is decoded character by character.
@@ -347,11 +360,17 @@ fn Tokenizer.push_text(t: Tokenizer, text: str, special: bool, mut out: Vec<u32>
         let part: view str = text[f.start..f.start + f.len]
         if t.bpe is .Some(bpe) {
             let start: u64 = 0
-            for end in bllama.bpe.split(bpe.splitter, part) {
+            for end in bllama.bpe.split(bpe.rules, part) {
                 let word = ""
                 for i in start..end { word.push(bpe.byte_chars[part.byte(i).to_u64()]) }
-                t.join(word, mut out)
                 start = end
+                if bpe.keeps_whole_words {
+                    if t.ids.get_cloned_str(word) is .Some(id) {
+                        out.push(id)
+                        continue
+                    }
+                }
+                t.join(word, mut out)
             }
         } else {
             let escaped = if t.add_space_prefix && after_special { SPACE.clone() } else { "" }

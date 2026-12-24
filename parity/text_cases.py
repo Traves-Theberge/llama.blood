@@ -1,4 +1,4 @@
-"""Random JSON schemas, values and grammars for `bllama_parity.py text-suite`, valid and broken ones alike."""
+"""Random JSON schemas, values, grammars and texts to split for `bllama_parity.py text-suite`, valid and broken ones alike."""
 
 from __future__ import annotations
 
@@ -173,3 +173,41 @@ def grammars(seed: int, count: int, more: list[str]) -> list[str]:
     """`count` random grammars and those in `more`, each with a seed for the text to follow."""
     r = random.Random(seed)
     return [json.dumps({"grammar": g, "seed": r.randrange(2**32)}) for g in [grammar(r) for _ in range(count)] + more]
+
+
+# Characters of each kind that a rule for splitting text can tell apart, and what the rules name.
+WORDS = ["a", "b", "Z", "hello", "World", "HTML", "camelCase", "don", "'s", "'S", "'ll", "'Re", "'vE", "'t", "'d", "'m", "'\u017f", "'x", "'", "\u017f", "\u212a", "é", "ß", "Ж", "я",
+         "λ", "Ω", "ǅ", "ʰ", "ª", "א", "ع", "क", "ก", "ༀ", "日本", "漢", "\u9fa6", "\u3400", "\U00020000", "\uf900", "ひ", "カ", "ｶ", "ㄅ", "ㄱ", "한", "국어", "ᄀ", "က", "ក", "ꩠ",
+         "\U00010400", "\U0001f600", "\U0001f1e6"]
+DIGITS = ["0", "1", "7", "12", "345", "6789", "01234567", "٣", "५", "²", "½", "Ⅷ", "一", "\U0001d7ce"]
+MARKS = ["\u0301", "\u093f", "\u0e31", "\u20dd", "\ufe0f", "\u200c", "\u200d", "\u00ad", "\u200b"]
+SPACES = [" ", " ", " ", "  ", "    ", "\t", "\n", "\n", "\n\n", "\r\n", "\r", "\v", "\f", "\x85", "\xa0", "\u2003", "\u2028", "\u3000", "\x1c"]
+SIGNS = [*"!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~", "...", "->", "==", "//", "\n/", "</", "<|", "…", "。", "，", "、", "！", "：", "～", "｝", "“", "”", "‘", "’", "—", "‟", "«", "€", "©", "×", "∑", "।", "۔", "،",
+         "︰", "〆", "\x00", "\x01", "\x7f", "\ue000", "\ufffd", "\U000e0001", "\U0010ffff", "\u0378", "<sentinel:12>", "IMGIMGABCZ", "IMGIMGZ"]
+
+
+def words(r: random.Random) -> str:
+    """A random text."""
+    weights = [r.choice([0, 1, 1, 3, 9]) for _ in range(5)]
+    weights[r.randrange(5)] += 1
+    parts = [r.choice(kind) for kind in r.choices([WORDS, DIGITS, MARKS, SPACES, SIGNS], weights, k=r.choice([1, 2, 4, 8, 16, 40]))]
+    if r.random() < 0.1:
+        parts.insert(r.randrange(len(parts)), r.choice([" ", "\n", "7", "a", "é", "!"]) * r.randrange(600))
+    # Any character at all.
+    parts += [chr(c) for c in (r.randrange(0x110000) for _ in range(r.choice([0, 0, 1, 5]))) if not 0xD800 <= c < 0xE000]
+    if r.random() < 0.5:
+        r.shuffle(parts)
+    return "".join(parts)
+
+
+def splits(seed: int, count: int, rules: dict[str, list[str]]) -> list[str]:
+    """`count` random texts for each different set of rules."""
+    r = random.Random(seed)
+    kinds = {tuple(patterns): name for name, patterns in rules.items()}
+    return [json.dumps({"pre": name, "patterns": patterns, "text": words(r)}) for patterns, name in kinds.items() for _ in range(count)]
+
+
+def texts(seed: int, count: int, pieces: list[str]) -> list[str]:
+    """`count` random texts, and each of a vocabulary's `pieces` on its own and between other words."""
+    r = random.Random(seed)
+    return [json.dumps(t) for t in [words(r) for _ in range(count)] + pieces + [r.choice(WORDS) + p + r.choice(WORDS) for p in pieces]]

@@ -4,13 +4,13 @@ namespace text_tool
 
 @derive(cli.Command)
 struct Args {
-    @cli.Command(positional: true, help: "schema, json, grammar, jinja, caps, chat or why")
+    @cli.Command(positional: true, help: "schema, json, grammar, jinja, caps, chat, why, split or tokens")
     mode: str,
     @cli.Command(positional: true, help: "File with one case per line")
     cases: str,
     @cli.Command(positional: true, help: "Where to write the results")
     out: str,
-    @cli.Command(positional: true, default: "", help: "For grammars, a model with the vocabulary to use")
+    @cli.Command(positional: true, default: "", help: "For grammars and tokens, a model with the vocabulary to use")
     model: str,
 }
 
@@ -28,6 +28,9 @@ pub fn main() -> () fails { cli.Usage, std.sys.IoError, std.Malformed, bllama.to
         if a.mode == "grammar" {
             let tokenizer = bllama.tokenizer.Tokenizer.load(std.sys.Fs.read(a.model)?)?
             for line in lines.lines() { follow(mut out, tokenizer, line) }
+        } else if a.mode == "tokens" {
+            let tokenizer = bllama.tokenizer.Tokenizer.load(std.sys.Fs.read(a.model)?)?
+            for line in lines.lines() { write(mut out, "ok", std.bytes.of_str(tokens(tokenizer, line))) }
         } else {
             // Only chat requests use it, because llama.cpp can only render them with the current date.
             let now = bllama.strftime.Moment.now()
@@ -47,10 +50,38 @@ fn answer(mut out: Vec<u8>, mode: str, line: str, now: bllama.strftime.Moment) {
         let made = chat(value, now) catch { why => return write(mut out, "error", std.bytes.of_str(why.why)) }
         return write(mut out, "ok", std.bytes.of_str(made.dump()))
     }
+    if mode == "split" { return write(mut out, "ok", std.bytes.of_str(word_lengths(value))) }
     if mode == "why" { return write(mut out, "error", std.bytes.of_str(bllama.json.why_not(bllama.template.text_of(value) catch { _ => "" }))) }
     if mode == "json" { return write(mut out, "ok", std.bytes.of_str(value.dump())) }
     let grammar = bllama.schema.to_grammar(value) catch { why => return write(mut out, "error", std.bytes.of_str(why.why)) }
     write(mut out, "ok", grammar)
+}
+
+/// The tokens of a text, without and with special ones.
+fn tokens(t: bllama.tokenizer.Tokenizer, line: str) -> str {
+    let .Text { s: text } = bllama.json.Json.parse(line) catch { _ => return "bad" } else { return "bad" }
+    let out = ""
+    for special in [false, true] {
+        for id in t.encode(text, special) { out.push("$id ") }
+        out.push("/ ")
+    }
+    out
+}
+
+/// How many bytes each word of a text has.
+fn word_lengths(c: bllama.json.Json) -> str {
+    let .Text { s: name } = field(c, "pre") else { return "" }
+    let .Text { s: text } = field(c, "text") else { return "" }
+    let .Some(kind) = bllama.splitters.rules(name) else { return "unknown" }
+    let rules: Vec<bllama.bpe.Rule> = []
+    for pattern in kind.patterns { if bllama.bpe.rule(pattern) is .Some(rule) { rules.push(rule) } else { return "unknown" } }
+    let out = ""
+    let start: u64 = 0
+    for end in bllama.bpe.split(rules, text) {
+        out.push("${end - start} ")
+        start = end
+    }
+    out
 }
 
 fn field(value: bllama.json.Json, name: str) -> bllama.json.Json {

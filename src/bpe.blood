@@ -3,34 +3,46 @@
 /// The splitters give the same words as llama.cpp's hand-written versions of the usual regular expressions.
 namespace bllama.bpe
 
-/// How a model splits text into words before merging.
-@derive(Copy, Eq, Show)
-pub enum Splitter {
-    /// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
+// Rules that have a hand-written version, which is faster and is what llama.cpp uses too.
+const GPT2: str = "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)"
+const CONTRACTIONS: str = "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?"
+const LINES: str = "[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+
+/// How to split text into words before merging. Each rule splits what the ones before it left.
+pub enum Rule {
     Gpt2,
-    /// GPT-2 after cutting out every digit on its own.
-    SmolLm,
-    /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-    Llama3,
-    /// Llama 3 with one digit at a time.
-    Qwen2,
+    /// Llama 3's, or one like it.
+    Llama3(Style),
+    /// Numbers in groups of three digits from the right.
+    Digits,
+    Pattern(bllama.regex.Regex),
 }
 
-/// The splitter for a `tokenizer.ggml.pre` value, or none if we don't have it.
-pub fn splitter(name: str) -> std.Option<Splitter> {
-    if name == "gpt-2" || name == "phi-2" { return .Some(.Gpt2) }
-    if name == "smollm" || name == "starcoder" || name == "refact" || name == "command-r" || name == "codeshell" {
-        return .Some(.SmolLm)
+/// What differs between Llama 3 and the ones like it.
+@derive(Copy)
+pub struct Style {
+    max_digits: u64,
+    /// Whether accents belong to words like letters.
+    marks: bool,
+    /// Whether invisible joiners do too. Punctuation then goes on through accents and joiners.
+    joiners: bool,
+}
+
+/// The rule for a regular expression of `bllama.splitters`, or none if we can't follow it.
+pub fn rule(pattern: str) -> Option<Rule> {
+    if pattern == GPT2 { return .Some(.Gpt2) }
+    if pattern == "\\p{AFMoE_digits}" || pattern == "\\d{1,3}(?=(?:\\d{3})*\\b)" { return .Some(.Digits) }
+    if pattern.starts_with(CONTRACTIONS) && pattern.ends_with(LINES) {
+        let middle: view str = pattern[CONTRACTIONS.len()..pattern.len() - LINES.len()]
+        if middle == "\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+" { return .Some(.Llama3(Style { max_digits: 3, marks: false, joiners: false })) }
+        if middle == "\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+" { return .Some(.Llama3(Style { max_digits: 1, marks: false, joiners: false })) }
+        if middle == "[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+" { return .Some(.Llama3(Style { max_digits: 1, marks: true, joiners: false })) }
+        if middle == "(?:\\p{L}|\\p{M}|\\u200C|\\u200D)+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+" {
+            return .Some(.Llama3(Style { max_digits: 3, marks: true, joiners: true }))
+        }
     }
-    if name == "llama-bpe" || name == "llama3" || name == "llama-v3" || name == "falcon3" { return .Some(.Llama3) }
-    if name == "qwen2" || name == "deepseek-r1-qwen" { return .Some(.Qwen2) }
-    .None
-}
-
-/// Whether llama.cpp cleans the spaces of text made with this vocabulary.
-pub fn cleans_spaces(name: str) -> bool {
-    name == "gpt-2" || name == "phi-2" || name == "starcoder" || name == "refact" || name == "codeshell"
-        || name == "llama-bpe" || name == "llama3" || name == "llama-v3" || name == "falcon3"
+    let .Some(x) = bllama.regex.Regex.parse(pattern) else { return .None }
+    .Some(.Pattern(x))
 }
 
 /// Past the end of the text. No class and no character has this value.
@@ -40,47 +52,87 @@ const APOSTROPHE: u32 = 39
 const SPACE: u32 = 32
 
 /// Text as code points, limited to one segment while it is being split.
-struct Chars { code: Vec<u32>, class: Vec<u32>, at: Vec<u64>, end: u64 }
+struct Chars { code: Vec<u32>, kind: Vec<u32>, end: u64 }
 
 fn Chars.code_at(c: Chars, i: u64) -> u32 { if i < c.end { c.code[i] } else { END } }
 
-fn Chars.class_at(c: Chars, i: u64) -> u32 { if i < c.end { c.class[i] } else { END } }
+/// Letter, number, space or anything else.
+fn Chars.class_at(c: Chars, i: u64) -> u32 {
+    if i >= c.end { return END }
+    if c.kind[i] > bllama.unicode.SPACE { bllama.unicode.OTHER } else { c.kind[i] }
+}
+
+/// Whether a word like those of `style` can have this character.
+fn Chars.is_word(c: Chars, i: u64, style: Style) -> bool {
+    if i >= c.end { return false }
+    if c.kind[i] == bllama.unicode.LETTER || (style.marks && c.kind[i] == bllama.unicode.MARK) { return true }
+    style.joiners && (c.code[i] == 0x200C || c.code[i] == 0x200D)
+}
 
 /// Splits `text` into words and returns the byte offset where each one ends.
-pub fn split(kind: Splitter, text: str) -> Vec<u64> {
-    let c = Chars { code: [], class: [], at: [], end: 0 }
+pub fn split(rules: [Rule], text: str) -> Vec<u64> {
+    let c = Chars { code: [], kind: [], end: 0 }
+    let at: Vec<u64> = []
     let byte: u64 = 0
     while byte < text.len() {
         let d = std.text.decode_char(text, byte)
         let code: u32 = d.c
-        c.at.push(byte)
+        at.push(byte)
         c.code.push(code)
-        c.class.push(bllama.unicode.class_of(code))
+        c.kind.push(bllama.unicode.kind_of(code))
         byte += d.len
     }
-    c.at.push(byte)
-    let count = c.code.len()
+    at.push(byte)
 
-    let ends: Vec<u64> = []
-    let pos: u64 = 0
-    while pos < count {
-        // With SmolLM's rule a digit is always a word, so nothing may look past the next one.
-        c.end = count
-        if kind == .SmolLm {
-            c.end = pos
-            while c.end < count && c.class[c.end] != bllama.unicode.NUMBER { c.end += 1 }
-            if c.end == pos {
-                pos += 1
-                ends.push(c.at[pos])
-                continue
+    let ends: Vec<u64> = [c.code.len()]
+    if text.is_empty() { return [] }
+    for rule in rules {
+        let next: Vec<u64> = Vec.with_capacity(ends.len())
+        let start: u64 = 0
+        let seen: Vec<u32> = []
+        if rule is .Pattern(x) {
+            for code in c.code { seen.push(if x.has_categories { bllama.regex.collapsed(code) } else { bllama.regex.plain(code) }) }
+        }
+        for end in ends {
+            c.end = end
+            let pos = start
+            match rule {
+                .Gpt2 => while pos < end {
+                    pos = next_gpt2(c, pos)
+                    next.push(pos)
+                },
+                .Llama3(style) => while pos < end {
+                    pos = next_llama3(c, pos, style)
+                    next.push(pos)
+                },
+                .Digits => split_digits(c, start, mut next),
+                .Pattern(x) => x.split(seen, start, end, mut next),
             }
+            start = end
         }
-        while pos < c.end {
-            pos = if kind == .Gpt2 || kind == .SmolLm { next_gpt2(c, pos) } else { next_llama3(c, pos, if kind == .Llama3 { 3 } else { 1 }) }
-            ends.push(c.at[pos])
-        }
+        ends = next
     }
-    ends
+    let out: Vec<u64> = Vec.with_capacity(ends.len())
+    for end in ends { out.push(at[end]) }
+    out
+}
+
+/// What is before a number goes into a word with its first group.
+fn split_digits(c: Chars, start: u64, mut ends: Vec<u64>) {
+    let done = start
+    let pos = start
+    while pos < c.end {
+        let end = run(c, pos, bllama.unicode.NUMBER)
+        let over = (end - pos) % 3
+        let cut = if over > 0 { pos + over } else { pos + 3 }
+        while cut <= end {
+            ends.push(cut)
+            done = cut
+            cut += 3
+        }
+        pos = end + 1
+    }
+    if done < c.end { ends.push(c.end) }
 }
 
 fn lower(code: u32) -> u32 { if code >= 65 && code <= 90 { code + 32 } else { code } }
@@ -123,19 +175,24 @@ fn next_gpt2(c: Chars, pos: u64) -> u64 {
     spaces(c, pos)
 }
 
-fn next_llama3(c: Chars, pos: u64, max_digits: u64) -> u64 {
+fn next_llama3(c: Chars, pos: u64, style: Style) -> u64 {
+    // This one takes the old long s for an s.
+    if style.joiners && c.code_at(pos) == APOSTROPHE && c.code_at(pos + 1) == 0x17F { return pos + 2 }
     let short = contraction(c, pos, true)
     if short > 0 { return pos + short }
     let code = c.code_at(pos)
     let class = c.class_at(pos)
-    if class == bllama.unicode.NUMBER { return std.num.min(run(c, pos, class), pos + max_digits) }
+    if class == bllama.unicode.NUMBER { return std.num.min(run(c, pos, class), pos + style.max_digits) }
     let line_end = is_line_end(code)
-    if class == bllama.unicode.LETTER || (!line_end && c.class_at(pos + 1) == bllama.unicode.LETTER) {
-        return run(c, pos + 1, bllama.unicode.LETTER)
+    if !line_end && (c.is_word(pos, style) || c.is_word(pos + 1, style)) {
+        let end = pos + 1
+        while c.is_word(end, style) { end += 1 }
+        return end
     }
     let start = if code == SPACE { pos + 1 } else { pos }
     if c.class_at(start) == bllama.unicode.OTHER {
-        let end = run(c, start, bllama.unicode.OTHER)
+        let end = start
+        while c.class_at(end) == bllama.unicode.OTHER && (style.joiners || !c.is_word(end, style)) { end += 1 }
         while is_line_end(c.code_at(end)) { end += 1 }
         return end
     }

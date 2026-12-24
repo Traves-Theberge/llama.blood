@@ -6,7 +6,7 @@ namespace bllama.text_tests
 struct Case { input: str, output: str }
 
 @derive(std.Json)
-struct Cases { json: Vec<Case>, schema: Vec<Case>, grammar: Vec<Case>, why: Vec<Case>, chat: Vec<Case> }
+struct Cases { json: Vec<Case>, schema: Vec<Case>, grammar: Vec<Case>, why: Vec<Case>, chat: Vec<Case>, split: Vec<Case> }
 
 @derive(std.Json)
 struct Walk { grammar: str, seed: u32 }
@@ -128,5 +128,42 @@ test "chat requests give the prompts, grammars and replies of llama.cpp" {
             let shown: bllama.json.Json = .List(shown)
             assert shown.dump() == c.output
         }
+    }
+}
+
+@derive(std.Json)
+struct Split { pre: str, patterns: Vec<str>, text: str }
+
+fn word_lengths(kind: str, text: str) -> str {
+    let .Some(known) = bllama.splitters.rules(kind) else { return "unknown" }
+    let rules: Vec<bllama.bpe.Rule> = []
+    for pattern in known.patterns { if bllama.bpe.rule(pattern) is .Some(rule) { rules.push(rule) } else { return "bad rule" } }
+    let out = ""
+    let start: u64 = 0
+    for end in bllama.bpe.split(rules, text) {
+        out.push("${end - start} ")
+        start = end
+    }
+    out
+}
+
+test "texts are split into the same words as in llama.cpp" {
+    provide { std.sys.Host } {
+        for c in cases()?.split {
+            let case = std.json.decode<Split>(c.input)?
+            std.test.assert_eq(case.pre, "ok ${word_lengths(case.pre, case.text)}", c.output)
+        }
+    }
+}
+
+// Trying every start or every length again would take minutes.
+test "long runs of one character are split quickly" {
+    for (kind, piece, words) in [("deepseek-llm", " ", 2u64), ("tekken-num3", "7", 100000), ("superbpe", "7", 100000), ("gpt-4o", "a", 2), ("exaone-moe", " a", 2)] {
+        let text = "x\n"
+        text.push(piece.repeat(300000))
+        text.push(if piece == " " { "y" } else { "!" })
+        let n: u64 = 0
+        for b in std.bytes.of_str(word_lengths(kind, text)) { if b == ' ' { n += 1 } }
+        std.test.assert_eq(kind, n >= words, true)
     }
 }

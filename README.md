@@ -120,7 +120,7 @@ Its logits are bit for bit the same as llama.cpp's too, but it runs on one threa
 - **RoPE scaling:** linear, YaRN, LongRoPE and Llama 3's frequency factors. Other kinds are refused, not ignored.
 - **Vision models:** SmolVLM and others with the Idefics 3 projector, from an `mmproj` file. Other kinds are refused.
 - **Tensor types:** `F32`, `F16`, `BF16`, `Q8_0`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `Q2_K` to `Q6_K`, every IQ type from `IQ1_S` to `IQ4_XS`, `TQ1_0`, `TQ2_0` and `MXFP4`, mixed freely within a file.
-- **Tokenizer:** SentencePiece, and byte-level BPE with the GPT-2, SmolLM, Llama 3 or Qwen2 pre-tokenizer. Others are refused.
+- **Tokenizer:** SentencePiece, and byte-level BPE with 91 of llama.cpp's 100 pre-tokenizers. The others, such as Gemma 4's and Kimi K2's, are refused.
 - **Chat templates:** the Jinja template in the model file runs as in llama.cpp. With `--no-jinja`, one of the 55 formats that llama.cpp has built in is used instead.
 
 ## Parity with llama.cpp
@@ -197,7 +197,7 @@ It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in
 | Part | State |
 | :--- | :--- |
 | GGUF v3 loader | Done |
-| Tokenizers | Done; six vocabularies match llama.cpp on 356 texts each |
+| Tokenizers | Done; 16 vocabularies match llama.cpp on every token and thousands of random texts |
 | Transformer for 29 architectures, KV cache, multithreaded CPU backend | Done |
 | Streaming CLI | Done |
 | Quantized models | Done; 22 formats |

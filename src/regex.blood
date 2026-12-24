@@ -1,0 +1,377 @@
+/// The part of ECMAScript's regular expressions that the rules in `bllama.splitters` use.
+///
+/// Like C++'s `std::regex`, a match takes the first alternative that works and repeats as often as it can. A search
+/// takes time linear in the text, because no loop is tried twice at the same place.
+namespace bllama.regex
+
+/// One step of a program. Distances are relative to the step, so that a piece of a program can be copied.
+@derive(Copy)
+enum Op {
+    /// Takes a character of a class.
+    One(u64),
+    /// Goes on with the next step, or if that fails the one this far ahead.
+    Split(u64),
+    /// The same for a loop, which has a number of its own.
+    Loop { id: u64, out: u64 },
+    Back(u64),
+    Skip(u64),
+    /// Whether the steps up to an `End`, `len` ahead, match here. They take nothing.
+    Look { len: u64, wants: bool },
+    /// Only at the end of the text.
+    AtEnd,
+    End,
+}
+
+@derive(Copy)
+struct Range { first: u32, last: u32 }
+
+struct Class { ranges: Vec<Range>, negated: bool, low: Vec<bool> }
+
+fn Class.new(move ranges: Vec<Range>, negated: bool) -> Class {
+    let c = Class { ranges, negated, low: [] }
+    let low: Vec<bool> = []
+    for code in 0..256u32 { low.push(c.search(code)) }
+    c.low = low
+    c
+}
+
+fn Class.search(c: Class, code: u32) -> bool {
+    for r in c.ranges { if code >= r.first && code <= r.last { return !c.negated } }
+    c.negated
+}
+
+fn Class.has(c: Class, code: u32) -> bool { if code < 256 { c.low[code.to_u64()] } else { c.search(code) } }
+
+pub struct Regex {
+    priv ops: Vec<Op>,
+    priv classes: Vec<Class>,
+    priv loops: u64,
+    /// Whether it names Unicode categories, and so needs text from `collapsed`.
+    pub has_categories: bool,
+}
+
+const NONE: u64 = std.u64.MAX
+
+// What stands for the characters of a category beyond ASCII. The numbers are llama.cpp's.
+const NUMBER: u32 = 0xD1
+const LETTER: u32 = 0xD2
+const PUNCTUATION: u32 = 0xD3
+const MARK: u32 = 0xD4
+const SYMBOL: u32 = 0xD5
+const REST: u32 = 0xD0
+const BLANK: u32 = 0x0B
+
+/// A character as a regular expression with categories sees it.
+pub fn collapsed(code: u32) -> u32 {
+    if code < 128 { return code }
+    let kind = bllama.unicode.kind_of(code)
+    if kind == bllama.unicode.SPACE { return BLANK }
+    if kind == bllama.unicode.NUMBER { return NUMBER }
+    if kind == bllama.unicode.LETTER { return LETTER }
+    if kind == bllama.unicode.PUNCTUATION { return PUNCTUATION }
+    if kind == bllama.unicode.MARK { return MARK }
+    if kind == bllama.unicode.SYMBOL { SYMBOL } else { REST }
+}
+
+/// A character as any other regular expression sees it: `\s` only knows ASCII.
+pub fn plain(code: u32) -> u32 { if code >= 128 && bllama.unicode.kind_of(code) == bllama.unicode.SPACE { BLANK } else { code } }
+
+// Reading.
+
+struct Reader { code: Vec<u32>, at: u64, classes: Vec<Class>, bad: bool, has_categories: bool }
+
+/// Reads a regular expression, or gives none if it has something that isn't supported.
+pub fn Regex.parse(pattern: str) -> Option<Regex> {
+    let r = Reader { code: [], at: 0, classes: [], bad: false, has_categories: false }
+    for code: u32 in pattern.chars() { r.code.push(code) }
+    let ops = r.either()
+    if r.bad || r.at < r.code.len() { return .None }
+    ops.push(.End)
+    let loops: u64 = 0
+    for i in 0..ops.len() {
+        if ops[i] is .Loop { id: _, out } {
+            ops[i] = .Loop { id: loops, out }
+            loops += 1
+        }
+    }
+    .Some(Regex { ops, classes: r.classes, loops, has_categories: r.has_categories })
+}
+
+fn Reader.next_is(r: Reader, code: u32) -> bool { r.at < r.code.len() && r.code[r.at] == code }
+
+fn Reader.skip(mut r: Reader, code: u32) -> bool {
+    if !r.next_is(code) { return false }
+    r.at += 1
+    true
+}
+
+fn Reader.take(mut r: Reader) -> u32 {
+    if r.at >= r.code.len() {
+        r.bad = true
+        return 0
+    }
+    r.at += 1
+    r.code[r.at - 1]
+}
+
+/// `a|b|c`
+fn Reader.either(mut r: Reader) -> Vec<Op> {
+    let first = r.sequence()
+    if !r.skip('|') { return first }
+    let rest = r.either()
+    let out: Vec<Op> = [.Split(first.len() + 2)]
+    for op in first { out.push(op) }
+    out.push(.Skip(rest.len() + 1))
+    for op in rest { out.push(op) }
+    out
+}
+
+fn Reader.sequence(mut r: Reader) -> Vec<Op> {
+    let out: Vec<Op> = []
+    while r.at < r.code.len() && !r.bad && !r.next_is('|') && !r.next_is(')') {
+        let one = r.single()
+        for op in r.repeated(move one) { out.push(op) }
+    }
+    out
+}
+
+/// A character, a class or a group.
+fn Reader.single(mut r: Reader) -> Vec<Op> {
+    let code = r.take()
+    if code == '(' {
+        let looks = false
+        let wants = false
+        if r.skip('?') {
+            let kind = r.take()
+            looks = kind != ':'
+            wants = kind == '='
+            if looks && !wants && kind != '!' { r.bad = true }
+        }
+        let inner = r.either()
+        if !r.skip(')') { r.bad = true }
+        if !looks { return inner }
+        let out: Vec<Op> = [.Look { len: inner.len() + 2, wants }]
+        for op in inner { out.push(op) }
+        out.push(.End)
+        return out
+    }
+    if code == '$' { return [.AtEnd] }
+    if code == '.' || code == '^' || code == '*' || code == '+' || code == '?' || code == '{' { r.bad = true }
+    let ranges: Vec<Range> = []
+    let negated = false
+    if code == '[' {
+        negated = r.skip('^')
+        while !r.bad && !r.skip(']') { r.member(mut ranges) }
+    } else if code == '\\' && r.skip('S') {
+        negated = true
+        add_spaces(mut ranges)
+    } else if code == '\\' {
+        r.at -= 1
+        let _one = r.escaped(mut ranges)
+    } else {
+        ranges.push(Range { first: code, last: code })
+    }
+    r.classes.push(Class.new(move ranges, negated))
+    [.One(r.classes.len() - 1)]
+}
+
+/// A character or a range in `[]`.
+fn Reader.member(mut r: Reader, mut ranges: Vec<Range>) {
+    let .Some(first) = r.escaped(mut ranges) else { return }
+    let is_range = r.next_is('-') && r.at + 1 < r.code.len() && r.code[r.at + 1] != ']'
+    if !is_range { return }
+    r.at += 1
+    let .Some(last) = r.escaped(mut ranges) else {
+        r.bad = true
+        return
+    }
+    if last < first { r.bad = true }
+    ranges.push(Range { first, last })
+}
+
+/// Adds the next character, which it returns, or everything that an escape such as `\s` stands for.
+fn Reader.escaped(mut r: Reader, mut ranges: Vec<Range>) -> Option<u32> {
+    let code = r.take()
+    if code == '\\' {
+        let kind = r.take()
+        if kind == 's' {
+            add_spaces(mut ranges)
+            return .None
+        }
+        if kind == 'd' {
+            ranges.push(Range { first: '0', last: '9' })
+            return .None
+        }
+        if kind == 'p' {
+            r.category(mut ranges)
+            return .None
+        }
+        code = if kind == 'n' { 10 } else if kind == 'r' { 13 } else if kind == 't' { 9 } else { kind }
+        // Other letters and digits would mean something else.
+        if code == kind && ((kind >= '0' && kind <= '9') || (kind >= 'A' && kind <= 'Z') || (kind >= 'a' && kind <= 'z')) { r.bad = true }
+    }
+    ranges.push(Range { first: code, last: code })
+    .Some(code)
+}
+
+fn add_spaces(mut ranges: Vec<Range>) {
+    ranges.push(Range { first: 9, last: 13 })
+    ranges.push(Range { first: 32, last: 32 })
+}
+
+/// `{L}` and so on after `\p`.
+fn Reader.category(mut r: Reader, mut ranges: Vec<Range>) {
+    r.has_categories = true
+    if !r.skip('{') { r.bad = true }
+    let kind = r.take()
+    // llama.cpp doesn't tell apart the kinds of letters.
+    if kind == 'L' && !r.next_is('}') {
+        let sub = r.take()
+        if sub != 'u' && sub != 'l' && sub != 't' && sub != 'm' && sub != 'o' { r.bad = true }
+    }
+    if !r.skip('}') { r.bad = true }
+    let (code, ascii): (u32, str) = if kind == 'N' { (NUMBER, "09") } else if kind == 'L' { (LETTER, "AZaz") } else if kind == 'P' {
+        (PUNCTUATION, "!#%*,/:;?@[]__{{}}")
+    } else if kind == 'M' { (MARK, "") } else if kind == 'S' { (SYMBOL, "$$$$++<>^^``||~~") } else {
+        r.bad = true
+        (REST, "")
+    }
+    ranges.push(Range { first: code, last: code })
+    let i: u64 = 0
+    while i < ascii.len() {
+        ranges.push(Range { first: ascii.byte(i).to_u32(), last: ascii.byte(i + 1).to_u32() })
+        i += 2
+    }
+}
+
+/// `one` with the `*`, `+`, `?` or `{}` that follows it.
+fn Reader.repeated(mut r: Reader, move one: Vec<Op>) -> Vec<Op> {
+    if r.skip('*') { return any_number(one) }
+    if r.skip('+') { return joined(one, any_number(one)) }
+    if r.skip('?') { return maybe(one) }
+    if !r.skip('{') { return one }
+    let least = r.number()
+    let out: Vec<Op> = []
+    if r.skip(',') {
+        if r.next_is('}') {
+            out = any_number(one)
+        } else {
+            let most = r.number()
+            if most < least { r.bad = true } else { for _i in least..most { out = maybe(joined(one, out)) } }
+        }
+    }
+    if !r.skip('}') { r.bad = true }
+    for _i in 0..least { out = joined(one, out) }
+    out
+}
+
+/// A number below 1000, which is as often as anything is repeated.
+fn Reader.number(mut r: Reader) -> u64 {
+    let n: u64 = 0
+    let from = r.at
+    while r.at < r.code.len() && r.code[r.at] >= '0' && r.code[r.at] <= '9' && r.at - from < 3 { n = n * 10 + (r.take() - '0').to_u64() }
+    if r.at == from { r.bad = true }
+    n
+}
+
+fn joined(a: [Op], b: [Op]) -> Vec<Op> {
+    let out: Vec<Op> = []
+    for op in a { out.push(op) }
+    for op in b { out.push(op) }
+    out
+}
+
+fn maybe(one: [Op]) -> Vec<Op> { joined([.Split(one.len() + 1)], one) }
+
+fn any_number(one: [Op]) -> Vec<Op> {
+    let out = joined([.Loop { id: 0, out: one.len() + 2 }], one)
+    out.push(.Back(one.len() + 1))
+    out
+}
+
+// Matching.
+
+/// What is known of a loop at one place: nothing, that it leads nowhere, or that what it is part of matches.
+const FAILS: u8 = 1
+const WORKS: u8 = 2
+
+/// Something else to try: a step and a place, and how many loops had been entered by then.
+@derive(Copy)
+struct Choice { op: u64, at: u64, entered: u64 }
+
+/// Splits `text[start..end]` into the matches and what is between them, and adds where each part ends.
+pub fn Regex.split(x: Regex, text: [u32], start: u64, end: u64, mut ends: Vec<u64>) {
+    let known: Vec<u8> = Vec.filled(x.loops * (end - start + 1), 0)
+    let done = start
+    let at = start
+    while at < end {
+        let to = x.match_at(text, start, end, 0, at, mut known)
+        if to == NONE {
+            at += 1
+            continue
+        }
+        if at > done { ends.push(at) }
+        if to > at { ends.push(to) }
+        done = to
+        // One that takes nothing only marks a place.
+        at = if to > at { to } else { at + 1 }
+    }
+    if done < end { ends.push(end) }
+}
+
+/// Where the match that starts with step `first` at `from` ends, or `NONE`.
+fn Regex.match_at(x: Regex, text: [u32], start: u64, end: u64, first: u64, from: u64, mut known: Vec<u8>) -> u64 {
+    let looks = first > 0
+    let choices: Vec<Choice> = []
+    let entered: Vec<u64> = []
+    let op = first
+    let at = from
+    loop {
+        let fits = true
+        match x.ops[op] {
+            .One(class) => {
+                fits = at < end && x.classes[class].has(text[at])
+                at += 1
+                op += 1
+            },
+            .Split(other) => {
+                choices.push(Choice { op: op + other, at, entered: entered.len() })
+                op += 1
+            },
+            .Loop { id, out } => {
+                let place = id * (end - start + 1) + (at - start)
+                if known[place] == WORKS { return finish(entered, mut known, looks, at) }
+                fits = known[place] != FAILS
+                if fits {
+                    known[place] = FAILS
+                    entered.push(place)
+                    choices.push(Choice { op: op + out, at, entered: entered.len() })
+                    op += 1
+                }
+            },
+            .Back(n) => { op -= n },
+            .Skip(n) => { op += n },
+            .Look { len, wants } => {
+                fits = (x.match_at(text, start, end, op + 1, at, mut known) != NONE) == wants
+                op += len
+            },
+            .AtEnd => {
+                fits = at == end
+                op += 1
+            },
+            .End => return finish(entered, mut known, looks, at),
+        }
+        if fits { continue }
+        let c = choices.pop() catch { _ => return NONE }
+        op = c.op
+        at = c.at
+        entered.truncate(c.entered)
+    }
+}
+
+/// Corrects what is known of the loops that led to a match. Looking ahead can only tell that there is one, so the next
+/// time needn't go further.
+fn finish(entered: [u64], mut known: Vec<u8>, looks: bool, at: u64) -> u64 {
+    for place in entered { known[place] = if looks { WORKS } else { 0 } }
+    at
+}

@@ -8,6 +8,8 @@
 //   ref_text caps   < cases.jsonl       what a chat template supports
 //   ref_text chat   < cases.jsonl       prompts, grammars and parsed replies for chat requests
 //   ref_text why    < texts.jsonl       the error for texts (given as JSON strings) that may not be JSON
+//   ref_text split  < cases.jsonl       the length of each word that the regular expressions of a vocabulary make
+//   ref_text tokens MODEL < texts.jsonl    the tokens of texts (given as JSON strings), without and with special ones
 #include "chat.h"
 #include "jinja/caps.h"
 #include "jinja/lexer.h"
@@ -17,6 +19,7 @@
 #include "json.h"
 #include "llama.h"
 #include "log.h"
+#include "../src/unicode.h"
 
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -300,6 +303,26 @@ static std::string why(const std::string & text) {
     return "";
 }
 
+// Counted in bytes. Empty words make no tokens, so they are left out.
+static std::string split(const common_json & c) {
+    std::string out;
+    for (const auto & word : unicode_regex_split(c.at("text").get<std::string>(), texts(c.at("patterns")), false)) {
+        if (!word.empty()) out += std::to_string(word.size()) + " ";
+    }
+    return out;
+}
+
+static std::string tokens(const llama_vocab * vocab, const std::string & text) {
+    std::string out;
+    for (const bool special : {false, true}) {
+        std::vector<llama_token> ids(text.size() + 8);
+        const int n = llama_tokenize(vocab, text.data(), text.size(), ids.data(), ids.size(), true, special);
+        for (int i = 0; i < n; i++) out += std::to_string(ids[i]) + " ";
+        out += n < 0 ? "too many" : "/ ";
+    }
+    return out;
+}
+
 // Runs `make` in a process of its own, because some cases take exponential time or memory.
 template <typename F> static void isolated(F make, unsigned seconds = 5) {
     fflush(stdout);
@@ -327,7 +350,7 @@ int main(int argc, char ** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
     const llama_vocab * vocab = nullptr;
     if (mode == "chat") common_log_set_verbosity_thold(-10);
-    if (mode == "grammar") {
+    if (mode == "grammar" || mode == "tokens") {
         llama_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
         auto params = llama_model_default_params();
         params.vocab_only = true;
@@ -339,7 +362,9 @@ int main(int argc, char ** argv) {
     while (std::getline(std::cin, line)) {
         try {
             const auto value = common_json::parse(line);
-            if (vocab) {
+            if (mode == "tokens") {
+                answer("ok", tokens(vocab, value.get<std::string>()));
+            } else if (vocab) {
                 isolated([&] { return walk(vocab, value.at("grammar").get<std::string>(), value.at("seed").get<uint32_t>()); });
             } else if (mode == "jinja") {
                 isolated([&] { return render(value); });
@@ -347,6 +372,8 @@ int main(int argc, char ** argv) {
                 isolated([&] { return chat(value); }, 60);
             } else if (mode == "why") {
                 answer("error", why(value.get<std::string>()));
+            } else if (mode == "split") {
+                isolated([&] { return split(value); });
             } else if (mode == "caps") {
                 isolated([&] { return describe(value); });
             } else {

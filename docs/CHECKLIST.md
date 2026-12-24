@@ -89,6 +89,9 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
 - [x] **20 more architectures:** `internlm2`, `xverse`, `baichuan` (7B), `maincoder`, `smollm3`, `mistral3`, `granite`, `granitemoe`, `minicpm`, `arcee`, `ernie4_5`, `qwen`, `exaone`, `exaone4`, `seed_oss`, `olmo2`, `olmoe`, `hunyuan-dense`, `hunyuan-moe` and `pangu-embedded`
   - Passed 2026-12-24: `parity-suite --tier exact` on 25 more tiny random models (0.0), on the CPU and with every layer on the GPU; moving the context matches `llama_memory_seq_add` for 19 of them
   - Refused: extra layers that predict further tokens, and Baichuan 13B, which has ALiBi instead of RoPE
+- [x] **Tokenizers for them:** 91 of llama.cpp's 100 names of BPE pre-tokenizers, with the regular expressions that `parity/gen_splitters.py` takes from its source
+  - Passed 2026-12-24: `text-suite --only split` finds all 156,000 random texts split into the same words, and `--only tokens` finds the same tokens for 2,752,432 texts in 16 real vocabularies: random ones, and every token on its own and between other words
+  - Refused: `gemma4`, `granite-embed-multi-311m`, `mmbert`, `sarvam-moe`, `whitespace`, `domyn-small`, `kimi-k2`, `nemotron-3.5-embed` and `soprano`
 - [x] **Mixture-of-experts models:** `qwen2moe`, `qwen3moe` and Mixtral's form of `llama`
   - Passed 2026-12-23: `parity-suite --tier exact` reports `max_abs_diff 0.0` over 384 steps for a tiny model of each kind, and context shifts match. No full-size model was tried
 - [x] **More tensor types:** `BF16`, `Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, the IQ types, `TQ1_0`, `TQ2_0` and `MXFP4`

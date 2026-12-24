@@ -1760,15 +1760,33 @@ def cmd_server_suite(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def vocabulary(path: str) -> list[str]:
+    """The texts of a vocabulary's tokens, as far as they are texts."""
+    import llama_cpp  # type: ignore
+
+    llm = llama_cpp.Llama(model_path=path, vocab_only=True, verbose=False)
+    vocab = llama_cpp.llama_model_get_vocab(llm.model)
+    out = []
+    buf = ctypes.create_string_buffer(4096)
+    for token in range(llama_cpp.llama_vocab_n_tokens(vocab)):
+        n = llama_cpp.llama_token_to_piece(vocab, token, buf, len(buf), 0, True)
+        try:
+            out.append(buf.raw[: max(n, 0)].decode())
+        except UnicodeDecodeError:
+            pass
+    return out
+
+
 def cmd_text_suite(args: argparse.Namespace) -> int:
-    """Compare how bllama and llama.cpp print JSON, turn schemas into grammars and follow grammars."""
+    """Compare how bllama and llama.cpp print JSON, turn schemas into grammars, follow grammars and make tokens of texts."""
     import chat_cases
+    import gen_splitters
     import jinja_cases
     import text_cases
 
     jobs = max(1, (os.cpu_count() or 2) // 2)
 
-    def both(mode: str, cases: list[str], folder: str) -> list[tuple[str, str, str]]:
+    def both(mode: str, cases: list[str], folder: str, vocab: str | None = None) -> list[tuple[str, str, str]]:
         def part(k: int) -> list[tuple[str, str, str]]:
             mine = cases[k::jobs]
             if not mine:
@@ -1776,7 +1794,7 @@ def cmd_text_suite(args: argparse.Namespace) -> int:
             text = ("\n".join(mine) + "\n").encode()
             source, target = Path(folder, f"{mode}{k}.in"), Path(folder, f"{mode}{k}.out")
             source.write_bytes(text)
-            model = [args.model] if mode == "grammar" else []
+            model = [vocab] if vocab else []
             want = subprocess.run([args.ref_text, mode, *model], input=text, capture_output=True, check=True).stdout.decode().splitlines()
             subprocess.run([args.tool, mode, str(source), str(target), *model], check=True)
             return list(zip(mine, want, target.read_text().splitlines(), strict=True))
@@ -1816,7 +1834,7 @@ def cmd_text_suite(args: argparse.Namespace) -> int:
 
     failed = 0
     with tempfile.TemporaryDirectory() as folder:
-        only = args.only.split(",") if args.only else ["json", "why", "schema", "grammar", "jinja", "caps", "chat"]
+        only = args.only.split(",") if args.only else ["json", "why", "schema", "grammar", "jinja", "caps", "chat", "split", "tokens"]
         results = {}
         if "json" in only:
             results["json"] = both("json", text_cases.values(args.seed, args.count * 10), folder)
@@ -1825,7 +1843,7 @@ def cmd_text_suite(args: argparse.Namespace) -> int:
         if "grammar" in only:
             made = [plain(want)[3:] for _, want, _ in results["schema"] if want.startswith("ok ")]
             shipped = [p.read_text(encoding="utf-8") for p in sorted(Path(args.grammars).glob("*.gbnf"))] if args.grammars else []
-            results["grammar"] = both("grammar", text_cases.grammars(args.seed, args.count, made[: args.count // 4] + shipped), folder)
+            results["grammar"] = both("grammar", text_cases.grammars(args.seed, args.count, made[: args.count // 4] + shipped), folder, args.model)
         if "jinja" in only:
             results["jinja"] = both("jinja", jinja_cases.cases(args.seed, args.count * 5, args.templates), folder)
         if "why" in only:
@@ -1833,6 +1851,11 @@ def cmd_text_suite(args: argparse.Namespace) -> int:
         if "chat" in only:
             rows = both("chat", chat_cases.cases(args.seed, max(4, args.count // 25), args.templates) + chat_cases.small(), folder)
             results["chat"] = [part for row in rows for part in requests(*row)]
+        if "split" in only and args.rules:
+            results["split"] = both("split", text_cases.splits(args.seed, args.count * 5, gen_splitters.rules(args.rules)), folder)
+        if "tokens" in only:
+            for path in args.vocab or [args.model]:
+                results[f"tokens {Path(path).stem}"] = both("tokens", text_cases.texts(args.seed, args.count * 10, vocabulary(path)), folder, path)
         if "caps" in only:
             results["caps"] = both("caps", jinja_cases.sources(args.seed, args.count, args.templates), folder)
     for mode, rows in results.items():
@@ -1853,13 +1876,13 @@ def cmd_text_suite(args: argparse.Namespace) -> int:
         # Mostly accepted ones, each on a line of its own.
         picked = {}
         for mode, rows in results.items():
-            if mode in ("why", "chat"):
+            if mode in ("why", "chat") or mode.startswith("tokens"):
                 continue
             short = [r for r in rows if len(r[0]) < 3000 and r[1] != "endless "]
             good = [r for r in short if r[1].startswith("ok ") and plain(r[1]) != "ok refused"]
             bad = [r for r in short if r not in good]
             some = lambda all_, n: all_[:: max(1, len(all_) // n)][:n]  # noqa: E731
-            picked[mode] = [{"input": case, "output": plain(want)} for case, want, _ in some(good, 100) + some(bad, 30)]
+            picked[mode] = [{"input": case, "output": plain(want)} for case, want, _ in some(good, 300 if mode == "split" else 100) + some(bad, 30)]
         if "why" in results:
             picked["why"] = [{"input": case, "output": plain(want)} for case, want, _ in results["why"][:200]]
         if "chat" in results:
@@ -2315,9 +2338,11 @@ def main() -> int:
     sp.add_argument("--tool", required=True, help="Built from tools/text")
     sp.add_argument("--ref-text", required=True, help="Built from parity/ref_text.cpp")
     sp.add_argument("--grammars", help="Folder with more grammars, such as llama.cpp's grammars/")
+    sp.add_argument("--rules", help="llama.cpp's src/llama-vocab.cpp, for the ways to split texts")
+    sp.add_argument("--vocab", nargs="+", help="Models with vocabularies to make tokens with, such as llama.cpp's models/ggml-vocab-*.gguf")
     sp.add_argument("--templates", help="Folder with chat templates, such as llama.cpp's models/templates/")
     sp.add_argument("--failures", help="File to add all cases to that differ, instead of printing three")
-    sp.add_argument("--only", help="Which of json, why, schema, grammar, jinja, caps and chat to compare, with commas between")
+    sp.add_argument("--only", help="Which of json, why, schema, grammar, jinja, caps, chat, split and tokens to compare, with commas between")
     sp.add_argument("--count", type=int, default=2000)
     sp.add_argument("--seed", type=int, default=1)
     sp.add_argument("--dump", help="Write some of llama.cpp's answers here for the unit tests")

@@ -73,13 +73,11 @@ test "a split emoji is held back until it is complete" {
     }
 }
 
-test "the splitter tells whether spaces are cleaned" {
+test "the kind of vocabulary tells whether spaces are cleaned" {
     for name in ["gpt-2", "phi-2", "starcoder", "refact", "codeshell", "llama-bpe", "llama3", "llama-v3", "falcon3"] {
-        assert bllama.bpe.splitter(name).is_some() && bllama.bpe.cleans_spaces(name)
+        assert bllama.splitters.rules(name) is .Some(r) && r.cleans_spaces
     }
-    for name in ["smollm", "command-r", "qwen2", "deepseek-r1-qwen"] {
-        assert bllama.bpe.splitter(name).is_some() && !bllama.bpe.cleans_spaces(name)
-    }
+    for name in ["smollm", "command-r", "qwen2", "deepseek-r1-qwen"] { assert bllama.splitters.rules(name) is .Some(r) && !r.cleans_spaces }
 }
 
 test "added spaces are dropped as llama.cpp does" {
