@@ -84,3 +84,4 @@ One step per commit, in this order. Shares are re-measured after each step, and 
 | Step | Commit | Exactness | Speed |
 | :--- | :--- | :--- | :--- |
 | 0: plain versions of the kernels in the tests | `Check every row kernel…` | 8 of 8 formats match; 7 of 7 deliberately broken kernels are caught | no kernel changed |
+| 1a: 8 vectors per unpacked row instead of 4 | reverted | all row tests passed | Slower, 10 pairs on 1 thread: Q4_K_M 0.86 times the old speed (0 wins), Q8_0 0.87 (1 win), F32 0.99 (3 wins); only Q4_0 gained, 1.10 (9 wins) |
