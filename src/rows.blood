@@ -1,0 +1,141 @@
+/// Three F32 or F16 rows at once with a tile of vectors: Checklist Item #12.
+///
+/// ggml keeps four running totals for each product, and the compiler can't merge them without changing
+/// how they round. But each total only takes every fourth group of 8 values, so nothing stops us from
+/// finishing one of the four before starting the next. The 12 products of 3 rows and 4 vectors then need
+/// 12 totals, 3 groups of weights and 1 of values: exactly the 16 registers. That takes 7 loads for
+/// 12 multiplications, where a row and two vectors with all their totals take 12 loads for 8.
+namespace bllama.quant
+
+/// How many rows `Activations.dot_three` takes.
+pub const THREE: u64 = 3
+
+/// Whether `Activations.dot_three` has a kernel for rows of this type.
+pub fn takes_three(kind: u32) -> bool { kind == F32 || kind == F16 }
+
+/// How the weights of a row are stored.
+trait Floats {
+    /// Bytes per weight.
+    fn size(f: Self) -> u64;
+    /// The 8 weights from byte `at` on.
+    fn eight(f: Self, w: [u8], at: u64) -> simd<f32, 8>;
+}
+
+@derive(Copy)
+struct Single {}
+@derive(Copy)
+struct Half {}
+
+impl Floats for Single {
+    @inline(always)
+    fn size(_f: Single) -> u64 { 4 }
+    @inline(always)
+    fn eight(_f: Single, w: [u8], at: u64) -> simd<f32, 8> { std.simd.f32x8.load(w, at) }
+}
+
+impl Floats for Half {
+    @inline(always)
+    fn size(_f: Half) -> u64 { 2 }
+    @inline(always)
+    fn eight(_f: Half, w: [u8], at: u64) -> simd<f32, 8> { std.simd.f16x8.load(w, at).to_f32() }
+}
+
+/// `dot_many` for three rows that follow each other in `rows`, with the same bits. The results of the first
+/// row come first.
+pub fn Activations.dot_three(a: Activations, kind: u32, rows: [u8]) -> [f32; 12] {
+    let len = a.exact.len() / TILE
+    let bytes = rows.len() / THREE
+    let whole = len / 32 * 32
+    let totals: [simd<f32, 8>; 48] = [std.simd.f32x8.splat(0.0); 48]
+    for j in 0..4u64 {
+        let twelve = if kind == F32 { running(rows, a.exact, len, j, Single {}) } else { running(rows, a.exact, len, j, Half {}) }
+        for i in 0..12u64 { totals[i * 4 + j] = twelve[i] }
+    }
+    let out: [f32; 12] = [0.0; 12]
+    for r in 0..THREE {
+        let row = rows[r * bytes..(r + 1) * bytes]
+        let all: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+        for k in 0..TILE {
+            let i = (r * TILE + k) * 4
+            all[k] = if kind == F32 {
+                std.simd.f32x8.add(std.simd.f32x8.add(totals[i], totals[i + 2]), std.simd.f32x8.add(totals[i + 1], totals[i + 3]))
+            } else {
+                let first = add_eights(row, a.exact[k * len..(k + 1) * len], totals[i], whole)
+                std.simd.f32x8.add(std.simd.f32x8.add(first, totals[i + 1]), std.simd.f32x8.add(totals[i + 2], totals[i + 3]))
+            }
+        }
+        let sums = sum_four_vectors(all, kind == F32)
+        for k in 0..TILE {
+            out[r * TILE + k] = if whole == len { sums[k] }
+                else if kind == F32 { add_rest_f32(row, a.exact[k * len..(k + 1) * len], sums[k], whole) }
+                else { add_rest_f16(row, a.exact[k * len..(k + 1) * len], sums[k], len / 8 * 8) }
+        }
+    }
+    out
+}
+
+/// The sum of each vector. After its halves are added, the first two lanes come first for F32, as in
+/// `sum_vectors`, and the even ones for F16, as in `bllama.mathf.sum8`.
+@inline(always)
+fn sum_four_vectors(v: [simd<f32, 8>; 4], neighbours: bool) -> [f32; 4] {
+    let (a, b, c, d) = (v[0], v[1], v[2], v[3])
+    // Lanes 0 to 3 of two vectors, then lanes 4 to 7.
+    let ab = std.simd.f32x8.add(halves_of(a, b, 0), halves_of(a, b, 4))
+    let cd = std.simd.f32x8.add(halves_of(c, d, 0), halves_of(c, d, 4))
+    let first = lanes_at(ab, cd, 0)
+    let second = lanes_at(ab, cd, 1)
+    let third = lanes_at(ab, cd, 2)
+    let fourth = lanes_at(ab, cd, 3)
+    let sums = if neighbours { std.simd.f32x4.add(std.simd.f32x4.add(first, second), std.simd.f32x4.add(third, fourth)) }
+        else { std.simd.f32x4.add(std.simd.f32x4.add(first, third), std.simd.f32x4.add(second, fourth)) }
+    std.simd.f32x4.to_array(sums)
+}
+
+/// Four lanes of `a` from `at` on, then those of `b`.
+@inline(always)
+fn halves_of(a: simd<f32, 8>, b: simd<f32, 8>, at: u64) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a.lane(at), a.lane(at + 1), a.lane(at + 2), a.lane(at + 3), b.lane(at), b.lane(at + 1), b.lane(at + 2), b.lane(at + 3)])
+}
+
+/// Lane `at` of each half of `a` and `b`.
+@inline(always)
+fn lanes_at(a: simd<f32, 8>, b: simd<f32, 8>, at: u64) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.lane(at), a.lane(at + 4), b.lane(at), b.lane(at + 4)])
+}
+
+/// Running total `j` of the four, for each row and vector: 8 values out of every 32.
+@inline(never)
+fn running<F: Floats>(rows: [u8], x: [f32], len: u64, j: u64, f: F) -> [simd<f32, 8>; 12] {
+    let bytes = rows.len() / THREE
+    let (row0, row1, row2) = (rows[0..bytes], rows[bytes..bytes * 2], rows[bytes * 2..bytes * 3])
+    let (x0, x1, x2, x3) = (x[0..len], x[len..len * 2], x[len * 2..len * 3], x[len * 3..len * 4])
+    let zero = std.simd.f32x8.splat(0.0)
+    let (a0, a1, a2, a3) = (zero, zero, zero, zero)
+    let (b0, b1, b2, b3) = (zero, zero, zero, zero)
+    let (c0, c1, c2, c3) = (zero, zero, zero, zero)
+    let i = j * 8
+    let whole = len / 32 * 32
+    while i < whole {
+        let a = f.eight(row0, i * f.size())
+        let b = f.eight(row1, i * f.size())
+        let c = f.eight(row2, i * f.size())
+        let v = std.simd.f32x8.load_slice(x0, i)
+        a0 = bllama.fma.x8(a, v, a0)
+        b0 = bllama.fma.x8(b, v, b0)
+        c0 = bllama.fma.x8(c, v, c0)
+        v = std.simd.f32x8.load_slice(x1, i)
+        a1 = bllama.fma.x8(a, v, a1)
+        b1 = bllama.fma.x8(b, v, b1)
+        c1 = bllama.fma.x8(c, v, c1)
+        v = std.simd.f32x8.load_slice(x2, i)
+        a2 = bllama.fma.x8(a, v, a2)
+        b2 = bllama.fma.x8(b, v, b2)
+        c2 = bllama.fma.x8(c, v, c2)
+        v = std.simd.f32x8.load_slice(x3, i)
+        a3 = bllama.fma.x8(a, v, a3)
+        b3 = bllama.fma.x8(b, v, b3)
+        c3 = bllama.fma.x8(c, v, c3)
+        i += 32
+    }
+    [a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3]
+}

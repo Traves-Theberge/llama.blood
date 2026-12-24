@@ -98,6 +98,7 @@ pub fn Activations.set_many(mut a: Activations, kind: u32, x: [f32], count: u64)
         for k in 0..count {
             let block = x[k * cols + b * size..k * cols + (b + 1) * size]
             if small { a.set_q8_0(block, b * count + k) } else { a.set_q8_k(block, b * count + k) }
+            if kind == Q8_0 { split_pairs(mut a.q.slice_mut((b * count + k) * 32, (b * count + k + 1) * 32)) }
         }
     }
 }
@@ -130,6 +131,27 @@ fn Activations.set_q8_k(mut a: Activations, block: [f32], at: u64) {
     round_scaled(block, inverse, mut a.q.slice_mut(at * 256, at * 256 + 256))
     let q = a.q[at * 256..at * 256 + 256]
     for group in 0..16u64 { a.sums.push(std.simd.i16x16.load_slice(q, group * 16).reduce_add()) }
+}
+
+/// Puts pairs of 32 values in the order that `dot_q8_0` takes them: see `apart`.
+fn split_pairs(mut q: [i16]) {
+    let (first, second) = apart(std.simd.i16x16.load_slice(q, 0), std.simd.i16x16.load_slice(q, 16))
+    std.simd.i16x16.store_slice(first, mut q, 0)
+    std.simd.i16x16.store_slice(second, mut q, 16)
+}
+
+/// The first and the second pair of every 4 of the 32 values in `low` and `high`. Products of the two parts
+/// then need only be added to give the sums of `quads`, in its order.
+@inline(always)
+fn apart(low: simd<i16, 16>, high: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+    let (a, b) = (low, high)
+    (std.simd.i16x16.from_array([
+        a.lane(0), a.lane(1), a.lane(4), a.lane(5), b.lane(0), b.lane(1), b.lane(4), b.lane(5),
+        a.lane(8), a.lane(9), a.lane(12), a.lane(13), b.lane(8), b.lane(9), b.lane(12), b.lane(13),
+    ]), std.simd.i16x16.from_array([
+        a.lane(2), a.lane(3), a.lane(6), a.lane(7), b.lane(2), b.lane(3), b.lane(6), b.lane(7),
+        a.lane(10), a.lane(11), a.lane(14), a.lane(15), b.lane(10), b.lane(11), b.lane(14), b.lane(15),
+    ]))
 }
 
 /// The largest absolute value in a slice whose length is a multiple of 8.
@@ -361,13 +383,14 @@ fn Activations.dot_q8_0<W: Width>(a: Activations, row: [u8], width: W) -> [f32; 
     let acc: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
     for b in 0..a.scale.len() / n {
         let block = row[b * 34..b * 34 + 34]
-        let low = std.simd.i16x16.widen_i8(std.simd.i8x16.load(block, 2))
-        let high = std.simd.i16x16.widen_i8(std.simd.i8x16.load(block, 18))
+        // The activations are in this order already, so each sum takes one addition instead of a slow `vphaddd`.
+        let (first, second) = apart(std.simd.i16x16.widen_i8(std.simd.i8x16.load(block, 2)), std.simd.i16x16.widen_i8(std.simd.i8x16.load(block, 18)))
         let weight = halves(block, 0).lane(0)
         let q = a.q[b * n * 32..(b + 1) * n * 32]
         let scales = a.scale[b * n..(b + 1) * n]
         for k in 0..n {
-            acc[k] = bllama.fma.x8(std.simd.f32x8.splat(weight * scales[k]), quads(low, high, q, k * 32).to_f32(), acc[k])
+            let ints = std.simd.i32x8.wrapping_add(madd(first, q, k * 32), madd(second, q, k * 32 + 16))
+            acc[k] = bllama.fma.x8(std.simd.f32x8.splat(weight * scales[k]), ints.to_f32(), acc[k])
         }
     }
     totals_of(acc, width)
@@ -776,12 +799,21 @@ fn dots_f32<W: Width>(w: [u8], x: [f32], width: W) -> [f32; 2] {
         i += 32
     }
     let out: [f32; 2] = [0.0; 2]
-    for k in 0..n {
-        let total = sum_vectors(s[k * 4], s[k * 4 + 1], s[k * 4 + 2], s[k * 4 + 3])
-        for j in whole..len { total = add_last(total, f32_le(w, j * 4), x[k * len + j], j < len / 4 * 4) }
-        out[k] = total
-    }
+    for k in 0..n { out[k] = finish_f32(w, x[k * len..(k + 1) * len], [s[k * 4], s[k * 4 + 1], s[k * 4 + 2], s[k * 4 + 3]], whole) }
     out
+}
+
+/// Adds up the running totals of a row and a vector, and the products from `whole` on.
+@inline(always)
+fn finish_f32(w: [u8], x: [f32], s: [simd<f32, 8>; 4], whole: u64) -> f32 {
+    add_rest_f32(w, x, sum_vectors(s[0], s[1], s[2], s[3]), whole)
+}
+
+@inline(always)
+fn add_rest_f32(w: [u8], x: [f32], sum: f32, from: u64) -> f32 {
+    let total = sum
+    for j in from..x.len() { total = add_last(total, f32_le(w, j * 4), x[j], j < x.len() / 4 * 4) }
+    total
 }
 
 /// Adds a product after the last whole 32. The compiler of llama.cpp's releases takes these 4 at a time,
@@ -810,19 +842,35 @@ fn dots_f16<W: Width>(w: [u8], x: [f32], width: W) -> [f32; 2] {
         }
         i += 32
     }
-    while i + 8 <= len {
-        let weights = std.simd.f16x8.load(w, i * 2).to_f32()
-        for k in 0..n { s[k * 4] = bllama.fma.x8(weights, std.simd.f32x8.load_slice(x, k * len + i), s[k * 4]) }
+    let out: [f32; 2] = [0.0; 2]
+    for k in 0..n { out[k] = finish_f16(w, x[k * len..(k + 1) * len], [s[k * 4], s[k * 4 + 1], s[k * 4 + 2], s[k * 4 + 3]], i) }
+    out
+}
+
+/// `finish_f32` for F16.
+@inline(always)
+fn finish_f16(w: [u8], x: [f32], s: [simd<f32, 8>; 4], whole: u64) -> f32 {
+    let sums = std.simd.f32x8.add(std.simd.f32x8.add(add_eights(w, x, s[0], whole), s[1]), std.simd.f32x8.add(s[2], s[3]))
+    add_rest_f16(w, x, bllama.mathf.sum8(std.simd.f32x8.to_array(sums)), x.len() / 8 * 8)
+}
+
+/// The first of the four totals also takes the whole groups of 8 after the last whole 32.
+@inline(always)
+fn add_eights(w: [u8], x: [f32], first: simd<f32, 8>, whole: u64) -> simd<f32, 8> {
+    let total = first
+    let i = whole
+    while i + 8 <= x.len() {
+        total = bllama.fma.x8(std.simd.f16x8.load(w, i * 2).to_f32(), std.simd.f32x8.load_slice(x, i), total)
         i += 8
     }
-    let out: [f32; 2] = [0.0; 2]
-    for k in 0..n {
-        let sums = std.simd.f32x8.add(std.simd.f32x8.add(s[k * 4], s[k * 4 + 1]), std.simd.f32x8.add(s[k * 4 + 2], s[k * 4 + 3]))
-        let total = bllama.mathf.sum8(std.simd.f32x8.to_array(sums)).to_f64()
-        for j in i..len { total += (f16_le(w, j * 2) * x[k * len + j]).to_f64() }
-        out[k] = total.to_f32()
-    }
-    out
+    total
+}
+
+@inline(always)
+fn add_rest_f16(w: [u8], x: [f32], sum: f32, from: u64) -> f32 {
+    let total = sum.to_f64()
+    for j in from..x.len() { total += (f16_le(w, j * 2) * x[j]).to_f64() }
+    total.to_f32()
 }
 
 /// Adds four running totals in the order of ggml's `GGML_F32_VEC_REDUCE`.

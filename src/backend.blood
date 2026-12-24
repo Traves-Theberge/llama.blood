@@ -81,12 +81,22 @@ pub fn multiply(
     let unpack = tiles > 1 && bllama.quant.is_unpackable(m.kind, interleaved)
     let few = std.num.max(1u64, ROWS_IN_CACHE / (if unpack { cols * 2 } else { row_bytes }))
     let unpacked = bllama.quant.Unpacked.new()
+    let threes = tiles > 0 && bllama.quant.takes_three(m.kind)
+    if threes { few = (few + bllama.quant.THREE - 1) / bllama.quant.THREE * bllama.quant.THREE }
     let start: u64 = 0
     while start < rows {
         let end = std.num.min(rows, start + few)
         if unpack { unpacked.set(m.kind, w[start * row_bytes..end * row_bytes], row_bytes) }
         for t in 0..tiles {
-            for r in start..end {
+            let next = start
+            while threes && next + bllama.quant.THREE <= end {
+                let twelve = scratch[t].dot_three(m.kind, w[next * row_bytes..(next + bllama.quant.THREE) * row_bytes])
+                for i in 0..bllama.quant.THREE * bllama.quant.TILE {
+                    out[(t * bllama.quant.TILE + i % bllama.quant.TILE) * rows + next + i / bllama.quant.TILE] = twelve[i]
+                }
+                next += bllama.quant.THREE
+            }
+            for r in next..end {
                 let four = if unpack { scratch[t].dot_unpacked(m.kind, unpacked, r - start) }
                     else { scratch[t].dot_many(m.kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes]) }
                 for i in 0..bllama.quant.TILE { out[(t * bllama.quant.TILE + i) * rows + r] = four[i] }

@@ -262,6 +262,16 @@ fn check(kind: u32, lengths: [u64]) needs { std.test.Asserts } {
                         for _i in 0..2u64 { for byte in row { rows.push(byte) } }
                         unpacked.set(kind, rows, row.len())
                     }
+                    // Also as each of three rows, next to others.
+                    let of_three: [f32; 12] = [0.0; 12]
+                    if bllama.quant.takes_three(kind) {
+                        for place in 0..3u64 {
+                            let rows: Vec<u8> = []
+                            for p in 0..3u64 { for byte in (if p == place { row.clone() } else { row_of(mut state, p, kind, n) }) { rows.push(byte) } }
+                            let twelve = many.dot_three(kind, rows)
+                            for k in 0..4u64 { of_three[place * 4 + k] = twelve[place * 4 + k] }
+                        }
+                    }
                     let from_unpacked = if has_unpacked { many.dot_unpacked(kind, unpacked, 1) } else { got }
                     for k in 0..4u64 {
                         let v = x[(first + k) * n..(first + k + 1) * n]
@@ -271,6 +281,9 @@ fn check(kind: u32, lengths: [u64]) needs { std.test.Asserts } {
                         std.test.assert_eq("$what, alone", one.dot(kind, interleaved, row).to_bits(), want.to_bits())
                         std.test.assert_eq("$what, together", got[k].to_bits(), want.to_bits())
                         std.test.assert_eq("$what, unpacked", from_unpacked[k].to_bits(), want.to_bits())
+                        if bllama.quant.takes_three(kind) {
+                            for place in 0..3u64 { std.test.assert_eq("$what, place $place of three", of_three[place * 4 + k].to_bits(), want.to_bits()) }
+                        }
                     }
                 }
             }
