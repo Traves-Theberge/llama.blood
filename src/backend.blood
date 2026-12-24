@@ -42,10 +42,23 @@ pub struct Heads {
     pub scale: f32,
     /// See `bllama.model.Config.score_cap`.
     pub cap: f32,
+    /// See `bllama.model.Config.tilt`.
+    pub tilt: f32,
+}
+
+/// What each position of distance takes off the scores of head `h`: ALiBi, as in ggml's softmax.
+pub fn Heads.slope(heads: Heads, h: u64) -> f32 {
+    if heads.tilt == 0.0 { return 0.0 }
+    let whole: u64 = 1
+    while whole * 2 <= heads.count { whole *= 2 }
+    if h < whole { return bllama.mathf.pow(bllama.mathf.pow(2.0, -heads.tilt / whole.to_f32()), (h + 1).to_f32()) }
+    bllama.mathf.pow(bllama.mathf.pow(2.0, -(heads.tilt / 2.0f32) / whole.to_f32()), (2 * (h - whole) + 1).to_f32())
 }
 
 /// How positions turn a head's values.
 pub struct Rope {
+    /// How many of a head's values turn: the first ones.
+    pub dims: u64,
     pub base: f32,
     /// What angles are multiplied by.
     pub scale: f32,
@@ -62,8 +75,9 @@ pub struct Rope {
 /// The keys and values that one head of a layer keeps, by cell.
 pub struct HeadCache { pub keys: Vec<f32>, pub values: Vec<f32> }
 
-/// A token attends to the first `cells` cache cells, except `holes`.
-pub struct Reach { pub cells: u64, pub holes: Vec<u64> }
+/// A token attends to the first `cells` cache cells, except `holes`. For models whose scores depend on the distance, `gaps` has the
+/// distance to each cell as a negative number.
+pub struct Reach { pub cells: u64, pub holes: Vec<u64>, pub gaps: Vec<f32> }
 
 /// Bytes of rows that `multiply` works on at a time.
 const ROWS_IN_CACHE: u64 = 12288
@@ -140,15 +154,14 @@ pub fn attend(mut out: [f32], q: [f32], cache: [HeadCache], heads: Heads, reach:
             let k = i / shared
             let at = k * dim + (h * shared + i % shared) * heads.dim
             let end = at + heads.dim
-            attend_shared(mut out[at..end], mut scores, q[at..end], cache[h], heads, reach[k].cells, reach[k].holes)
+            attend_shared(mut out[at..end], mut scores, q[at..end], cache[h], heads, h * shared + i % shared, reach[k])
         }
     }
 }
 
-/// Attention of one token for the heads that share the keys and values of `cache`.
-pub fn attend_shared(
-    mut out: [f32], mut scores: Vec<f32>, q: [f32], cache: HeadCache, heads: Heads, cells: u64, holes: [u64],
-) {
+/// Attention of one token for heads that share the keys and values of `cache`, of which `first` is the first.
+pub fn attend_shared(mut out: [f32], mut scores: Vec<f32>, q: [f32], cache: HeadCache, heads: Heads, first: u64, reach: Reach) {
+    let cells = reach.cells
     scores.truncate(cells)
     scores.reserve(cells - scores.len())
     while scores.len() < cells { scores.push(0.0) }
@@ -156,10 +169,9 @@ pub fn attend_shared(
     for i in 0..out.len() / dim {
         attend_cells(
             mut out[i * dim..(i + 1) * dim], mut scores, q[i * dim..(i + 1) * dim],
-            cache.keys[0..cells * dim], cache.values[0..cells * dim], holes, heads.scale, heads.cap)
+            cache.keys[0..cells * dim], cache.values[0..cells * dim], reach, heads, heads.slope(first + i))
     }
 }
-
 
 /// `out[i] = w[i] * x[i] / sqrt(mean(x * x) + eps)` for a little-endian F32 vector `w`.
 pub fn normalize(mut out: [f32], x: [f32], w: [u8], eps: f32) {
@@ -179,13 +191,35 @@ pub fn normalize_in_place(mut x: [f32], w: [u8], eps: f32) {
     for i in 0..x.len() { x[i] = x[i] * scale * bllama.quant.f32_le(w, i * 4) }
 }
 
+/// Moves `x`'s mean to 0 and its variance to 1.
+pub fn center(mut x: [f32], eps: f32) {
+    let sum: f64 = 0.0
+    for v in x { sum += v.to_f64() }
+    let mean = sum.to_f32() / x.len().to_f32()
+    let squares: f64 = 0.0
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        let v = std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, i), std.simd.f32x8.splat(mean))
+        std.simd.f32x8.store_slice(v, mut x, i)
+        squares += bllama.mathf.sum8(std.simd.f32x8.mul(v, v).to_array()).to_f64()
+        i += 8
+    }
+    while i < x.len() {
+        x[i] -= mean
+        squares += (x[i] * x[i]).to_f64()
+        i += 1
+    }
+    let factor = 1.0f32 / std.f32.sqrt((squares / x.len().to_f64()).to_f32() + eps)
+    for v in mut x { v *= factor }
+}
+
 /// `ComputeBackend.rope` for any target.
 pub fn rotate(mut x: [f32], pos: i64, head_dim: u64, rope: Rope) {
-    let step = bllama.mathf.pow(rope.base, -2.0f32 / head_dim.to_f32())
-    let (near, far) = if rope.split { (1u64, head_dim / 2) } else { (2u64, 1u64) }
+    let step = bllama.mathf.pow(rope.base, -2.0f32 / rope.dims.to_f32())
+    let (near, far) = if rope.split { (1u64, rope.dims / 2) } else { (2u64, 1u64) }
     let magnitude = rope.stretch()
     let angle = pos.to_f32()
-    for pair in 0..head_dim / 2 {
+    for pair in 0..rope.dims / 2 {
         let (sin, cos) = bllama.mathf.sin_cos(rope.turned(angle, pair))
         if magnitude != 1.0 {
             sin *= magnitude
@@ -222,8 +256,8 @@ fn Rope.turned(r: Rope, angle: f32, pair: u64) -> f32 {
 
 /// Sets `yarn` and `magnitude` as llama.cpp does for a model trained with `original` positions. `evens` is how much of the
 /// longer rotation the model makes up for on its own, or 0.
-pub fn Rope.set_yarn(mut r: Rope, head_dim: u64, original: u64, fast: f32, slow: f32, evens: f32) {
-    let n = head_dim.to_f32()
+pub fn Rope.set_yarn(mut r: Rope, original: u64, fast: f32, slow: f32, evens: f32) {
+    let n = r.dims.to_f32()
     let low = std.f32.floor(corrected(n, original.to_f32(), fast, r.base))
     let high = std.f32.ceil(corrected(n, original.to_f32(), slow, r.base))
     r.yarn = .Some((std.f32.max(0.0, low), std.f32.min(n - 1.0, high)))
@@ -256,6 +290,13 @@ pub fn gelu_table() -> Vec<u16> {
     table
 }
 
+/// GELU of every value.
+pub fn gelu(mut x: [f32], table: [u16]) {
+    for v in mut x {
+        if v <= -10.0 { v = 0.0 } else if v < 10.0 { v = std.f16.from_bits(table[v.to_f16().to_bits().to_u64()]).to_f32() }
+    }
+}
+
 /// `gate[i] = gelu(gate[i]) * up[i]`.
 pub fn gate_gelu(mut gate: [f32], up: [f32], table: [u16]) {
     for i in 0..gate.len() {
@@ -286,15 +327,16 @@ pub fn gate_silu(mut gate: [f32], up: [f32]) {
     for j in whole..gate.len() { gate[j] = gate[j] / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - gate[j])) * up[j] }
 }
 
-/// Attention for one head over `scores.len()` cache cells. The cells listed in `holes` take no part.
+/// Attention for one head over `scores.len()` cache cells. `slope` is what a distance of 1 takes off its scores.
 fn attend_cells(
-    mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], holes: [u64], scale: f32, cap: f32,
+    mut out: [f32], mut scores: [f32], q: [f32], keys: [f32], values: [f32], reach: Reach, heads: Heads, slope: f32,
 ) {
     let n = q.len()
     for t in 0..scores.len() { scores[t] = dot(q, keys[t * n..(t + 1) * n]) }
-    if cap != 0.0 { soften(mut scores, cap) }
-    for s in mut scores { s *= scale }
-    for t in holes { scores[t] = std.f32.NEG_INFINITY }
+    if heads.cap != 0.0 { soften(mut scores, heads.cap) }
+    for s in mut scores { s *= heads.scale }
+    for t in 0..reach.gaps.len() { scores[t] = std.f32.fma(slope, reach.gaps[t], scores[t]) }
+    for t in reach.holes { scores[t] = std.f32.NEG_INFINITY }
     softmax(mut scores, true)
     mix(mut out, scores, values)
 }

@@ -78,12 +78,12 @@ fn check(dim: u64, tokens: u64, shared: u64, before: u64, holes: [u64], size: f3
     let q = numbers(mut state, tokens * kv * shared * dim, size)
     let reach: Vec<bllama.backend.Reach> = []
     for i in 0..tokens {
-        let r = bllama.backend.Reach { cells: before + i + 1, holes: [] }
+        let r = bllama.backend.Reach { cells: before + i + 1, holes: [], gaps: [] }
         for t in holes { if t < before + i { r.holes.push(t) } }
         reach.push(r)
     }
     let scale = 1.0f32 / std.f32.sqrt(dim.to_f32())
-    let heads = bllama.backend.Heads { count: kv * shared, kv_count: kv, dim, scale, cap: 0.0 }
+    let heads = bllama.backend.Heads { count: kv * shared, kv_count: kv, dim, scale, cap: 0.0, tilt: 0.0 }
     let out: Vec<f32> = []
     for _v in q { out.push(9.0) }
     bllama.backend.attend(mut out, q, cache, heads, reach)

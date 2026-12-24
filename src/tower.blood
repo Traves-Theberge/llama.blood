@@ -71,7 +71,7 @@ fn Tower.bend(t: Tower, mut x: [f32], width: u64) needs { std.tasks.Tasks } {
     let few = t.each(x.len() / width, 1)
     std.tasks.par_for_chunks_mut(mut x, few * width) { _, mut part =>
         match t.gelu {
-            .Table(table) => gelu(mut part, table),
+            .Table(table) => bllama.backend.gelu(mut part, table),
             .Exact => for v in mut part { v = 0.5 * v * (1.0 + bllama.mathf.erf(v * 0.70710678118654752440)) },
         }
     }

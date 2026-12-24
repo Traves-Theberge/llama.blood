@@ -75,9 +75,10 @@ pub fn bench_attention(mut b: std.perf.Bencher) -> u64 {
     let values = keys.clone()
     let cache = bllama.backend.HeadCache { keys, values }
     let out: Vec<f32> = q.clone()
-    let heads = bllama.backend.Heads { count: 1, kv_count: 1, dim: 64, scale: 0.125, cap: 0.0 }
+    let heads = bllama.backend.Heads { count: 1, kv_count: 1, dim: 64, scale: 0.125, cap: 0.0, tilt: 0.0 }
     let scores: Vec<f32> = []
-    while b.step() { bllama.backend.attend_shared(mut out, mut scores, q, cache, heads, 256, []) }
+    let reach = bllama.backend.Reach { cells: 256, holes: [], gaps: [] }
+    while b.step() { bllama.backend.attend_shared(mut out, mut scores, q, cache, heads, 0, reach) }
     out[0].to_bits().to_u64()
 }
 
@@ -89,9 +90,9 @@ fn run_attention(mut b: std.perf.Bencher, dim: u64) -> u64 {
     for i in 0..256 * dim { keys.push((i * 31 % 103).to_f32() / 50.0 - 1.0) }
     let cache = [bllama.backend.HeadCache { keys: keys.clone(), values: keys }]
     let out: Vec<f32> = q.clone()
-    let heads = bllama.backend.Heads { count: 1, kv_count: 1, dim, scale: 0.125, cap: 0.0 }
+    let heads = bllama.backend.Heads { count: 1, kv_count: 1, dim, scale: 0.125, cap: 0.0, tilt: 0.0 }
     let reach: Vec<bllama.backend.Reach> = []
-    for i in 0..32u64 { reach.push(bllama.backend.Reach { cells: 225 + i, holes: [] }) }
+    for i in 0..32u64 { reach.push(bllama.backend.Reach { cells: 225 + i, holes: [], gaps: [] }) }
     while b.step() { bllama.backend.attend(mut out, q, cache, heads, reach) }
     let sum: u64 = 0
     for v in out { sum = sum.wrapping_mul(31).wrapping_add(v.to_bits().to_u64()) }

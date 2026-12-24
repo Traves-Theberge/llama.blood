@@ -6,7 +6,7 @@ namespace bllama.ptx
 
 /// Every program of this file.
 pub fn tower() -> str {
-    let out = "${erf_table()}${copy()}${center()}${halve()}${turn()}${look()}${judge()}${collect()}${bend_table()}${bend_exact()}"
+    let out = "${erf_table()}${copy()}${center(true)}${center(false)}${halve()}${turn()}${look()}${judge()}${collect()}${bend_table()}${bend_exact()}"
     for kind in [bllama.quant.F32, bllama.quant.F16] {
         out.push(single_tile(kind))
         for odd in [false, true] { out.push(single(kind, odd)) }
@@ -21,15 +21,23 @@ pub const CELLS: u64 = 64
 pub fn single_name(kind: u32, cols: u64) -> str { "single_$kind${if cols % 4 == 0 { "" } else { ODD }}" }
 
 /// `center(x, scale, shift, vectors, values, eps)`: see `bllama.vision.normalize`. Vectors have a multiple of 8 values.
-fn center() -> str {
-    let b = "${place("%r3", "1")}mul.lo.u32 %r25, %r20, %r4;\n${address("%d20", "%d0", "%r25", "4")}mov.u64 %d21, %d20;\nmov.u64 %d22, %d20;\nshr.u32 %r26, %r4, 3;\nmov.u32 %r27, %r26;\nmov.u32 %r28, %r26;\n"
+///
+/// `level(out, x, 0, vectors, values, eps)` is `bllama.backend.center`, which leaves the last step out.
+fn center(shifts: bool) -> str {
+    let b = "${place("%r3", "1")}mul.lo.u32 %r25, %r20, %r4;\n${address("%d20", if shifts { "%d0" } else { "%d1" }, "%r25", "4")}${address("%d22", "%d0", "%r25", "4")}mov.u64 %d21, %d20;\nmov.u64 %d23, %d22;\nshr.u32 %r26, %r4, 3;\nmov.u32 %r27, %r26;\nmov.u32 %r28, %r26;\n"
     let sum = load_floats(0, 8, "%d20", 0)
     for i in 0..8u64 { sum.push("cvt.f64.f32 %g1, %f$i;\nadd.rn.f64 %g0, %g0, %g1;\n") }
     b.push("mov.f64 %g0, 0d0000000000000000;\n${repeat("sum", "%r26", "${sum}add.u64 %d20, %d20, 32;\n")}cvt.rn.f32.f64 %f40, %g0;\ncvt.rn.f32.u32 %f41, %r4;\ndiv.rn.f32 %f40, %f40, %f41;\n")
     let square = load_floats(0, 8, "%d21", 0)
     for i in 0..8u64 { square.push("sub.rn.f32 %f$i, %f$i, %f40;\nmul.rn.f32 %f${8 + i}, %f$i, %f$i;\n") }
-    b.push("mov.f64 %g0, 0d0000000000000000;\n${repeat("square", "%r27", "$square${store_floats(0, 8, "%d21")}${sum8(8)}cvt.f64.f32 %g1, %f8;\nadd.rn.f64 %g0, %g0, %g1;\nadd.u64 %d21, %d21, 32;\n")}")
+    b.push("mov.f64 %g0, 0d0000000000000000;\n${repeat("square", "%r27", "$square${store_floats(0, 8, "%d23")}${sum8(8)}cvt.f64.f32 %g1, %f8;\nadd.rn.f64 %g0, %g0, %g1;\nadd.u64 %d21, %d21, 32;\nadd.u64 %d23, %d23, 32;\n")}")
     b.push("cvt.rn.f64.u32 %g1, %r4;\ndiv.rn.f64 %g0, %g0, %g1;\ncvt.rn.f32.f64 %f40, %g0;\nmov.b32 %f41, %r5;\nadd.rn.f32 %f40, %f40, %f41;\nsqrt.rn.f32 %f40, %f40;\ndiv.rn.f32 %f40, ${float(1.0)}, %f40;\n")
+    if !shifts {
+        let last = load_floats(0, 8, "%d22", 0)
+        for i in 0..8u64 { last.push("mul.rn.f32 %f$i, %f$i, %f40;\n") }
+        b.push(repeat("scale", "%r28", "$last${store_floats(0, 8, "%d22")}add.u64 %d22, %d22, 32;\n"))
+        return kernel("level", 6, b)
+    }
     let last = "${load_floats(0, 8, "%d22", 0)}${load_floats(8, 8, "%d1", 0)}${load_floats(16, 8, "%d2", 0)}"
     for i in 0..8u64 { last.push("mul.rn.f32 %f$i, %f$i, %f40;\nmul.rn.f32 %f$i, %f$i, %f${8 + i};\n${add(i, i, 16 + i)}") }
     b.push(repeat("scale", "%r28", "$last${store_floats(0, 8, "%d22")}add.u64 %d22, %d22, 32;\nadd.u64 %d1, %d1, 32;\nadd.u64 %d2, %d2, 32;\n"))
@@ -181,7 +189,7 @@ fn collect() -> str {
     kernel("collect", 10, b)
 }
 
-/// `bend_table(x, count, table)`: see `bllama.vision.gelu`.
+/// `bend_table(x, count, table)`: see `bllama.backend.gelu`.
 fn bend_table() -> str {
     let b = "${place("%r1", "1")}${address("%d20", "%d0", "%r20", "4")}ld.global.f32 %f0, [%d20];\ncvt.rn.f16.f32 %h0, %f0;\ncvt.u32.u16 %r25, %h0;\n${address("%d22", "%d2", "%r25", "2")}"
     b.push("ld.global.b16 %h1, [%d22];\ncvt.f32.f16 %f2, %h1;\nsetp.ge.f32 %p3, %f0, ${float(10.0)};\nselp.f32 %f2, %f0, %f2, %p3;\nsetp.le.f32 %p3, %f0, ${float(-10.0)};\nselp.f32 %f2, 0f00000000, %f2, %p3;\nst.global.f32 [%d20], %f2;\n")

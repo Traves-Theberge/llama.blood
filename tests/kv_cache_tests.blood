@@ -74,6 +74,24 @@ test "models that rotate only some layers, and other relatives of Llama" {
     provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["smollm3", "arcee", "baichuan", "qwen", "pangu"] { arch(name)? } }
 }
 
+test "models that rotate a part of each head" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["stablelm", "nemotron", "phi2", "gptneox", "chatglm", "glm4"] { arch(name)? } }
+}
+
+test "models that center what they normalize" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["starcoder2", "stablelm-parallel", "olmo", "falcon", "command-r-large", "cohere2", "dbrx"] { arch(name)? }
+    }
+}
+
+test "models with vectors for positions" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["gpt2", "starcoder", "mpt-positions"] { arch(name)? } }
+}
+
+test "models whose scores depend on the distance" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["bloom", "mpt", "refact", "jais", "baichuan-tilted", "baichuan-still"] { arch(name)? } }
+}
+
 fn arch(name: str) -> ()
 needs { std.sys.Env, std.sys.Fs, std.test.Asserts, bllama.backend.ComputeBackend }
 fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, bllama.model.ModelError } {

@@ -44,7 +44,12 @@ pub fn stack(
 
 /// Finds a normalization vector, which ggml always stores as F32.
 pub fn norm(file: [u8], info: gguf.Info, name: str, len: u64) -> gguf.Span fails { bllama.model.ModelError } {
-    let m = matrix(file, info, name, len, 1)?
+    norms(file, info, name, len, 1)?
+}
+
+/// `norm` for `count` vectors, which follow each other.
+pub fn norms(file: [u8], info: gguf.Info, name: str, len: u64, count: u64) -> gguf.Span fails { bllama.model.ModelError } {
+    let m = matrix(file, info, name, len, count)?
     if m.kind != bllama.quant.F32 { fail .Unsupported }
     m.span
 }

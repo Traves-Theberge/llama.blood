@@ -148,6 +148,13 @@ pub fn Cells.holes(c: Cells) -> Vec<u64> {
     holes
 }
 
+/// How far the token placed last is from the one in each cell before `end`, as a negative number, or 0 for free cells.
+pub fn Cells.gaps(c: Cells) -> Vec<f32> {
+    let gaps: Vec<f32> = Vec.with_capacity(c.end)
+    for i in 0..c.end { gaps.push(if c.get(i).pos is .Some(pos) { -(c.used - 1 - pos).to_f32() } else { 0.0 }) }
+    gaps
+}
+
 /// Arguments for `Session.shift`.
 @derive(Copy, Eq, Show)
 pub struct Shift { pub keep: u64, pub discard: u64 }

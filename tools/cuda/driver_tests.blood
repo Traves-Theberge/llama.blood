@@ -249,8 +249,8 @@ fn check_same(what: str, a: bllama.model.Session, b: bllama.model.Session) needs
     expect(wrong == 0, "$what: $wrong of ${a.logits.len()} logits differ, first ${a.logits[0]} and ${b.logits[0]}")
 }
 
-/// Runs prompts, single tokens and a context shift with and without the GPU.
-fn compare_model(name: str, card: bllama.gpu.Card, crew: bllama.crew.Crew, file: [u8]) needs { bllama.gpu.Accelerator, std.tasks.Tasks, std.test.Asserts } {
+/// Runs a prompt of `most` tokens, single tokens and a context shift with and without the GPU.
+fn compare_model(name: str, most: u64, card: bllama.gpu.Card, crew: bllama.crew.Crew, file: [u8]) needs { bllama.gpu.Accelerator, std.tasks.Tasks, std.test.Asserts } {
     let loaded: Option<bllama.model.Model> = try { bllama.model.Model.load(file, bllama.loader.open(file)?)? }
     let .Some(m) = loaded else {
         expect(false, "$name can't be loaded")
@@ -260,33 +260,33 @@ fn compare_model(name: str, card: bllama.gpu.Card, crew: bllama.crew.Crew, file:
     let a = bllama.model.Session.new(m.config, 768)
     let b = bllama.model.Session.new(m.config, 768)
     let tokens: Vec<u32> = []
-    for i in 0..700u32 { tokens.push(i * 7919 % (m.config.vocab.to_u32() - 5) + 5) }
+    for i in 0..(most.to_u32() + 80) { tokens.push(i * 7919 % (m.config.vocab.to_u32() - 5) + 5) }
     provide { bllama.crew.Shared(crew) } {
         let done = try {
-            m.feed(file, mut a, tokens[..645])?
-            for t in tokens[645..652] { m.forward(file, mut a, t)? }
+            m.feed(file, mut a, tokens[..most])?
+            for t in tokens[most..most + 7] { m.forward(file, mut a, t)? }
         }
         expect(done is .Ok(_), "$name fails on the CPU")
         provide { bllama.gpu.GpuBackend(card) } {
             let done = try {
-                m.feed(file, mut b, tokens[..645])?
-                for t in tokens[645..652] { m.forward(file, mut b, t)? }
+                m.feed(file, mut b, tokens[..most])?
+                for t in tokens[most..most + 7] { m.forward(file, mut b, t)? }
             }
             expect(done is .Ok(_), "$name fails on the GPU")
         }
         expect(card.layers() == layers, "the GPU runs ${card.layers()} layers of $name")
         check_same("$name after a prompt", a, b)
         // The keys are rotated on the CPU, and the freed cells are in the middle.
-        a.shift(4, 300)
-        b.shift(4, 300)
+        a.shift(4, most / 2)
+        b.shift(4, most / 2)
         let done = try {
-            m.feed(file, mut a, tokens[100..180])?
+            m.feed(file, mut a, tokens[most..most + 80])?
             m.forward(file, mut a, 7)?
         }
         expect(done is .Ok(_), "$name fails on the CPU after a shift")
         provide { bllama.gpu.GpuBackend(card) } {
             let done = try {
-                m.feed(file, mut b, tokens[100..180])?
+                m.feed(file, mut b, tokens[most..most + 80])?
                 m.forward(file, mut b, 7)?
             }
             expect(done is .Ok(_), "$name fails on the GPU after a shift")
@@ -297,7 +297,7 @@ fn compare_model(name: str, card: bllama.gpu.Card, crew: bllama.crew.Crew, file:
 }
 
 /// Compares a model's results on the first GPU.
-fn compare_file(name: str) needs { bllama.gpu.Accelerator, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+fn compare_file(name: str, most: u64) needs { bllama.gpu.Accelerator, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
     let file = bllama.testing_tests.model(name)?
     let crew = bllama.crew.Crew.new(4)
     defer crew.release()
@@ -308,7 +308,7 @@ fn compare_file(name: str) needs { bllama.gpu.Accelerator, std.tasks.Tasks, std.
             crew.stop()
             move helpers.join_ok()
         }
-        compare_model(name, card, crew, file)
+        compare_model(name, most, card, crew, file)
     }
     card.release()
 }
@@ -316,21 +316,21 @@ fn compare_file(name: str) needs { bllama.gpu.Accelerator, std.tasks.Tasks, std.
 test "a GPU runs Llamas like the CPU" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
         let .Some(cuda) = open() else { return }
-        provide { Nvidia(cuda) } { for name in ["stories15M-q8_0.gguf", "arch/llama-bias.gguf", "arch/llama-headdim.gguf", "arch/llama-freqs.gguf", "arch/llama-yarn.gguf"] { compare_file(name)? } }
+        provide { Nvidia(cuda) } { for name in ["stories15M-q8_0.gguf", "arch/llama-bias.gguf", "arch/llama-headdim.gguf", "arch/llama-freqs.gguf", "arch/llama-yarn.gguf"] { compare_file(name, 645)? } }
     } }
 }
 
 test "a GPU runs other architectures like the CPU" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
         let .Some(cuda) = open() else { return }
-        provide { Nvidia(cuda) } { for name in ["arch/phi3.gguf", "arch/qwen2.gguf", "arch/qwen3.gguf", "arch/gemma.gguf", "arch/gemma2.gguf", "arch/gemma3.gguf", "arch/gemma3-plain.gguf"] { compare_file(name)? } }
+        provide { Nvidia(cuda) } { for name in ["arch/phi3.gguf", "arch/qwen2.gguf", "arch/qwen3.gguf", "arch/gemma.gguf", "arch/gemma2.gguf", "arch/gemma3.gguf", "arch/gemma3-plain.gguf"] { compare_file(name, 645)? } }
     } }
 }
 
 test "a GPU runs mixtures of experts like the CPU" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
         let .Some(cuda) = open() else { return }
-        provide { Nvidia(cuda) } { for name in ["arch/llama-moe.gguf", "arch/qwen2moe.gguf", "arch/qwen3moe.gguf", "arch/granitemoe.gguf", "arch/hunyuan-moe.gguf", "arch/olmoe.gguf"] { compare_file(name)? } }
+        provide { Nvidia(cuda) } { for name in ["arch/llama-moe.gguf", "arch/qwen2moe.gguf", "arch/qwen3moe.gguf", "arch/granitemoe.gguf", "arch/hunyuan-moe.gguf", "arch/olmoe.gguf"] { compare_file(name, 645)? } }
     } }
 }
 
@@ -339,8 +339,30 @@ test "a GPU runs Llama's other relatives like the CPU" {
         let .Some(cuda) = open() else { return }
         provide { Nvidia(cuda) } {
             for name in ["smollm3", "mistral3", "granite", "granite-still", "minicpm", "arcee", "olmo2", "olmo2-window", "exaone4", "maincoder", "hunyuan-dense", "seed-oss", "qwen", "pangu"] {
-                compare_file("arch/$name.gguf")?
+                compare_file("arch/$name.gguf", 645)?
             }
+        }
+    } }
+}
+
+test "a GPU runs models that center what they normalize like the CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
+        let .Some(cuda) = open() else { return }
+        provide { Nvidia(cuda) } {
+            for name in ["orion", "stablelm", "stablelm-parallel", "olmo", "nemotron", "phi2", "falcon", "falcon-large", "gptneox", "command-r", "cohere2", "dbrx"] {
+                compare_file("arch/$name.gguf", 645)?
+            }
+        }
+    } }
+}
+
+test "a GPU runs models that don't rotate anything like the CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
+        let .Some(cuda) = open() else { return }
+        provide { Nvidia(cuda) } {
+            // These have vectors for 256 positions.
+            for name in ["gpt2", "mpt-positions"] { compare_file("arch/$name.gguf", 200)? }
+            for name in ["bloom", "refact", "jais", "plamo", "glm4", "bitnet"] { compare_file("arch/$name.gguf", 645)? }
         }
     } }
 }
@@ -348,20 +370,20 @@ test "a GPU runs Llama's other relatives like the CPU" {
 test "a GPU runs SmolLM2 with several formats like the CPU" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
         let .Some(cuda) = open() else { return }
-        provide { Nvidia(cuda) } { for name in ["SmolLM2-135M-Instruct-Q4_K_M.gguf"] { compare_file(name)? } }
+        provide { Nvidia(cuda) } { for name in ["SmolLM2-135M-Instruct-Q4_K_M.gguf"] { compare_file(name, 645)? } }
     } }
 }
 
 test "a GPU runs SmolLM2 in half precision like the CPU" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
         let .Some(cuda) = open() else { return }
-        provide { Nvidia(cuda) } { for name in ["SmolLM2-135M-Instruct-F16.gguf"] { compare_file(name)? } }
+        provide { Nvidia(cuda) } { for name in ["SmolLM2-135M-Instruct-F16.gguf"] { compare_file(name, 645)? } }
     } }
 }
 
 test "a GPU runs a windowed Gemma 3 like the CPU" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
         let .Some(cuda) = open() else { return }
-        provide { Nvidia(cuda) } { for name in ["gemma-3-270m-it-Q8_0.gguf"] { compare_file(name)? } }
+        provide { Nvidia(cuda) } { for name in ["gemma-3-270m-it-Q8_0.gguf"] { compare_file(name, 645)? } }
     } }
 }

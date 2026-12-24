@@ -201,29 +201,6 @@ fn Head.attend(head: Head, mut out: [f32], q: [f32], dim: u64, scale: f32) {
 
 /// Moves `x`'s mean to 0 and its variance to 1, and then scales and shifts it.
 fn normalize(mut x: [f32], scale: [f32], shift: [f32], eps: f32) {
-    let sum: f64 = 0.0
-    for v in x { sum += v.to_f64() }
-    let mean = sum.to_f32() / x.len().to_f32()
-    let squares: f64 = 0.0
-    let i: u64 = 0
-    while i + 8 <= x.len() {
-        let v = std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, i), std.simd.f32x8.splat(mean))
-        std.simd.f32x8.store_slice(v, mut x, i)
-        squares += bllama.mathf.sum8(std.simd.f32x8.mul(v, v).to_array()).to_f64()
-        i += 8
-    }
-    while i < x.len() {
-        x[i] -= mean
-        squares += (x[i] * x[i]).to_f64()
-        i += 1
-    }
-    let factor = 1.0f32 / std.f32.sqrt((squares / x.len().to_f64()).to_f32() + eps)
-    for j in 0..x.len() { x[j] = x[j] * factor * scale[j] + shift[j] }
-}
-
-/// GELU, from ggml's table.
-fn gelu(mut x: [f32], table: [u16]) {
-    for v in mut x {
-        if v <= -10.0 { v = 0.0 } else if v < 10.0 { v = std.f16.from_bits(table[v.to_f16().to_bits().to_u64()]).to_f32() }
-    }
+    bllama.backend.center(mut x, eps)
+    for i in 0..x.len() { x[i] = x[i] * scale[i] + shift[i] }
 }

@@ -87,6 +87,44 @@ MODELS: dict[str, dict] = {
     "hunyuan-moe": {"arch": "hunyuan-moe", "qk_norm": True, "experts": (8, 3), "shared": True,
                     "ints": {"expert_feed_forward_length": 80, "expert_shared_feed_forward_length": 70}},
     "pangu": {"arch": "pangu-embedded", "bias": "qkvo", "own_output": True},
+    # From here on, most move the mean of what they normalize to 0 ("centers"), and many have no gate.
+    "orion": {"arch": "orion", "centers": True, "norm_bias": True, "own_output": True},
+    "starcoder2": {"arch": "starcoder2", "centers": True, "norm_bias": True, "bias": "qkvoud", "gate": False},
+    "stablelm": {"arch": "stablelm", "centers": True, "norm_bias": True, "bias": "qkv", "own_output": True, "turned": 4},
+    "stablelm-parallel": {"arch": "stablelm", "dim": 64, "head_dim": 16, "centers": True, "norm_bias": True, "own_output": True, "pre": ["attn_norm"], "qk_norm": True, "apart": True},
+    "olmo": {"arch": "olmo", "centers": True, "pre": [], "norms": False, "own_output": True, "floats": {"attention.clamp_kqv": 1.0}},
+    "nemotron": {"arch": "nemotron", "centers": True, "norm_bias": True, "bias": "ou", "own_output": True, "gate": False, "head_dim": 16, "turned": 8},
+    "phi2": {"arch": "phi2", "centers": True, "norm_bias": True, "bias": "qkvoud", "own_output": True, "output_bias": True, "gate": False, "kv": 4,
+             "pre": ["attn_norm"], "turned": 4},
+    "falcon": {"arch": "falcon", "centers": True, "norm_bias": True, "gate": False, "kv": 1, "fused": True, "pre": ["attn_norm"]},
+    "falcon-large": {"arch": "falcon", "centers": True, "norm_bias": True, "gate": False, "fused": True, "own_output": True, "pre": ["attn_norm", "attn_norm_2"]},
+    "gptneox": {"arch": "gptneox", "centers": True, "norm_bias": True, "bias": "aoud", "gate": False, "kv": 4, "fused": True, "own_output": True, "turned": 4,
+                "bools": {"use_parallel_residual": True}},
+    "gptneox-turns": {"arch": "gptneox", "centers": True, "norm_bias": True, "bias": "aoud", "gate": False, "kv": 4, "fused": True, "own_output": True,
+                      "bools": {"use_parallel_residual": False}},
+    "command-r": {"arch": "command-r", "centers": True, "pre": ["attn_norm"], "floats": {"logit_scale": 0.0625}},
+    # It normalizes queries and keys if it has 64 layers.
+    "command-r-large": {"arch": "command-r", "dim": 64, "head_dim": 16, "centers": True, "pre": ["attn_norm"], "layers": 64, "qk_norm": True, "apart": True},
+    "cohere2": {"arch": "cohere2", "centers": True, "pre": ["attn_norm"], "layers": 5, "ints": SWA, "floats": {"logit_scale": 0.25}},
+    "plamo": {"arch": "plamo", "pre": ["attn_norm"], "own_output": True},
+    "gpt2": {"arch": "gpt2", "centers": True, "norm_bias": True, "bias": "aoud", "gate": False, "kv": 4, "fused": True, "positions": True},
+    "starcoder": {"arch": "starcoder", "centers": True, "norm_bias": True, "bias": "aoud", "gate": False, "kv": 1, "fused": True, "positions": True},
+    "codeshell": {"arch": "codeshell", "centers": True, "norm_bias": True, "bias": "qkvoud", "gate": False, "own_output": True, "embedding": False},
+    "chatglm": {"arch": "chatglm", "merged": True, "bias": "qkv", "own_output": True, "turned": 6},
+    "glm4": {"arch": "glm4", "merged": True, "post": True, "head_dim": 16, "own_output": True, "turned": 8},
+    "bitnet": {"arch": "bitnet", "late": True},
+    "dbrx": {"arch": "dbrx", "centers": True, "fused": True, "own_output": True, "experts": (6, 2), "pre": ["attn_norm", "attn_output_norm"],
+             "floats": {"attention.clamp_kqv": 1.5}},
+    # ALiBi's slopes follow another rule if the number of heads isn't a power of 2.
+    "bloom": {"arch": "bloom", "centers": True, "norm_bias": True, "bias": "aoud", "gate": False, "heads": 6, "kv": 6, "head_dim": 8, "fused": True,
+              "embedding_norm": True},
+    "mpt": {"arch": "mpt", "centers": True, "gate": False, "dim": 60, "heads": 5, "kv": 5, "fused": True,
+            "floats": {"attention.max_alibi_bias": 8.0, "attention.clamp_kqv": 1.5}},
+    "mpt-positions": {"arch": "mpt", "centers": True, "norm_bias": True, "bias": "aoud", "gate": False, "kv": 4, "fused": True, "positions": True},
+    "refact": {"arch": "refact", "kv": 1},
+    "jais": {"arch": "jais", "centers": True, "norm_bias": True, "bias": "aogud", "kv": 4, "fused": True, "own_output": True,
+             "floats": {"attention.max_alibi_bias": 8.0}},
+    "baichuan-tilted": {"arch": "baichuan", "own_output": True, "layers": 40},
 }
 
 KINDS = "Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q2_K Q3_K Q4_K Q5_K Q6_K IQ2_XXS IQ2_XS IQ3_XXS IQ1_S IQ4_NL IQ3_S IQ2_S IQ4_XS " \
@@ -119,11 +157,15 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     w.add_feed_forward_length(hidden * 2 if m["arch"] == "qwen" else hidden)
     w.add_head_count(heads)
     w.add_head_count_kv(kv)
-    w.add_layer_norm_rms_eps(1e-6)
+    if m.get("centers"):
+        w.add_layer_norm_eps(1e-5)
+    else:
+        w.add_layer_norm_rms_eps(1e-6)
     if hd * heads != dim:
         w.add_key_length(hd)
         w.add_value_length(hd)
-        w.add_rope_dimension_count(hd)
+    if hd * heads != dim or m.get("turned"):
+        w.add_rope_dimension_count(m.get("turned", hd))
     for key, value in m["floats"].items():
         w.add_float32(f"{m['arch']}.{key}", value)
     for key, value in m["ints"].items():
@@ -161,36 +203,49 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         else:
             w.add_tensor(key, values)
 
+    def norm(key: str, *shape: int) -> None:
+        tensor(f"{key}.weight", *shape, scale=0.2, offset=1.0)
+        if m.get("norm_bias") and len(shape) == 1:
+            tensor(f"{key}.bias", *shape, scale=0.1)
+
     inner, kv_dim = heads * hd, kv * hd
-    tensor("token_embd.weight", VOCAB, dim)
+    if m.get("embedding", True):
+        tensor("token_embd.weight", VOCAB, dim)
     if m.get("own_output"):
         tensor("output.weight", VOCAB, dim)
-    tensor("output_norm.weight", dim, scale=0.2, offset=1.0)
+    if m.get("output_bias"):
+        tensor("output.bias", VOCAB, scale=0.3)
+    if m.get("positions"):
+        tensor("position_embd.weight", 256, dim, scale=0.5)
+    if m.get("embedding_norm"):
+        norm("token_embd_norm", dim)
+    if m.get("norms", True):
+        norm("output_norm", dim)
     for key, (low, high) in m.get("factors", {}).items():
         w.add_tensor(f"{key}.weight", np.linspace(low, high, hd // 2, dtype=np.float32))
     s = dim**-0.5
     for i in range(m["layers"]):
         b = f"blk.{i}."
         for key in m.get("pre", ["attn_norm", "ffn_norm"]) + (["post_attention_norm", "post_ffw_norm"] if m.get("post") else []):
-            tensor(f"{b}{key}.weight", dim, scale=0.2, offset=1.0)
+            norm(f"{b}{key}", dim)
+        if m.get("late"):
+            norm(f"{b}attn_sub_norm", inner)
+            norm(f"{b}ffn_sub_norm", hidden)
         if m.get("qk_norm"):
-            tensor(f"{b}attn_q_norm.weight", inner if m.get("whole") else hd, scale=0.2, offset=1.0)
-            tensor(f"{b}attn_k_norm.weight", kv_dim if m.get("whole") else hd, scale=0.2, offset=1.0)
+            for key, count in (("attn_q_norm", heads), ("attn_k_norm", kv)):
+                norm(f"{b}{key}", *((count, hd) if m.get("apart") else (count * hd,) if m.get("whole") else (hd,)))
         if m.get("fused"):
             tensor(f"{b}attn_qkv.weight", inner + 2 * kv_dim, dim, scale=s)
-            if m["arch"] == "qwen":
-                tensor(f"{b}ffn_gate.weight", hidden, dim, scale=s)
-                tensor(f"{b}ffn_up.weight", hidden, dim, scale=s)
-            else:
-                tensor(f"{b}ffn_up.weight", hidden * 2, dim, scale=s)
         else:
             tensor(f"{b}attn_q.weight", inner, dim, scale=s)
             tensor(f"{b}attn_k.weight", kv_dim, dim, scale=s)
             tensor(f"{b}attn_v.weight", kv_dim, dim, scale=s)
-            if not experts:
-                if m.get("gate", True):
-                    tensor(f"{b}ffn_gate.weight", hidden, dim, scale=s)
-                tensor(f"{b}ffn_up.weight", hidden, dim, scale=s)
+        if m.get("merged", m["arch"] == "phi3"):
+            tensor(f"{b}ffn_up.weight", hidden * 2, dim, scale=s)
+        elif not experts:
+            if m.get("gate", True):
+                tensor(f"{b}ffn_gate.weight", hidden, dim, scale=s)
+            tensor(f"{b}ffn_up.weight", hidden, dim, scale=s)
         tensor(f"{b}attn_output.weight", dim, inner, scale=s)
         if experts:
             tensor(f"{b}ffn_gate_inp.weight", experts, dim, scale=s)

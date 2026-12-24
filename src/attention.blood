@@ -41,6 +41,8 @@ fn Eight.attend(mut e: Eight, mut out: [f32], q: [f32], cache: HeadCache, heads:
     // The batch's later tokens reach further than its earlier ones.
     for i in 0..QUERIES {
         let r: view Reach = reach[e.token[i]]
+        let slope = heads.slope(e.at[i] / dim % heads.count)
+        for t in 0..r.gaps.len() { e.scores[t * QUERIES + i] = std.f32.fma(slope, r.gaps[t], e.scores[t * QUERIES + i]) }
         for t in r.cells..cells { e.scores[t * QUERIES + i] = std.f32.NEG_INFINITY }
         for t in r.holes { e.scores[t * QUERIES + i] = std.f32.NEG_INFINITY }
     }

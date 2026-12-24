@@ -115,8 +115,8 @@ Its logits are bit for bit the same as llama.cpp's too, but it runs on one threa
 
 ## Supported models
 
-- **Architectures:** `llama` (Llama 1 to 3.3, Mistral, SmolLM), `mistral3`, `qwen`, `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3`, `phi3`, `smollm3`, `olmo2` (OLMo 2 and 3), `granite`, `exaone`, `exaone4`, `internlm2`, `ernie4_5`, `hunyuan-dense`, `seed_oss`, `minicpm`, `arcee`, `baichuan` (7B), `xverse`, `maincoder` and `pangu-embedded`.
-- **Mixtures of experts:** `llama` (Mixtral), `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe` and `hunyuan-moe`.
+- **Architectures:** `llama` (Llama 1 to 3.3, Mistral, SmolLM), `mistral3`, `qwen`, `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3`, `phi3`, `smollm3`, `olmo2` (OLMo 2 and 3), `granite`, `exaone`, `exaone4`, `internlm2`, `ernie4_5`, `hunyuan-dense`, `seed_oss`, `minicpm`, `arcee`, `baichuan`, `xverse`, `maincoder`, `pangu-embedded`, `gpt2`, `starcoder`, `starcoder2`, `codeshell`, `falcon`, `gptneox`, `phi2`, `stablelm`, `orion`, `olmo`, `nemotron`, `command-r`, `cohere2`, `chatglm`, `glm4`, `plamo`, `bitnet`, `bloom`, `mpt`, `refact` and `jais`.
+- **Mixtures of experts:** `llama` (Mixtral), `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `hunyuan-moe` and `dbrx`.
 - **RoPE scaling:** linear, YaRN, LongRoPE and Llama 3's frequency factors. Other kinds are refused, not ignored.
 - **Vision models:** SmolVLM and others with the Idefics 3 projector, from an `mmproj` file. Other kinds are refused.
 - **Tensor types:** `F32`, `F16`, `BF16`, `Q8_0`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `Q2_K` to `Q6_K`, every IQ type from `IQ1_S` to `IQ4_XS`, `TQ1_0`, `TQ2_0` and `MXFP4`, mixed freely within a file.
@@ -143,7 +143,7 @@ Each model gets 8 prompts (7 for SmolLM2 and Qwen, which can't take an empty one
 | Qwen3-0.6B | Q8_0 | 0.0 | 100% |
 | Gemma-3-270m-it | Q8_0 | 0.0 | 100% |
 | SmolLM2-135M-Instruct | Q2_K, Q3_K_S, Q3_K_M, Q3_K_L, Q5_K_S, Q5_K_M, IQ3_XS, IQ3_M, IQ4_XS | 0.0 | 100% |
-| 43 tiny random models, covering all 29 architectures and every RoPE scaling | F32 | 0.0 | 100% |
+| 72 tiny random models, covering all 51 architectures and every RoPE scaling | F32 | 0.0 | 100% |
 | 24 tiny random models, one for each tensor type | all but F32 | 0.0 | 100% |
 
 What "the same as llama.cpp" means here:
@@ -198,7 +198,7 @@ It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in
 | :--- | :--- |
 | GGUF v3 loader | Done |
 | Tokenizers | Done; 16 vocabularies match llama.cpp on every token and thousands of random texts |
-| Transformer for 29 architectures, KV cache, multithreaded CPU backend | Done |
+| Transformer for 51 architectures, KV cache, multithreaded CPU backend | Done |
 | Streaming CLI | Done |
 | Quantized models | Done; 22 formats |
 | Chat templates | Done; Jinja, and all 55 of llama.cpp's built-in formats |

@@ -67,6 +67,14 @@ test "F16 batches" {
     provide { std.sys.Host, std.tasks.PoolTasks } { compare("SmolLM2-135M-Instruct-F16.gguf", 40, [5], false)? }
 }
 
+test "batches of models that center what they normalize, or tilt their scores" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["stablelm-parallel", "olmo", "falcon-large", "gptneox", "cohere2", "gpt2", "glm4", "bitnet", "dbrx", "bloom", "refact"] {
+            compare("arch/$name.gguf", 180, PARTS, true)?
+        }
+    }
+}
+
 // Tiny random models, one per kind of attention.
 test "batches of other architectures" {
     provide { std.sys.Host, std.tasks.PoolTasks } {

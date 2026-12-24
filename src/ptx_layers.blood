@@ -5,7 +5,7 @@ namespace bllama.ptx
 
 /// Every program of this file.
 pub fn layers() -> str {
-    "${measure()}${square()}${measure_long()}${normalize()}${add_vector()}${scale()}${square_positive()}${rotate()}${store()}${score()}${score_tile()}${peak()}${weigh()}${total()}${mix()}${mix_tile()}${powers()}${gate("gate_silu", 4, silu())}${gate("gate_gelu", 4, gelu())}"
+    "${measure()}${square()}${measure_long()}${normalize()}${by_vector("add_vector", "add")}${by_vector("mul_vector", "mul")}${scale()}${limit()}${tilt()}${square_positive()}${rotate()}${store()}${score()}${score_tile()}${peak()}${weigh()}${total()}${mix()}${mix_tile()}${powers()}${gate("gate_silu", 4, silu())}${gate("gate_gelu", 4, gelu())}"
 }
 
 /// `%f<to> = exp(%f<x>)` for 32-bit numbers, like `bllama.mathf.exp`. Changes `%f100` to `%f112` and `%r190` to `%r193`.
@@ -96,17 +96,32 @@ fn normalize() -> str {
     kernel("normalize", 6, b)
 }
 
-/// `add_vector(x, y, count, values)` adds the `values` values of `y` to every `values` of the `count` in `x`.
-fn add_vector() -> str {
+/// `add_vector(x, y, count, values)` adds the `values` values of `y` to every `values` of the `count` in `x`, and `mul_vector`
+/// multiplies them.
+fn by_vector(name: str, op: str) -> str {
     let b = "${place("%r2", "1")}rem.u32 %r25, %r20, %r3;\n${address("%d20", "%d0", "%r20", "4")}${address("%d21", "%d1", "%r25", "4")}"
-    b.push("ld.global.f32 %f0, [%d20];\nld.global.f32 %f1, [%d21];\nadd.rn.f32 %f0, %f0, %f1;\nst.global.f32 [%d20], %f0;\n")
-    kernel("add_vector", 4, b)
+    b.push("ld.global.f32 %f0, [%d20];\nld.global.f32 %f1, [%d21];\n$op.rn.f32 %f0, %f0, %f1;\nst.global.f32 [%d20], %f0;\n")
+    kernel(name, 4, b)
 }
 
 /// `scale(x, count, by)`.
 fn scale() -> str {
     let b = "${place("%r1", "1")}${address("%d20", "%d0", "%r20", "4")}mov.b32 %f1, %r2;\nld.global.f32 %f0, [%d20];\nmul.rn.f32 %f0, %f0, %f1;\nst.global.f32 [%d20], %f0;\n"
     kernel("scale", 3, b)
+}
+
+/// `limit(x, count, most)` moves every value to between `-most` and `most`.
+fn limit() -> str {
+    let b = "${place("%r1", "1")}${address("%d20", "%d0", "%r20", "4")}mov.b32 %f1, %r2;\nneg.f32 %f2, %f1;\nld.global.f32 %f0, [%d20];\n"
+    kernel("limit", 3, "${b}max.f32 %f0, %f0, %f2;\nmin.f32 %f0, %f0, %f1;\nst.global.f32 [%d20], %f0;\n")
+}
+
+/// `tilt(scores, gaps, slopes, rows, cells, heads)`: ALiBi. `gaps` has a row for each vector, and `slopes` a number for each head.
+fn tilt() -> str {
+    let b = "${place("%r4", "%r3")}mad.lo.u32 %r25, %r21, %r4, %r20;\n${address("%d20", "%d0", "%r25", "4")}div.u32 %r26, %r21, %r5;\nrem.u32 %r27, %r21, %r5;\n"
+    b.push("mad.lo.u32 %r26, %r26, %r4, %r20;\n${address("%d21", "%d1", "%r26", "4")}${address("%d22", "%d2", "%r27", "4")}")
+    b.push("ld.global.f32 %f0, [%d20];\nld.global.f32 %f1, [%d21];\nld.global.f32 %f2, [%d22];\nfma.rn.f32 %f0, %f2, %f1, %f0;\nst.global.f32 [%d20], %f0;\n")
+    kernel("tilt", 6, b)
 }
 
 /// `square_positive(x, count)`: see `bllama.backend.square_positive`.
@@ -116,16 +131,16 @@ fn square_positive() -> str {
     kernel("square_positive", 2, b)
 }
 
-/// `rotate(x, turns, vectors, pairs in each, pairs in a head, near, far)`: see `bllama.backend.rotate`. `turns` has a head for
+/// `rotate(x, turns, vectors, pairs in each, pairs in a head, near, far, values in a head)`: see `bllama.backend.rotate`. `turns` has a head for
 /// each vector, with the cosine and the sine where the pair's two values are.
 fn rotate() -> str {
-    let b = "${place("%r3", "%r2")}div.u32 %r25, %r20, %r4;\nrem.u32 %r26, %r20, %r4;\nmul.lo.u32 %r26, %r26, %r5;\nshl.b32 %r27, %r4, 1;\n"
-    b.push("mad.lo.u32 %r25, %r25, %r27, %r26;\nshl.b32 %r28, %r3, 1;\nmad.lo.u32 %r25, %r21, %r28, %r25;\nmad.lo.u32 %r26, %r21, %r27, %r26;\n")
+    let b = "${place("%r3", "%r2")}div.u32 %r25, %r20, %r4;\nrem.u32 %r26, %r20, %r4;\nmul.lo.u32 %r26, %r26, %r5;\nmov.u32 %r27, %r7;\n"
+    b.push("mad.lo.u32 %r25, %r25, %r27, %r26;\ndiv.u32 %r28, %r3, %r4;\nmul.lo.u32 %r28, %r28, %r7;\nmad.lo.u32 %r25, %r21, %r28, %r25;\nmad.lo.u32 %r26, %r21, %r27, %r26;\n")
     b.push("${address("%d20", "%d0", "%r25", "4")}${address("%d21", "%d1", "%r26", "4")}${address("%d22", "%d20", "%r6", "4")}${address("%d23", "%d21", "%r6", "4")}")
     b.push("ld.global.f32 %f0, [%d20];\nld.global.f32 %f1, [%d22];\nld.global.f32 %f2, [%d21];\nld.global.f32 %f3, [%d23];\n")
     b.push("mul.rn.f32 %f4, %f1, %f3;\nneg.f32 %f4, %f4;\nfma.rn.f32 %f4, %f0, %f2, %f4;\nmul.rn.f32 %f5, %f1, %f2;\nfma.rn.f32 %f5, %f0, %f3, %f5;\n")
     b.push("st.global.f32 [%d20], %f4;\nst.global.f32 [%d22], %f5;\n")
-    kernel("rotate", 7, b)
+    kernel("rotate", 8, b)
 }
 
 /// `store(k, v, keys, values, cells, vectors, heads, values in a head, stride)` puts each vector's keys and values into its cell.

@@ -41,8 +41,9 @@ struct Part {
     out: Vec<f32>,
     scores: Vec<f32>,
     heads: bllama.backend.Heads,
-    cells: u64,
-    holes: Vec<u64>,
+    /// The first of the heads that have these keys and values.
+    first: u64,
+    reach: bllama.backend.Reach,
 }
 
 /// The bits of an F32 that several threads can reach.
@@ -87,7 +88,8 @@ pub fn Crew.new(size: u64) -> Crew {
     for _i in 0..MAX_PARTS {
         parts.push_linear(std.sync.Mutex.new(Part {
             cache: bllama.backend.HeadCache { keys: [], values: [] }, q: [], out: [], scores: [],
-            heads: bllama.backend.Heads { count: 0, kv_count: 0, dim: 0, scale: 1.0, cap: 0.0 }, cells: 0, holes: [],
+            heads: bllama.backend.Heads { count: 0, kv_count: 0, dim: 0, scale: 1.0, cap: 0.0, tilt: 0.0 }, first: 0,
+            reach: bllama.backend.Reach { cells: 0, holes: [], gaps: [] },
         }))
     }
     Crew {
@@ -177,7 +179,7 @@ fn Crew.do_chunks(c: Crew, file: [u8], mut scratch: bllama.quant.Activations, la
         let kind = c.kind.load(.Relaxed)
         if kind == ATTENTION {
             c.parts[left - 1].with { mut p =>
-                bllama.backend.attend_shared(mut p.out, mut p.scores, p.q, p.cache, p.heads, p.cells, p.holes)
+                bllama.backend.attend_shared(mut p.out, mut p.scores, p.q, p.cache, p.heads, p.first, p.reach)
             }
             let _ = c.finished.value.fetch_add(1, .Release)
             continue
@@ -256,9 +258,12 @@ fn Crew.attend(
             p.out.reserve(width - p.out.len())
             while p.out.len() < width { p.out.push(0.0) }
             p.heads = m.shape()
-            p.cells = r.cells
-            p.holes.clear()
-            for t in r.holes { p.holes.push(t) }
+            p.first = h * (m.heads / count)
+            p.reach.cells = r.cells
+            p.reach.holes.clear()
+            for t in r.holes { p.reach.holes.push(t) }
+            p.reach.gaps.clear()
+            for gap in r.gaps { p.reach.gaps.push(gap) }
         }
     }
     c.kind.store(ATTENTION, .Relaxed)

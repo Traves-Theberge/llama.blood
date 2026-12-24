@@ -39,7 +39,7 @@ test "rmsnorm" {
 test "rope rotates adjacent pairs in every head" {
     provide { bllama.backend.SingleThread } {
         let x: [f32; 8] = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0]
-        let rope = bllama.backend.Rope { base: 10000.0, scale: 1.0, magnitude: 1.0, split: false, factors: [], yarn: .None }
+        let rope = bllama.backend.Rope { dims: 4, base: 10000.0, scale: 1.0, magnitude: 1.0, split: false, factors: [], yarn: .None }
         bllama.backend.ComputeBackend.rope(mut x, 0, 4, rope)
         assert x[0] == 1.0 && x[1] == 0.0 && x[2] == 0.0 && x[3] == 1.0
         bllama.backend.ComputeBackend.rope(mut x, 3, 4, rope)
@@ -78,8 +78,8 @@ test "attend mixes values by key similarity" {
         // The third cell is a hole and the fourth is not in reach.
         let keys: Vec<f32> = [1.0, 0.0, 0.0, 1.0, 99.0, 99.0, 99.0, 99.0]
         let values: Vec<f32> = [10.0, 0.0, 0.0, 10.0, 99.0, 99.0, 99.0, 99.0]
-        let heads = bllama.backend.Heads { count: 1, kv_count: 1, dim: 2, scale: 1.0f32 / std.f32.sqrt(2.0), cap: 0.0 }
-        bllama.backend.attend(mut out, [1.0f32, 0.0], [bllama.backend.HeadCache { keys, values }], heads, [bllama.backend.Reach { cells: 3, holes: [2] }])
+        let heads = bllama.backend.Heads { count: 1, kv_count: 1, dim: 2, scale: 1.0f32 / std.f32.sqrt(2.0), cap: 0.0, tilt: 0.0 }
+        bllama.backend.attend(mut out, [1.0f32, 0.0], [bllama.backend.HeadCache { keys, values }], heads, [bllama.backend.Reach { cells: 3, holes: [2], gaps: [] }])
         let a = std.f64.exp(1.0 / std.f64.sqrt(2.0))
         assert near(out[0], 10.0 * a / (a + 1.0))
         assert near(out[1], 10.0 / (a + 1.0))
