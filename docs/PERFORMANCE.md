@@ -77,6 +77,11 @@ One step per commit, in this order. Shares are re-measured after each step, and 
 2. The old and new programs run in turns, at least 10 pairs, and the medians are compared.
 3. `bench-suite --record`, with the new lines of `parity/bench_history.jsonl` committed.
 
+**What `bench-suite` gets wrong.** Two things to know when reading its ratios:
+
+- With context already filled, llama.cpp's first repeat is slower than its later ones and ours isn't: 10,480 then 11,476 tokens per second for prompts of stories15M F32 on 8 threads, against 10,246 and 10,166 for bllama (medians of 6 runs). The suite takes 2 repeats per run, so for that work it reports llama.cpp about 5% too slow. Against the later repeats, bllama is at about 0.9 times its speed, not level.
+- A single record can be an outlier. The one for `8763b36` has 1.155 for that same work, where the five before it have 0.92 to 0.99. So the check failed for `4889f82` at 0.962, and that commit has no record. Both programs in turns, 20 rounds, 8 threads: `4889f82` at 0.991 times the speed of `8763b36` (6 wins of 20), so any slowdown is about 1%, not the 17% that the check saw.
+
 **Keep or drop.** A step stays only if every exactness check passes, the new program wins at least 8 of 10 pairs on the work it targets, and no other format, thread count or generation speed falls by more than the noise between two runs of the same program. Otherwise it is reverted and listed below with its numbers.
 
 ## Results
