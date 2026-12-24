@@ -13,7 +13,7 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     while start < tokens.len() {
         let most = std.num.min(BATCH, tokens.len() - start)
         let end = start + (if m.config.window == 0 { most } else { s.window_cells.free_run(most) })
-        m.run(file, mut s, tokens[start..end], [])?
+        m.run(file, mut s, tokens[start..end], [], false)?
         for g in mut s.groups {
             if !all && start + g.first + g.count < tokens.len() { continue }
             g.norm(bllama.weights.bytes(file, m.output_norm), m.config)

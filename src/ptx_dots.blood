@@ -1,0 +1,251 @@
+/// GPU programs that multiply matrices with vectors, one for each format of `KINDS`.
+///
+/// On a GPU, a row's whole numbers and its scales are apart: see `Rows`. The vectors are rounded as `bllama.quant.Activations`
+/// does it, with 16 sums of 16 values for each block of the K-quants.
+namespace bllama.ptx
+
+/// Rows as the GPU gets them.
+pub struct Rows {
+    /// The numbers, `stride` bytes for each row.
+    pub numbers: Vec<u8>,
+    pub stride: u64,
+    /// The scales and what else each block has, `head_stride` bytes for each row.
+    pub heads: Vec<u8>,
+    pub head_stride: u64,
+}
+
+/// Values in a block of the vector for rows of this format: 0 for those that aren't rounded, and nothing if GPUs can't
+/// multiply it here.
+pub fn block_size(kind: u32, cols: u64) -> Option<u64> {
+    if kind == bllama.quant.F32 { return if cols % 4 == 0 { .Some(0) } else { .None } }
+    if kind == bllama.quant.F16 { return if cols % 8 == 0 { .Some(0) } else { .None } }
+    if kind == bllama.quant.Q8_0 || kind == bllama.quant.Q5_0 || kind == bllama.quant.Q4_0 { return .Some(32) }
+    if kind == bllama.quant.Q4_K || kind == bllama.quant.Q6_K { return .Some(256) }
+    .None
+}
+
+/// The program for a format.
+pub fn dot_name(kind: u32, interleaved: bool) -> str { "dot_$kind${if interleaved { "_i" } else { "" }}" }
+
+/// The format that rows have on the GPU. Those of Q5_0 become Q8_0, which is multiplied the same way.
+pub fn stored(kind: u32) -> u32 { if kind == bllama.quant.Q5_0 { bllama.quant.Q8_0 } else { kind } }
+
+/// Rearranges `rows` rows from a file.
+pub fn arrange(kind: u32, d: [u8], rows: u64) -> Rows {
+    let stride = d.len() / rows
+    if kind == bllama.quant.F32 || kind == bllama.quant.F16 { return Rows { numbers: d.to_vec(), stride, heads: [], head_stride: 0 } }
+    // The bytes of a block, how many of them are numbers, where those start, and the size of its head on the GPU.
+    let (bytes, size, from, head): (u64, u64, u64, u64) = if kind == bllama.quant.Q8_0 { (34, 32, 2, 4) } else if kind == bllama.quant.Q4_0 { (18, 16, 2, 4) }
+        else if kind == bllama.quant.Q5_0 { (22, 32, 0, 4) } else if kind == bllama.quant.Q4_K { (144, 128, 16, 32) } else { (210, 192, 0, 32) }
+    let blocks = d.len() / bytes
+    let numbers: Vec<u8> = Vec.with_capacity(blocks * size)
+    let heads: Vec<u8> = Vec.with_capacity(blocks * head)
+    for b in 0..blocks {
+        let block = d[b * bytes..(b + 1) * bytes]
+        if kind == bllama.quant.Q5_0 {
+            let w: [i8; 32] = [0; 32]
+            bllama.quant.unpack_q5_0(block, mut w)
+            for v in w { numbers.push((v.to_i32() & 255).to_u8()) }
+        } else {
+            numbers.push_bytes(block[from..from + size])
+        }
+        if kind == bllama.quant.Q4_K {
+            let (scales, mins) = bllama.quant.scales_mins_k4(block)
+            heads.push_u32_le(bllama.quant.f16_le(block, 0).to_bits())
+            heads.push_u32_le(bllama.quant.f16_le(block, 2).to_bits())
+            heads.push_u64_le(scales)
+            heads.push_u64_le(mins)
+            heads.push_u64_le(0)
+        } else if kind == bllama.quant.Q6_K {
+            heads.push_bytes(block[192..208])
+            heads.push_u32_le(bllama.quant.f16_le(block, 208).to_bits())
+            heads.push_bytes([0u8; 12])
+        } else {
+            heads.push_u32_le(bllama.quant.f16_le(block, 0).to_bits())
+        }
+    }
+    Rows { numbers, stride: stride / bytes * size, heads, head_stride: stride / bytes * head }
+}
+
+/// Every program of this file.
+pub fn dots() -> str {
+    let out = "${round_small()}${round_large()}${dot_f32()}${dot_f16()}"
+    for interleaved in [false, true] {
+        out.push(dot_blocks(bllama.quant.Q4_0, interleaved, 32, body_q4_0(interleaved)))
+        out.push(dot_blocks(bllama.quant.Q4_K, interleaved, 256, body_q4_k(interleaved)))
+    }
+    out.push(dot_blocks(bllama.quant.Q8_0, false, 32, body_q8_0()))
+    out.push(dot_blocks(bllama.quant.Q6_K, false, 256, body_q6_k()))
+    out
+}
+
+/// Packs four whole numbers from `%r<from>` on into `%r<to>`, a byte each.
+fn pack(to: u64, from: u64) -> str {
+    "and.b32 %r$to, %r$from, 255;\nbfi.b32 %r$to, %r${from + 1}, %r$to, 8, 8;\nbfi.b32 %r$to, %r${from + 2}, %r$to, 16, 8;\nbfi.b32 %r$to, %r${from + 3}, %r$to, 24, 8;\n"
+}
+
+/// Rounds blocks of 32 values: `round_small(values, bytes, scales, blocks)`. See `Activations.set_q8_0`.
+fn round_small() -> str {
+    let b = "${place("%r3", "1")}${address("%d20", "%d0", "%r20", "128")}${address("%d21", "%d1", "%r20", "32")}${address("%d22", "%d2", "%r20", "4")}"
+    b.push("${load_floats(0, 32, "%d20", 0)}mov.f32 %f40, 0f00000000;\n")
+    for i in 0..32u64 { b.push("abs.f32 %f41, %f$i;\nmax.f32 %f40, %f40, %f41;\n") }
+    b.push("div.rn.f32 %f42, %f40, ${float(127.0)};\ncvt.rn.f16.f32 %h0, %f42;\ncvt.f32.f16 %f42, %h0;\nst.global.f32 [%d22], %f42;\n")
+    b.push("div.rn.f32 %f43, ${float(127.0)}, %f40;\nsetp.eq.f32 %p3, %f40, 0f00000000;\nselp.f32 %f43, 0f00000000, %f43, %p3;\n")
+    for i in 0..32u64 { b.push("mul.rn.f32 %f$i, %f$i, %f43;\ncvt.rni.s32.f32 %r${40 + i}, %f$i;\n") }
+    for w in 0..8u64 { b.push(pack(80 + w, 40 + w * 4)) }
+    for i in 0..2u64 { b.push("st.global.v4.u32 [%d21+${i * 16}], {%r${80 + i * 4}, %r${81 + i * 4}, %r${82 + i * 4}, %r${83 + i * 4}};\n") }
+    kernel("round_small", 4, b)
+}
+
+/// Rounds blocks of 256 values: `round_large(values, bytes, scales, blocks, sums)`. See `Activations.set_q8_k`.
+fn round_large() -> str {
+    let b = "${place("%r3", "1")}${address("%d20", "%d0", "%r20", "1024")}${address("%d21", "%d1", "%r20", "256")}${address("%d22", "%d2", "%r20", "4")}"
+    b.push("${address("%d23", "%d4", "%r20", "64")}mov.u64 %d24, %d20;\nmov.f32 %f40, 0f00000000;\nmov.f32 %f44, 0f00000000;\nmov.u32 %r30, 16;\n")
+    // The first of the values that are furthest from zero, with its sign.
+    let look = load_floats(0, 16, "%d24", 0)
+    for i in 0..16u64 { look.push("abs.f32 %f41, %f$i;\nsetp.gt.f32 %p3, %f41, %f40;\nselp.f32 %f40, %f41, %f40, %p3;\nselp.f32 %f44, %f$i, %f44, %p3;\n") }
+    b.push(repeat("look", "%r30", "${look}add.u64 %d24, %d24, 64;\n"))
+    b.push("div.rn.f32 %f43, ${float(-127.0)}, %f44;\ndiv.rn.f32 %f42, ${float(1.0)}, %f43;\nsetp.eq.f32 %p3, %f44, 0f00000000;\n")
+    b.push("selp.f32 %f43, 0f00000000, %f43, %p3;\nselp.f32 %f42, 0f00000000, %f42, %p3;\nst.global.f32 [%d22], %f42;\nmov.u32 %r30, 16;\n")
+    let round = "${load_floats(0, 16, "%d20", 0)}mov.u32 %r31, 0;\n"
+    for i in 0..16u64 { round.push("mul.rn.f32 %f$i, %f$i, %f43;\ncvt.rni.s32.f32 %r${40 + i}, %f$i;\nadd.s32 %r31, %r31, %r${40 + i};\n") }
+    for w in 0..4u64 { round.push(pack(80 + w, 40 + w * 4)) }
+    round.push("st.global.v4.u32 [%d21], {%r80, %r81, %r82, %r83};\nst.global.u32 [%d23], %r31;\nadd.u64 %d20, %d20, 64;\nadd.u64 %d21, %d21, 16;\nadd.u64 %d23, %d23, 4;\n")
+    b.push(repeat("round", "%r30", round))
+    kernel("round_large", 5, b)
+}
+
+// `dot_*(out, numbers, heads, vectors, scales, sums, vectors' count, rows, blocks or values / 32, stride, head_stride,
+// bytes from vector to vector, bytes from scales to scales)`. Each thread multiplies a row with a vector.
+
+/// Finds the row's numbers (`%d20`) and heads (`%d21`), and the vector's numbers (`%d22`), scales (`%d23`) and sums (`%d24`).
+/// The result goes to `%d25`. `%r25` counts the blocks.
+fn begin() -> str {
+    let b = "${place("%r6", "%r7")}${address("%d20", "%d1", "%r21", "%r9")}${address("%d21", "%d2", "%r21", "%r10")}"
+    b.push("${address("%d22", "%d3", "%r20", "%r11")}${address("%d23", "%d4", "%r20", "%r12")}")
+    b.push("mul.wide.u32 %d24, %r20, %r12;\nshl.b64 %d24, %d24, 4;\nadd.u64 %d24, %d24, %d5;\n")
+    b.push("mul.wide.u32 %d25, %r20, %r7;\ncvt.u64.u32 %d26, %r21;\nadd.u64 %d25, %d25, %d26;\nshl.b64 %d25, %d25, 2;\nadd.u64 %d25, %d25, %d0;\nmov.u32 %r25, %r8;\n")
+    b
+}
+
+/// A program for a format with blocks. `body` adds a block to the 8 totals from `%f0` on and to the 4 from `%f8` on.
+fn dot_blocks(kind: u32, interleaved: bool, values: u64, body: str) -> str {
+    let (size, head): (u64, u64) = if kind == bllama.quant.Q8_0 { (32, 4) } else if kind == bllama.quant.Q4_0 { (16, 4) }
+        else if kind == bllama.quant.Q4_K { (128, 32) } else { (192, 32) }
+    let step = "add.u64 %d20, %d20, $size;\nadd.u64 %d21, %d21, $head;\nadd.u64 %d22, %d22, $values;\nadd.u64 %d23, %d23, 4;\nadd.u64 %d24, %d24, 64;\n"
+    let end = if interleaved {
+        if kind == bllama.quant.Q4_K { "sub.rn.f32 %f0, %f0, %f8;\n" } else { "" }
+    } else if kind == bllama.quant.Q4_K {
+        "${sum8(0)}${add(8, 8, 10)}${add(9, 9, 11)}${add(8, 8, 9)}${add(0, 0, 8)}"
+    } else { sum8(0) }
+    kernel(dot_name(kind, interleaved), 13, "${begin()}${clear_floats(0, 12)}${repeat("block", "%r25", "$body$step")}${end}st.global.f32 [%d25], %f0;\n")
+}
+
+/// Adds the sums from `%r70` on to the totals, each times `%f20`: 8 of them, or everything together.
+fn take(interleaved: bool) -> str {
+    let out = ""
+    if interleaved {
+        for i in 1..8u64 { out.push("add.s32 %r70, %r70, %r${70 + i};\n") }
+        out.push("cvt.rn.f32.s32 %f22, %r70;\nfma.rn.f32 %f0, %f22, %f20, %f0;\n")
+        return out
+    }
+    for i in 0..8u64 { out.push("cvt.rn.f32.s32 %f22, %r${70 + i};\nfma.rn.f32 %f$i, %f20, %f22, %f$i;\n") }
+    out
+}
+
+/// The product of the two scales, in `%f20`.
+const SCALE: str = "ld.global.f32 %f20, [%d21];\nld.global.f32 %f21, [%d23];\nmul.rn.f32 %f20, %f20, %f21;\n"
+
+fn body_q8_0() -> str {
+    let b = "$SCALE${load_words(30, 8, "%d20", 0)}${load_words(40, 8, "%d22", 0)}"
+    for i in 0..8u64 { b.push("dp4a.s32.s32 %r${70 + i}, %r${30 + i}, %r${40 + i}, 0;\n") }
+    b.push(take(false))
+    b
+}
+
+fn body_q4_0(interleaved: bool) -> str {
+    let b = "$SCALE${load_words(30, 4, "%d20", 0)}${load_words(40, 8, "%d22", 0)}"
+    for i in 0..8u64 {
+        // Four values from 0 to 15 become values from -8 to 7.
+        b.push(if i < 4 { "and.b32 %r50, %r${30 + i}, 0x0F0F0F0F;\n" } else { "shr.u32 %r50, %r${26 + i}, 4;\nand.b32 %r50, %r50, 0x0F0F0F0F;\n" })
+        b.push("or.b32 %r50, %r50, 0x80808080;\nsub.u32 %r50, %r50, 0x08080808;\nxor.b32 %r50, %r50, 0x80808080;\n")
+        b.push("dp4a.s32.s32 %r${70 + i}, %r50, %r${40 + i}, 0;\n")
+    }
+    b.push(take(interleaved))
+    b
+}
+
+fn body_q4_k(interleaved: bool) -> str {
+    let b = "${load_words(30, 4, "%d21", 0)}${load_words(34, 4, "%d21", 16)}mov.b32 %f20, %r30;\nmov.b32 %f23, %r31;\n"
+    b.push("ld.global.f32 %f21, [%d23];\nmul.rn.f32 %f20, %f20, %f21;\nmul.rn.f32 %f23, %f23, %f21;\n")
+    for i in 0..8u64 { b.push("mov.u32 %r${70 + i}, 0;\n") }
+    for pair in 0..4u64 {
+        b.push("${load_words(40, 8, "%d20", pair * 32)}${load_words(50, 16, "%d22", pair * 64)}")
+        b.push("bfe.u32 %r80, %r${32 + pair / 2}, ${pair % 2 * 16}, 8;\nbfe.u32 %r81, %r${32 + pair / 2}, ${pair % 2 * 16 + 8}, 8;\n")
+        for i in 0..8u64 {
+            b.push("and.b32 %r82, %r${40 + i}, 0x0F0F0F0F;\ndp4a.u32.s32 %r82, %r82, %r${50 + i}, 0;\nmad.lo.s32 %r${70 + i}, %r82, %r80, %r${70 + i};\n")
+            b.push("shr.u32 %r82, %r${40 + i}, 4;\nand.b32 %r82, %r82, 0x0F0F0F0F;\ndp4a.u32.s32 %r82, %r82, %r${58 + i}, 0;\nmad.lo.s32 %r${70 + i}, %r82, %r81, %r${70 + i};\n")
+        }
+    }
+    b.push("${take(interleaved)}${load_words(100, 16, "%d24", 0)}")
+    if interleaved { b.push("mov.u32 %r90, 0;\n") } else { b.push("neg.f32 %f23, %f23;\n") }
+    for p in 0..4u64 {
+        if !interleaved { b.push("mov.u32 %r90, 0;\n") }
+        for j in p * 2..p * 2 + 2 {
+            b.push("add.s32 %r91, %r${100 + j * 2}, %r${101 + j * 2};\nbfe.u32 %r92, %r${34 + j / 4}, ${j % 4 * 8}, 8;\nmad.lo.s32 %r90, %r91, %r92, %r90;\n")
+        }
+        if !interleaved { b.push("cvt.rn.f32.s32 %f22, %r90;\nfma.rn.f32 %f${8 + p}, %f23, %f22, %f${8 + p};\n") }
+    }
+    if interleaved { b.push("cvt.rn.f32.s32 %f22, %r90;\nfma.rn.f32 %f8, %f22, %f23, %f8;\n") }
+    b
+}
+
+fn body_q6_k() -> str {
+    let b = "${load_words(30, 4, "%d21", 0)}ld.global.f32 %f20, [%d21+16];\nld.global.f32 %f21, [%d23];\nmul.rn.f32 %f20, %f20, %f21;\n${load_words(100, 16, "%d24", 0)}"
+    // The offset of 32 on every weight.
+    for l in 0..8u64 {
+        b.push("mov.u32 %r${70 + l}, 0;\n")
+        for g in l * 2..l * 2 + 2 { b.push("bfe.s32 %r80, %r${30 + g / 4}, ${g % 4 * 8}, 8;\nmad.lo.s32 %r${70 + l}, %r80, %r${100 + g}, %r${70 + l};\n") }
+        b.push("shl.b32 %r${70 + l}, %r${70 + l}, 5;\nneg.s32 %r${70 + l}, %r${70 + l};\n")
+    }
+    for half in 0..2u64 {
+        b.push("${load_words(120, 16, "%d20", half * 64)}${load_words(140, 8, "%d20", 128 + half * 32)}")
+        for j in 0..4u64 {
+            let g = (half * 4 + j) * 2
+            b.push("${load_words(150, 8, "%d22", (half * 4 + j) * 32)}bfe.s32 %r80, %r${30 + g / 4}, ${g % 4 * 8}, 8;\nbfe.s32 %r81, %r${30 + g / 4}, ${g % 4 * 8 + 8}, 8;\n")
+            for i in 0..8u64 {
+                b.push("shr.u32 %r82, %r${120 + j % 2 * 8 + i}, ${j / 2 * 4};\nand.b32 %r82, %r82, 0x0F0F0F0F;\nshr.u32 %r83, %r${140 + i}, ${j * 2};\nand.b32 %r83, %r83, 0x03030303;\n")
+                b.push("shl.b32 %r83, %r83, 4;\nor.b32 %r82, %r82, %r83;\ndp4a.u32.s32 %r82, %r82, %r${150 + i}, 0;\nmad.lo.s32 %r${70 + i}, %r82, %r${80 + i / 4}, %r${70 + i};\n")
+            }
+        }
+    }
+    b.push(take(false))
+    b
+}
+
+/// Here `blocks` is a 32nd of the values, rounded down, and `stride` says how many there are.
+fn dot_f32() -> str {
+    let body = "${load_floats(32, 32, "%d20", 0)}${load_floats(64, 32, "%d22", 0)}"
+    for i in 0..32u64 { body.push("fma.rn.f32 %f$i, %f${32 + i}, %f${64 + i}, %f$i;\n") }
+    body.push("add.u64 %d20, %d20, 128;\nadd.u64 %d22, %d22, 128;\n")
+    kernel(dot_name(bllama.quant.F32, false), 13, "${begin()}${clear_floats(0, 32)}${repeat("block", "%r25", body)}${sum32(0)}shr.u32 %r26, %r9, 2;\nand.b32 %r26, %r26, 31;\n${last_products(26, "%d20", "%d22")}st.global.f32 [%d25], %f0;\n")
+}
+
+fn dot_f16() -> str {
+    let body = "${load_words(40, 16, "%d20", 0)}${load_floats(64, 32, "%d22", 0)}"
+    for i in 0..32u64 {
+        body.push(if i % 2 == 0 { "cvt.u16.u32 %h$i, %r${40 + i / 2};\n" } else { "shr.u32 %r60, %r${40 + i / 2}, 16;\ncvt.u16.u32 %h$i, %r60;\n" })
+        body.push("cvt.f32.f16 %f${32 + i}, %h$i;\nfma.rn.f32 %f$i, %f${32 + i}, %f${64 + i}, %f$i;\n")
+    }
+    body.push("add.u64 %d20, %d20, 64;\nadd.u64 %d22, %d22, 128;\n")
+    // The first 8 totals also take the groups of 8 after the last 32.
+    let eight = "${load_words(40, 4, "%d20", 0)}${load_floats(64, 8, "%d22", 0)}"
+    for i in 0..8u64 {
+        eight.push(if i % 2 == 0 { "cvt.u16.u32 %h$i, %r${40 + i / 2};\n" } else { "shr.u32 %r60, %r${40 + i / 2}, 16;\ncvt.u16.u32 %h$i, %r60;\n" })
+        eight.push("cvt.f32.f16 %f${32 + i}, %h$i;\nfma.rn.f32 %f$i, %f${32 + i}, %f${64 + i}, %f$i;\n")
+    }
+    eight.push("add.u64 %d20, %d20, 16;\nadd.u64 %d22, %d22, 32;\n")
+    let end = "shr.u32 %r26, %r9, 4;\nand.b32 %r26, %r26, 3;\n${repeat("eight", "%r26", eight)}"
+    for l in 0..8u64 { end.push("${add(l, l, 8 + l)}${add(16 + l, 16 + l, 24 + l)}${add(l, l, 16 + l)}") }
+    kernel(dot_name(bllama.quant.F16, false), 13, "${begin()}${clear_floats(0, 32)}${repeat("block", "%r25", body)}$end${sum8(0)}st.global.f32 [%d25], %f0;\n")
+}

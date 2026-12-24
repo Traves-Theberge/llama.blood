@@ -16,43 +16,58 @@ struct Args {
     threads: u64,
     @cli.Command(short: "r", help: "How many times to measure", default: "5")
     repetitions: u64,
+    @cli.Command(help: "Most layers to run on an NVIDIA GPU", default: "0")
+    gpu_layers: u64,
 }
 
 @derive(std.Json)
-struct Report { threads: u64, pp: Vec<f64>, tg: Vec<f64> }
+struct Report { threads: u64, gpu_layers: u64, pp: Vec<f64>, tg: Vec<f64> }
 
 pub fn main() -> ()
-fails { cli.Usage, std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError } {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+fails { cli.Usage, std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError, bllama.gpu.GpuError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { bllama_cuda.Driver } {
         let a = cli.parse<Args>(std.os.args())?
         let file = std.sys.Fs.read(a.model)?
         let threads = bllama.crew.threads(a.threads, std.tasks.Tasks.width())
         let crew = bllama.crew.Crew.new(threads)
         defer crew.release()
-        run_with(crew, a, file, threads)?
-    }
+        if a.gpu_layers == 0 {
+            provide { bllama.gpu.Absent } { run_on(crew, a, file, threads)? }
+            return
+        }
+        let cuda = bllama_cuda.Cuda.open(bllama.gpu.programs())?
+        provide { bllama_cuda.Nvidia(cuda) } { run_on(crew, a, file, threads)? }
+    } }
+}
+
+/// `run_with` with a card, which holds what is in the GPU's memory.
+fn run_on(crew: bllama.crew.Crew, a: Args, file: [u8], threads: u64) -> ()
+needs { std.sys.Stdio, std.tasks.Tasks, bllama.gpu.Accelerator } fails { std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError } {
+    let card = bllama.gpu.Card.new(1, a.gpu_layers)
+    defer card.release()
+    run_with(crew, card, a, file, threads)?
 }
 
 /// `run` with the crew's helpers working beside it.
-fn run_with(crew: bllama.crew.Crew, a: Args, file: [u8], threads: u64) -> ()
-needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError } {
+fn run_with(crew: bllama.crew.Crew, card: bllama.gpu.Card, a: Args, file: [u8], threads: u64) -> ()
+needs { std.sys.Stdio, std.tasks.Tasks, bllama.gpu.Accelerator } fails { std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError } {
     scope {
         let helpers = fork { crew.help(file) }
         defer {
             crew.stop()
             move helpers.join_ok()
         }
-        provide { bllama.crew.Shared(crew) } { run(a, file, threads)? }
+        provide { bllama.crew.Shared(crew) } { provide { bllama.gpu.GpuBackend(card) } { run(card, a, file, threads)? } }
     }
 }
 
-fn run(a: Args, file: [u8], threads: u64) -> ()
+fn run(card: bllama.gpu.Card, a: Args, file: [u8], threads: u64) -> ()
 needs { std.sys.Stdio, bllama.backend.ComputeBackend }
 fails { std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError } {
     let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
     let s = bllama.model.Session.new(model.config, std.num.max(a.n_depth + std.num.max(a.n_prompt, a.n_gen), 1))
     let random = bllama.mt19937.Random.new(1)
-    let report = Report { threads, pp: [], tg: [] }
+    let report = Report { threads, gpu_layers: 0, pp: [], tg: [] }
     // The first round only warms up.
     for round in 0..a.repetitions + 1 {
         if a.n_prompt > 0 {
@@ -64,6 +79,7 @@ fails { std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError } {
             if round > 0 { report.tg.push(speed) }
         }
     }
+    report.gpu_layers = card.layers()
     std.sys.Stdio.write_out(std.json.encode(report))?
     std.sys.Stdio.write_out("\n")?
 }

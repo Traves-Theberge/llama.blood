@@ -1,0 +1,158 @@
+/// GPU programs for what a layer does besides multiplying matrices: norms, rotations, attention and gates.
+///
+/// Each follows the function of `bllama.backend` that it names. Numbers of cells are multiples of 32, and sizes of vectors of 4.
+namespace bllama.ptx
+
+/// Every program of this file.
+pub fn layers() -> str {
+    "${measure()}${normalize()}${add_vector()}${scale()}${rotate()}${store()}${score()}${peak()}${weigh()}${total()}${mix()}${gate("gate_silu", 3, silu())}${gate("gate_gelu", 4, gelu())}"
+}
+
+/// `%f<to> = exp(%f<x>)` for 32-bit numbers, like `bllama.mathf.exp`. Changes `%f100` to `%f112` and `%r190` to `%r193`.
+fn exp(to: u64, x: u64) -> str {
+    let b = "mov.f32 %f100, ${float(12582912.0)};\nfma.rn.f32 %f101, %f$x, ${float(1.44269502)}, %f100;\nsub.rn.f32 %f102, %f101, %f100;\nneg.f32 %f103, %f102;\n"
+    b.push("fma.rn.f32 %f104, %f103, ${float(0.693145752)}, %f$x;\nfma.rn.f32 %f104, %f103, ${float(1.42860677e-06)}, %f104;\n")
+    b.push("mov.b32 %r190, %f101;\nand.b32 %r190, %r190, 511;\nshl.b32 %r190, %r190, 23;\nadd.u32 %r191, %r190, 0x3f800000;\nmov.b32 %f105, %r191;\n")
+    b.push("mul.rn.f32 %f106, %f104, %f104;\nfma.rn.f32 %f107, %f104, ${float(0.00824739039)}, ${float(0.0418997668)};\n")
+    b.push("fma.rn.f32 %f108, %f104, ${float(0.166683957)}, ${float(0.499991268)};\nfma.rn.f32 %f107, %f107, %f106, %f108;\n")
+    b.push("mul.rn.f32 %f108, %f104, ${float(0.999999404)};\nfma.rn.f32 %f107, %f107, %f106, %f108;\n")
+    // Near or past the ends of the range: scale in two steps.
+    b.push("abs.f32 %f109, %f102;\nsetp.gt.f32 %p10, %f109, ${float(126.0)};\nsetp.gt.f32 %p11, %f109, ${float(192.0)};\nsetp.le.f32 %p12, %f102, 0f00000000;\n")
+    b.push("selp.b32 %r192, 0x82000000, 0, %p12;\nadd.u32 %r193, %r192, 0x7f000000;\nmov.b32 %f110, %r193;\nsub.u32 %r193, %r190, %r192;\nmov.b32 %f111, %r193;\n")
+    b.push("fma.rn.f32 %f112, %f111, %f107, %f111;\nmul.rn.f32 %f112, %f112, %f110;\nmul.rn.f32 %f110, %f110, %f110;\nselp.f32 %f112, %f110, %f112, %p11;\n")
+    b.push("fma.rn.f32 %f$to, %f105, %f107, %f105;\nselp.f32 %f$to, %f112, %f$to, %p10;\n")
+    b
+}
+
+/// The first half of `normalize`: `measure(x, scales, vectors, values, eps)` finds what each vector is multiplied by.
+fn measure() -> str {
+    let body = load_floats(0, 32, "%d20", 0)
+    for i in 0..32u64 { body.push("mul.rn.f32 %f40, %f$i, %f$i;\ncvt.f64.f32 %g1, %f40;\nadd.rn.f64 %g0, %g0, %g1;\n") }
+    let b = "${place("%r2", "1")}mul.lo.u32 %r25, %r20, %r3;\n${address("%d20", "%d0", "%r25", "4")}${address("%d21", "%d1", "%r20", "4")}"
+    b.push("mov.f64 %g0, 0d0000000000000000;\nshr.u32 %r26, %r3, 5;\n${repeat("sum", "%r26", "${body}add.u64 %d20, %d20, 128;\n")}")
+    b.push("and.b32 %r26, %r3, 31;\n${repeat("rest", "%r26", "ld.global.f32 %f0, [%d20];\nmul.rn.f32 %f40, %f0, %f0;\ncvt.f64.f32 %g1, %f40;\nadd.rn.f64 %g0, %g0, %g1;\nadd.u64 %d20, %d20, 4;\n")}")
+    b.push("cvt.rn.f64.u32 %g1, %r3;\ndiv.rn.f64 %g0, %g0, %g1;\ncvt.rn.f32.f64 %f40, %g0;\nmov.b32 %f41, %r4;\nadd.rn.f32 %f40, %f40, %f41;\n")
+    b.push("sqrt.rn.f32 %f40, %f40;\ndiv.rn.f32 %f40, ${float(1.0)}, %f40;\nst.global.f32 [%d21], %f40;\n")
+    kernel("measure", 5, b)
+}
+
+/// The second half: `normalize(out, x, scales, weights, vectors, values)`.
+fn normalize() -> str {
+    let b = "${place("%r5", "%r4")}mad.lo.u32 %r25, %r21, %r5, %r20;\n${address("%d20", "%d0", "%r25", "4")}${address("%d21", "%d1", "%r25", "4")}"
+    b.push("${address("%d22", "%d2", "%r21", "4")}${address("%d23", "%d3", "%r20", "4")}")
+    b.push("ld.global.f32 %f0, [%d21];\nld.global.f32 %f1, [%d22];\nld.global.f32 %f2, [%d23];\nmul.rn.f32 %f0, %f0, %f1;\nmul.rn.f32 %f0, %f0, %f2;\nst.global.f32 [%d20], %f0;\n")
+    kernel("normalize", 6, b)
+}
+
+/// `add_vector(x, y, count, values)` adds the `values` values of `y` to every `values` of the `count` in `x`.
+fn add_vector() -> str {
+    let b = "${place("%r2", "1")}rem.u32 %r25, %r20, %r3;\n${address("%d20", "%d0", "%r20", "4")}${address("%d21", "%d1", "%r25", "4")}"
+    b.push("ld.global.f32 %f0, [%d20];\nld.global.f32 %f1, [%d21];\nadd.rn.f32 %f0, %f0, %f1;\nst.global.f32 [%d20], %f0;\n")
+    kernel("add_vector", 4, b)
+}
+
+/// `scale(x, count, by)`.
+fn scale() -> str {
+    let b = "${place("%r1", "1")}${address("%d20", "%d0", "%r20", "4")}mov.b32 %f1, %r2;\nld.global.f32 %f0, [%d20];\nmul.rn.f32 %f0, %f0, %f1;\nst.global.f32 [%d20], %f0;\n"
+    kernel("scale", 3, b)
+}
+
+/// `rotate(x, turns, vectors, pairs in each, pairs in a head, near, far)`: see `bllama.backend.rotate`. `turns` has a head for
+/// each vector, with the cosine and the sine where the pair's two values are.
+fn rotate() -> str {
+    let b = "${place("%r3", "%r2")}div.u32 %r25, %r20, %r4;\nrem.u32 %r26, %r20, %r4;\nmul.lo.u32 %r26, %r26, %r5;\nshl.b32 %r27, %r4, 1;\n"
+    b.push("mad.lo.u32 %r25, %r25, %r27, %r26;\nshl.b32 %r28, %r3, 1;\nmad.lo.u32 %r25, %r21, %r28, %r25;\nmad.lo.u32 %r26, %r21, %r27, %r26;\n")
+    b.push("${address("%d20", "%d0", "%r25", "4")}${address("%d21", "%d1", "%r26", "4")}${address("%d22", "%d20", "%r6", "4")}${address("%d23", "%d21", "%r6", "4")}")
+    b.push("ld.global.f32 %f0, [%d20];\nld.global.f32 %f1, [%d22];\nld.global.f32 %f2, [%d21];\nld.global.f32 %f3, [%d23];\n")
+    b.push("mul.rn.f32 %f4, %f1, %f3;\nneg.f32 %f4, %f4;\nfma.rn.f32 %f4, %f0, %f2, %f4;\nmul.rn.f32 %f5, %f1, %f2;\nfma.rn.f32 %f5, %f0, %f3, %f5;\n")
+    b.push("st.global.f32 [%d20], %f4;\nst.global.f32 [%d22], %f5;\n")
+    kernel("rotate", 7, b)
+}
+
+/// `store(k, v, keys, values, cells, vectors, heads, values in a head, stride)` puts each vector's keys and values into its cell.
+/// Keys are kept by head, cell and value, but values by head, value and cell, as `mix` reads them.
+fn store() -> str {
+    let b = "mul.lo.u32 %r30, %r6, %r7;\n${place("%r30", "%r5")}mad.lo.u32 %r25, %r21, %r30, %r20;\ndiv.u32 %r26, %r20, %r7;\nrem.u32 %r27, %r20, %r7;\n"
+    b.push("${address("%d20", "%d0", "%r25", "4")}${address("%d21", "%d1", "%r25", "4")}${address("%d22", "%d4", "%r21", "4")}ld.global.u32 %r28, [%d22];\n")
+    b.push("mad.lo.u32 %r29, %r26, %r8, %r28;\nmad.lo.u32 %r29, %r29, %r7, %r27;\n${address("%d23", "%d2", "%r29", "4")}")
+    b.push("mad.lo.u32 %r29, %r20, %r8, %r28;\n${address("%d24", "%d3", "%r29", "4")}")
+    b.push("ld.global.f32 %f0, [%d20];\nst.global.f32 [%d23], %f0;\nld.global.f32 %f0, [%d21];\nst.global.f32 [%d24], %f0;\n")
+    kernel("store", 9, b)
+}
+
+/// `score(scores, q, keys, reach, holes, vectors, heads, heads that share keys, values in a head, stride, cells, scale)`: the
+/// products of queries and keys, for each vector, head and cell. Those that a vector doesn't see get minus infinity. `holes` has
+/// a bit for each vector and cell, or is 0.
+fn score() -> str {
+    let b = "mul.lo.u32 %r30, %r5, %r6;\n${place("%r10", "%r30")}mad.lo.u32 %r25, %r21, %r10, %r20;\n${address("%d20", "%d0", "%r25", "4")}"
+    b.push("div.u32 %r26, %r21, %r6;\nrem.u32 %r27, %r21, %r6;\n${address("%d21", "%d3", "%r26", "4")}ld.global.u32 %r28, [%d21];\nsetp.ge.u32 %p3, %r20, %r28;\n@%p3 bra hidden;\n")
+    b.push("setp.eq.u64 %p3, %d4, 0;\n@%p3 bra seen;\nshr.u32 %r29, %r10, 5;\nmul.lo.u32 %r29, %r29, %r26;\nshr.u32 %r31, %r20, 5;\nadd.u32 %r29, %r29, %r31;\n")
+    b.push("${address("%d21", "%d4", "%r29", "4")}ld.global.u32 %r29, [%d21];\nand.b32 %r31, %r20, 31;\nshr.u32 %r29, %r29, %r31;\nand.b32 %r29, %r29, 1;\nsetp.ne.u32 %p3, %r29, 0;\n@%p3 bra hidden;\nseen:\n")
+    b.push("mul.lo.u32 %r29, %r21, %r8;\n${address("%d22", "%d1", "%r29", "4")}div.u32 %r29, %r27, %r7;\nmad.lo.u32 %r29, %r29, %r9, %r20;\nmul.lo.u32 %r29, %r29, %r8;\n${address("%d23", "%d2", "%r29", "4")}")
+    let body = "${load_floats(32, 32, "%d22", 0)}${load_floats(64, 32, "%d23", 0)}"
+    for i in 0..32u64 { body.push("fma.rn.f32 %f$i, %f${32 + i}, %f${64 + i}, %f$i;\n") }
+    b.push("shr.u32 %r25, %r8, 5;\n${clear_floats(0, 32)}${repeat("dot", "%r25", "${body}add.u64 %d22, %d22, 128;\nadd.u64 %d23, %d23, 128;\n")}${sum32(0)}")
+    b.push("and.b32 %r25, %r8, 31;\n${last_products(25, "%d22", "%d23")}")
+    b.push("mov.b32 %f1, %r11;\nmul.rn.f32 %f0, %f0, %f1;\nst.global.f32 [%d20], %f0;\nret;\nhidden:\nmov.f32 %f0, 0fFF800000;\nst.global.f32 [%d20], %f0;\n")
+    kernel("score", 12, b)
+}
+
+// `softmax` takes three programs, for rows of `cells` scores.
+
+/// `peak(scores, peaks, rows, cells)`.
+fn peak() -> str {
+    let body = load_floats(0, 32, "%d20", 0)
+    for i in 0..32u64 { body.push("max.f32 %f40, %f40, %f$i;\n") }
+    let b = "${place("%r2", "1")}mul.lo.u32 %r25, %r20, %r3;\n${address("%d20", "%d0", "%r25", "4")}${address("%d21", "%d1", "%r20", "4")}"
+    b.push("mov.f32 %f40, 0fFF800000;\nshr.u32 %r26, %r3, 5;\n${repeat("look", "%r26", "${body}add.u64 %d20, %d20, 128;\n")}st.global.f32 [%d21], %f40;\n")
+    kernel("peak", 4, b)
+}
+
+/// `weigh(scores, peaks, sums, rows, eighths of the cells)` puts the powers in place of the scores, and the sum of each 8 in `sums`.
+fn weigh() -> str {
+    let b = "${place("%r4", "%r3")}mad.lo.u32 %r25, %r21, %r4, %r20;\n${address("%d20", "%d0", "%r25", "32")}${address("%d21", "%d1", "%r21", "4")}${address("%d22", "%d2", "%r25", "4")}"
+    b.push("ld.global.f32 %f40, [%d21];\n${load_floats(0, 8, "%d20", 0)}")
+    for i in 0..8u64 { b.push("sub.rn.f32 %f$i, %f$i, %f40;\n${exp(i, i)}") }
+    for i in 0..2u64 { b.push("st.global.v4.f32 [%d20+${i * 16}], {%f${i * 4}, %f${i * 4 + 1}, %f${i * 4 + 2}, %f${i * 4 + 3}};\n") }
+    b.push("${sum8(0)}st.global.f32 [%d22], %f0;\n")
+    kernel("weigh", 5, b)
+}
+
+/// `total(sums, totals, rows, eighths of the cells)` finds what the powers of each row have to be multiplied by.
+fn total() -> str {
+    let body = load4("f32", "%f", 0, "%d20", 0)
+    for i in 0..4u64 { body.push("cvt.f64.f32 %g1, %f$i;\nadd.rn.f64 %g0, %g0, %g1;\n") }
+    let b = "${place("%r2", "1")}mul.lo.u32 %r25, %r20, %r3;\n${address("%d20", "%d0", "%r25", "4")}${address("%d21", "%d1", "%r20", "4")}"
+    b.push("mov.f64 %g0, 0d0000000000000000;\nshr.u32 %r26, %r3, 2;\n${repeat("sum", "%r26", "${body}add.u64 %d20, %d20, 16;\n")}")
+    b.push("div.rn.f64 %g0, 0d3FF0000000000000, %g0;\ncvt.rn.f32.f64 %f0, %g0;\nst.global.f32 [%d21], %f0;\n")
+    kernel("total", 4, b)
+}
+
+/// `mix(out, scores, totals, values, vectors, heads, heads that share values, values in a head, stride, cells)`: see
+/// `bllama.backend.mix`. The cells that a row of scores ends with, to make 32, have weights of 0 and change nothing.
+fn mix() -> str {
+    let b = "mul.lo.u32 %r30, %r5, %r7;\n${place("%r30", "%r4")}mad.lo.u32 %r25, %r21, %r30, %r20;\n${address("%d20", "%d0", "%r25", "4")}"
+    b.push("div.u32 %r26, %r20, %r7;\nrem.u32 %r27, %r20, %r7;\nmad.lo.u32 %r28, %r21, %r5, %r26;\n${address("%d21", "%d2", "%r28", "4")}ld.global.f32 %f96, [%d21];\n")
+    b.push("mul.wide.u32 %d22, %r28, %r9;\nshl.b64 %d22, %d22, 2;\nadd.u64 %d22, %d22, %d1;\ndiv.u32 %r29, %r26, %r6;\nmad.lo.u32 %r29, %r29, %r7, %r27;\n")
+    b.push("mul.wide.u32 %d23, %r29, %r8;\nshl.b64 %d23, %d23, 2;\nadd.u64 %d23, %d23, %d3;\nshr.u32 %r25, %r9, 5;\n")
+    let body = "${load_floats(32, 32, "%d22", 0)}${load_floats(64, 32, "%d23", 0)}"
+    for i in 0..32u64 { body.push("mul.rn.f32 %f${32 + i}, %f${32 + i}, %f96;\nfma.rn.f32 %f$i, %f${32 + i}, %f${64 + i}, %f$i;\n") }
+    b.push("${clear_floats(0, 32)}${repeat("cells", "%r25", "${body}add.u64 %d22, %d22, 128;\nadd.u64 %d23, %d23, 128;\n")}${sum32(0)}st.global.f32 [%d20], %f0;\n")
+    kernel("mix", 10, b)
+}
+
+/// `gate_*(gate, up, count, …)`. `body` changes `%f0`, the gate, with `%f1`, the value of `up`.
+fn gate(name: str, params: u64, body: str) -> str {
+    kernel(name, params, "${place("%r2", "1")}${address("%d20", "%d0", "%r20", "4")}${address("%d21", "%d1", "%r20", "4")}ld.global.f32 %f0, [%d20];\nld.global.f32 %f1, [%d21];\n${body}st.global.f32 [%d20], %f0;\n")
+}
+
+fn silu() -> str {
+    "sub.rn.f32 %f2, 0f00000000, %f0;\n${exp(2, 2)}add.rn.f32 %f2, %f2, ${float(1.0)};\ndiv.rn.f32 %f0, %f0, %f2;\nmul.rn.f32 %f0, %f0, %f1;\n"
+}
+
+/// The fourth number is the address of `bllama.backend.gelu_table`.
+fn gelu() -> str {
+    let b = "cvt.rn.f16.f32 %h0, %f0;\ncvt.u32.u16 %r25, %h0;\n${address("%d22", "%d3", "%r25", "2")}ld.global.b16 %h1, [%d22];\ncvt.f32.f16 %f2, %h1;\n"
+    b.push("setp.ge.f32 %p3, %f0, ${float(10.0)};\nselp.f32 %f2, %f0, %f2, %p3;\nmul.rn.f32 %f2, %f2, %f1;\nsetp.le.f32 %p3, %f0, ${float(-10.0)};\nselp.f32 %f0, 0f00000000, %f2, %p3;\n")
+    b
+}

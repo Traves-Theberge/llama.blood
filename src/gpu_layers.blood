@@ -1,0 +1,440 @@
+/// Runs the layers of a model on a GPU: a whole batch at a time, each with the results of `bllama.model.Group`.
+namespace bllama.gpu
+
+/// Most vectors in a batch.
+const BATCH: u64 = 512
+
+/// Bytes that the scores of attention may take, unless those of one token need more.
+const SCORES: u64 = 128 * 1048576
+
+/// Bytes to leave for others when it is decided which layers fit.
+const MARGIN: u64 = 256 * 1048576
+
+/// Where a layer is in the GPU's memory. Vectors that it doesn't have are at 0.
+@derive(Copy)
+struct LayerAt {
+    q: Placed, k: Placed, v: Placed, attn_out: Placed, gate: Placed, up: Placed, down: Placed,
+    attn_norm: u64, ffn_norm: u64, q_norm: u64, k_norm: u64, attn_post_norm: u64, ffn_post_norm: u64,
+    q_bias: u64, k_bias: u64, v_bias: u64, attn_out_bias: u64, gate_bias: u64, up_bias: u64, down_bias: u64,
+}
+
+/// A copy of a session's cache, by layer.
+struct Mirror {
+    session: u64,
+    /// `Batch.edits` when the copy was made.
+    edits: u64,
+    /// The session's cells, rounded up to a multiple of 32.
+    ctx: u64,
+    /// The values follow the keys.
+    keys: u64,
+    values: u64,
+    /// Which batch used it last.
+    used: u64,
+}
+
+/// Where a batch's data is while it goes through the layers.
+@derive(Copy)
+struct Desk {
+    rounded: Rounded,
+    x: u64, normed: u64, scales: u64, q: u64, attn: u64, projected: u64, gate: u64, up: u64, logits: u64,
+    /// Every layer's keys and values.
+    kept: u64,
+    scores: u64, peaks: u64, sums: u64, totals: u64,
+    /// What ordinary layers need, then what those with a sliding window do.
+    sights: [SightAt; 2],
+}
+
+/// Which cells a batch uses and sees, and how it is rotated.
+@derive(Copy)
+struct SightAt { turns: u64, places: u64, reach: u64, holes: u64, cells: u64 }
+
+fn desk(mut s: Shelf, m: bllama.model.Model, layers: u64, ctx: u64) -> Desk {
+    let c: view bllama.model.Config = m.config
+    let widest = std.num.max(std.num.max(c.dim, c.hidden), c.inner())
+    let rows = most_together(c, ctx) * c.heads
+    let vector = BATCH * 4
+    let sight = SightAt { turns: 0, places: 0, reach: 0, holes: 0, cells: 0 }
+    let sights = [sight; 2]
+    for i in 0..if c.window == 0 { 1u64 } else { 2 } {
+        sights[i] = SightAt { turns: s.take(vector * c.head_dim), places: s.take(vector), reach: s.take(vector), holes: s.take(BATCH * ctx / 8), cells: 0 }
+    }
+    Desk {
+        rounded: s.rounded(widest, BATCH), x: s.take(vector * c.dim), normed: s.take(vector * c.dim), scales: s.take(vector * c.heads),
+        q: s.take(vector * c.inner()), attn: s.take(vector * c.inner()), projected: s.take(vector * c.dim),
+        gate: s.take(vector * c.hidden), up: s.take(vector * c.hidden), logits: s.take(c.vocab * 4),
+        kept: s.take(layers * 2 * vector * c.kv_heads * c.head_dim),
+        scores: s.take(rows * ctx * 4), peaks: s.take(rows * 4), sums: s.take(rows * ctx / 2), totals: s.take(rows * 4), sights,
+    }
+}
+
+/// Tokens whose attention over `cells` cells is worked out at the same time.
+fn most_together(c: bllama.model.Config, cells: u64) -> u64 { std.num.clamp(SCORES / (c.heads * cells * 4), 1, BATCH) }
+
+/// Whether a layer is something that the programs can do.
+fn is_supported(c: bllama.model.Config, w: bllama.model.Layer) -> bool {
+    let .Some(n) = w.network else { return false }
+    if w.experts.is_some() || c.score_cap != 0.0 { return false }
+    // The CPU's last few gates of a vector are rounded differently.
+    if c.dim % 4 != 0 || c.head_dim % 4 != 0 || n.hidden % 8 != 0 { return false }
+    for (m, cols) in [(w.q, c.dim), (w.k, c.dim), (w.v, c.dim), (w.attn_out, c.inner()), (n.gate, c.dim), (n.up, c.dim), (n.down, n.hidden)] {
+        if bllama.ptx.block_size(m.kind, cols).is_none() { return false }
+    }
+    true
+}
+
+fn Board.place_vector(mut b: Board, file: [u8], span: Option<gguf.Span>) -> u64 needs { Accelerator } fails { GpuError } {
+    let .Some(span) = span else { return 0 }
+    let m = bllama.weights.Matrix { span, kind: bllama.quant.F32, interleaved: false, stride: span.len }
+    b.place(file, m, 1)?.numbers
+}
+
+fn Board.place_layer(mut b: Board, file: [u8], c: bllama.model.Config, w: bllama.model.Layer) -> LayerAt needs { Accelerator } fails { GpuError } {
+    let .Some(n) = w.network else { fail GpuError { why: "there is no network" } }
+    let kv_dim = c.kv_heads * c.head_dim
+    LayerAt {
+        q: b.place(file, w.q, c.inner())?, k: b.place(file, w.k, kv_dim)?, v: b.place(file, w.v, kv_dim)?,
+        attn_out: b.place(file, w.attn_out, c.dim)?, gate: b.place(file, n.gate, n.hidden)?, up: b.place(file, n.up, n.hidden)?,
+        down: b.place(file, n.down, c.dim)?,
+        attn_norm: b.place_vector(file, .Some(w.attn_norm))?, ffn_norm: b.place_vector(file, .Some(w.ffn_norm))?,
+        q_norm: b.place_vector(file, w.q_norm)?, k_norm: b.place_vector(file, w.k_norm)?,
+        attn_post_norm: b.place_vector(file, w.attn_post_norm)?, ffn_post_norm: b.place_vector(file, w.ffn_post_norm)?,
+        q_bias: b.place_vector(file, w.q_bias)?, k_bias: b.place_vector(file, w.k_bias)?, v_bias: b.place_vector(file, w.v_bias)?,
+        attn_out_bias: b.place_vector(file, w.attn_out_bias)?, gate_bias: b.place_vector(file, n.gate_bias)?,
+        up_bias: b.place_vector(file, n.up_bias)?, down_bias: b.place_vector(file, n.down_bias)?,
+    }
+}
+
+/// Decides which layers the GPU runs: as many as fit besides the caches of `sessions` sessions of `ctx` tokens.
+fn Board.settle(mut b: Board, file: [u8], m: bllama.model.Model, sessions: u64, most: u64, ctx: u64) needs { Accelerator } {
+    b.settled = true
+    let c: view bllama.model.Config = m.config
+    let supported: u64 = 0
+    while supported < std.num.min(most, c.layers) && is_supported(c, m.layers[supported]) { supported += 1 }
+    if supported == 0 { return }
+    let shelf = Shelf { at: 0 }
+    let _ = desk(mut shelf, m, supported, ctx)
+    let held = try {
+        b.fit(shelf.at)?
+        if !c.gelu.is_empty() {
+            let table: Vec<u8> = Vec.with_capacity(c.gelu.len() * 2)
+            for v in c.gelu { table.push_u16_le(v) }
+            b.gelu = Accelerator.reserve(table.len())?
+            Accelerator.write(b.gelu, table)?
+        }
+        // Held while the layers are placed, so that they leave this much.
+        Accelerator.reserve(mirror_bytes(c, supported, ctx) * sessions + MARGIN)?
+    }
+    let .Ok(held) = held else { return }
+    for l in 0..supported {
+        let before = b.matrices.len()
+        let placed = try { b.place_layer(file, c, m.layers[l])? }
+        let .Ok(at) = placed else {
+            while b.matrices.len() > before { if b.matrices.try_remove(before) is .Some(p) { Accelerator.release(p.numbers) } }
+            break
+        }
+        b.layers.push(at)
+    }
+    if b.layers.len() == c.layers && bllama.ptx.block_size(m.output.kind, c.dim).is_some() {
+        let placed = try { (b.place_vector(file, .Some(m.output_norm))?, b.place(file, m.output, c.vocab)?) }
+        if placed is .Ok(output) { b.output = .Some(output) }
+    }
+    Accelerator.release(held)
+}
+
+/// Bytes for the keys and values of `ctx` tokens in `layers` layers.
+fn mirror_bytes(c: bllama.model.Config, layers: u64, ctx: u64) -> u64 { layers * ctx * c.kv_heads * c.head_dim * 8 }
+
+/// The copy of the batch's session, brought up to date. Returns its place in `mirrors`, or nothing if there is no room for it.
+fn Board.mirror(
+    mut b: Board, c: bllama.model.Config, cache: [bllama.backend.HeadCache], batch: bllama.model.Batch, ctx: u64, d: Desk,
+) -> Option<u64> needs { Accelerator } fails { GpuError } {
+    let latest: u64 = 0
+    let found: Option<u64> = .None
+    for i in 0..b.mirrors.len() {
+        latest = std.num.max(latest, b.mirrors[i].used)
+        if b.mirrors[i].session == batch.session { found = .Some(i) }
+    }
+    if found is .Some(i) {
+        b.mirrors[i].used = latest + 1
+        if b.mirrors[i].edits == batch.edits { return found }
+    }
+    if found.is_none() {
+        let half = mirror_bytes(c, b.layers.len(), ctx) / 2
+        let room = try { Accelerator.reserve(half * 2)? }
+        while room is .Err(_) && !b.mirrors.is_empty() {
+            let oldest: u64 = 0
+            for i in 1..b.mirrors.len() { if b.mirrors[i].used < b.mirrors[oldest].used { oldest = i } }
+            Accelerator.release(b.mirrors[oldest].keys)
+            let _ = b.mirrors.try_remove(oldest)
+            room = try { Accelerator.reserve(half * 2)? }
+        }
+        let .Ok(keys) = room else { return .None }
+        found = .Some(b.mirrors.len())
+        b.mirrors.push(Mirror { session: batch.session, edits: 0, ctx, keys, values: keys + half, used: latest + 1 })
+    }
+    let .Some(at) = found else { return .None }
+    let mirror: view Mirror = b.mirrors[at]
+    let kv_dim = c.kv_heads * c.head_dim
+    // The batch's own cells are copied for nothing, but that is rare.
+    for l in 0..b.layers.len() {
+        let kind: u64 = if c.windowed[l] { 1 } else { 0 }
+        let sight: view bllama.model.Sight = batch.sights[kind]
+        let cells: u64 = 0
+        for r in sight.reach { cells = std.num.max(cells, r.cells) }
+        let start: u64 = 0
+        while start < cells {
+            let count = std.num.min(BATCH, cells - start)
+            for part in 0..2u64 {
+                let values: Vec<f32> = Vec.with_capacity(count * kv_dim)
+                for cell in start..start + count {
+                    for h in 0..c.kv_heads {
+                        let from: view bllama.backend.HeadCache = cache[l * c.kv_heads + h]
+                        for i in cell * c.head_dim..(cell + 1) * c.head_dim { values.push(if part == 0 { from.keys[i] } else { from.values[i] }) }
+                    }
+                }
+                Accelerator.write_floats(if part == 0 { d.q } else { d.attn }, values)?
+            }
+            let places: Vec<u32> = []
+            for cell in start..start + count { places.push(cell.to_u32()) }
+            Accelerator.write_numbers(d.sights[0].places, places)?
+            store(c, mirror, l, d.q, d.attn, d.sights[0].places, count)?
+            start += count
+        }
+    }
+    b.mirrors[at].edits = batch.edits
+    found
+}
+
+/// Starts a program with a thread for each of `count` things.
+fn each(name: str, count: u64, args: [u64]) needs { Accelerator } fails { GpuError } { Accelerator.start(name, (groups(count, 128), 1), (128, 1), args)? }
+
+/// Starts a program with a thread for each of `across` things in each of `down`.
+fn grid(name: str, across: u64, down: u64, args: [u64]) needs { Accelerator } fails { GpuError } {
+    let threads: (u64, u64) = if across >= 32 { (32, 4) } else { (8, 16) }
+    Accelerator.start(name, (groups(across, threads.0), groups(down, threads.1)), threads, args)?
+}
+
+fn bits(x: f32) -> u64 { x.to_bits().to_u64() }
+
+/// Puts the keys at `k` and the values at `v` into the cells listed at `places`.
+fn store(c: bllama.model.Config, m: Mirror, layer: u64, k: u64, v: u64, places: u64, count: u64) needs { Accelerator } fails { GpuError } {
+    let kv_dim = c.kv_heads * c.head_dim
+    let from = layer * m.ctx * kv_dim * 4
+    grid("store", kv_dim, count, [k, v, m.keys + from, m.values + from, places, count, c.kv_heads, c.head_dim, m.ctx])?
+}
+
+/// `out = normalize(x)` for `count` vectors of `len` values, unless there are no `weights`.
+fn normalize(out: u64, x: u64, weights: u64, count: u64, len: u64, eps: f32, d: Desk) needs { Accelerator } fails { GpuError } {
+    if weights == 0 { return }
+    Accelerator.start("measure", (groups(count, 32), 1), (32, 1), [x, d.scales, count, len, bits(eps)])?
+    grid("normalize", len, count, [out, x, d.scales, weights, count, len])?
+}
+
+/// Adds the `len` values at `y` to each `len` of the `count` at `x`, unless there are none.
+fn add(x: u64, y: u64, count: u64, len: u64) needs { Accelerator } fails { GpuError } {
+    if y != 0 { each("add_vector", count, [x, y, count, len])? }
+}
+
+/// Runs `n` vectors at `d.x` through layer `l`.
+fn Board.run_layer(mut b: Board, c: bllama.model.Config, l: u64, mirror: u64, rope: bllama.backend.Rope, n: u64, d: Desk) needs { Accelerator } fails { GpuError } {
+    let w = b.layers[l]
+    let kv_dim = c.kv_heads * c.head_dim
+    let k = d.kept + l * 2 * n * kv_dim * 4
+    let v = k + n * kv_dim * 4
+    let kind: u64 = if c.windowed[l] { 1 } else { 0 }
+    let sight = d.sights[kind]
+
+    normalize(d.normed, d.x, w.attn_norm, n, c.dim, c.eps, d)?
+    b.last = (0, 0)
+    b.product(d.q, w.q, d.normed, c.dim, n, d.rounded)?
+    b.product(k, w.k, d.normed, c.dim, n, d.rounded)?
+    b.product(v, w.v, d.normed, c.dim, n, d.rounded)?
+    add(d.q, w.q_bias, n * c.inner(), c.inner())?
+    add(k, w.k_bias, n * kv_dim, kv_dim)?
+    add(v, w.v_bias, n * kv_dim, kv_dim)?
+    normalize(d.q, d.q, w.q_norm, n * c.heads, c.head_dim, c.eps, d)?
+    normalize(k, k, w.k_norm, n * c.kv_heads, c.head_dim, c.eps, d)?
+    let pairs = c.head_dim / 2
+    let (near, far) = if rope.split { (1u64, pairs) } else { (2u64, 1u64) }
+    grid("rotate", c.inner() / 2, n, [d.q, sight.turns, n, c.inner() / 2, pairs, near, far])?
+    grid("rotate", kv_dim / 2, n, [k, sight.turns, n, kv_dim / 2, pairs, near, far])?
+    if c.query_scale != 1.0 { each("scale", n * c.inner(), [d.q, n * c.inner(), bits(c.query_scale)])? }
+
+    let m: view Mirror = b.mirrors[mirror]
+    store(c, m, l, k, v, sight.places, n)?
+    let keys = m.keys + l * m.ctx * kv_dim * 4
+    let values = m.values + l * m.ctx * kv_dim * 4
+    let most = most_together(c, m.ctx)
+    let (cells, shared) = (sight.cells, c.heads / c.kv_heads)
+    let start: u64 = 0
+    while start < n {
+        let count = std.num.min(most, n - start)
+        let rows = count * c.heads
+        let holes = if sight.holes == 0 { 0 } else { sight.holes + start * cells / 8 }
+        grid("score", cells, rows, [
+            d.scores, d.q + start * c.inner() * 4, keys, sight.reach + start * 4, holes, count, c.heads, shared, c.head_dim, m.ctx, cells,
+            bits(c.score_scale),
+        ])?
+        each("peak", rows, [d.scores, d.peaks, rows, cells])?
+        grid("weigh", cells / 8, rows, [d.scores, d.peaks, d.sums, rows, cells / 8])?
+        each("total", rows, [d.sums, d.totals, rows, cells / 8])?
+        grid("mix", c.inner(), count, [d.attn + start * c.inner() * 4, d.scores, d.totals, values, count, c.heads, shared, c.head_dim, m.ctx, cells])?
+        start += count
+    }
+
+    b.last = (0, 0)
+    b.product(d.projected, w.attn_out, d.attn, c.inner(), n, d.rounded)?
+    add(d.projected, w.attn_out_bias, n * c.dim, c.dim)?
+    normalize(d.projected, d.projected, w.attn_post_norm, n, c.dim, c.eps, d)?
+    add(d.x, d.projected, n * c.dim, n * c.dim)?
+
+    normalize(d.normed, d.x, w.ffn_norm, n, c.dim, c.eps, d)?
+    b.last = (0, 0)
+    b.product(d.gate, w.gate, d.normed, c.dim, n, d.rounded)?
+    b.product(d.up, w.up, d.normed, c.dim, n, d.rounded)?
+    let hidden = w.gate.rows
+    add(d.gate, w.gate_bias, n * hidden, hidden)?
+    add(d.up, w.up_bias, n * hidden, hidden)?
+    if b.gelu == 0 { each("gate_silu", n * hidden, [d.gate, d.up, n * hidden])? }
+    else { each("gate_gelu", n * hidden, [d.gate, d.up, n * hidden, b.gelu])? }
+    b.last = (0, 0)
+    b.product(d.projected, w.down, d.gate, hidden, n, d.rounded)?
+    add(d.projected, w.down_bias, n * c.dim, c.dim)?
+    normalize(d.projected, d.projected, w.ffn_post_norm, n, c.dim, c.eps, d)?
+    add(d.x, d.projected, n * c.dim, n * c.dim)?
+}
+
+/// Copies what the batch sees to the GPU and returns where it is. `rope` turns the token at `start` and those after it.
+fn SightAt.fill(at: SightAt, s: bllama.model.Sight, rope: bllama.backend.Rope, start: u64, head_dim: u64) -> SightAt
+needs { Accelerator } fails { GpuError } {
+    let places: Vec<u32> = []
+    for p in s.places { places.push(p.to_u32()) }
+    Accelerator.write_numbers(at.places, places)?
+    let reach: Vec<u32> = []
+    let cells: u64 = 0
+    let holes: u64 = 0
+    for r in s.reach {
+        reach.push(r.cells.to_u32())
+        cells = std.num.max(cells, r.cells)
+        holes += r.holes.len()
+    }
+    Accelerator.write_numbers(at.reach, reach)?
+    cells = groups(cells, 32) * 32
+    if holes != 0 {
+        let marks: Vec<u32> = Vec.filled(s.reach.len() * cells / 32, 0u32)
+        for i in 0..s.reach.len() { for t in s.reach[i].holes { marks[(i * cells + t) / 32] |= 1u32 << (t % 32).to_u32() } }
+        Accelerator.write_numbers(at.holes, marks)?
+    }
+    // Rotating the vector (1, 0) gives the cosine and the sine.
+    let turns: Vec<f32> = Vec.with_capacity(s.places.len() * head_dim)
+    for i in 0..s.places.len() {
+        let from = turns.len()
+        for d in 0..head_dim { turns.push(if (if rope.split { d < head_dim / 2 } else { d % 2 == 0 }) { 1.0 } else { 0.0 }) }
+        bllama.backend.rotate(mut turns.slice_mut(from, from + head_dim), (start + i).to_i64(), head_dim, rope)
+    }
+    Accelerator.write_floats(at.turns, turns)?
+    SightAt { cells, holes: if holes == 0 { 0 } else { at.holes }, ..at }
+}
+
+/// Most values to read back at a time.
+const READ: u64 = 4194304
+
+/// `ComputeBackend.layers` on the GPU.
+pub fn Card.run(
+    card: Card, m: bllama.model.Model, file: [u8], mut groups: [bllama.model.Group], mut cache: [bllama.backend.HeadCache],
+    rope: bllama.backend.Rope, batch: bllama.model.Batch, mut logits: [f32],
+) -> u64 needs { Accelerator } {
+    let b = card.take()
+    let ctx = groups_of_32(batch.ctx)
+    if b.model == 0 { b.model = m.id }
+    if b.model == m.id && !b.settled { b.settle(file, m, card.sessions, card.most, ctx) }
+    let ready = b.model == m.id && !b.broken && !b.layers.is_empty()
+    let done = try { if ready { b.run(m, mut groups, mut cache, rope, batch, ctx, mut logits)? } else { 0 } }
+    b.broken = b.broken || done is .Err(_)
+    card.put(move b)
+    if done is .Ok(layers) { layers } else { 0 }
+}
+
+/// `Card.run`, once it is settled which layers the GPU runs.
+fn Board.run(
+    mut b: Board, m: bllama.model.Model, mut groups: [bllama.model.Group], mut cache: [bllama.backend.HeadCache],
+    rope: bllama.backend.Rope, batch: bllama.model.Batch, ctx: u64, mut logits: [f32],
+) -> u64 needs { Accelerator } fails { GpuError } {
+    let c: view bllama.model.Config = m.config
+    let n = batch.sights[0].places.len()
+    if n > BATCH || ctx * c.kv_heads * c.head_dim > 0x7FFFFFFF { return 0 }
+    let layers = b.layers.len()
+    // A session with more tokens than the first may need more room than there is.
+    let shelf = Shelf { at: 0 }
+    let _ = desk(mut shelf, m, layers, ctx)
+    let fits = try { b.fit(shelf.at)? }
+    if fits is .Err(_) { return 0 }
+    shelf.at = b.work
+    let d = desk(mut shelf, m, layers, ctx)
+    let .Some(mirror) = b.mirror(c, cache, batch, ctx, d)? else { return 0 }
+    d.sights[0] = d.sights[0].fill(batch.sights[0], rope, batch.start, c.head_dim)?
+    if c.window != 0 { d.sights[1] = d.sights[1].fill(batch.sights[1], c.window_rope, batch.start, c.head_dim)? }
+    let x: Vec<f32> = Vec.with_capacity(n * c.dim)
+    for g in groups { for v in g.x { x.push(v) } }
+    Accelerator.write_floats(d.x, x)?
+    for l in 0..layers {
+        let turning: view bllama.backend.Rope = if c.windowed[l] { c.window_rope } else { rope }
+        b.run_layer(c, l, mirror, turning, n, d)?
+    }
+
+    let done = layers
+    if !logits.is_empty() && b.output is .Some((norm, output)) {
+        normalize(d.normed, d.x, norm, 1, c.dim, c.eps, d)?
+        b.last = (0, 0)
+        b.product(d.logits, output, d.normed, c.dim, 1, d.rounded)?
+        done += 1
+    }
+    // If any of these fails, the CPU starts from the groups' `x`, which change last.
+    Accelerator.read_floats(mut x, d.x)?
+    if done > layers { Accelerator.read_floats(mut logits, d.logits)? }
+    read_kept(c, mut cache, batch, d.kept, layers, n)?
+    for g in mut groups { for i in 0..g.x.len() { g.x[i] = x[g.first * c.dim + i] } }
+    done
+}
+
+fn groups_of_32(n: u64) -> u64 { (n + 31) / 32 * 32 }
+
+/// Copies the new keys and values into the session's own cache.
+fn read_kept(c: bllama.model.Config, mut cache: [bllama.backend.HeadCache], batch: bllama.model.Batch, kept: u64, layers: u64, n: u64)
+needs { Accelerator } fails { GpuError } {
+    let kv_dim = c.kv_heads * c.head_dim
+    let size = n * kv_dim * 2
+    let most = std.num.clamp(READ / size, 1, layers)
+    let values: Vec<f32> = Vec.filled(most * size, 0.0f32)
+    let first: u64 = 0
+    while first < layers {
+        let count = std.num.min(most, layers - first)
+        Accelerator.read_floats(mut values.slice_mut(0, count * size), kept + first * size * 4)?
+        for l in first..first + count {
+            let kind: u64 = if c.windowed[l] { 1 } else { 0 }
+            let places: view Vec<u64> = batch.sights[kind].places
+            for h in 0..c.kv_heads {
+                for i in 0..n {
+                    let from = (l - first) * size + i * kv_dim + h * c.head_dim
+                    let to = places[i] * c.head_dim
+                    for e in 0..c.head_dim {
+                        cache[l * c.kv_heads + h].keys[to + e] = values[from + e]
+                        cache[l * c.kv_heads + h].values[to + e] = values[from + size / 2 + e]
+                    }
+                }
+            }
+        }
+        first += count
+    }
+}
+
+/// Runs what `card` can on the GPU, and the rest with the backend that is there.
+pub layer GpuBackend(card: Card): bllama.backend.ComputeBackend needs { bllama.backend.ComputeBackend, Accelerator } {
+    fn layers(
+        m: bllama.model.Model, file: [u8], mut groups: [bllama.model.Group], mut cache: [bllama.backend.HeadCache],
+        rope: bllama.backend.Rope, batch: bllama.model.Batch, mut logits: [f32],
+    ) -> u64 {
+        card.run(m, file, mut groups, mut cache, rope, batch, mut logits)
+    }
+    ..
+}

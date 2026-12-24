@@ -1,0 +1,189 @@
+/// The GPU has to give the same bits as the CPU. Without a GPU, there is nothing to test.
+namespace bllama_cuda
+
+/// The GPU, if there is one.
+fn open() -> Option<Cuda> needs { Driver, std.test.Asserts } {
+    match try { Cuda.open(bllama.gpu.programs())? } {
+        .Ok(c) => .Some(c),
+        .Err(e) => {
+            expect(e.why == NO_DRIVER, e.why)
+            .None
+        }
+    }
+}
+
+fn expect(ok: bool, otherwise: str) needs { std.test.Asserts } { if !ok { std.test.fail_msg(otherwise) } }
+
+/// The bits of a random F16 value from 2^-11 to 2^-7, of either sign.
+fn half(mut random: bllama.mt19937.Random) -> u32 { (random.next() & 0x8FFF) + 0x1000 }
+
+/// Random rows as in a file.
+fn rows_of(kind: u32, cols: u64, rows: u64, mut random: bllama.mt19937.Random) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if kind == bllama.quant.F32 {
+        for x in values(rows * cols, mut random) { out.push_u32_le(x.to_bits()) }
+        return out
+    }
+    // The values in a block, its bytes, and where its scales are.
+    let (size, bytes, first, second): (u64, u64, u64, u64) = if kind == bllama.quant.F16 { (1, 2, 0, 0) } else if kind == bllama.quant.Q8_0 { (32, 34, 0, 0) }
+        else if kind == bllama.quant.Q4_0 { (32, 18, 0, 0) } else if kind == bllama.quant.Q5_0 { (32, 22, 0, 0) } else if kind == bllama.quant.Q4_K { (256, 144, 0, 2) } else { (256, 210, 208, 208) }
+    for _ in 0..rows * cols / size {
+        let block: Vec<u8> = []
+        for _ in 0..bytes { block.push((random.next() & 255).to_u8()) }
+        for at in [first, second] {
+            let h = half(mut random)
+            block[at] = (h & 255).to_u8()
+            block[at + 1] = (h >> 8).to_u8()
+        }
+        out.push_bytes(block)
+    }
+    out
+}
+
+/// Random values from -4 to 4.
+fn values(count: u64, mut random: bllama.mt19937.Random) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in 0..count { out.push(random.next_f32() * 8.0 - 4.0) }
+    out
+}
+
+test "a GPU multiplies like the CPU" {
+    provide { std.Unsafe } { provide { Driver } {
+        let .Some(cuda) = open() else { return }
+        provide { Nvidia(cuda) } { compare_products() }
+    } }
+}
+
+fn compare_products() needs { bllama.gpu.Accelerator, std.test.Asserts } {
+    let random = bllama.mt19937.Random.new(20261224)
+    for kind in [bllama.quant.F32, bllama.quant.F16, bllama.quant.Q8_0, bllama.quant.Q5_0, bllama.quant.Q4_0, bllama.quant.Q4_K, bllama.quant.Q6_K] {
+        for (cols, rows) in [(256u64, 8u64), (768, 131), (2048, 40), (120, 9)] {
+            // Only these two have rows that aren't made of blocks.
+            if cols == 120 && kind != bllama.quant.F32 && kind != bllama.quant.F16 { continue }
+            let file = rows_of(kind, cols, rows, mut random)
+            let m = bllama.weights.Matrix { span: gguf.Span { offset: 0, len: file.len() }, kind, interleaved: bllama.quant.is_interleaved(kind, rows), stride: file.len() / rows }
+            let card = bllama.gpu.Card.new(1, 0)
+            for count in [1u64, 2, 37] {
+                let x = values(cols * count, mut random)
+                // A vector of zeros has no scale.
+                if count == 2 { for i in 0..cols { x[i] = 0.0 } }
+                let want: Vec<f32> = Vec.filled(rows * count, 0.0f32)
+                let got: Vec<f32> = Vec.filled(rows * count, 0.0f32)
+                let scratch: Vec<bllama.quant.Activations> = []
+                bllama.backend.multiply(mut want, mut scratch, file, m, x, count)
+                expect(card.matmul(mut got, file, m, x, count), "the GPU can't multiply format $kind")
+                let wrong: u64 = 0
+                for i in 0..want.len() { if want[i].to_bits() != got[i].to_bits() { wrong += 1 } }
+                expect(wrong == 0, "format $kind, $cols x $rows, $count vectors: $wrong of ${want.len()} differ, first ${want[0]} and ${got[0]}")
+            }
+            card.release()
+        }
+    }
+}
+
+/// Checks that two sessions are the same after the same tokens.
+fn check_same(what: str, a: bllama.model.Session, b: bllama.model.Session) needs { std.test.Asserts } {
+    let wrong: u64 = 0
+    for i in 0..a.logits.len() { if a.logits[i].to_bits() != b.logits[i].to_bits() { wrong += 1 } }
+    expect(wrong == 0, "$what: $wrong of ${a.logits.len()} logits differ, first ${a.logits[0]} and ${b.logits[0]}")
+}
+
+/// Runs prompts, single tokens and a context shift with and without the GPU.
+fn compare_model(name: str, card: bllama.gpu.Card, crew: bllama.crew.Crew, file: [u8]) needs { bllama.gpu.Accelerator, std.tasks.Tasks, std.test.Asserts } {
+    let loaded: Option<bllama.model.Model> = try { bllama.model.Model.load(file, bllama.loader.open(file)?)? }
+    let .Some(m) = loaded else {
+        expect(false, "$name can't be loaded")
+        return
+    }
+    // Networks of odd sizes and limits for scores are left to the CPU.
+    let layers = if name == "arch/llama-headdim.gguf" || name == "arch/gemma2.gguf" { 0 } else { m.config.layers }
+    let a = bllama.model.Session.new(m.config, 768)
+    let b = bllama.model.Session.new(m.config, 768)
+    let tokens: Vec<u32> = []
+    for i in 0..700u32 { tokens.push(i * 7919 % (m.config.vocab.to_u32() - 5) + 5) }
+    provide { bllama.crew.Shared(crew) } {
+        let done = try {
+            m.feed(file, mut a, tokens[..645])?
+            for t in tokens[645..652] { m.forward(file, mut a, t)? }
+        }
+        expect(done is .Ok(_), "$name fails on the CPU")
+        provide { bllama.gpu.GpuBackend(card) } {
+            let done = try {
+                m.feed(file, mut b, tokens[..645])?
+                for t in tokens[645..652] { m.forward(file, mut b, t)? }
+            }
+            expect(done is .Ok(_), "$name fails on the GPU")
+        }
+        expect(card.layers() == layers, "the GPU runs ${card.layers()} layers of $name")
+        check_same("$name after a prompt", a, b)
+        // The keys are rotated on the CPU, and the freed cells are in the middle.
+        a.shift(4, 300)
+        b.shift(4, 300)
+        let done = try {
+            m.feed(file, mut a, tokens[100..180])?
+            m.forward(file, mut a, 7)?
+        }
+        expect(done is .Ok(_), "$name fails on the CPU after a shift")
+        provide { bllama.gpu.GpuBackend(card) } {
+            let done = try {
+                m.feed(file, mut b, tokens[100..180])?
+                m.forward(file, mut b, 7)?
+            }
+            expect(done is .Ok(_), "$name fails on the GPU after a shift")
+        }
+        expect(card.layers() == layers, "the GPU fails on $name after a shift")
+        check_same("$name after a shift", a, b)
+    }
+}
+
+/// Compares a model's results on the first GPU.
+fn compare_file(name: str) needs { bllama.gpu.Accelerator, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let file = bllama.testing_tests.model(name)?
+    let crew = bllama.crew.Crew.new(4)
+    defer crew.release()
+    let card = bllama.gpu.Card.new(1, 1000)
+    scope {
+        let helpers = fork { crew.help(file) }
+        defer {
+            crew.stop()
+            move helpers.join_ok()
+        }
+        compare_model(name, card, crew, file)
+    }
+    card.release()
+}
+
+test "a GPU runs Llamas like the CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
+        let .Some(cuda) = open() else { return }
+        provide { Nvidia(cuda) } { for name in ["stories15M-q8_0.gguf", "arch/llama-bias.gguf", "arch/llama-headdim.gguf", "arch/llama-freqs.gguf", "arch/llama-yarn.gguf"] { compare_file(name)? } }
+    } }
+}
+
+test "a GPU runs other architectures like the CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
+        let .Some(cuda) = open() else { return }
+        provide { Nvidia(cuda) } { for name in ["arch/phi3.gguf", "arch/qwen2.gguf", "arch/qwen3.gguf", "arch/gemma.gguf", "arch/gemma2.gguf", "arch/gemma3.gguf", "arch/gemma3-plain.gguf"] { compare_file(name)? } }
+    } }
+}
+
+test "a GPU runs SmolLM2 with several formats like the CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
+        let .Some(cuda) = open() else { return }
+        provide { Nvidia(cuda) } { for name in ["SmolLM2-135M-Instruct-Q4_K_M.gguf"] { compare_file(name)? } }
+    } }
+}
+
+test "a GPU runs SmolLM2 in half precision like the CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
+        let .Some(cuda) = open() else { return }
+        provide { Nvidia(cuda) } { for name in ["SmolLM2-135M-Instruct-F16.gguf"] { compare_file(name)? } }
+    } }
+}
+
+test "a GPU runs a windowed Gemma 3 like the CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
+        let .Some(cuda) = open() else { return }
+        provide { Nvidia(cuda) } { for name in ["gemma-3-270m-it-Q8_0.gguf"] { compare_file(name)? } }
+    } }
+}

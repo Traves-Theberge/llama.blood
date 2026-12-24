@@ -57,10 +57,12 @@ pub struct Experts {
 /// Where each weight lives in the model file. The file itself is passed to `forward`.
 pub struct Model {
     pub config: Config,
-    priv layers: Vec<Layer>,
+    /// Different for every model that is loaded.
+    id: u64,
+    layers: Vec<Layer>,
     priv embedding: bllama.weights.Matrix,
-    priv output_norm: gguf.Span,
-    priv output: bllama.weights.Matrix,
+    output_norm: gguf.Span,
+    output: bllama.weights.Matrix,
     priv output_bias: Option<gguf.Span>,
 }
 
@@ -74,6 +76,7 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
     let tied = gguf.find_tensor(file, info, "output.weight").is_none()
     Model {
         config,
+        id: std.sync.next_unique_id(),
         layers,
         embedding,
         output_norm: bllama.weights.norm(file, info, "output_norm.weight", dim)?,
@@ -184,7 +187,26 @@ pub struct Session {
     priv groups: Vec<Group>,
     /// The rotation of ordinary layers, which can depend on `ctx`.
     priv rope: bllama.backend.Rope,
+    /// Different for every session.
+    priv id: u64,
+    /// How often the cache was changed by anything but `ComputeBackend.layers`.
+    priv edits: u64,
 }
+
+/// What a batch does with the cache, besides what its tokens are.
+pub struct Batch {
+    /// `Session.id` and `Session.edits`: the cache is as the last batch left it if both are the same.
+    session: u64,
+    edits: u64,
+    /// Cells that the cache has, and the position of the first token.
+    ctx: u64,
+    start: u64,
+    /// For ordinary layers, then for those with a sliding window.
+    sights: [Sight; 2],
+}
+
+/// The cell for each token of a batch, and what it sees.
+struct Sight { places: Vec<u64>, reach: Vec<bllama.backend.Reach> }
 
 /// Tokens of a batch that go through a layer together. Each field holds one vector per token.
 pub struct Group {
@@ -234,6 +256,8 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
         cache,
         groups: [],
         rope: c.rope_for(ctx),
+        id: std.sync.next_unique_id(),
+        edits: 1,
     }
 }
 
@@ -297,6 +321,7 @@ pub fn Session.restore(mut s: Session, saved: Saved) {
         for j in 0..from.values.len() { s.cache[i].values[j] = from.values[j] }
     }
     s.pos = saved.tokens
+    s.edits += 1
 }
 
 /// Whether the first `len` tokens can be continued after `truncate`. With a sliding window, tokens
@@ -349,8 +374,8 @@ fn Session.divide(mut s: Session, c: Config, n: u64) {
 pub fn Model.forward(m: Model, file: [u8], mut s: Session, token: u32) -> ()
 needs { bllama.backend.ComputeBackend } fails { ModelError } {
     m.check(s, [token])?
-    m.run(file, mut s, [token], [])?
-    m.judge(file, mut s)
+    if !m.run(file, mut s, [token], [], true)? { m.judge(file, mut s) }
+    m.finish(file, mut s.logits)
 }
 
 /// Like `forward`, but with a vector instead of a token.
@@ -358,16 +383,20 @@ pub fn Model.forward_vector(m: Model, file: [u8], mut s: Session, vector: [f32])
 needs { bllama.backend.ComputeBackend } fails { ModelError } {
     if vector.len() != m.config.dim { fail .BadShape }
     if s.cells.len() == s.ctx { fail .ContextFull }
-    m.run(file, mut s, [], vector)?
-    m.judge(file, mut s)
+    if !m.run(file, mut s, [], vector, true)? { m.judge(file, mut s) }
+    m.finish(file, mut s.logits)
 }
 
-/// Updates `s.logits` after a batch of one.
+/// Multiplies the last matrix after a batch of one.
 fn Model.judge(m: Model, file: [u8], mut s: Session) needs { bllama.backend.ComputeBackend } {
     s.groups[0].norm(bllama.weights.bytes(file, m.output_norm), m.config)
     bllama.backend.ComputeBackend.matmul(mut s.logits, mut s.groups[0].scratch, file, m.output, s.groups[0].normed, 1)
-    add_bias(mut s.logits, file, m.output_bias)
-    if m.config.logit_cap != 0.0 { bllama.backend.soften(mut s.logits, m.config.logit_cap) }
+}
+
+/// What comes after the last matrix.
+fn Model.finish(m: Model, file: [u8], mut logits: [f32]) {
+    add_bias(mut logits, file, m.output_bias)
+    if m.config.logit_cap != 0.0 { bllama.backend.soften(mut logits, m.config.logit_cap) }
 }
 
 /// Like `forward` for each token in turn, but faster and without logits, which only the last token of
@@ -380,7 +409,7 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     while start < tokens.len() {
         let most = std.num.min(BATCH, tokens.len() - start)
         let end = start + (if m.config.window == 0 { most } else { s.window_cells.free_run(most) })
-        m.run(file, mut s, tokens[start..end], [])?
+        m.run(file, mut s, tokens[start..end], [], false)?
         start = end
     }
 }
@@ -396,7 +425,7 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     while start < count {
         let most = std.num.min(BATCH, count - start)
         let end = start + (if m.config.window == 0 { most } else { s.window_cells.free_run(most) })
-        m.run(file, mut s, [], vectors[start * dim..end * dim])?
+        m.run(file, mut s, [], vectors[start * dim..end * dim], false)?
         start = end
     }
 }
@@ -407,14 +436,16 @@ fn Model.check(m: Model, s: Session, tokens: [u32]) fails { ModelError } {
 }
 
 /// Runs a batch through every layer, storing its keys and values and leaving its last states in the
-/// groups' `x`. Each token gets the same bits as it would alone. The batch is either tokens or vectors.
-fn Model.run(m: Model, file: [u8], mut s: Session, tokens: [u32], vectors: [f32]) -> ()
+/// groups' `x`. Each token gets the same bits as it would alone. The batch is either tokens or vectors. Returns whether it did
+/// the work of `judge` too, which it only may if it `judges`.
+fn Model.run(m: Model, file: [u8], mut s: Session, tokens: [u32], vectors: [f32], judges: bool) -> bool
 needs { bllama.backend.ComputeBackend } fails { ModelError } {
     let c: view Config = m.config
     let count = tokens.len() + vectors.len() / c.dim
     let kv_dim = c.kv_heads * c.head_dim
     let turns = s.cells.settle(s.rope.stretches())
     let window_turns = s.window_cells.settle(c.window_rope.stretches())
+    if !turns.is_empty() || !window_turns.is_empty() { s.edits += 1 }
     for h in 0..s.cache.len() {
         let windowed = c.windowed[h / c.kv_heads]
         let rope: view bllama.backend.Rope = if windowed { c.window_rope } else { s.rope }
@@ -455,15 +486,24 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         if c.embedding_scale != 1.0 { for v in mut g.x { v *= c.embedding_scale } }
     }
 
-    for l in 0..c.layers {
+    let batch = Batch {
+        session: s.id, edits: s.edits, ctx: s.ctx, start,
+        sights: [Sight { places: move places, reach: move reach }, Sight { places: move window_places, reach: move window_reach }],
+    }
+    let room = if judges { s.logits.len() } else { 0 }
+    let done = bllama.backend.ComputeBackend.layers(m, file, mut s.groups, mut s.cache, s.rope, batch, mut s.logits.slice_mut(0, room))
+    if done == 0 { s.edits += 1 }
+    for l in done..c.layers {
         let w: view Layer = m.layers[l]
+        let kind: u64 = if w.windowed { 1 } else { 0 }
+        let sight: view Sight = batch.sights[kind]
         bllama.backend.ComputeBackend.project(mut s.groups, file, w, c, if w.windowed { c.window_rope } else { s.rope }, start)
         let base = l * c.kv_heads
         for g in s.groups {
             for i in 0..g.count {
                 for h in 0..c.kv_heads {
                     let from = i * kv_dim + h * c.head_dim
-                    let slot = (if w.windowed { window_places[g.first + i] } else { places[g.first + i] }) * c.head_dim
+                    let slot = sight.places[g.first + i] * c.head_dim
                     for d in 0..c.head_dim {
                         s.cache[base + h].keys[slot + d] = g.k[from + d]
                         s.cache[base + h].values[slot + d] = g.v[from + d]
@@ -471,9 +511,10 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
                 }
             }
         }
-        bllama.backend.ComputeBackend.finish(mut s.groups, file, w, c, mut s.cache.slice_mut(base, base + c.kv_heads), if w.windowed { window_reach } else { reach })
+        bllama.backend.ComputeBackend.finish(mut s.groups, file, w, c, mut s.cache.slice_mut(base, base + c.kv_heads), sight.reach)
     }
     s.pos = s.cells.len()
+    done > c.layers
 }
 
 /// Normalizes each vector of `x` into `normed`.

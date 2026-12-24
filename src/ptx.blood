@@ -1,0 +1,115 @@
+/// Writes programs for NVIDIA GPUs, in PTX, the assembly language that their driver compiles.
+///
+/// The programs do every addition and multiplication in the order in which the kernels of `bllama.quant` and
+/// `bllama.backend` do, with the same rounding, so that a GPU gives the same bits as the CPU. Many rows, vectors and cells
+/// are worked on at the same time instead.
+namespace bllama.ptx
+
+/// What every module starts with. Any GPU since 2018 can run it.
+pub const HEAD: str = ".version 7.0\n.target sm_70\n.address_size 64\n"
+
+/// A program that takes `count` numbers of 64 bits. They are in `%d0` and so on, and their low halves in `%r0` and so on.
+pub fn kernel(name: str, count: u64, body: str) -> str {
+    let params: Vec<str> = []
+    let loads = ""
+    for i in 0..count {
+        params.push(".param .u64 a$i")
+        loads.push("ld.param.u64 %d$i, [a$i];\ncvt.u32.u64 %r$i, %d$i;\n")
+    }
+    let out = "$ENTRY$name(${std.text.join(params, ", ")}) {\n"
+    out.push(".reg .b64 %d<48>;\n.reg .b32 %r<200>;\n.reg .f32 %f<120>;\n.reg .f64 %g<16>;\n.reg .b16 %h<40>;\n.reg .pred %p<40>;\n")
+    out.push("$loads${body}ret;\n}\n")
+    out
+}
+
+/// A number as PTX writes it, by its bits.
+pub fn float(x: f32) -> str {
+    let bits = x.to_bits()
+    let out = "0f"
+    for i in 0..4u32 { out.push(std.enc.hex_str([(bits >> (24 - i * 8) & 255).to_u8()])) }
+    out
+}
+
+/// Which thread this is, across and down, in `%r20` and `%r21`. Those beyond `across` and `down` have nothing to do.
+pub fn place(across: str, down: str) -> str {
+    let out = ""
+    for (axis, to) in [("x", 20u32), ("y", 21)] {
+        out.push("mov.u32 %r22, %ctaid.$axis;\nmov.u32 %r23, %ntid.$axis;\nmov.u32 %r24, %tid.$axis;\nmad.lo.u32 %r$to, %r22, %r23, %r24;\n")
+    }
+    out.push("setp.ge.u32 %p0, %r20, $across;\nsetp.ge.u32 %p1, %r21, $down;\nor.pred %p0, %p0, %p1;\n@%p0 ret;\n")
+    out
+}
+
+/// `to = base + index * bytes`, for a 32-bit `index` and `bytes`.
+pub fn address(to: str, base: str, index: str, bytes: str) -> str { "mul.wide.u32 $to, $index, $bytes;\nadd.u64 $to, $to, $base;\n" }
+
+/// Loads four numbers of type `kind` into `prefix` with the numbers from `first` on.
+pub fn load4(kind: str, prefix: str, first: u64, from: str, offset: u64) -> str {
+    "ld.global.v4.$kind {$prefix$first, $prefix${first + 1}, $prefix${first + 2}, $prefix${first + 3}}, [$from+$offset];\n"
+}
+
+/// Loads `count` words, a multiple of 4.
+pub fn load_words(first: u64, count: u64, from: str, offset: u64) -> str {
+    let out = ""
+    for i in 0..count / 4 { out.push(load4("u32", "%r", first + i * 4, from, offset + i * 16)) }
+    out
+}
+
+/// Loads `count` F32 values, a multiple of 4.
+pub fn load_floats(first: u64, count: u64, from: str, offset: u64) -> str {
+    let out = ""
+    for i in 0..count / 4 { out.push(load4("f32", "%f", first + i * 4, from, offset + i * 16)) }
+    out
+}
+
+pub fn clear_floats(first: u64, count: u64) -> str {
+    let out = ""
+    for i in first..first + count { out.push("mov.f32 %f$i, 0f00000000;\n") }
+    out
+}
+
+/// Runs `body` as often as `times`, a register that counts down to 0, says. That can be never.
+pub fn repeat(label: str, times: str, body: str) -> str {
+    "setp.eq.u32 %p2, $times, 0;\n@%p2 bra ${label}_end;\n$label:\n${body}sub.u32 $times, $times, 1;\nsetp.ne.u32 %p2, $times, 0;\n@%p2 bra $label;\n${label}_end:\n"
+}
+
+/// `%f<to> = %f<a> + %f<b>`.
+pub fn add(to: u64, a: u64, b: u64) -> str { "add.rn.f32 %f$to, %f$a, %f$b;\n" }
+
+/// Adds the 8 values from `v` on into the first, like `bllama.mathf.sum8`.
+pub fn sum8(v: u64) -> str {
+    let out = ""
+    for i in 0..4u64 { out.push(add(v + i, v + i, v + i + 4)) }
+    out.push("${add(v, v, v + 2)}${add(v + 1, v + 1, v + 3)}${add(v, v, v + 1)}")
+    out
+}
+
+/// Adds the 32 values from `v` on into the first, like `bllama.quant.sum_vectors`.
+pub fn sum32(v: u64) -> str {
+    let out = ""
+    for l in 0..8u64 { out.push("${add(v + l, v + l, v + 16 + l)}${add(v + 8 + l, v + 8 + l, v + 24 + l)}${add(v + l, v + l, v + 8 + l)}") }
+    for l in 0..4u64 { out.push(add(v + l, v + l, v + l + 4)) }
+    out.push("${add(v, v, v + 1)}${add(v + 2, v + 2, v + 3)}${add(v, v, v + 2)}")
+    out
+}
+
+/// Adds the products of the last `%r<left>` values at `a` and `b`, fewer than 32, to `%f0`, like `bllama.quant.add_last`: groups of
+/// four are rounded before they are added. Changes `%r<left>`, `%r60`, `%f32` and `%f33`.
+pub fn last_products(left: u64, a: str, b: str) -> str {
+    let load = "ld.global.f32 %f32, [$a];\nld.global.f32 %f33, [$b];\nadd.u64 $a, $a, 4;\nadd.u64 $b, $b, 4;\n"
+    let fours = repeat("fours", "%r60", "${load}mul.rn.f32 %f32, %f32, %f33;\nadd.rn.f32 %f0, %f0, %f32;\n")
+    "and.b32 %r60, %r$left, 28;\nand.b32 %r$left, %r$left, 3;\n$fours${repeat("ones", "%r$left", "${load}fma.rn.f32 %f0, %f32, %f33, %f0;\n")}"
+}
+
+/// The names of the programs in `text`, which `kernel` wrote.
+pub fn names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if !line.starts_with(ENTRY) { continue }
+        let rest = line[ENTRY.len()..]
+        out.push(rest[..rest.find("(") ?? rest.len()].clone())
+    }
+    out
+}
+
+const ENTRY: str = ".visible .entry "

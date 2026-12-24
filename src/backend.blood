@@ -20,6 +20,13 @@ pub shareable service ComputeBackend {
         mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
         mut cache: [bllama.backend.HeadCache], reach: [bllama.backend.Reach],
     ) -> ()
+    /// Runs a batch through as many of the first layers as this backend does all by itself, and returns how many that is. Their
+    /// keys and values are in `cache` then, and the vectors in the groups' `x`. If `logits` has room, which needs a batch of one,
+    /// this can also do the last matrix, and returns one more than there are layers. After 0, nothing has changed.
+    fn layers(
+        m: bllama.model.Model, file: [u8], mut groups: [bllama.model.Group], mut cache: [bllama.backend.HeadCache],
+        rope: bllama.backend.Rope, batch: bllama.model.Batch, mut logits: [f32],
+    ) -> u64
 }
 
 /// How a vector is divided among attention heads.

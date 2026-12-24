@@ -1,0 +1,211 @@
+/// Runs a model on a GPU, with the same bits as on the CPU.
+///
+/// This part is pure Blood. It reaches the GPU only through `Accelerator`, which `tools/cuda` implements with NVIDIA's driver.
+/// Whatever a GPU can't do here, or fails to do, runs on the CPU instead.
+namespace bllama.gpu
+
+/// Something the GPU's driver refused.
+@derive(Show)
+pub struct GpuError { pub why: str }
+
+/// A GPU with the programs of `bllama.ptx`. Addresses are those of its own memory.
+pub shareable service Accelerator {
+    fn reserve(bytes: u64) -> u64 fails { bllama.gpu.GpuError }
+    fn release(at: u64) -> ()
+    fn write(at: u64, d: [u8]) -> () fails { bllama.gpu.GpuError }
+    fn write_floats(at: u64, d: [f32]) -> () fails { bllama.gpu.GpuError }
+    fn write_numbers(at: u64, d: [u32]) -> () fails { bllama.gpu.GpuError }
+    /// Waits until everything started before is done.
+    fn read_floats(mut d: [f32], at: u64) -> () fails { bllama.gpu.GpuError }
+    /// Starts a program after those started before. Threads in a group share what they load.
+    fn start(name: str, groups: (u64, u64), threads: (u64, u64), args: [u64]) -> () fails { bllama.gpu.GpuError }
+}
+
+/// For computers without a GPU.
+pub layer Absent(): Accelerator {
+    fn reserve(_bytes: u64) -> u64 fails { bllama.gpu.GpuError } { fail missing() }
+    fn release(_at: u64) -> () {}
+    fn write(_at: u64, _d: [u8]) -> () fails { bllama.gpu.GpuError } { fail missing() }
+    fn write_floats(_at: u64, _d: [f32]) -> () fails { bllama.gpu.GpuError } { fail missing() }
+    fn write_numbers(_at: u64, _d: [u32]) -> () fails { bllama.gpu.GpuError } { fail missing() }
+    fn read_floats(mut _d: [f32], _at: u64) -> () fails { bllama.gpu.GpuError } { fail missing() }
+    fn start(_name: str, _groups: (u64, u64), _threads: (u64, u64), _args: [u64]) -> () fails { bllama.gpu.GpuError } { fail missing() }
+}
+
+fn missing() -> GpuError { GpuError { why: "there is no GPU" } }
+
+/// Every program that `Accelerator` has to know.
+pub fn programs() -> str { "${bllama.ptx.HEAD}${bllama.ptx.dots()}${bllama.ptx.layers()}" }
+
+/// A matrix in the GPU's memory.
+@derive(Copy)
+struct Placed {
+    offset: u64, rows: u64, kind: u32, interleaved: bool,
+    /// Addresses and bytes for each row. See `bllama.ptx.Rows`.
+    numbers: u64, stride: u64, heads: u64, head_stride: u64,
+}
+
+/// What a multiplication uses: the vectors rounded, their scales and their sums.
+@derive(Copy)
+struct Rounded { at: u64, scales: u64, sums: u64 }
+
+/// What is in the GPU's memory.
+struct Board {
+    /// The model that the rest is for. There can be only one.
+    model: u64,
+    matrices: Vec<Placed>,
+    /// The first layers of the model, those that the GPU runs.
+    layers: Vec<LayerAt>,
+    /// The model's last norm and matrix, if the GPU does that too.
+    output: Option<(u64, Placed)>,
+    gelu: u64,
+    /// Whether it is settled which layers fit.
+    settled: bool,
+    /// Memory for one batch at a time, and its size.
+    work: u64,
+    work_bytes: u64,
+    mirrors: Vec<Mirror>,
+    /// How many vectors were rounded last, from where, and to what kind of block. Until those change, they can be used again.
+    last: (u64, u64),
+    /// Whether the GPU has failed, so that the CPU does everything from now on.
+    broken: bool,
+}
+
+/// A GPU for one model.
+pub struct Card {
+    /// Empty while a batch is using it.
+    board: std.sync.Mutex<Option<Board>>,
+    turn: std.sync.Semaphore,
+    /// How many sessions to leave memory for.
+    sessions: u64,
+    /// Most layers to run.
+    most: u64,
+}
+
+fn Board.new() -> Board {
+    Board {
+        model: 0, matrices: [], layers: [], output: .None, gelu: 0, settled: false, work: 0, work_bytes: 0, mirrors: [],
+        last: (0, 0), broken: false,
+    }
+}
+
+pub fn Card.new(sessions: u64, most: u64) -> Card {
+    Card { board: std.sync.Mutex.new(.Some(Board.new())), turn: std.sync.Semaphore.new(1), sessions, most }
+}
+
+/// Layers that the GPU runs, once it has run a batch.
+pub fn Card.layers(c: Card) -> u64 {
+    let b = c.take()
+    let count = if b.broken { 0 } else { b.layers.len() }
+    c.put(move b)
+    count
+}
+
+/// Waits until nobody else uses the GPU. `put` has to follow.
+fn Card.take(c: Card) -> Board {
+    c.turn.acquire(1)
+    let b = c.board.with { mut b => b.take() }
+    // It is there, since `put` comes before the next turn.
+    b ?? Board.new()
+}
+
+fn Card.put(c: Card, move b: Board) {
+    c.board.with { mut old => old = .Some(move b) }
+    c.turn.release(1)
+}
+
+/// Gives the GPU's memory back.
+pub fn Card.release(move c: Card) needs { Accelerator } {
+    let Card { board, .. } = move c
+    let .Some(b) = std.sync.Mutex.into_inner(move board) else { return }
+    for m in b.matrices { Accelerator.release(m.numbers) }
+    for m in b.mirrors { Accelerator.release(m.keys) }
+    for at in [b.work, b.gelu] { if at != 0 { Accelerator.release(at) } }
+}
+
+/// Makes `work` at least `bytes` long. What was there is lost if it wasn't.
+fn Board.fit(mut b: Board, bytes: u64) needs { Accelerator } fails { GpuError } {
+    if b.work_bytes >= bytes { return }
+    if b.work != 0 { Accelerator.release(b.work) }
+    b.work = 0
+    b.work_bytes = 0
+    b.work = Accelerator.reserve(bytes)?
+    b.work_bytes = bytes
+}
+
+/// Groups of threads for `count` things.
+fn groups(count: u64, threads: u64) -> u64 { (count + threads - 1) / threads }
+
+/// The matrix in the GPU's memory. It is copied there when it is first used.
+fn Board.place(mut b: Board, file: [u8], m: bllama.weights.Matrix, rows: u64) -> Placed needs { Accelerator } fails { GpuError } {
+    for p in b.matrices { if p.offset == m.span.offset && p.rows == rows { return p } }
+    let r = bllama.ptx.arrange(m.kind, bllama.weights.bytes(file, m.span), rows)
+    // The heads follow the numbers.
+    let start = (r.numbers.len() + 255) / 256 * 256
+    let at = Accelerator.reserve(start + r.heads.len())?
+    let p = Placed {
+        offset: m.span.offset, rows, kind: bllama.ptx.stored(m.kind), interleaved: m.interleaved,
+        numbers: at, stride: r.stride, heads: at + start, head_stride: r.head_stride,
+    }
+    b.matrices.push(p)
+    Accelerator.write(at, r.numbers)?
+    if !r.heads.is_empty() { Accelerator.write(at + start, r.heads)? }
+    p
+}
+
+/// Multiplies a matrix of the GPU with the `count` vectors at `x`, of `cols` values.
+fn Board.product(mut b: Board, out: u64, m: Placed, x: u64, cols: u64, count: u64, r: Rounded) needs { Accelerator } fails { GpuError } {
+    let size = bllama.ptx.block_size(m.kind, cols) ?? 0
+    let blocks = cols / (if size == 0 { 32 } else { size })
+    if size != 0 && b.last != (x, size) {
+        let name = if size == 32 { "round_small" } else { "round_large" }
+        let args = [x, r.at, r.scales, blocks * count, r.sums]
+        let taken: u64 = if size == 32 { 4 } else { 5 }
+        Accelerator.start(name, (groups(blocks * count, 64), 1), (64, 1), args[..taken])?
+        b.last = (x, size)
+    }
+    let threads: (u64, u64) = if count == 1 { (1, 128) } else { (32, 4) }
+    Accelerator.start(bllama.ptx.dot_name(m.kind, m.interleaved), (groups(count, threads.0), groups(m.rows, threads.1)), threads, [
+        out, m.numbers, m.heads, if size == 0 { x } else { r.at }, r.scales, r.sums, count, m.rows, blocks, m.stride, m.head_stride,
+        if size == 0 { cols * 4 } else { cols }, blocks * 4,
+    ])?
+}
+
+/// Addresses for things that follow each other.
+struct Shelf { at: u64 }
+
+/// Room for `bytes` bytes.
+fn Shelf.take(mut s: Shelf, bytes: u64) -> u64 {
+    let at = s.at
+    s.at += (bytes + 255) / 256 * 256
+    at
+}
+
+/// Room for rounding `count` vectors of `cols` values.
+fn Shelf.rounded(mut s: Shelf, cols: u64, count: u64) -> Rounded {
+    let values = cols * count
+    // The smallest blocks have 32 values, and those with sums have 256.
+    Rounded { at: s.take(values), scales: s.take(values / 8), sums: s.take(values / 4) }
+}
+
+/// `ComputeBackend.matmul` on the GPU, for tests. Returns false, with nothing in `out`, if it can't do that. Every matrix has to
+/// be from the same file.
+pub fn Card.matmul(c: Card, mut out: [f32], file: [u8], m: bllama.weights.Matrix, x: [f32], count: u64) -> bool needs { Accelerator } {
+    let (rows, cols) = (out.len() / count, x.len() / count)
+    if bllama.ptx.block_size(m.kind, cols).is_none() { return false }
+    let b = c.take()
+    let done = try {
+        let p = b.place(file, m, rows)?
+        b.fit(x.len() * 8 + out.len() * 4 + 2048)?
+        let shelf = Shelf { at: b.work }
+        let r = shelf.rounded(cols, count)
+        let vectors = shelf.take(x.len() * 4)
+        let results = shelf.take(out.len() * 4)
+        Accelerator.write_floats(vectors, x)?
+        b.last = (0, 0)
+        b.product(results, p, vectors, cols, count, r)?
+        Accelerator.read_floats(mut out, results)?
+    }
+    c.put(move b)
+    done is .Ok(_)
+}
