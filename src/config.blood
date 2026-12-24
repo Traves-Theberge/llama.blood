@@ -12,18 +12,20 @@ const MAX_TENSORS: u64 = 8192
 const MAX_EXPERTS: u64 = 512
 
 /// Architectures that rotate neighbouring values together, as Llama does.
-const PAIRED: [str; 24] = [
+const PAIRED: [str; 25] = [
     "llama", "internlm2", "xverse", "baichuan", "maincoder", "smollm3", "mistral3", "granite", "granitemoe", "minicpm", "arcee", "ernie4_5",
     "olmo", "command-r", "cohere2", "chatglm", "glm4", "deepseek", "bailingmoe", "ernie4_5-moe", "arctic",
     "cohere2moe", "plm", "deepseek2",
+    "deci",
 ]
 
 /// Architectures that rotate each value together with the one half a head further on.
-const SPLIT: [str; 42] = [
+const SPLIT: [str; 44] = [
     "qwen", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "gemma", "gemma2", "gemma3", "phi3", "exaone", "exaone4", "seed_oss", "olmo2", "olmoe",
     "hunyuan-dense", "hunyuan-moe", "pangu-embedded", "orion", "starcoder2", "stablelm", "nemotron", "phi2", "falcon", "gptneox", "plamo",
     "codeshell", "bitnet", "dbrx", "dots1", "glm4moe", "bailingmoe2", "exaone-moe", "minimax-m2", "hy_v3", "jais2", "phimoe", "plamo3",
     "gpt-oss", "afmoe", "grok", "smallthinker", "minicpm3",
+    "openelm", "apertus",
 ]
 
 /// Architectures that keep keys and values together in a shorter vector for each token, which one matrix makes and another one or two unpack.
@@ -68,10 +70,14 @@ const LOOKS_AHEAD: [str; 6] = ["glm4moe", "bailingmoe2", "exaone-moe", "hy_v3", 
 const JOINS_EXPERTS: [str; 3] = ["cohere2moe", "deepseek2", "hy_v3"]
 
 /// Architectures that normalize each layer's queries and keys.
-const NORMS_QUERIES: [str; 16] = [
+const NORMS_QUERIES: [str; 18] = [
     "qwen3", "qwen3moe", "gemma3", "maincoder", "exaone4", "olmo2", "olmoe", "hunyuan-dense", "hunyuan-moe", "dots1", "bailingmoe2", "exaone-moe",
     "minimax-m2", "hy_v3", "plamo3", "afmoe",
+    "openelm", "apertus",
 ]
+
+/// Architectures whose layers may have different numbers of heads and sizes of networks.
+const VARIES: [str; 2] = ["openelm", "deci"]
 
 fn is_in(names: [str], arch: str) -> bool {
     for name in names { if name == arch { return true } }
@@ -103,6 +109,27 @@ pub struct Squeeze {
     pub absorbed: bool,
 }
 
+/// What a layer does before its network.
+@derive(Copy, Eq, Show)
+pub enum Look {
+    Attends,
+    /// Multiplies each vector by one matrix, without looking at others.
+    Multiplies,
+    Skips,
+}
+
+/// What can differ between layers.
+@derive(Copy)
+pub struct Sizes {
+    /// The layer's number in the file.
+    pub block: u64,
+    pub heads: u64,
+    pub kv_heads: u64,
+    pub hidden: u64,
+}
+
+pub fn Sizes.look(s: Sizes) -> Look { if s.heads == 0 { .Skips } else if s.kv_heads == 0 { .Multiplies } else { .Attends } }
+
 pub struct Config {
     pub dim: u64,
     pub hidden: u64,
@@ -133,7 +160,10 @@ pub struct Config {
     pub blend_scale: f32,
     /// Whether each token has its own share of what the network for every token says.
     pub has_shared_router: bool,
+    /// How many layers there are, and what each has. Those of the file that change nothing aren't counted.
     pub layers: u64,
+    pub sizes: Vec<Sizes>,
+    /// The most that any layer has, as for `hidden`.
     pub heads: u64,
     pub kv_heads: u64,
     /// Values of each query and key, and of what goes with a key.
@@ -190,6 +220,8 @@ pub struct Config {
     pub gated: bool,
     /// `bllama.backend.gelu_table` for models that use it, otherwise empty, which means SiLU, or squares if there is no gate.
     pub gelu: Vec<u16>,
+    /// What the networks of each layer do instead, if there are any.
+    pub curves: Vec<bllama.backend.Curve>,
     /// Whether gates and what they let through stay between -7 and 7, as gpt-oss does it. See `bllama.backend.gate_capped`.
     pub caps_gates: bool,
     /// Whether gates let through what they multiply if they are positive, and nothing otherwise.
@@ -219,8 +251,9 @@ pub fn Config.inner(c: Config) -> u64 { c.heads * c.head_dim }
 /// Values in what attention finds for a token.
 pub fn Config.outer(c: Config) -> u64 { c.heads * c.value_dim }
 
-pub fn Config.shape(c: Config) -> bllama.backend.Heads {
-    bllama.backend.Heads { count: c.heads, kv_count: c.kv_heads, dim: c.head_dim, value_dim: c.value_dim, scale: c.score_scale, cap: c.score_cap, squeeze: c.score_squeeze, tilt: c.tilt }
+/// How the queries of a layer are divided.
+pub fn Config.shape(c: Config, heads: u64, kv_heads: u64) -> bllama.backend.Heads {
+    bllama.backend.Heads { count: heads, kv_count: kv_heads, dim: c.head_dim, value_dim: c.value_dim, scale: c.score_scale, cap: c.score_cap, squeeze: c.score_squeeze, tilt: c.tilt }
 }
 
 /// How many values of a token's queries or keys, of which there are `all`, are normalized together.
@@ -234,7 +267,11 @@ pub fn Config.warmth_at(c: Config, pos: u64) -> f32 {
 
 /// Bytes a KV cache of `ctx` tokens takes. Every size is at most 2^20 and `read_config` limits their
 /// product, so this cannot overflow for contexts of up to 2^20 tokens.
-pub fn Config.cache_bytes(c: Config, ctx: u64) -> u64 { c.layers * ctx * (c.kv_heads * (c.head_dim + c.value_dim)) * 4 }
+pub fn Config.cache_bytes(c: Config, ctx: u64) -> u64 {
+    let heads: u64 = 0
+    for s in c.sizes { heads += s.kv_heads }
+    heads * ctx * (c.head_dim + c.value_dim) * 4
+}
 
 /// Reads one architecture's keys, which all start with its name.
 struct Keys { arch: str }
@@ -262,6 +299,53 @@ fn Keys.factor(k: Keys, file: [u8], key: str, default: f32) -> f32 {
     let x = k.float(file, key, 0.0)
     if x == 0.0 { default } else { x }
 }
+
+/// A size for each layer, or one for all of them.
+fn Keys.sizes(k: Keys, file: [u8], key: str, layers: u64) -> Vec<u64> fails { ModelError } {
+    let name = k.name(key)
+    let .Some(list) = gguf.get_array_info(file, name) else { return Vec.filled(layers, k.size(file, key)?) }
+    if list.count != layers { fail .BadShape }
+    let sizes: Vec<u64> = []
+    for l in 0..layers {
+        sizes.push(match list.elem_type {
+            .Uint32 | .Int32 => bllama.quant.u32_le(file, list.data_offset + l * 4).to_u64(),
+            _ => fail .Unsupported,
+        })
+        if sizes[l] > MAX_SIZE || sizes[l] != sizes[0] && !is_in(VARIES, k.arch) || sizes[l] == 0 && k.arch != "deci" { fail .Unsupported }
+    }
+    sizes
+}
+
+/// A number for each layer, or one for all of them. Unlike others, its name doesn't start with the architecture's.
+fn numbers(file: [u8], name: str, layers: u64) -> Vec<f32> fails { ModelError } {
+    let .Some(list) = gguf.get_array_info(file, name) else {
+        let .Some(x) = gguf.get_f32(file, name) else { fail .MissingKey }
+        return Vec.filled(layers, x)
+    }
+    if list.count != layers { fail .BadShape }
+    let numbers: Vec<f32> = []
+    for l in 0..layers {
+        numbers.push(match list.elem_type {
+            .Float32 => bllama.quant.f32_le(file, list.data_offset + l * 4),
+            _ => fail .Unsupported,
+        })
+    }
+    numbers
+}
+
+/// The curve of each layer's network, which only Apertus has.
+fn read_curves(file: [u8], layers: u64) -> Vec<bllama.backend.Curve> fails { ModelError } {
+    let below = numbers(file, "xielu.alpha_n", layers)?
+    let above = numbers(file, "xielu.alpha_p", layers)?
+    let slope = numbers(file, "xielu.beta", layers)?
+    let cap = numbers(file, "xielu.eps", layers)?
+    let curves: Vec<bllama.backend.Curve> = []
+    for l in 0..layers { curves.push(bllama.backend.Curve { below: slope[l] + softplus(below[l]), above: softplus(above[l]), slope: slope[l], cap: cap[l] }) }
+    curves
+}
+
+/// ggml's `ggml_compute_softplus_f32`.
+fn softplus(x: f32) -> f32 { if x > 20.0 { x } else { bllama.mathf.log(1.0f32 + bllama.mathf.libm_exp(x)) } }
 
 /// Which layers have a sliding window: those that the file lists, or all but one of each `every`, the first or the last.
 fn Keys.windowed(k: Keys, file: [u8], layers: u64, every: u32, skips_first: bool) -> Vec<bool> fails { ModelError } {
@@ -292,9 +376,6 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
     let k = Keys { arch: arch.clone() }
 
     let dim = k.size(file, "embedding_length")?
-    let heads = k.size(file, "attention.head_count")?
-    let kv_heads = k.size_or(file, "attention.head_count_kv", heads)?
-    if heads % kv_heads != 0 { fail .Unsupported }
     let layers = k.size(file, "block_count")?
     // Every layer has tensors of its own, so this bounds what is allocated for each layer.
     if layers > info.tensor_count { fail .MissingTensor }
@@ -310,15 +391,35 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
         || arch == "mpt" && (gguf.find_tensor(file, info, "blk.0.ffn.act.scales").is_some()
             // llama.cpp crashes if there are norms for queries.
             || gguf.find_tensor(file, info, "blk.0.attn_q_norm.weight").is_some()) { fail .Unsupported }
+    let head_counts = k.sizes(file, "attention.head_count", layers + unused)?
+    let kv_counts = if k.has(file, "attention.head_count_kv") { k.sizes(file, "attention.head_count_kv", layers + unused)? } else { head_counts.clone() }
+    let networks = k.sizes(file, "feed_forward_length", layers + unused)?
+    let sizes: Vec<Sizes> = []
+    for l in 0..layers {
+        // The results of a layer without a network aren't used, and llama.cpp can't end with one.
+        if networks[l] == 0 && l + 1 == layers || head_counts[l] == 0 && kv_counts[l] != 0 { fail .Unsupported }
+        if kv_counts[l] != 0 && head_counts[l] % kv_counts[l] != 0 { fail .Unsupported }
+        if networks[l] != 0 { sizes.push(Sizes { block: l, heads: head_counts[l], kv_heads: kv_counts[l], hidden: networks[l] }) }
+    }
+    // The size of a head is the first layer's.
+    let heads = head_counts[0]
+    if heads == 0 { fail .Unsupported }
+    let kv_heads = kv_counts[0]
+    layers = sizes.len()
+    let most = heads
+    for s in sizes {
+        most = std.num.max(most, s.heads)
+        kv_heads = std.num.max(kv_heads, s.kv_heads)
+    }
     let head_dim = if k.has(file, "attention.key_length") { k.size(file, "attention.key_length")? } else { dim / heads }
     // Otherwise every head would be cut short.
     if head_dim == 0 || (!k.has(file, "attention.key_length") && dim % heads != 0) { fail .Unsupported }
     let value_dim = k.size_or(file, "attention.value_length", if is_in(SQUEEZES, arch) { dim / heads } else { head_dim })?
-    if head_dim % 2 != 0 || head_dim * heads > MAX_SIZE || value_dim * heads > MAX_SIZE
+    if head_dim % 2 != 0 || head_dim * most > MAX_SIZE || value_dim * most > MAX_SIZE
         || value_dim != head_dim && !is_in(SQUEEZES, arch) { fail .Unsupported }
     // Some models only rotate a part of each head.
     let turned = if is_in(STILL, arch) { head_dim } else { k.size_or(file, "rope.dimension_count", head_dim)? }
-    if turned % 2 != 0 || turned > head_dim || (turned != head_dim && is_in(["llama", "falcon"], arch))
+    if turned % 2 != 0 || turned > head_dim || (turned != head_dim && is_in(["llama", "deci", "falcon"], arch))
         || k.size_or(file, "rope.dimension_count_swa", turned)? != turned { fail .Unsupported }
 
     let squeeze: Option<Squeeze> = if is_in(SQUEEZES, arch) { .Some(read_squeeze(file, k, layers, heads, kv_heads, head_dim, value_dim, turned)?) } else { .None }
@@ -362,7 +463,8 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
             else if arch == "smallthinker" { window == 0 || layers == 4 || l % 4 != 0 } else if (arch == "exaone4" || arch == "exaone-moe" || arch == "cohere2") && window != 0 { windowed[l] } else { turns })
     }
 
-    let hidden = k.size(file, "feed_forward_length")?
+    let hidden: u64 = 0
+    for s in sizes { hidden = std.num.max(hidden, s.hidden) }
     // The first Qwen's files say how large its gates and what they let through are together.
     if arch == "qwen" { hidden /= 2 }
     if hidden == 0 { fail .Unsupported }
@@ -390,6 +492,7 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
     let consults_early = arch == "arctic"
     // The one network of a layer, besides the experts, is as wide as the vectors.
     if consults_early { hidden = dim }
+    if !is_in(VARIES, arch) { for s in mut sizes { s.hidden = hidden } }
 
     let train_ctx = k.size(file, "context_length")?
     let rope = read_rope(file, info, k, turned, train_ctx)?
@@ -500,7 +603,8 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
         keeps_network: arch == "grok",
         blend_scale: if arch == "grok" { 0.70710678118654752 } else if arch == "cohere2moe" { 0.5 } else { 1.0 },
         layers,
-        heads,
+        sizes,
+        heads: most,
         kv_heads,
         head_dim,
         value_dim,
@@ -537,8 +641,9 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
         norms_heads_together: arch.starts_with("olmo") || arch == "minimax-m2",
         norms_heads_apart: arch == "stablelm" || arch == "command-r",
         norms_late: arch == "bitnet",
-        gated: !is_in(SQUARES, arch) && !is_in(BENDS, arch),
+        gated: !is_in(SQUARES, arch) && !is_in(BENDS, arch) && arch != "apertus",
         gelu: if gemma || arch == "grok" || is_in(BENDS, arch) { bllama.backend.gelu_table() } else { [] },
+        curves: if arch == "apertus" { read_curves(file, layers)? } else { [] },
         caps_gates: arch == "gpt-oss",
         opens_linearly: arch == "smallthinker",
         has_sinks: arch == "gpt-oss",

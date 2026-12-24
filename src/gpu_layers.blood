@@ -13,7 +13,8 @@ const MARGIN: u64 = 256 * 1048576
 /// Where a layer is in the GPU's memory. Vectors that it doesn't have are at 0.
 @derive(Copy)
 struct LayerAt {
-    q: Placed, k: Placed, v: Placed, attn_out: Placed, attn_gate: Option<Placed>, network: Option<NetworkAt>, experts: Option<ExpertsAt>,
+    heads: u64, kv_heads: u64, look: bllama.model.Look,
+    q: Placed, k: Placed, v: Placed, attn_out: Placed, attn_gate: Option<Placed>, packer: Option<PackerAt>, network: Option<NetworkAt>, experts: Option<ExpertsAt>,
     attn_norm: LevelAt, ffn_norm: LevelAt, q_norm: LevelAt, k_norm: LevelAt, attn_late_norm: LevelAt, attn_post_norm: LevelAt, ffn_post_norm: LevelAt,
     q_bias: u64, k_bias: u64, v_bias: u64, attn_out_bias: u64, sinks: u64,
 }
@@ -22,9 +23,13 @@ struct LayerAt {
 @derive(Copy)
 struct LevelAt { there: bool, weights: u64, size: u64, bias: u64 }
 
+/// See `bllama.model.Packer`.
+@derive(Copy)
+struct PackerAt { query: Option<Placed>, query_norm: LevelAt, both: Placed, norm: LevelAt }
+
 /// See `bllama.model.Network`.
 @derive(Copy)
-struct NetworkAt { gate: Option<Placed>, up: Placed, down: Placed, gate_bias: u64, up_bias: u64, down_bias: u64, late_norm: LevelAt }
+struct NetworkAt { gate: Option<Placed>, up: Placed, down: Placed, gate_bias: u64, up_bias: u64, down_bias: u64, late_norm: LevelAt, curve: Option<bllama.backend.Curve> }
 
 /// See `bllama.model.Experts`.
 @derive(Copy)
@@ -73,6 +78,8 @@ struct SightAt { turns: u64, places: u64, reach: u64, holes: u64, cells: u64 }
 fn desk(mut s: Shelf, m: bllama.model.Model, layers: u64, ctx: u64) -> Desk {
     let c: view bllama.model.Config = m.config
     let hidden = std.num.max(std.num.max(c.hidden, c.expert_hidden), std.num.max(c.shared_hidden, if c.gates_attention { c.inner() } else { 0 }))
+    // What the short vectors of a batch are unpacked with takes as much as a network.
+    if c.squeeze is .Some(s) { hidden = std.num.max(hidden, std.num.max(s.query_rank, std.num.max(s.rank + s.query_dim, c.heads * (s.query_dim + s.value_dim)))) }
     let widest = std.num.max(std.num.max(c.dim, hidden), c.inner())
     let rows = most_together(c, ctx) * c.heads
     let vector = BATCH * 4
@@ -90,9 +97,9 @@ fn desk(mut s: Shelf, m: bllama.model.Model, layers: u64, ctx: u64) -> Desk {
     }
     Desk {
         rounded: s.rounded(widest, BATCH), warmth: s.take(vector), x: s.take(vector * c.dim), normed: s.take(vector * c.dim), scales: s.take(vector * c.heads), squares: s.take(BATCH * widest / 4),
-        q: s.take(vector * c.inner()), attn: s.take(vector * c.inner()), projected: s.take(vector * c.dim), aside: s.take(if c.flow == .InTurn && !c.consults_early { 0 } else { vector * c.dim }),
+        q: s.take(vector * c.inner()), attn: s.take(vector * std.num.max(c.outer(), c.kv_heads * c.value_dim)), projected: s.take(vector * c.dim), aside: s.take(if c.flow == .InTurn && !c.consults_early { 0 } else { vector * c.dim }),
         gate: s.take(vector * hidden), up: s.take(vector * hidden), logits: s.take(c.vocab * 4),
-        kept: s.take(layers * 2 * vector * c.kv_heads * c.head_dim),
+        kept: s.take(layers * vector * c.kv_heads * (c.head_dim + c.value_dim)),
         scores: s.take(rows * ctx * 4), peaks: s.take(rows * 4), sums: s.take(rows * ctx / 2), totals: s.take(rows * 4),
         gaps: s.take(if c.tilt == 0.0 { 0 } else { vector * ctx }), slopes: s.take(if c.tilt == 0.0 { 0 } else { c.heads * 4 }), experts, sights,
     }
@@ -103,7 +110,7 @@ fn most_together(c: bllama.model.Config, cells: u64) -> u64 { std.num.clamp(SCOR
 
 /// Whether a layer is something that the programs can do.
 fn is_supported(c: bllama.model.Config, w: bllama.model.Layer) -> bool {
-    if c.dim % 4 != 0 || c.head_dim % 4 != 0 || c.squeeze.is_some() { return false }
+    if c.dim % 4 != 0 || c.head_dim % 4 != 0 || c.value_dim % 4 != 0 { return false }
     if c.centers {
         if c.dim % 8 != 0 || (c.norms_queries && (c.normed_together(c.inner()) % 8 != 0 || c.normed_together(c.kv_heads * c.head_dim) % 8 != 0)) { return false }
     }
@@ -116,6 +123,10 @@ fn is_supported(c: bllama.model.Config, w: bllama.model.Layer) -> bool {
         if e.shared_router is .Some(router) && !can_multiply([router]) { return false }
     }
     if w.attn_gate is .Some(gate) && !can_multiply([gate]) { return false }
+    if w.packer is .Some(p) {
+        if !can_multiply([p.both]) { return false }
+        if p.query is .Some(query) && !can_multiply([query]) { return false }
+    }
     can_multiply([w.q, w.k, w.v, w.attn_out])
 }
 
@@ -149,8 +160,15 @@ fn Board.place_norm(mut b: Board, file: [u8], norm: Option<bllama.model.Norm>) -
     LevelAt { there: true, weights: b.place_vector(file, norm.weights)?, size, bias: b.place_vector(file, norm.bias)? }
 }
 
+const NO_MATRIX: Placed = Placed { offset: 0, rows: 0, kind: bllama.quant.F32, interleaved: false, numbers: 0, stride: 0, heads: 0, head_stride: 0 }
+
+/// `place`, unless the layer doesn't have the matrix.
+fn Board.place_any(mut b: Board, file: [u8], m: bllama.weights.Matrix, rows: u64) -> Placed needs { Accelerator } fails { GpuError } {
+    if m.span.len == 0 { NO_MATRIX } else { b.place(file, m, rows)? }
+}
+
 fn Board.place_layer(mut b: Board, file: [u8], c: bllama.model.Config, w: bllama.model.Layer) -> LayerAt needs { Accelerator } fails { GpuError } {
-    let kv_dim = c.kv_heads * c.head_dim
+    let (inner, kv_dim) = (w.inner(c), w.kv_heads * c.head_dim)
     let network: Option<NetworkAt> = .None
     if w.network is .Some(n) {
         let gate: Option<Placed> = .None
@@ -158,7 +176,7 @@ fn Board.place_layer(mut b: Board, file: [u8], c: bllama.model.Config, w: bllama
         network = .Some(NetworkAt {
             gate, up: b.place(file, n.up, n.hidden)?, down: b.place(file, n.down, c.dim)?,
             gate_bias: b.place_vector(file, n.gate_bias)?, up_bias: b.place_vector(file, n.up_bias)?, down_bias: b.place_vector(file, n.down_bias)?,
-            late_norm: b.place_norm(file, n.late_norm)?,
+            late_norm: b.place_norm(file, n.late_norm)?, curve: n.curve,
         })
     }
     let experts: Option<ExpertsAt> = .None
@@ -175,10 +193,24 @@ fn Board.place_layer(mut b: Board, file: [u8], c: bllama.model.Config, w: bllama
         })
     }
     let attn_gate: Option<Placed> = .None
-    if w.attn_gate is .Some(gate) { attn_gate = .Some(b.place(file, gate, c.inner())?) }
+    if w.attn_gate is .Some(gate) { attn_gate = .Some(b.place(file, gate, inner)?) }
+    let packer: Option<PackerAt> = .None
+    let (q_rows, k_rows, v_rows) = (inner, kv_dim, kv_dim)
+    if w.packer is .Some(p) && c.squeeze is .Some(s) {
+        let query: Option<Placed> = .None
+        if p.query is .Some(m) { query = .Some(b.place(file, m, s.query_rank)?) }
+        packer = .Some(PackerAt {
+            query, query_norm: b.place_norm(file, p.query_norm)?, both: b.place(file, p.both, s.rank + c.rope.dims)?, norm: b.place_norm(file, .Some(p.norm))?,
+        })
+        let both = c.heads * (s.query_dim - c.rope.dims + s.value_dim)
+        q_rows = c.heads * s.query_dim
+        k_rows = if s.absorbed { c.heads * s.rank } else { both }
+        v_rows = if s.absorbed { c.heads * s.value_dim } else { both }
+    }
     LayerAt {
-        attn_gate, q: b.place(file, w.q, c.inner())?, k: b.place(file, w.k, kv_dim)?, v: b.place(file, w.v, kv_dim)?,
-        attn_out: b.place(file, w.attn_out, c.dim)?, network, experts,
+        heads: w.heads, kv_heads: w.kv_heads, look: w.look,
+        attn_gate, packer, q: b.place_any(file, w.q, q_rows)?, k: b.place_any(file, w.k, k_rows)?, v: b.place_any(file, w.v, v_rows)?,
+        attn_out: b.place_any(file, w.attn_out, c.dim)?, network, experts,
         attn_norm: b.place_norm(file, w.attn_norm)?, ffn_norm: b.place_norm(file, w.ffn_norm)?,
         q_norm: b.place_norm(file, w.q_norm)?, k_norm: b.place_norm(file, w.k_norm)?,
         attn_late_norm: b.place_norm(file, w.attn_late_norm)?, attn_post_norm: b.place_norm(file, w.attn_post_norm)?, ffn_post_norm: b.place_norm(file, w.ffn_post_norm)?,
@@ -226,7 +258,7 @@ fn Board.settle(mut b: Board, file: [u8], m: bllama.model.Model, card: Card, ctx
 }
 
 /// Bytes for the keys and values of `ctx` tokens in `layers` layers.
-fn mirror_bytes(c: bllama.model.Config, layers: u64, ctx: u64) -> u64 { layers * ctx * c.kv_heads * c.head_dim * 8 }
+fn mirror_bytes(c: bllama.model.Config, layers: u64, ctx: u64) -> u64 { layers * ctx * c.kv_heads * (c.head_dim + c.value_dim) * 4 }
 
 /// The copy of the batch's session, brought up to date. Returns its place in `mirrors`, or nothing if there is no room for it.
 fn Board.mirror(
@@ -243,24 +275,25 @@ fn Board.mirror(
         if b.mirrors[i].edits == batch.edits { return found }
     }
     if found.is_none() {
-        let half = mirror_bytes(c, b.layers.len(), ctx) / 2
-        let room = try { Accelerator.reserve(half * 2)? }
+        let bytes = mirror_bytes(c, b.layers.len(), ctx)
+        let room = try { Accelerator.reserve(bytes)? }
         while room is .Err(_) && !b.mirrors.is_empty() {
             let oldest: u64 = 0
             for i in 1..b.mirrors.len() { if b.mirrors[i].used < b.mirrors[oldest].used { oldest = i } }
             Accelerator.release(b.mirrors[oldest].keys)
             let _ = b.mirrors.try_remove(oldest)
-            room = try { Accelerator.reserve(half * 2)? }
+            room = try { Accelerator.reserve(bytes)? }
         }
         let .Ok(keys) = room else { return .None }
         found = .Some(b.mirrors.len())
-        b.mirrors.push(Mirror { session: batch.session, edits: 0, ctx, keys, values: keys + half, used: latest + 1 })
+        b.mirrors.push(Mirror { session: batch.session, edits: 0, ctx, keys, values: keys + bytes / (c.head_dim + c.value_dim) * c.head_dim, used: latest + 1 })
     }
     let .Some(at) = found else { return .None }
     let mirror: view Mirror = b.mirrors[at]
-    let kv_dim = c.kv_heads * c.head_dim
     // The batch's own cells are copied for nothing, but that is rare.
     for l in 0..b.layers.len() {
+        let kv_heads = b.layers[l].kv_heads
+        if kv_heads == 0 { continue }
         let kind: u64 = if c.windowed[l] { 1 } else { 0 }
         let sight: view bllama.model.Sight = batch.sights[kind]
         let cells: u64 = 0
@@ -269,11 +302,12 @@ fn Board.mirror(
         while start < cells {
             let count = std.num.min(BATCH, cells - start)
             for part in 0..2u64 {
-                let values: Vec<f32> = Vec.with_capacity(count * kv_dim)
+                let size = if part == 0 { c.head_dim } else { c.value_dim }
+                let values: Vec<f32> = Vec.with_capacity(count * kv_heads * size)
                 for cell in start..start + count {
-                    for h in 0..c.kv_heads {
+                    for h in 0..kv_heads {
                         let from: view bllama.backend.HeadCache = cache[l * c.kv_heads + h]
-                        for i in cell * c.head_dim..(cell + 1) * c.head_dim { values.push(if part == 0 { from.keys[i] } else { from.values[i] }) }
+                        for i in cell * size..(cell + 1) * size { values.push(if part == 0 { from.keys[i] } else { from.values[i] }) }
                     }
                 }
                 Accelerator.write_floats(if part == 0 { d.q } else { d.attn }, values)?
@@ -281,7 +315,7 @@ fn Board.mirror(
             let places: Vec<u32> = []
             for cell in start..start + count { places.push(cell.to_u32()) }
             Accelerator.write_numbers(d.sights[0].places, places)?
-            store(c, mirror, l, d.q, d.attn, d.sights[0].places, count)?
+            store(c, mirror, l, kv_heads, d.q, d.attn, d.sights[0].places, count)?
             start += count
         }
     }
@@ -301,10 +335,10 @@ fn grid(name: str, across: u64, down: u64, args: [u64]) needs { Accelerator } fa
 fn bits(x: f32) -> u64 { x.to_bits().to_u64() }
 
 /// Puts the keys at `k` and the values at `v` into the cells listed at `places`.
-fn store(c: bllama.model.Config, m: Mirror, layer: u64, k: u64, v: u64, places: u64, count: u64) needs { Accelerator } fails { GpuError } {
-    let kv_dim = c.kv_heads * c.head_dim
-    let from = layer * m.ctx * kv_dim * 4
-    grid("store", kv_dim, count, [k, v, m.keys + from, m.values + from, places, count, c.kv_heads, c.head_dim, m.ctx])?
+fn store(c: bllama.model.Config, m: Mirror, layer: u64, kv_heads: u64, k: u64, v: u64, places: u64, count: u64) needs { Accelerator } fails { GpuError } {
+    let start = layer * m.ctx * c.kv_heads * 4
+    grid("store_keys", kv_heads * c.head_dim, count, [k, m.keys + start * c.head_dim, places, count, kv_heads, c.head_dim, m.ctx])?
+    grid("store_values", kv_heads * c.value_dim, count, [v, m.values + start * c.value_dim, places, count, kv_heads, c.value_dim, m.ctx])?
 }
 
 /// `out = normalize(x)` for `count` vectors of `len` values, if the model does that.
@@ -339,92 +373,181 @@ fn scale(x: u64, count: u64, by: f32) needs { Accelerator } fails { GpuError } {
 
 /// Normalizes the queries, and the keys at `k`, if the model does.
 fn norm_queries(c: bllama.model.Config, w: LayerAt, k: u64, n: u64, d: Desk) needs { Accelerator } fails { GpuError } {
-    let kv_dim = c.kv_heads * c.head_dim
-    let (q_len, k_len) = (c.normed_together(c.inner()), c.normed_together(kv_dim))
-    normalize(d.q, d.q, w.q_norm, n * c.inner() / q_len, q_len, c, d)?
+    let (inner, kv_dim) = (w.heads * c.head_dim, w.kv_heads * c.head_dim)
+    let (q_len, k_len) = (c.normed_together(inner), c.normed_together(kv_dim))
+    normalize(d.q, d.q, w.q_norm, n * inner / q_len, q_len, c, d)?
     normalize(k, k, w.k_norm, n * kv_dim / k_len, k_len, c, d)?
 }
 
-/// Runs `n` vectors at `d.x` through layer `l`.
-fn Board.run_layer(mut b: Board, c: bllama.model.Config, l: u64, mirror: u64, rope: bllama.backend.Rope, n: u64, d: Desk) needs { Accelerator } fails { GpuError } {
+/// Copies `width` values of each of `rows` rows. Rows start `strides.0` values after each other at `to` and `strides.1` at `from`, each of
+/// whose rows is used `repeats` times.
+fn move_part(to: u64, from: u64, width: u64, rows: u64, strides: (u64, u64), repeats: u64) needs { Accelerator } fails { GpuError } {
+    grid("move_part", width, rows, [to, from, width, rows, strides.0, strides.1, repeats])?
+}
+
+/// Makes queries, keys and values from the `n` vectors at `read`. See `bllama.model.Group.unpack`.
+fn Board.unpack(
+    mut b: Board, c: bllama.model.Config, w: LayerAt, p: PackerAt, s: bllama.model.Squeeze, read: u64, k: u64, v: u64, n: u64, d: Desk,
+) needs { Accelerator } fails { GpuError } {
+    let turned = c.rope.dims
+    let still = s.query_dim - turned
+    let (long, all) = (s.rank + turned, c.heads * s.query_dim)
+    // Queries that have to be made shorter wait in `up`.
+    let queries = if s.absorbed { d.up } else { d.q }
+    b.last = (0, 0)
+    if p.query is .Some(query) {
+        b.product(d.gate, query, read, c.dim, n, d.rounded)?
+        normalize(d.gate, d.gate, p.query_norm, n, s.query_rank, c, d)?
+        b.last = (0, 0)
+        b.product(queries, w.q, d.gate, s.query_rank, n, d.rounded)?
+        b.last = (0, 0)
+    } else { b.product(queries, w.q, read, c.dim, n, d.rounded)? }
+    b.product(d.gate, p.both, read, c.dim, n, d.rounded)?
+    let ends = d.gate + s.rank * 4
+    // The short vectors, next to each other.
+    let short = if s.absorbed { v } else { d.attn }
+    move_part(short, d.gate, s.rank, n, (s.rank, long), 1)?
+    normalize(short, short, p.norm, n, s.rank, c, d)?
+    b.last = (0, 0)
+    if !s.absorbed {
+        let each_head = still + s.value_dim
+        b.product(d.up, w.k, short, s.rank, n, d.rounded)?
+        move_part(k, d.up, still, n * c.heads, (s.query_dim, each_head), 1)?
+        move_part(k + still * 4, ends, turned, n * c.heads, (s.query_dim, long), c.heads)?
+        move_part(v, d.up + still * 4, s.value_dim, n * c.heads, (s.value_dim, each_head), 1)?
+        return
+    }
+    move_part(k, short, s.rank, n, (long, s.rank), 1)?
+    move_part(k + s.rank * 4, ends, turned, n, (long, long), 1)?
+    // `gate` isn't needed any more, and has room for a head's part of every query and what it becomes.
+    let made = d.gate + n * still * 4
+    for h in 0..c.heads {
+        move_part(d.gate, queries + h * s.query_dim * 4, still, n, (still, all), 1)?
+        b.last = (0, 0)
+        b.product(made, w.k.part(h, s.rank), d.gate, still, n, d.rounded)?
+        move_part(d.q + h * long * 4, made, s.rank, n, (c.heads * long, s.rank), 1)?
+        move_part(d.q + (h * long + s.rank) * 4, queries + (h * s.query_dim + still) * 4, turned, n, (c.heads * long, all), 1)?
+    }
+    b.last = (0, 0)
+}
+
+/// Makes what attention found as long as the model's last matrix expects, and returns where it is. See `bllama.model.Group.lengthen`.
+fn Board.lengthen(mut b: Board, c: bllama.model.Config, w: LayerAt, s: bllama.model.Squeeze, n: u64, d: Desk) -> u64 needs { Accelerator } fails { GpuError } {
+    let made = d.gate + n * s.rank * 4
+    for h in 0..c.heads {
+        move_part(d.gate, d.attn + h * s.rank * 4, s.rank, n, (s.rank, c.heads * s.rank), 1)?
+        b.last = (0, 0)
+        b.product(made, w.v.part(h, s.value_dim), d.gate, s.rank, n, d.rounded)?
+        move_part(d.up + h * s.value_dim * 4, made, s.value_dim, n, (c.heads * s.value_dim, s.value_dim), 1)?
+    }
+    b.last = (0, 0)
+    d.up
+}
+
+/// Finds out what each of the `n` vectors at `read` gets from the others, for `d.attn`.
+fn Board.look(
+    mut b: Board, c: bllama.model.Config, l: u64, mirror: u64, rope: bllama.backend.Rope, read: u64, n: u64, d: Desk,
+) needs { Accelerator } fails { GpuError } {
     let w = b.layers[l]
-    let kv_dim = c.kv_heads * c.head_dim
-    let k = d.kept + l * 2 * n * kv_dim * 4
+    let inner = w.heads * c.head_dim
+    let kv_dim = w.kv_heads * c.head_dim
+    let kv_values = w.kv_heads * c.value_dim
+    let k = d.kept + l * n * c.kv_heads * (c.head_dim + c.value_dim) * 4
     let v = k + n * kv_dim * 4
     let kind: u64 = if c.windowed[l] { 1 } else { 0 }
     let sight = d.sights[kind]
 
-    normalize(d.normed, d.x, w.attn_norm, n, c.dim, c, d)?
-    let read = if !w.attn_norm.there { d.x } else { d.normed }
     b.last = (0, 0)
-    b.product(d.q, w.q, read, c.dim, n, d.rounded)?
-    b.product(k, w.k, read, c.dim, n, d.rounded)?
-    b.product(v, w.v, read, c.dim, n, d.rounded)?
-    add(d.q, w.q_bias, n * c.inner(), c.inner())?
+    if w.packer is .Some(p) && c.squeeze is .Some(s) { b.unpack(c, w, p, s, read, k, v, n, d)? }
+    else {
+        b.product(d.q, w.q, read, c.dim, n, d.rounded)?
+        b.product(k, w.k, read, c.dim, n, d.rounded)?
+        b.product(v, w.v, read, c.dim, n, d.rounded)?
+    }
+    add(d.q, w.q_bias, n * inner, inner)?
     add(k, w.k_bias, n * kv_dim, kv_dim)?
-    add(v, w.v_bias, n * kv_dim, kv_dim)?
+    add(v, w.v_bias, n * kv_values, kv_values)?
     if c.clamp != 0.0 {
-        for (at, len) in [(d.q, c.inner()), (k, kv_dim), (v, kv_dim)] { each("limit", n * len, [at, n * len, bits(c.clamp)])? }
+        for (at, len) in [(d.q, inner), (k, kv_dim), (v, kv_values)] { each("limit", n * len, [at, n * len, bits(c.clamp)])? }
     }
     if !c.norms_turned { norm_queries(c, w, k, n, d)? }
     if c.rotated[l] {
         let pairs = rope.dims / 2
         let (near, far) = if rope.split { (1u64, pairs) } else { (2u64, 1u64) }
-        grid("rotate", c.heads * pairs, n, [d.q, sight.turns, n, c.heads * pairs, pairs, near, far, c.head_dim])?
-        grid("rotate", c.kv_heads * pairs, n, [k, sight.turns, n, c.kv_heads * pairs, pairs, near, far, c.head_dim])?
+        grid("rotate", w.heads * pairs, n, [d.q + rope.first * 4, sight.turns, n, w.heads * pairs, pairs, near, far, c.head_dim])?
+        grid("rotate", w.kv_heads * pairs, n, [k + rope.first * 4, sight.turns, n, w.kv_heads * pairs, pairs, near, far, c.head_dim])?
     }
     if c.norms_turned { norm_queries(c, w, k, n, d)? }
-    scale(d.q, n * c.inner(), c.query_scale)?
-    if c.warmth != 0.0 { grid("share", c.inner(), n, [d.q, d.warmth, n, c.inner()])? }
+    scale(d.q, n * inner, c.query_scale)?
+    if c.warmth != 0.0 { grid("share", inner, n, [d.q, d.warmth, n, inner])? }
 
     let m: view Mirror = b.mirrors[mirror]
-    store(c, m, l, k, v, sight.places, n)?
-    let keys = m.keys + l * m.ctx * kv_dim * 4
-    let values = m.values + l * m.ctx * kv_dim * 4
+    store(c, m, l, w.kv_heads, k, v, sight.places, n)?
+    let start = l * m.ctx * c.kv_heads * 4
+    let keys = m.keys + start * c.head_dim
+    let values = m.values + start * c.value_dim
     let most = most_together(c, m.ctx)
-    let (cells, shared) = (sight.cells, c.heads / c.kv_heads)
-    let start: u64 = 0
+    let (cells, shared) = (sight.cells, w.heads / w.kv_heads)
+    start = 0
     while start < n {
         let count = std.num.min(most, n - start)
-        let rows = count * c.heads
+        let rows = count * w.heads
         let holes = if sight.holes == 0 { 0 } else { sight.holes + start * cells / 8 }
         // Several tokens at once are faster if there are any.
         let tiled = count > 1 && c.head_dim % 32 == 0
         let tiles = groups(count, bllama.ptx.TOGETHER)
-        grid(if tiled { "score_tile" } else { "score" }, cells, if tiled { tiles * c.heads } else { rows }, [
-            d.scores, d.q + start * c.inner() * 4, keys, sight.reach + start * 4, holes, count, c.heads, shared, c.head_dim, m.ctx, cells,
+        grid(if tiled { "score_tile" } else { "score" }, cells, if tiled { tiles * w.heads } else { rows }, [
+            d.scores, d.q + start * inner * 4, keys, sight.reach + start * 4, holes, count, w.heads, shared, c.head_dim, m.ctx, cells,
             bits(if c.score_cap == 0.0 { c.score_scale } else { 1.0 }),
         ])?
         if c.score_cap != 0.0 {
             each("soften", rows * cells, [d.scores, rows * cells, bits(c.score_squeeze), bits(c.score_cap)])?
             scale(d.scores, rows * cells, c.score_scale)?
         }
-        if c.tilt != 0.0 { grid("tilt", cells, rows, [d.scores, d.gaps + start * cells * 4, d.slopes, rows, cells, c.heads])? }
+        if c.tilt != 0.0 { grid("tilt", cells, rows, [d.scores, d.gaps + start * cells * 4, d.slopes, rows, cells, w.heads])? }
         each("peak", rows, [d.scores, d.peaks, rows, cells])?
-        if w.sinks != 0 { each("raise", rows, [d.peaks, w.sinks, rows, c.heads])? }
+        if w.sinks != 0 { each("raise", rows, [d.peaks, w.sinks, rows, w.heads])? }
         grid("weigh", cells / 8, rows, [d.scores, d.peaks, d.sums, rows, cells / 8])?
         if w.sinks == 0 { each("total", rows, [d.sums, d.totals, rows, cells / 8])? }
-        else { each("total_beside", rows, [d.sums, d.totals, rows, cells / 8, d.peaks, w.sinks, c.heads])? }
-        grid(if tiled { "mix_tile" } else { "mix" }, c.inner(), if tiled { tiles } else { count }, [d.attn + start * c.inner() * 4, d.scores, d.totals, values, count, c.heads, shared, c.head_dim, m.ctx, cells])?
+        else { each("total_beside", rows, [d.sums, d.totals, rows, cells / 8, d.peaks, w.sinks, w.heads])? }
+        grid(if tiled { "mix_tile" } else { "mix" }, w.heads * c.value_dim, if tiled { tiles } else { count }, [d.attn + start * w.heads * c.value_dim * 4, d.scores, d.totals, values, count, w.heads, shared, c.value_dim, m.ctx, cells])?
         start += count
     }
+}
+
+/// Runs `n` vectors at `d.x` through layer `l`.
+fn Board.run_layer(mut b: Board, c: bllama.model.Config, l: u64, mirror: u64, rope: bllama.backend.Rope, n: u64, d: Desk) needs { Accelerator } fails { GpuError } {
+    let w = b.layers[l]
+    let inner = w.heads * c.head_dim
+
+    normalize(d.normed, d.x, w.attn_norm, n, c.dim, c, d)?
+    let read = if !w.attn_norm.there { d.x } else { d.normed }
+    if w.look == .Attends { b.look(c, l, mirror, rope, read, n, d)? }
 
     b.last = (0, 0)
     if c.routes_early && w.experts is .Some(experts) { b.product(d.experts.odds, experts.router, d.x, c.dim, n, d.rounded)? }
     if w.attn_gate is .Some(gate) {
         b.product(d.gate, gate, read, c.dim, n, d.rounded)?
-        each("let_through", n * c.inner(), [d.attn, d.gate, n * c.inner()])?
+        each("let_through", n * inner, [d.attn, d.gate, n * inner])?
         b.last = (0, 0)
     }
-    normalize(d.attn, d.attn, w.attn_late_norm, n, c.inner(), c, d)?
-    b.product(d.projected, w.attn_out, d.attn, c.inner(), n, d.rounded)?
+    normalize(d.attn, d.attn, w.attn_late_norm, n, inner, c, d)?
+    if c.squeeze is .Some(s) {
+        let found = if s.absorbed { b.lengthen(c, w, s, n, d)? } else { d.attn }
+        b.product(d.projected, w.attn_out, found, w.heads * s.value_dim, n, d.rounded)?
+    } else if w.look == .Attends {
+        b.product(d.projected, w.attn_out, d.attn, inner, n, d.rounded)?
+    } else if w.look == .Multiplies {
+        b.product(d.projected, w.attn_out, read, c.dim, n, d.rounded)?
+    }
     add(d.projected, w.attn_out_bias, n * c.dim, c.dim)?
     normalize(d.projected, d.projected, w.attn_post_norm, n, c.dim, c, d)?
     scale(d.projected, n * c.dim, c.result_scale)?
     let all = n * c.dim
     if c.consults_early { each("copy", all, [d.aside, d.x, all])? }
-    if c.flow == .InTurn { add(d.x, d.projected, all, all)? }
-    else { each("copy", all, [d.aside, d.projected, all])? }
+    if c.flow == .InTurn {
+        if w.look != .Skips { add(d.x, d.projected, all, all)? }
+    } else { each("copy", all, [d.aside, d.projected, all])? }
 
     normalize(d.normed, d.x, w.ffn_norm, n, c.dim, c, d)?
     // The network of a parallel layer without a norm of its own reads what attention did.
@@ -476,7 +599,8 @@ fn Board.feed(mut b: Board, out: u64, w: NetworkAt, x: u64, c: bllama.model.Conf
     } else {
         b.product(d.gate, w.up, x, dim, n, d.rounded)?
         add(d.gate, w.up_bias, n * hidden, hidden)?
-        if b.gelu == 0 { each("square_positive", n * hidden, [d.gate, n * hidden])? }
+        if w.curve is .Some(v) { each("bend_along", n * hidden, [d.gate, n * hidden, bits(v.below), bits(v.above), bits(v.slope), bits(v.cap)])? }
+        else if b.gelu == 0 { each("square_positive", n * hidden, [d.gate, n * hidden])? }
         else { each("bend_table", n * hidden, [d.gate, n * hidden, b.gelu])? }
     }
     normalize(d.gate, d.gate, w.late_norm, n, hidden, c, d)?
@@ -530,7 +654,7 @@ fn Board.consult(mut b: Board, c: bllama.model.Config, l: u64, w: ExpertsAt, rea
         let (gate, up) = if w.merged { (x * 2, x * 2 + 1) } else { (x, x) }
         let network = NetworkAt {
             gate: .Some(w.gate.part(gate, c.expert_hidden)), up: w.up.part(up, c.expert_hidden), down: w.down.part(x, c.dim), late_norm: NO_NORM,
-            gate_bias: part_at(w.gate_bias, x, c.expert_hidden), up_bias: part_at(w.up_bias, x, c.expert_hidden), down_bias: part_at(w.down_bias, x, c.dim),
+            gate_bias: part_at(w.gate_bias, x, c.expert_hidden), up_bias: part_at(w.up_bias, x, c.expert_hidden), down_bias: part_at(w.down_bias, x, c.dim), curve: .None,
         }
         b.feed(e.results + from, network, e.inputs + from, c, count, d)?
     }
@@ -566,7 +690,8 @@ needs { Accelerator } fails { GpuError } {
         for i in 0..s.reach.len() { for t in s.reach[i].holes { marks[(i * cells + t) / 32] |= 1u32 << (t % 32).to_u32() } }
         Accelerator.write_numbers(at.holes, marks)?
     }
-    // Rotating the vector (1, 0) gives the cosine and the sine.
+    // Rotating the vector (1, 0) gives the cosine and the sine. They start where a head does, whatever part of it turns.
+    let rope = bllama.backend.Rope { first: 0, ..rope.clone() }
     let turns: Vec<f32> = Vec.with_capacity(s.places.len() * head_dim)
     for i in 0..s.places.len() {
         let from = turns.len()
@@ -603,7 +728,7 @@ fn Board.run(
 ) -> u64 needs { Accelerator } fails { GpuError } {
     let c: view bllama.model.Config = m.config
     let n = batch.sights[0].places.len()
-    if n > BATCH || ctx * c.kv_heads * c.head_dim > 0x7FFFFFFF { return 0 }
+    if n > BATCH || ctx * c.kv_heads * std.num.max(c.head_dim, c.value_dim) > 0x7FFFFFFF { return 0 }
     let layers = b.layers.len()
     // A session with more tokens than the first may need more room than there is.
     let shelf = Shelf { at: 0 }
@@ -625,7 +750,7 @@ fn Board.run(
         }
         Accelerator.write_floats(d.gaps, gaps)?
         let slopes: Vec<f32> = []
-        for h in 0..c.heads { slopes.push(c.shape().slope(h)) }
+        for h in 0..c.heads { slopes.push(c.shape(c.heads, c.kv_heads).slope(h)) }
         Accelerator.write_floats(d.slopes, slopes)?
     }
     if c.warmth != 0.0 {
@@ -644,6 +769,7 @@ fn Board.run(
     let done = layers
     if !logits.is_empty() && b.output is .Some((norm, output)) {
         normalize(d.normed, d.x, norm, 1, c.dim, c, d)?
+        scale(d.normed, c.dim, c.state_scale)?
         b.last = (0, 0)
         b.product(d.logits, output, d.normed, c.dim, 1, d.rounded)?
         done += 1
@@ -661,8 +787,7 @@ fn groups_of_32(n: u64) -> u64 { (n + 31) / 32 * 32 }
 /// Copies the new keys and values into the session's own cache.
 fn read_kept(c: bllama.model.Config, mut cache: [bllama.backend.HeadCache], batch: bllama.model.Batch, kept: u64, layers: u64, n: u64)
 needs { Accelerator } fails { GpuError } {
-    let kv_dim = c.kv_heads * c.head_dim
-    let size = n * kv_dim * 2
+    let size = n * c.kv_heads * (c.head_dim + c.value_dim)
     let most = std.num.clamp(READ / size, 1, layers)
     let values: Vec<f32> = Vec.filled(most * size, 0.0f32)
     let first: u64 = 0
@@ -672,14 +797,15 @@ needs { Accelerator } fails { GpuError } {
         for l in first..first + count {
             let kind: u64 = if c.windowed[l] { 1 } else { 0 }
             let places: view Vec<u64> = batch.sights[kind].places
-            for h in 0..c.kv_heads {
+            let kv_heads = c.sizes[l].kv_heads
+            for h in 0..kv_heads {
                 for i in 0..n {
-                    let from = (l - first) * size + i * kv_dim + h * c.head_dim
+                    let from = (l - first) * size + (i * kv_heads + h) * c.head_dim
                     let to = places[i] * c.head_dim
-                    for e in 0..c.head_dim {
-                        cache[l * c.kv_heads + h].keys[to + e] = values[from + e]
-                        cache[l * c.kv_heads + h].values[to + e] = values[from + size / 2 + e]
-                    }
+                    for e in 0..c.head_dim { cache[l * c.kv_heads + h].keys[to + e] = values[from + e] }
+                    let from = (l - first) * size + n * kv_heads * c.head_dim + (i * kv_heads + h) * c.value_dim
+                    let to = places[i] * c.value_dim
+                    for e in 0..c.value_dim { cache[l * c.kv_heads + h].values[to + e] = values[from + e] }
                 }
             }
         }

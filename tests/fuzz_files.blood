@@ -245,14 +245,14 @@ fn Draft.weights(mut d: Draft, mut t: std.Tape, name: str, cols: u64, rows: u64,
     d.tensor(mut t, name, cols, rows, kind)
 }
 
-const ARCHITECTURES: [str; 63] = [
+const ARCHITECTURES: [str; 66] = [
     "llama", "qwen2moe", "qwen3moe", "qwen2", "qwen3", "gemma", "gemma2", "gemma3", "phi3", "smollm3", "mistral3", "granite", "granitemoe",
     "minicpm", "arcee", "olmo2", "olmoe", "exaone4", "seed_oss", "hunyuan-moe", "qwen",
     "stablelm", "nemotron", "phi2", "falcon", "gptneox", "command-r", "cohere2", "olmo", "plamo", "gpt2", "starcoder", "codeshell", "glm4",
     "chatglm", "bitnet", "dbrx", "bloom", "mpt", "refact", "jais", "starcoder2",
     "deepseek", "dots1", "glm4moe", "bailingmoe", "bailingmoe2", "ernie4_5-moe", "exaone-moe", "minimax-m2", "hy_v3", "arctic", "phimoe", "jais2",
     "plamo3", "gpt-oss", "afmoe", "grok", "cohere2moe", "smallthinker",
-    "plm", "minicpm3", "deepseek2",
+    "plm", "minicpm3", "deepseek2", "openelm", "deci", "apertus",
 ]
 
 /// Those that keep keys and values in a shorter vector.
@@ -264,7 +264,7 @@ const SHARES: [str; 13] = ["qwen2moe", "hunyuan-moe", "deepseek", "dots1", "glm4
 
 /// Those whose layers have one norm for both parts, and those whose networks have no gate.
 const ONE_NORM: [str; 7] = ["phi2", "falcon", "command-r", "cohere2", "cohere2moe", "plamo", "stablelm"]
-const NO_GATE: [str; 13] = ["arcee", "plm", "nemotron", "jais2", "starcoder2", "phi2", "falcon", "gptneox", "gpt2", "starcoder", "codeshell", "bloom", "mpt"]
+const NO_GATE: [str; 14] = ["apertus", "arcee", "plm", "nemotron", "jais2", "starcoder2", "phi2", "falcon", "gptneox", "gpt2", "starcoder", "codeshell", "bloom", "mpt"]
 
 /// Adds the weights of a norm, and maybe what it adds.
 fn Draft.norm(mut d: Draft, mut t: std.Tape, name: str, len: u64, biased: bool) {
@@ -312,9 +312,37 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
     if size == 47 { layers = 1 }
 
     d.set_word(mut t, "$arch.embedding_length", dim.to_u32())
-    d.set_word(mut t, "$arch.attention.head_count", heads.to_u32())
-    if kv_heads != heads || t.bool() { d.set_word(mut t, "$arch.attention.head_count_kv", kv_heads.to_u32()) }
-    d.set_word(mut t, "$arch.feed_forward_length", (if arch == "qwen" { hidden * 2 } else { hidden }).to_u32())
+    // Heads, those for keys and values, and the size of the network, which may differ between layers.
+    let sizes: Vec<(u64, u64, u64)> = Vec.filled(layers, (heads, kv_heads, hidden))
+    if (arch == "openelm" || arch == "deci") && t.pick(4) != 0 {
+        for l in 1..layers {
+            sizes[l] = match t.pick(if arch == "deci" { 6 } else { 3 }) {
+                0 => (heads, kv_heads, hidden),
+                1 => (heads * 2, heads, hidden * 2),
+                2 => (heads, heads, hidden),
+                3 => (0, 0, hidden),
+                4 => (heads, 0, hidden * 2),
+                _ => (heads, kv_heads, 0),
+            }
+        }
+        for (name, part) in [("attention.head_count", 0u64), ("attention.head_count_kv", 1), ("feed_forward_length", 2)] {
+            let all: Vec<u32> = []
+            for s in sizes { all.push((if part == 0 { s.0 } else if part == 1 { s.1 } else { s.2 }).to_u32()) }
+            let kind = if t.bool() { UINT32 } else { INT32 }
+            d.set_words(mut t, "$arch.$name", kind, all)
+        }
+    } else {
+        d.set_word(mut t, "$arch.attention.head_count", heads.to_u32())
+        if kv_heads != heads || t.bool() { d.set_word(mut t, "$arch.attention.head_count_kv", kv_heads.to_u32()) }
+        d.set_word(mut t, "$arch.feed_forward_length", (if arch == "qwen" { hidden * 2 } else { hidden }).to_u32())
+    }
+    if arch == "apertus" {
+        for name in ["alpha_n", "alpha_p", "beta", "eps"] {
+            let all: Vec<u32> = []
+            for _l in 0..layers { all.push(((t.pick(9).to_f32() - 4.0) / 3.0).to_bits()) }
+            if t.pick(4) == 0 { d.set_float(mut t, "xielu.$name", 0.5) } else { d.set_words(mut t, "xielu.$name", FLOAT32, all) }
+        }
+    }
     d.set_word(mut t, "$arch.block_count", layers.to_u32())
     let ctx = [8u32, 1u32, 2048u32, 1048576u32][t.pick(4)]
     d.set_word(mut t, "$arch.context_length", ctx)
@@ -389,10 +417,10 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
     let inner = heads * head_dim
     let kv_dim = kv_heads * head_dim
     let biases = t.pick(4) == 3
-    let centered = NO_GATE.to_vec().contains(arch) || arch == "dbrx" || arch == "jais"
+    let centered = NO_GATE.to_vec().contains(arch) || arch == "dbrx" || arch == "jais" || arch == "openelm"
     let norms_inputs = arch != "olmo2" && arch != "exaone4"
     let norms_queries = arch.starts_with("qwen3") || arch.starts_with("olmo") || arch == "gemma3" || arch == "exaone4" || arch == "hunyuan-moe"
-        || ["dots1", "bailingmoe2", "exaone-moe", "minimax-m2", "hy_v3", "plamo3", "afmoe"].to_vec().contains(arch) || (arch == "stablelm" || arch == "glm4moe") && t.bool()
+        || ["dots1", "bailingmoe2", "exaone-moe", "minimax-m2", "hy_v3", "plamo3", "afmoe", "openelm", "apertus"].to_vec().contains(arch) || (arch == "stablelm" || arch == "glm4moe") && t.bool()
     let norms_results = arch == "gemma2" || arch == "gemma3" || arch == "glm4" || arch == "plamo3" || arch == "afmoe" || arch == "grok" || !norms_inputs
     let shifts = t.bool()
     if (arch == "gpt2" || arch == "starcoder" || arch == "mpt" && t.bool()) && ctx <= 2048 { d.weights(mut t, "position_embd.weight", dim, ctx.to_u64(), kinds) }
@@ -408,6 +436,9 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
     let lead = if t.bool() { t.pick(layers) } else { 0 }
     for l in 0..layers {
         let mixed = experts > 0 && l >= lead
+        let (heads, kv_heads, hidden) = sizes[l]
+        hidden = std.num.max(hidden, 1)
+        let (inner, kv_dim) = (heads * head_dim, kv_heads * head_dim)
         let beside = arch == "arctic"
         if beside { d.norm(mut t, "blk.$l.ffn_norm_exps", dim, false) }
         if norms_inputs {
@@ -433,6 +464,8 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
                 d.stack(mut t, "blk.$l.attn_k_b.weight", still, rank, heads, bllama.quant.F32)
                 d.stack(mut t, "blk.$l.attn_v_b.weight", rank, head_dim, heads, bllama.quant.F16)
             } else { d.weights(mut t, "blk.$l.attn_kv_b.weight", rank, heads * (still + head_dim), plain) }
+        } else if kv_heads == 0 {
+            // A layer without attention.
         } else if (arch == "phi3" || arch == "qwen" || arch == "plamo3" || arch == "bailingmoe2" || centered) && t.pick(8) != 7 {
             d.weights(mut t, "blk.$l.attn_qkv.weight", dim, inner + 2 * kv_dim, kinds)
             if arch == "qwen" { d.tensor(mut t, "blk.$l.attn_qkv.bias", inner + 2 * kv_dim, 1, bllama.quant.F32) }
@@ -441,7 +474,7 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
             d.weights(mut t, "blk.$l.attn_k.weight", dim, kv_dim, kinds)
             d.weights(mut t, "blk.$l.attn_v.weight", dim, kv_dim, kinds)
         }
-        d.weights(mut t, "blk.$l.attn_output.weight", inner, dim, kinds)
+        d.weights(mut t, "blk.$l.attn_output.weight", if kv_heads == 0 { dim } else { inner }, dim, kinds)
         if arch == "afmoe" { d.weights(mut t, "blk.$l.attn_gate.weight", dim, inner, kinds) }
         let keeps = arch == "grok" && t.bool()
         if arch == "phi3" || arch == "glm4" || arch == "chatglm" || arch == "plamo3" {
@@ -495,7 +528,7 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
             d.tensor(mut t, if arch == "grok" { "blk.$l.attn_output_norm.weight" } else { "blk.$l.post_attention_norm.weight" }, dim, 1, bllama.quant.F32)
             d.tensor(mut t, "blk.$l.post_ffw_norm.weight", dim, 1, bllama.quant.F32)
         }
-        if biases {
+        if biases && kv_heads != 0 {
             d.tensor(mut t, "blk.$l.attn_q.bias", inner, 1, bllama.quant.F32)
             d.tensor(mut t, "blk.$l.attn_k.bias", kv_dim, 1, bllama.quant.F32)
             d.tensor(mut t, "blk.$l.attn_v.bias", kv_dim, 1, bllama.quant.F32)

@@ -288,8 +288,9 @@ def parse_gguf_bytes(data: bytes) -> dict[str, Any]:
     metadata: dict[str, Any] = {}
     for _ in range(kv_count):
         key = r.read_gguf_string(MAX_KEY_BYTES)
+        # The specification has no "-", but llama.cpp writes the names of some architectures with it.
         if not key or not all(
-            ch.isascii() and (ch.islower() or ch.isdigit() or ch in "._") for ch in key
+            ch.isascii() and (ch.islower() or ch.isdigit() or ch in "._-") for ch in key
         ):
             raise GgufParseError(f"Invalid metadata key format: {key!r}")
         if key in metadata:
@@ -1901,16 +1902,19 @@ def cmd_dump_libm(args: argparse.Namespace) -> int:
     bits = lambda v: struct.unpack("<I", struct.pack("<f", v))[0]  # noqa: E731
     f32 = lambda v: struct.unpack("<f", struct.pack("<f", v))[0]  # noqa: E731
     out: dict[str, list[list[int]]] = {}
-    for name in ("expf", "logf", "log2f", "powf"):
+    for name in ("expf", "logf", "log2f", "powf", "expm1f"):
         fn = getattr(libm, name)
         fn.restype = ctypes.c_float
         fn.argtypes = [ctypes.c_float] * (2 if name == "powf" else 1)
         fixed = [0.0, 1.0, float("inf"), 1e-45, 1e-40, 3.4e38, 0.6391771]
         if name == "expf":
             fixed += [-0.0, float("-inf"), 88.72283, 88.7229, -103.28, -103.97207, -103.98, -87.5, -1.420973, -1.1990571]
+        if name == "expm1f":
+            # Only for numbers that aren't positive.
+            fixed = [-0.0, float("-inf"), -1e-45, -1e-40, -3.4e38, -1.0, -17.328680, -20.0, -0.34657359]
         xs = [f32(x) for x in fixed]
         while len(xs) < 400:
-            xs.append(f32(-rng.expovariate(1 / 12) if name == "expf" else 2.0 ** rng.gauss(0, 12)))
+            xs.append(f32(-(2.0 ** rng.gauss(-3, 5)) if name == "expm1f" else -rng.expovariate(1 / 12) if name == "expf" else 2.0 ** rng.gauss(0, 12)))
         rows = []
         for x in xs:
             pair = [x] if name != "powf" else [x, f32(rng.choice([0.0, 1.0, -1.0, rng.gauss(0, 3)]))]
@@ -1969,7 +1973,15 @@ def cmd_dump_cache(args: argparse.Namespace) -> int:
         llm = Llama(model_path=model, n_ctx=256, logits_all=True, type_k=0, type_v=0, verbose=False)
         memory = llama_cpp.llama_get_memory(llm.ctx)
         steps = []
+        # llama.cpp divides by zero if it shifts a model with layers that have no keys.
+        shifts = True
+        if Path(model).stat().st_size < 100_000_000:
+            metadata = parse_gguf_bytes(Path(model).read_bytes())["metadata"]
+            counts = metadata.get(f"{metadata['general.architecture']}.attention.head_count_kv")
+            shifts = not isinstance(counts, list) or 0 not in counts
         for op, a, b in cache_script(rng, llm.n_ctx(), full=index == 0, short=short):
+            if op == "shift" and not shifts:
+                op, a, b = "truncate", min(a, llm.n_tokens), 0
             step: dict[str, Any] = {"op": op, "a": a, "b": b, "tokens": [], "logits_sha256": ""}
             if op == "eval":
                 digest = hashlib.sha256()
@@ -2350,7 +2362,7 @@ def main() -> int:
     sp.add_argument("--dump", help="Write some of llama.cpp's answers here for the unit tests")
     sp.set_defaults(func=cmd_text_suite)
 
-    sp = sub.add_parser("dump-libm", help="Dump the C library's expf, logf, log2f and powf")
+    sp = sub.add_parser("dump-libm", help="Dump the C library's expf, logf, log2f, powf and expm1f")
     sp.add_argument("-o", "--output", default=str(FIXTURES_DIR / "golden" / "ref_libm.json"))
     sp.set_defaults(func=cmd_dump_libm)
 

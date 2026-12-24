@@ -435,6 +435,16 @@ pub fn softmax_beside(mut x: [f32], padded: bool, sink: Option<f32>) {
     for v in mut x { v *= scale }
 }
 
+/// ggml's xIELU: a parabola for positive numbers and something like an exponential for the others.
+@derive(Copy)
+pub struct Curve { pub below: f32, pub above: f32, pub slope: f32, pub cap: f32 }
+
+pub fn bend_along(mut x: [f32], c: Curve) {
+    for v in mut x {
+        v = if v > 0.0 { std.f32.fma(c.above * v, v, c.slope * v) } else { std.f32.fma(bllama.mathf.expm1(std.f32.min(v, c.cap)) - v, c.below, c.slope * v) }
+    }
+}
+
 /// `gate_silu` as gpt-oss does it: neither goes beyond 7, and 1 is added to what the gates let through.
 pub fn gate_capped(mut gate: [f32], up: [f32]) {
     for i in 0..gate.len() {

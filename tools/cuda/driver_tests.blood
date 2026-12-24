@@ -154,6 +154,26 @@ fn compare_limits() needs { bllama.gpu.Accelerator, std.test.Asserts } fails { b
             if want.to_bits() != got[i].to_bits() { std.test.fail_msg("tanh of ${x[i]} is $want, not ${got[i]}") }
         }
     }
+    // Every kind of number that Apertus may bend, from -infinity to infinity.
+    let curve = bllama.backend.Curve { below: 1.25, above: 0.75, slope: 0.5, cap: 0.0001 }
+    let from: u32 = 0
+    while from < 0x7F800000 {
+        let x: Vec<f32> = Vec.with_capacity(most)
+        while x.len() < most && from < 0x7F800000 {
+            x.push(std.f32.from_bits(if x.len() % 8 == 0 { from } else { from | 0x80000000 }))
+            from += SPACING
+        }
+        bllama.gpu.Accelerator.write_floats(at, x)?
+        let args = [at, x.len(), curve.below.to_bits().to_u64(), curve.above.to_bits().to_u64(), curve.slope.to_bits().to_u64(), curve.cap.to_bits().to_u64()]
+        bllama.gpu.Accelerator.start("bend_along", ((x.len() + 127) / 128, 1), (128, 1), args)?
+        let got: Vec<f32> = Vec.filled(x.len(), 0.0f32)
+        bllama.gpu.Accelerator.read_floats(mut got, at)?
+        let want = x.clone()
+        bllama.backend.bend_along(mut want, curve)
+        for i in 0..x.len() {
+            if want[i].to_bits() != got[i].to_bits() && !(want[i].is_nan() && got[i].is_nan()) { std.test.fail_msg("${x[i]} bends to ${want[i]}, not ${got[i]}") }
+        }
+    }
     // Vectors of 7 values have no whole group of 8, so all of their gates are of the other kind.
     let gate: Vec<f32> = []
     for i in 0..16384 * 7u64 { gate.push((i.to_f32() - 57344.0) / 500.0) }
@@ -339,7 +359,9 @@ test "a GPU runs experts in some layers like the CPU" {
         let .Some(cuda) = open() else { return }
         provide { Nvidia(cuda) } {
             for name in ["deepseek", "dots1", "glm4moe", "bailingmoe2", "ernie4_5-moe", "exaone-moe", "minimax-m2", "hy_v3", "arctic", "phimoe", "jais2", "plamo3", "gpt-oss",
-                "afmoe", "afmoe-plain", "grok", "grok-2", "cohere2moe", "cohere2moe-joined", "smallthinker", "hy_v3-joined"] {
+                "afmoe", "afmoe-plain", "grok", "grok-2", "cohere2moe", "cohere2moe-joined", "smallthinker", "hy_v3-joined",
+                "minicpm3", "plm", "deepseek2-old", "deepseek2", "deepseek2-joined",
+                "openelm", "deci", "deci-tied", "apertus"] {
                 compare_file("arch/$name.gguf", 645)?
             }
         }

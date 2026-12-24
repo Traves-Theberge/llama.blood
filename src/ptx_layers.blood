@@ -5,7 +5,7 @@ namespace bllama.ptx
 
 /// Every program of this file.
 pub fn layers() -> str {
-    "${powers()}${measure()}${square()}${measure_long()}${normalize()}${by_vector("add_vector", "add")}${by_vector("mul_vector", "mul")}${scale()}${limit()}${tilt()}${square_positive()}${rotate()}${store()}${score()}${score_tile()}${peak()}${weigh()}${raise()}${total("total", false)}${total("total_beside", true)}${mix()}${mix_tile()}${gate("gate_silu", 4, silu())}${gate("gate_gelu", 4, gelu())}${gate("gate_capped", 4, capped())}${gate("gate_positive", 3, positive())}${gate("let_through", 3, opened())}"
+    "${powers()}${measure()}${square()}${measure_long()}${normalize()}${by_vector("add_vector", "add")}${by_vector("mul_vector", "mul")}${scale()}${limit()}${tilt()}${square_positive()}${bend_along()}${rotate()}${store()}${move_part()}${score()}${score_tile()}${peak()}${weigh()}${raise()}${total("total", false)}${total("total_beside", true)}${mix()}${mix_tile()}${gate("gate_silu", 4, silu())}${gate("gate_gelu", 4, gelu())}${gate("gate_capped", 4, capped())}${gate("gate_positive", 3, positive())}${gate("let_through", 3, opened())}"
 }
 
 /// `%f<to> = exp(%f<x>)` for 32-bit numbers, like `bllama.mathf.exp`. Changes `%f100` to `%f112` and `%r190` to `%r193`.
@@ -131,6 +131,23 @@ fn square_positive() -> str {
     kernel("square_positive", 2, b)
 }
 
+/// `bend_along(x, count, below, above, slope, cap)`: see `bllama.backend.bend_along`, and `bllama.mathf.expm1` for the middle.
+fn bend_along() -> str {
+    let b = "${place("%r1", "1")}${address("%d20", "%d0", "%r20", "4")}ld.global.f32 %f0, [%d20];\n"
+    for i in 0..4u64 { b.push("mov.b32 %f${10 + i}, %r${2 + i};\n") }
+    b.push("mul.rn.f32 %f14, %f12, %f0;\nmul.rn.f32 %f15, %f11, %f0;\nfma.rn.f32 %f15, %f15, %f0, %f14;\nmin.f32 %f1, %f0, %f13;\n")
+    let shift = double(6755399441055744.0)
+    b.push("cvt.f64.f32 %g0, %f1;\nmul.rn.f64 %g1, %g0, ${double(1.4426950408889634)};\nadd.rn.f64 %g1, %g1, $shift;\nsub.rn.f64 %g2, %g1, $shift;\n")
+    b.push("mul.rn.f64 %g3, %g2, ${double(0.6931471803691238)};\nsub.rn.f64 %g0, %g0, %g3;\nmul.rn.f64 %g3, %g2, ${double(1.9082149292705877e-10)};\nsub.rn.f64 %g0, %g0, %g3;\n")
+    b.push("mov.f64 %g4, ${double(bllama.mathf.EXPM1[11])};\n")
+    for i in 1..12u64 { b.push("mul.rn.f64 %g4, %g4, %g0;\nadd.rn.f64 %g4, %g4, ${double(bllama.mathf.EXPM1[11 - i])};\n") }
+    b.push("mul.rn.f64 %g5, %g0, %g0;\nmul.rn.f64 %g4, %g5, %g4;\nadd.rn.f64 %g4, %g0, %g4;\n")
+    b.push("mov.b64 %d21, %g1;\nadd.u64 %d21, %d21, 1023;\nshl.b64 %d21, %d21, 52;\nmov.b64 %g5, %d21;\n")
+    b.push("mul.rn.f64 %g4, %g5, %g4;\nsub.rn.f64 %g5, %g5, ${double(1.0)};\nadd.rn.f64 %g4, %g4, %g5;\ncvt.rn.f32.f64 %f2, %g4;\n")
+    b.push("setp.lt.f32 %p3, %f1, ${float(-20.0)};\nselp.f32 %f2, ${float(-1.0)}, %f2, %p3;\nsub.rn.f32 %f2, %f2, %f0;\nfma.rn.f32 %f2, %f2, %f10, %f14;\n")
+    kernel("bend_along", 6, "${b}setp.gt.f32 %p3, %f0, 0f00000000;\nselp.f32 %f0, %f15, %f2, %p3;\nst.global.f32 [%d20], %f0;\n")
+}
+
 /// `rotate(x, turns, vectors, pairs in each, pairs in a head, near, far, values in a head)`: see `bllama.backend.rotate`. `turns` has a head for
 /// each vector, with the cosine and the sine where the pair's two values are.
 fn rotate() -> str {
@@ -143,15 +160,22 @@ fn rotate() -> str {
     kernel("rotate", 8, b)
 }
 
-/// `store(k, v, keys, values, cells, vectors, heads, values in a head, stride)` puts each vector's keys and values into its cell.
-/// Keys are kept by head, cell and value, but values by head, value and cell, as `mix` reads them.
+/// `store_keys(k, keys, cells, vectors, heads, values in a head, stride)` and `store_values` put each vector's keys or values into its
+/// cell. Keys are kept by head, cell and value, but values by head, value and cell, as `mix` reads them.
 fn store() -> str {
-    let b = "mul.lo.u32 %r30, %r6, %r7;\n${place("%r30", "%r5")}mad.lo.u32 %r25, %r21, %r30, %r20;\ndiv.u32 %r26, %r20, %r7;\nrem.u32 %r27, %r20, %r7;\n"
-    b.push("${address("%d20", "%d0", "%r25", "4")}${address("%d21", "%d1", "%r25", "4")}${address("%d22", "%d4", "%r21", "4")}ld.global.u32 %r28, [%d22];\n")
-    b.push("mad.lo.u32 %r29, %r26, %r8, %r28;\nmad.lo.u32 %r29, %r29, %r7, %r27;\n${address("%d23", "%d2", "%r29", "4")}")
-    b.push("mad.lo.u32 %r29, %r20, %r8, %r28;\n${address("%d24", "%d3", "%r29", "4")}")
-    b.push("ld.global.f32 %f0, [%d20];\nst.global.f32 [%d23], %f0;\nld.global.f32 %f0, [%d21];\nst.global.f32 [%d24], %f0;\n")
-    kernel("store", 9, b)
+    let b = "mul.lo.u32 %r30, %r4, %r5;\n${place("%r30", "%r3")}mad.lo.u32 %r25, %r21, %r30, %r20;\n${address("%d20", "%d0", "%r25", "4")}"
+    b.push("${address("%d22", "%d2", "%r21", "4")}ld.global.u32 %r28, [%d22];\n")
+    let keys = "div.u32 %r26, %r20, %r5;\nrem.u32 %r27, %r20, %r5;\nmad.lo.u32 %r29, %r26, %r6, %r28;\nmad.lo.u32 %r29, %r29, %r5, %r27;\n"
+    let values = "mad.lo.u32 %r29, %r20, %r6, %r28;\n"
+    let end = "${address("%d23", "%d1", "%r29", "4")}ld.global.f32 %f0, [%d20];\nst.global.f32 [%d23], %f0;\n"
+    "${kernel("store_keys", 7, "$b$keys$end")}${kernel("store_values", 7, "$b$values$end")}"
+}
+
+/// `move_part(to, from, width, rows, stride of to, stride of from, repeats)` copies `width` values of each row. Each row of `from` goes
+/// into `repeats` rows of `to`.
+fn move_part() -> str {
+    let b = "${place("%r2", "%r3")}mad.lo.u32 %r25, %r21, %r4, %r20;\ndiv.u32 %r26, %r21, %r6;\nmad.lo.u32 %r26, %r26, %r5, %r20;\n"
+    kernel("move_part", 7, "$b${address("%d20", "%d0", "%r25", "4")}${address("%d21", "%d1", "%r26", "4")}ld.global.f32 %f0, [%d21];\nst.global.f32 [%d20], %f0;\n")
 }
 
 /// `score(scores, q, keys, reach, holes, vectors, heads, heads that share keys, values in a head, stride, cells, scale)`: the

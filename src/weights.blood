@@ -19,6 +19,9 @@ pub struct Matrix {
     pub stride: u64,
 }
 
+/// Stands for a matrix that a layer doesn't have.
+pub const NOTHING: Matrix = Matrix { span: gguf.Span { offset: 0, len: 0 }, kind: bllama.quant.F32, interleaved: false, stride: 0 }
+
 /// `count` rows from `first` on, as a matrix that rounds sums like the whole one.
 pub fn Matrix.rows(m: Matrix, first: u64, count: u64) -> Matrix {
     let span = gguf.Span { offset: m.span.offset + first * m.stride, len: count * m.stride }

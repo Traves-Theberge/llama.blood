@@ -203,6 +203,12 @@ MODELS: dict[str, dict] = {
                            "rope.scaling.original_context_length": 32, "attention.temperature_length": 16}},
     "deepseek2-joined": {"arch": "deepseek2", "kv": 1, "head_dim": 24, "turned": 8, "squeeze": (28, 32, 16), "absorbed": True, "experts": (8, 3), "joined": True,
                          "shared": 36, "ints": {"expert_feed_forward_length": 36, "expert_shared_count": 1}},
+    # Layers of different sizes ("sizes": heads, those for keys, and the network). Some of Deci's do less, and those without a network nothing.
+    "openelm": {"arch": "openelm", "head_dim": 16, "qk_norm": True, "fused": True, "sizes": [(2, 1, 64), (4, 2, 96), (6, 3, 160), (3, 3, 128)]},
+    "deci": {"arch": "deci", "own_output": True, "bias": "o",
+             "sizes": [(4, 2, 96), (4, 4, 160), (0, 0, 64), (4, 0, 96), (4, 1, 0), (0, 0, 0), (2, 1, 128)], "factors": {"rope_freqs": (1.0, 8.0)}},
+    "deci-tied": {"arch": "deci", "bias": "guqkvod"},
+    "apertus": {"arch": "apertus", "gate": False, "qk_norm": True, "own_output": True, "curves": True, "factors": {"rope_freqs": (1.0, 8.0)}},
     "smallthinker-plain": {"arch": "smallthinker", "own_output": True, "experts": (8, 3), "ints": {"expert_feed_forward_length": 36, "expert_gating_func": 1}},
 }
 
@@ -233,12 +239,25 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     w.add_context_length(256)
     w.add_embedding_length(dim)
     extra = m.get("extra", 0)
+    sizes = m.get("sizes")
+    if sizes:
+        m["layers"] = len(sizes)
     w.add_block_count(m["layers"] + extra)
     if extra:
         w.add_uint32(f"{m['arch']}.nextn_predict_layers", extra)
-    w.add_feed_forward_length(hidden * 2 if m["arch"] == "qwen" else hidden)
-    w.add_head_count(heads)
-    w.add_head_count_kv(kv)
+    if sizes:
+        w.add_head_count([a for a, _, _ in sizes])
+        w.add_head_count_kv([b for _, b, _ in sizes])
+        w.add_feed_forward_length([c for _, _, c in sizes])
+    else:
+        w.add_feed_forward_length(hidden * 2 if m["arch"] == "qwen" else hidden)
+        w.add_head_count(heads)
+        w.add_head_count_kv(kv)
+    if m.get("curves"):
+        w.add_xielu_alpha_n([0.3 + 0.2 * i for i in range(m["layers"])])
+        w.add_xielu_alpha_p([0.5 - 0.3 * i for i in range(m["layers"])])
+        w.add_xielu_beta([0.5 + 0.1 * i for i in range(m["layers"])])
+        w.add_xielu_eps([1e-4 if i % 2 else -0.1 for i in range(m["layers"])])
     if m.get("centers"):
         w.add_layer_norm_eps(1e-5)
     else:
@@ -318,8 +337,12 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     for i in range(m["layers"] + extra):
         b = f"blk.{i}."
         mixed = experts and i >= m.get("lead", 0)
+        if sizes:
+            heads, kv, hidden = sizes[i]
+            inner, kv_dim = heads * hd, kv * hd
         for key in m.get("pre", ["attn_norm", "ffn_norm"]):
-            norm(f"{b}{key}", dim)
+            if (heads or key != "attn_norm") and (hidden or key != "ffn_norm"):
+                norm(f"{b}{key}", dim)
         post = m.get("post", [])
         for key in ["post_attention_norm", "post_ffw_norm"] if post is True else post:
             norm(f"{b}{key}", dim, end=m.get("post_end", ".weight"))
@@ -350,6 +373,8 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
                 tensor(f"{b}attn_v_b.weight", heads, unpacked, rank, scale=s)
             else:
                 tensor(f"{b}attn_kv_b.weight", heads * (still + unpacked), rank, scale=s)
+        elif not kv:
+            pass
         elif m.get("fused"):
             tensor(f"{b}attn_qkv.weight", inner + 2 * kv_dim, dim, scale=s)
         else:
@@ -358,13 +383,14 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             tensor(f"{b}attn_v.weight", kv_dim, dim, scale=s)
         if m.get("merged", m["arch"] == "phi3"):
             tensor(f"{b}ffn_up.weight", hidden * 2, dim, scale=s)
-        elif not mixed or m.get("beside") or m.get("keeps"):
+        elif hidden and (not mixed or m.get("beside") or m.get("keeps")):
             # The network beside Arctic's experts is as wide as the vectors.
             wide = dim if m.get("beside") else hidden
             if m.get("gate", True):
                 tensor(f"{b}ffn_gate.weight", wide, dim, scale=s)
             tensor(f"{b}ffn_up.weight", wide, dim, scale=s)
-        tensor(f"{b}attn_output.weight", dim, heads * unpacked, scale=s)
+        if heads:
+            tensor(f"{b}attn_output.weight", dim, heads * unpacked if kv else dim, scale=s)
         if m.get("doors"):
             tensor(f"{b}attn_gate.weight", inner, dim, scale=s)
         if mixed:
@@ -383,7 +409,7 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
                 tensor(f"{b}ffn_down_exps.bias", experts, dim, scale=0.3)
             if "leaning" in m:
                 tensor(f"{b}exp_probs_b{m['leaning']}", experts, scale=0.1)
-        if not mixed or m.get("beside") or m.get("keeps"):
+        if hidden and (not mixed or m.get("beside") or m.get("keeps")):
             tensor(f"{b}ffn_down.weight", dim, dim if m.get("beside") else hidden, scale=s)
         if mixed and m.get("shared"):
             size = m["shared"]
@@ -392,10 +418,10 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             tensor(f"{b}ffn_gate_shexp.weight", size, dim, scale=s)
             tensor(f"{b}ffn_up_shexp.weight", size, dim, scale=s)
             tensor(f"{b}ffn_down_shexp.weight", dim, size, scale=s)
-        sizes = {"q": ("attn_q", inner), "k": ("attn_k", kv_dim), "v": ("attn_v", kv_dim), "o": ("attn_output", dim),
-                 "g": ("ffn_gate", hidden), "u": ("ffn_up", hidden), "d": ("ffn_down", dim), "a": ("attn_qkv", inner + 2 * kv_dim)}
+        biased = {"q": ("attn_q", inner), "k": ("attn_k", kv_dim), "v": ("attn_v", kv_dim), "o": ("attn_output", dim),
+                  "g": ("ffn_gate", hidden), "u": ("ffn_up", hidden), "d": ("ffn_down", dim), "a": ("attn_qkv", inner + 2 * kv_dim)}
         for letter in m.get("bias", ""):
-            tensor(f"{b}{sizes[letter][0]}.bias", sizes[letter][1], scale=0.3)
+            tensor(f"{b}{biased[letter][0]}.bias", biased[letter][1], scale=0.3)
     if m.get("answers"):
         w.add_classifier_output_labels(m["answers"])
         w.add_string("tokenizer.chat_template.rerank", "<|im_start|>Query: {query}\nDocument: {document}<|im_end|>\n")

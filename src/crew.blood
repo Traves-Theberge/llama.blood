@@ -246,10 +246,10 @@ fn Crew.attend(
     r: bllama.backend.Reach,
 ) -> bool {
     let count = cache.len()
-    if c.size == 1 || count == 1 || count > MAX_PARTS || r.cells * m.inner() < MIN_ATTENTION { return false }
+    if c.size == 1 || count < 2 || count > MAX_PARTS || r.cells * w.inner(m) < MIN_ATTENTION { return false }
     if c.taken.swap(true, .Acquire) { return false }
     defer c.taken.store(false, .Release)
-    let (width, wide) = (m.inner() / count, m.outer() / count)
+    let (width, wide) = (w.inner(m) / count, w.heads * m.value_dim / count)
     for h in 0..count {
         c.parts[h].with { mut p =>
             std.mem.swap(mut p.cache, mut cache[h])
@@ -258,10 +258,10 @@ fn Crew.attend(
             p.out.truncate(wide)
             p.out.reserve(wide - p.out.len())
             while p.out.len() < wide { p.out.push(0.0) }
-            p.heads = m.shape()
+            p.heads = m.shape(w.heads, w.kv_heads)
             p.sinks.clear()
             for s in w.sinks { p.sinks.push(s) }
-            p.first = h * (m.heads / count)
+            p.first = h * (w.heads / count)
             p.reach.cells = r.cells
             p.reach.holes.clear()
             for t in r.holes { p.reach.holes.push(t) }

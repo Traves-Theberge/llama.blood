@@ -132,6 +132,27 @@ pub fn tanh(x: f32) -> f32 {
     (if x < 0.0 { -r } else { r }).to_f32()
 }
 
+/// What `expm1` adds up after `r`, by powers.
+pub const EXPM1: [f64; 12] = [
+    0.5, 1.0 / 6.0, 1.0 / 24.0, 1.0 / 120.0, 1.0 / 720.0, 1.0 / 5040.0, 1.0 / 40320.0, 1.0 / 362880.0, 1.0 / 3628800.0, 1.0 / 39916800.0,
+    1.0 / 479001600.0, 1.0 / 6227020800.0,
+]
+
+/// `expm1f`, correctly rounded like glibc's, for numbers that aren't positive. Compared for every one of them.
+pub fn expm1(x: f32) -> f32 {
+    if x < -20.0 { return -1.0 }
+    if x == 0.0 { return x }
+    let wide = x.to_f64()
+    // The low bits of `shifted` are the power of 2.
+    let shifted = wide * 1.4426950408889634 + 6755399441055744.0
+    let k = shifted - 6755399441055744.0
+    let r = wide - k * 0.6931471803691238 - k * 1.9082149292705877e-10
+    let sum = EXPM1[11]
+    for i in 1..12u64 { sum = sum * r + EXPM1[11 - i] }
+    let power = std.f64.from_bits(std.u64.wrapping_add(shifted.to_bits(), 1023) << 52)
+    (power * (r + r * r * sum) + (power - 1.0)).to_f32()
+}
+
 /// For 56 slices of 1/16 from 7/16 on: a polynomial of the seventh degree around the slice's middle.
 pub const ERF: [f64; 448] = [
     0.4926134732179379, 0.905793136775116, -0.4245905328608717, -0.16924650407296887, 0.18119731439766232, 0.016799455750244524, -0.05092353101494468, 0.0028189848078158763,
