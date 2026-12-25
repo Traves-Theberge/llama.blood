@@ -88,6 +88,14 @@
 <td style="text-align: left"><code>-t 8</code></td>
 </tr>
 <tr>
+<td style="text-align: left">Guess ahead from repeats in the text</td>
+<td style="text-align: left"><code>--spec-type ngram-simple</code></td>
+</tr>
+<tr>
+<td style="text-align: left">Guess ahead with a draft model</td>
+<td style="text-align: left"><code>--model-draft small.gguf</code></td>
+</tr>
+<tr>
 <td style="text-align: left">Context size</td>
 <td style="text-align: left"><code>-c 4096</code></td>
 </tr>
@@ -97,6 +105,81 @@
 </tr>
 </tbody>
 </table></div>
+<h2 id="guessing-ahead">Guessing ahead</h2>
+<p>With <code>--spec-type</code> or <code>--model-draft</code>, the program guesses several tokens and lets the model check them at once (speculative decoding). The text stays the same, down to the last bit of every logit, also with a seed. Only the time changes, and wrong guesses cost some.</p>
+<ul>
+<li><strong><code>--spec-type ngram-simple</code></strong> needs no second model. It guesses what followed the same words earlier, so it helps when a reply repeats parts of the prompt, as in edited code or quotes. <code>--spec-ngram-simple-size-n</code> (12) sets how many tokens must match, and <code>--spec-ngram-simple-size-m</code> (48) the most to guess.</li>
+<li><strong>Four more ways to guess from repeats</strong> work like llama.cpp&#39;s and make the same guesses:</li>
+</ul>
+<div class="scroll" tabindex="0"><table>
+<thead>
+<tr>
+<th style="text-align: left"><code>--spec-type</code></th>
+<th style="text-align: left">Guesses</th>
+<th style="text-align: left">Options</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left"><code>ngram-map-k</code></td>
+<td style="text-align: left">what followed the same tokens earlier, and only as much of it as was right the last time</td>
+<td style="text-align: left"><code>--spec-ngram-map-k-size-n</code> (12 tokens must match), <code>-size-m</code> (at most 48)</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>ngram-map-k4v</code></td>
+<td style="text-align: left">the same, but only what came up at least twice as often as everything else there</td>
+<td style="text-align: left"><code>--spec-ngram-map-k4v-size-n</code> (12), <code>-size-m</code> (48), <code>-min-hits</code> (1)</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>ngram-mod</code></td>
+<td style="text-align: left">token by token from a table of 16 MiB, which remembers earlier texts too</td>
+<td style="text-align: left"><code>--spec-ngram-mod-n-match</code> (24), <code>-n-min</code> (48), <code>-n-max</code> (64)</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>ngram-cache</code></td>
+<td style="text-align: left">up to 8 tokens, from counts of what followed the last 1 to 4 tokens</td>
+<td style="text-align: left">the <a href="../../docs/server/">server</a> can keep the counts in a file</td>
+</tr>
+</tbody>
+</table></div>
+<ul>
+<li><strong>Several at once</strong>, such as <code>--spec-type ngram-mod,draft-mtp</code>: each is asked in the order above until one has a guess, and the model for guesses comes last.</li>
+<li><strong><code>--model-draft FILE</code></strong> takes a smaller model with the same vocabulary, or one made for the main model: EAGLE-3, Gemma 4 Assistant or DFlash. <code>--spec-draft-n-max</code> (3) sets the most to guess. The second model runs on the CPU, and with one of those three, so does the main model.</li>
+<li><strong><code>--spec-type draft-mtp</code></strong> uses the last layers of the model itself, if its file has some for that (multi-token prediction). <a href="../../docs/models/#limits">Which architectures</a>. <code>--spec-draft-n-max</code> sets the most to guess, and the model runs on the CPU. How much faster it makes a full-size model hasn&#39;t been measured.</li>
+</ul>
+<p>How much it helps depends on the model, the text and the threads. Time for 200 tokens, against no guessing (medians of 8 pairs, AMD Ryzen AI 7 350):</p>
+<div class="scroll" tabindex="0"><table>
+<thead>
+<tr>
+<th style="text-align: left">Main model</th>
+<th style="text-align: left">Guesses from</th>
+<th style="text-align: left">8 threads</th>
+<th style="text-align: left">1 thread</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left">stories110M Q8_0</td>
+<td style="text-align: left">stories15M Q8_0</td>
+<td style="text-align: left">1.40 times as fast</td>
+<td style="text-align: left">1.04</td>
+</tr>
+<tr>
+<td style="text-align: left">Qwen3 0.6B Q8_0, repeating code</td>
+<td style="text-align: left"><code>ngram-simple</code>, 4 tokens must match</td>
+<td style="text-align: left">1.09</td>
+<td style="text-align: left">1.02</td>
+</tr>
+<tr>
+<td style="text-align: left">Llama 3.2 1B Q4_K_M, repeating code</td>
+<td style="text-align: left"><code>ngram-simple</code>, 4 tokens must match</td>
+<td style="text-align: left">1.05</td>
+<td style="text-align: left">0.96</td>
+</tr>
+</tbody>
+</table></div>
+<p>So use it with several threads, and try it on your own text first.</p>
+<p>At the end, it tells on stderr how many guesses were right. <code>inkling2</code> and T5 models don&#39;t guess.</p>
 <h2 id="sampling">Sampling</h2>
 <p>The defaults are those of llama.cpp: <code>--temp 0.8</code>, <code>--top-k 40</code>, <code>--top-p 0.95</code>, <code>--min-p 0.05</code>.</p>
 <div class="scroll" tabindex="0"><table>

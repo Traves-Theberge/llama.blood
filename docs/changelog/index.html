@@ -39,16 +39,33 @@
 <ul>
 <li>A website, written by a Blood program from this repository&#39;s documentation: a landing page, a demo in the browser that can also show a malicious file being blocked, documentation, a search of the supported models, and comparisons with llama.cpp, Ollama and LM Studio. Its blood is simulated in Blood too: it runs from the top of every page around the text, down to a pool in the footer. Build it with <code>bash tools/site/build.sh</code>. It is at <a href="https://traves-theberge.github.io/llama.blood/">https://traves-theberge.github.io/llama.blood/</a>.</li>
 <li>A <a href="../../getting-started/">getting started guide</a> for Linux and Windows.</li>
-<li>The last 3 architectures, so all 178 of llama.cpp&#39;s run: <code>eagle3</code>, <code>gemma4-assistant</code> and <code>dflash</code>, with DFlash 2, DSpark and LiliCorr. They are draft models, which guess the next tokens for another model. The command line and the server don&#39;t use them yet.</li>
-<li><code>draft-suite</code> in the parity harness, which compares the guesses of draft models with llama.cpp&#39;s.</li>
+<li>The last 3 architectures, so all 178 of llama.cpp&#39;s run: <code>eagle3</code>, <code>gemma4-assistant</code> and <code>dflash</code>, with DFlash 2, DSpark and LiliCorr. They are draft models, which guess the next tokens for another model.</li>
+<li>Speculative decoding: <code>--spec-type ngram-simple</code> and <code>--model-draft</code> guess several tokens at once, in the command line and the server. The text stays the same. The second model can also be an EAGLE-3, Gemma 4 Assistant or DFlash model made for the main one. The server reports guesses in <code>timings</code>, <code>/slots</code> and <code>/metrics</code>, like <code>llama-server</code>. <code>--spec-draft-n-max</code>, llama.cpp&#39;s name, replaces <code>--draft-max</code>, which was there for a few hours.</li>
+<li><code>--spec-type draft-mtp</code>: models of 18 architectures, all that llama.cpp can do it for, guess the next tokens with their own last layers (multi-token prediction), in the command line and the server. The guesses are llama.cpp&#39;s, bit for bit, and the text stays the same.</li>
+<li><code>--spec-type</code> also has <code>ngram-map-k</code>, <code>ngram-map-k4v</code>, <code>ngram-mod</code> and <code>ngram-cache</code>, which make the same guesses as in llama.cpp, and takes several types at once, separated by commas. The server reads and writes llama.cpp&#39;s files of counts with <code>--lookup-cache-static</code> and <code>--lookup-cache-dynamic</code>.</li>
+<li>Models with recurrent layers, such as Mamba, RWKV and Qwen3.5, and DeepSeek 4 can guess ahead too.</li>
+<li>The server remembers places in a conversation for models with recurrent layers, such as Mamba, RWKV and Qwen3.5, and goes back to one of them when a prompt differs. Before, it read the whole prompt again. As many tokens are kept as in <code>llama-server</code>; <code>--ctx-checkpoints</code> and <code>--checkpoint-min-step</code> set how many places there are.</li>
+<li>Four more weight formats, so all that llama.cpp can run: <code>NVFP4</code>, <code>Q1_0</code>, <code>Q2_0</code> and <code>F8_E4M3</code>. They run on the CPU.</li>
+<li>Matrices with a scale, also in <code>bitnet</code> files, and matrices that were turned with a Hadamard transform before they were rounded (<code>prism.hadamard</code>).</li>
+<li><code>grok</code> files that use YaRN only in part, and <code>nemotron_h_moe</code> files whose layers have different numbers of experts, such as Nemotron 3 Puzzle.</li>
+<li><code>draft-suite</code> in the parity harness, which compares the guesses of draft models with llama.cpp&#39;s, also for models that guess for themselves.</li>
 </ul>
 <h3 id="changed">Changed</h3>
+<ul>
+<li>The benchmarks say that llama.cpp ran without flash attention, which isn&#39;t its default, and also compare with the default. That reads prompts 1.2 to 1.8 times as fast as <code>llama.blood</code>.</li>
+<li>A request to the server gets at most the context that the model was trained with, like in <code>llama-server</code>, even if <code>--ctx</code> is higher.</li>
+<li>Damaged model files can no longer ask for memory for attention heads and layers that they don&#39;t have.</li>
+<li>The parity harness uses the YaRN settings of the file. <code>llama-cpp-python</code> replaced some of them with its own before.</li>
+<li>Prompts of 5 to about 200 tokens are read faster on several threads, with the same bits: up to 2.3 times as fast on 8. Batches of up to 32 tokens used only one thread before.</li>
+<li>Small models generate text faster on several threads, with the same bits: stories15M Q8_0 1.16 times as fast on 8, larger models about 1.03 to 1.05.</li>
+</ul>
+<h3 id="changed-1">Changed</h3>
 <ul>
 <li>Shortened the README, which now has the same sections as llama.cpp&#39;s. The benchmarks moved to <code>docs/PERFORMANCE.md</code>, the speed plan to <code>docs/SPEED_PLAN.md</code>, and the code map and plans to <code>docs/DEVELOPMENT.md</code>.</li>
 <li>Rewrote the <code>--help</code> texts and the pages of the command line and the server, in llama.cpp&#39;s terms.</li>
 </ul>
 <h2 id="2026-12-24">2026-12-24</h2>
-<h3 id="changed-1">Changed</h3>
+<h3 id="changed-2">Changed</h3>
 <ul>
 <li><strong>Renamed everything to <code>llama.blood</code>.</strong> The programs are now <code>llama-blood-cli</code>, <code>llama-blood-server</code>, <code>llama-blood-diffusion-cli</code> and <code>llama-blood-bench</code>. Build targets start with <code>llama_blood_</code>, variables with <code>LLAMA_BLOOD_</code>, and the harness is <code>parity/llama_blood_parity.py</code>. The old names no longer work.</li>
 <li>Rewrote the README, and gave the command line, the server, the models and development their own pages.</li>
@@ -80,7 +97,7 @@
 <li>Fuzz tests: 20 million generated files, without a crash.</li>
 <li><code>bench-suite</code>, which compares speed with <code>llama-bench</code> and records it for each commit.</li>
 </ul>
-<h3 id="changed-2">Changed</h3>
+<h3 id="changed-3">Changed</h3>
 <ul>
 <li>Faster kernels, prompts read in batches, and threads that share attention, all with the same bits.</li>
 <li>Moved to Blood 0.0.21.</li>

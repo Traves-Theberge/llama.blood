@@ -117,7 +117,7 @@ The server only listens on 127.0.0.1, and has no TLS or API keys. To expose it, 
 <tr>
 <td style="text-align: left"><code>-c, --ctx</code></td>
 <td style="text-align: left"><code>0</code></td>
-<td style="text-align: left">size of the context of each request, rounded up to a multiple of 256 (0 = loaded from model)</td>
+<td style="text-align: left">size of the context of each request, rounded up to a multiple of 256, at most what the model was trained with (0 = loaded from model)</td>
 </tr>
 <tr>
 <td style="text-align: left"><code>--context-shift</code></td>
@@ -140,6 +140,86 @@ The server only listens on 127.0.0.1, and has no TLS or API keys. To expose it, 
 <td style="text-align: left">maximum number of layers to run on an NVIDIA GPU; stops at what fits</td>
 </tr>
 <tr>
+<td style="text-align: left"><code>--model-draft</code></td>
+<td style="text-align: left">–</td>
+<td style="text-align: left">path to a draft model for speculative decoding</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--spec-draft-n-max</code></td>
+<td style="text-align: left"><code>3</code></td>
+<td style="text-align: left">maximum number of tokens to draft with --model-draft or draft-mtp</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--spec-type</code></td>
+<td style="text-align: left"><code>none</code></td>
+<td style="text-align: left">comma-separated types of speculative decoding: none, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache, draft-mtp, or the draft-... type of --model-draft, which implies it</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--spec-ngram-simple-size-n</code></td>
+<td style="text-align: left"><code>12</code></td>
+<td style="text-align: left">tokens that must match for ngram-simple</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--spec-ngram-simple-size-m</code></td>
+<td style="text-align: left"><code>48</code></td>
+<td style="text-align: left">max tokens that ngram-simple guesses at once</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--spec-ngram-map-k-size-n</code></td>
+<td style="text-align: left"><code>12</code></td>
+<td style="text-align: left">tokens that must match for ngram-map-k</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--spec-ngram-map-k-size-m</code></td>
+<td style="text-align: left"><code>48</code></td>
+<td style="text-align: left">max tokens that ngram-map-k guesses at once</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--spec-ngram-map-k-min-hits</code></td>
+<td style="text-align: left"><code>1</code></td>
+<td style="text-align: left">how often a match must come up before ngram-map-k guesses; llama.cpp reads it but doesn&#39;t use it, and neither does this</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--spec-ngram-map-k4v-size-n</code></td>
+<td style="text-align: left"><code>12</code></td>
+<td style="text-align: left">tokens that must match for ngram-map-k4v</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--spec-ngram-map-k4v-size-m</code></td>
+<td style="text-align: left"><code>48</code></td>
+<td style="text-align: left">max tokens that ngram-map-k4v guesses at once</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--spec-ngram-map-k4v-min-hits</code></td>
+<td style="text-align: left"><code>1</code></td>
+<td style="text-align: left">how often a match must come up before ngram-map-k4v guesses</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--spec-ngram-mod-n-match</code></td>
+<td style="text-align: left"><code>24</code></td>
+<td style="text-align: left">tokens that must match for ngram-mod</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--spec-ngram-mod-n-min</code></td>
+<td style="text-align: left"><code>48</code></td>
+<td style="text-align: left">fewest tokens that ngram-mod guesses at once</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--spec-ngram-mod-n-max</code></td>
+<td style="text-align: left"><code>64</code></td>
+<td style="text-align: left">max tokens that ngram-mod guesses at once</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--lookup-cache-static</code></td>
+<td style="text-align: left">–</td>
+<td style="text-align: left">path to a static lookup cache for ngram-cache (not updated)</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--lookup-cache-dynamic</code></td>
+<td style="text-align: left">–</td>
+<td style="text-align: left">path to a dynamic lookup cache for ngram-cache (updated when the server stops)</td>
+</tr>
+<tr>
 <td style="text-align: left"><code>--parallel</code></td>
 <td style="text-align: left"><code>1</code></td>
 <td style="text-align: left">number of server slots</td>
@@ -148,6 +228,16 @@ The server only listens on 127.0.0.1, and has no TLS or API keys. To expose it, 
 <td style="text-align: left"><code>--cache-ram</code></td>
 <td style="text-align: left"><code>8192</code></td>
 <td style="text-align: left">maximum prompt cache size in MiB (0 = disabled, -1 = as many tokens as one context)</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--ctx-checkpoints</code></td>
+<td style="text-align: left"><code>32</code></td>
+<td style="text-align: left">maximum number of context checkpoints per slot, for recurrent models such as Mamba (0 = disabled)</td>
+</tr>
+<tr>
+<td style="text-align: left"><code>--checkpoint-min-step</code></td>
+<td style="text-align: left"><code>8192</code></td>
+<td style="text-align: left">minimum number of tokens between context checkpoints</td>
 </tr>
 <tr>
 <td style="text-align: left"><code>--slot-prompt-similarity</code></td>
@@ -248,6 +338,8 @@ The server only listens on 127.0.0.1, and has no TLS or API keys. To expose it, 
 </table></div>
 <h2 id="images-and-audio">Images and audio</h2>
 <p>Start with <code>--mmproj FILE</code>. Send PNG or JPEG images as <code>data:</code> URLs, and WAV, FLAC or MP3 as <code>input_audio</code>. The server doesn&#39;t fetch image URLs.</p>
+<h2 id="speculative-decoding">Speculative decoding</h2>
+<p><code>--spec-type</code> and <code>--model-draft</code> can make replies faster without changing them. <a href="../../docs/cli/#guessing-ahead">How it works</a>. EAGLE-3, Gemma 4 Assistant and DFlash models, and <code>draft-mtp</code>, need the main model on the CPU. They don&#39;t draft after a slot is restored from a file, or after an image or audio.</p>
 
 <p class="small"><a href="https://github.com/Traves-Theberge/llama.blood/blob/main/tools/server/README.md">Edit this page on GitHub</a></p>
 </article>
