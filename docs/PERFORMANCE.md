@@ -1,17 +1,17 @@
-# Making bllama faster without changing a bit
+# Making llama.blood faster without changing a bit
 
 The aim is more speed in pure Blood, with logits that stay **bit-identical** to llama.cpp. There is no "fast mode" with slightly different results. A step that changes one bit is dropped, however fast it is.
 
 ## Where we are
 
-Share of llama.cpp's speed, from the `bench-suite` record for `eb80d40` (stories15M and stories110M, AMD Ryzen AI 7 350):
+Share of llama.cpp's speed, from the `bench-suite` record for `8763b36` (stories15M and stories110M, AMD Ryzen AI 7 350):
 
 | Work | 1 thread | 8 threads |
 | :--- | :--- | :--- |
-| Generation, empty context | 83–113% | 88–113% |
-| Generation, 512 tokens of context | 80–115% | 87–102% |
-| Prompt, empty context | 85–112% | 83–98% |
-| Prompt, 512 tokens of context | 88–115% | 91–113% |
+| Generation, empty context | 97–120% | 88–100% |
+| Generation, 512 tokens of context | 98–107% | 79–112% |
+| Prompt, empty context | 84–102% | 75–94% |
+| Prompt, 512 tokens of context | 91–113% | 90–116% |
 
 Generation is about level, so this plan is about **prompts**. At `a66a9cc`, their time on 1 thread went to:
 
@@ -79,7 +79,7 @@ One step per commit, in this order. Shares are re-measured after each step, and 
 
 **What `bench-suite` gets wrong.** Two things to know when reading its ratios:
 
-- With context already filled, llama.cpp's first repeat is slower than its later ones and ours isn't: 10,480 then 11,476 tokens per second for prompts of stories15M F32 on 8 threads, against 10,246 and 10,166 for bllama (medians of 6 runs). The suite takes 2 repeats per run, so for that work it reports llama.cpp about 5% too slow. Against the later repeats, bllama is at about 0.9 times its speed, not level.
+- With context already filled, llama.cpp's first repeat is slower than its later ones and ours isn't: 10,480 then 11,476 tokens per second for prompts of stories15M F32 on 8 threads, against 10,246 and 10,166 for llama.blood (medians of 6 runs). The suite takes 2 repeats per run, so for that work it reports llama.cpp about 5% too slow. Against the later repeats, llama.blood is at about 0.9 times its speed, not level.
 - A single record can be an outlier. The one for `8763b36` has 1.155 for that same work, where the five before it have 0.92 to 0.99. So the check failed for `4889f82` at 0.962, and that commit has no record. Both programs in turns, 20 rounds, 8 threads: `4889f82` at 0.991 times the speed of `8763b36` (6 wins of 20), so any slowdown is about 1%, not the 17% that the check saw.
 
 **Keep or drop.** A step stays only if every exactness check passes, the new program wins at least 8 of 10 pairs on the work it targets, and no other format, thread count or generation speed falls by more than the noise between two runs of the same program. Otherwise it is reverted and listed below with its numbers.

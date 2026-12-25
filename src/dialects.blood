@@ -2,29 +2,29 @@
 /// OpenAI's `/v1/responses`.
 ///
 /// Follows `tools/server/server-chat.cpp` in llama.cpp, whose error texts these are.
-namespace bllama.server
+namespace llama.blood.server
 
 /// An object with these fields.
-fn made(move fields: Vec<(str, bllama.json.Json)>) -> bllama.json.Json {
-    let out: Vec<bllama.json.Field> = []
-    for (key, value) in move fields { out.push(bllama.json.Field { key, value }) }
+fn made(move fields: Vec<(str, llama.blood.json.Json)>) -> llama.blood.json.Json {
+    let out: Vec<llama.blood.json.Field> = []
+    for (key, value) in move fields { out.push(llama.blood.json.Field { key, value }) }
     .Object(out)
 }
 
-fn text_part(move text: bllama.json.Json) -> bllama.json.Json { made([("type", .Text("text")), ("text", text)]) }
+fn text_part(move text: llama.blood.json.Json) -> llama.blood.json.Json { made([("type", .Text("text")), ("text", text)]) }
 
-fn image_part(move url: bllama.json.Json) -> bllama.json.Json { made([("type", .Text("image_url")), ("image_url", made([("url", url)]))]) }
+fn image_part(move url: llama.blood.json.Json) -> llama.blood.json.Json { made([("type", .Text("image_url")), ("image_url", made([("url", url)]))]) }
 
-fn call_part(id: str, name: str, args: str) -> bllama.json.Json {
+fn call_part(id: str, name: str, args: str) -> llama.blood.json.Json {
     made([("id", .Text(id.clone())), ("type", .Text("function")), ("function", made([("name", .Text(name.clone())), ("arguments", .Text(args.clone()))]))])
 }
 
-fn result_message(id: str, move content: bllama.json.Json) -> bllama.json.Json {
+fn result_message(id: str, move content: llama.blood.json.Json) -> llama.blood.json.Json {
     made([("role", .Text("tool")), ("tool_call_id", .Text(id.clone())), ("content", content)])
 }
 
 /// Adds llama.cpp's own parameters, which these APIs give apart from theirs.
-fn add_extras(mut out: bllama.json.Json, body: bllama.json.Json) {
+fn add_extras(mut out: llama.blood.json.Json, body: llama.blood.json.Json) {
     if body.get("extra_params") is .Some(.Object(fields)) { for f in fields { out.set(f.key, f.value.clone()) } }
 }
 
@@ -45,7 +45,7 @@ fn steady(text: str) -> str {
 }
 
 /// The image of a block, if its source is of a known type.
-fn image_of(block: bllama.json.Json) -> std.Option<bllama.json.Json> {
+fn image_of(block: llama.blood.json.Json) -> std.Option<llama.blood.json.Json> {
     let source = object_of(block, "source")
     match text_or(source, "type", "") {
         "base64" => .Some(image_part(.Text("data:${text_or(source, "media_type", "image/jpeg")};base64,${text_or(source, "data", "")}"))),
@@ -55,13 +55,13 @@ fn image_of(block: bllama.json.Json) -> std.Option<bllama.json.Json> {
 }
 
 /// What a tool gave. Only texts become one text.
-fn result_of(block: bllama.json.Json) -> bllama.json.Json {
+fn result_of(block: llama.blood.json.Json) -> llama.blood.json.Json {
     let .Some(content) = value_of(block, "content") else { return .Text("") }
     match content {
         .Text(_) => content.clone(),
         .List(items) => {
             let whole = ""
-            let parts: Vec<bllama.json.Json> = []
+            let parts: Vec<llama.blood.json.Json> = []
             let only_text = true
             for item in items {
                 match text_or(item, "type", "") {
@@ -88,10 +88,10 @@ fn result_of(block: bllama.json.Json) -> bllama.json.Json {
 }
 
 /// Adds the messages that one of Anthropic's with a list of blocks becomes.
-fn add_blocks(mut out: Vec<bllama.json.Json>, role: str, blocks: [bllama.json.Json]) {
-    let content: Vec<bllama.json.Json> = []
-    let calls: Vec<bllama.json.Json> = []
-    let results: Vec<bllama.json.Json> = []
+fn add_blocks(mut out: Vec<llama.blood.json.Json>, role: str, blocks: [llama.blood.json.Json]) {
+    let content: Vec<llama.blood.json.Json> = []
+    let calls: Vec<llama.blood.json.Json> = []
+    let results: Vec<llama.blood.json.Json> = []
     let reasoning = ""
     for block in blocks {
         match text_or(block, "type", "") {
@@ -113,8 +113,8 @@ fn add_blocks(mut out: Vec<bllama.json.Json>, role: str, blocks: [bllama.json.Js
 }
 
 /// Rewrites a request to `/v1/messages`.
-pub fn from_anthropic(body: bllama.json.Json) -> bllama.json.Json fails { ApiError } {
-    let messages: Vec<bllama.json.Json> = []
+pub fn from_anthropic(body: llama.blood.json.Json) -> llama.blood.json.Json fails { ApiError } {
+    let messages: Vec<llama.blood.json.Json> = []
     if value_of(body, "system") is .Some(system) {
         let whole = ""
         match system {
@@ -138,9 +138,9 @@ pub fn from_anthropic(body: bllama.json.Json) -> bllama.json.Json fails { ApiErr
     let out = made([("messages", .List(messages))])
 
     if body.get("tools") is .Some(.List(items)) {
-        let tools: Vec<bllama.json.Json> = []
+        let tools: Vec<llama.blood.json.Json> = []
         for t in items {
-            let schema: bllama.json.Json = if t.get("input_schema") is .Some(s) { s.to_owned() } else { .Object([]) }
+            let schema: llama.blood.json.Json = if t.get("input_schema") is .Some(s) { s.to_owned() } else { .Object([]) }
             let function = made([("name", .Text(text_or(t, "name", ""))), ("description", .Text(text_or(t, "description", ""))), ("parameters", schema)])
             let tool = made([("type", .Text("function")), ("function", function)])
             if t.get("defer_loading") is .Some(later) { tool.set("defer_loading", later.to_owned()) }
@@ -168,17 +168,17 @@ pub fn from_anthropic(body: bllama.json.Json) -> bllama.json.Json fails { ApiErr
 
 // OpenAI's responses.
 
-fn has_text(j: bllama.json.Json, key: str) -> bool { j.get(key) is .Some(.Text(_)) }
+fn has_text(j: llama.blood.json.Json, key: str) -> bool { j.get(key) is .Some(.Text(_)) }
 
-fn has_list(j: bllama.json.Json, key: str) -> bool { j.get(key) is .Some(.List(_)) }
+fn has_list(j: llama.blood.json.Json, key: str) -> bool { j.get(key) is .Some(.List(_)) }
 
-fn field_of(j: bllama.json.Json, key: str) -> bllama.json.Json { if j.get(key) is .Some(v) { v.to_owned() } else { .Null } }
+fn field_of(j: llama.blood.json.Json, key: str) -> llama.blood.json.Json { if j.get(key) is .Some(v) { v.to_owned() } else { .Null } }
 
-fn list_at(j: bllama.json.Json, key: str) -> Vec<bllama.json.Json> { if j.get(key) is .Some(.List(items)) { items.clone() } else { [] } }
+fn list_at(j: llama.blood.json.Json, key: str) -> Vec<llama.blood.json.Json> { if j.get(key) is .Some(.List(items)) { items.clone() } else { [] } }
 
 /// The parts of what a user or the system said.
-fn input_parts(items: [bllama.json.Json]) -> Vec<bllama.json.Json> fails { ApiError } {
-    let out: Vec<bllama.json.Json> = []
+fn input_parts(items: [llama.blood.json.Json]) -> Vec<llama.blood.json.Json> fails { ApiError } {
+    let out: Vec<llama.blood.json.Json> = []
     for item in items {
         match text_or(item, "type", "") {
             "input_text" => {
@@ -197,8 +197,8 @@ fn input_parts(items: [bllama.json.Json]) -> Vec<bllama.json.Json> fails { ApiEr
 }
 
 /// The parts of what the model said.
-fn output_parts(items: [bllama.json.Json]) -> Vec<bllama.json.Json> fails { ApiError } {
-    let out: Vec<bllama.json.Json> = []
+fn output_parts(items: [llama.blood.json.Json]) -> Vec<llama.blood.json.Json> fails { ApiError } {
+    let out: Vec<llama.blood.json.Json> = []
     for item in items {
         match text_or(item, "type", "") {
             "output_text" | "input_text" => {
@@ -216,8 +216,8 @@ fn output_parts(items: [bllama.json.Json]) -> Vec<bllama.json.Json> fails { ApiE
 }
 
 /// The parts of what a tool gave.
-fn tool_parts(items: [bllama.json.Json]) -> Vec<bllama.json.Json> fails { ApiError } {
-    let out: Vec<bllama.json.Json> = []
+fn tool_parts(items: [llama.blood.json.Json]) -> Vec<llama.blood.json.Json> fails { ApiError } {
+    let out: Vec<llama.blood.json.Json> = []
     for item in items {
         if !item.has("type") { fail invalid("Output of tool call missing 'type' field") }
         let part = item.clone()
@@ -236,7 +236,7 @@ fn tool_parts(items: [bllama.json.Json]) -> Vec<bllama.json.Json> fails { ApiErr
 }
 
 /// Adds one item of the input. What the model said, thought and called one after another is one message.
-fn add_item(mut out: Vec<bllama.json.Json>, given: bllama.json.Json) fails { ApiError } {
+fn add_item(mut out: Vec<llama.blood.json.Json>, given: llama.blood.json.Json) fails { ApiError } {
     let item = given.clone()
     if has_text(item, "content") { item.set("content", .List([made([("text", field_of(given, "content")), ("type", .Text("input_text"))])])) }
     let last = out.len()
@@ -272,7 +272,7 @@ fn add_item(mut out: Vec<bllama.json.Json>, given: bllama.json.Json) fails { Api
             out.push(made([("role", .Text("assistant")), ("tool_calls", .List([call]))]))
         }
     } else if kind == "function_call_output" && has_text(item, "call_id") && (has_text(item, "output") || has_list(item, "output")) {
-        let content: bllama.json.Json = if has_text(item, "output") { field_of(item, "output") } else { .List(tool_parts(list_at(item, "output"))?) }
+        let content: llama.blood.json.Json = if has_text(item, "output") { field_of(item, "output") } else { .List(tool_parts(list_at(item, "output"))?) }
         out.push(result_message(text_or(item, "call_id", ""), content))
     } else if kind == "reasoning" && has_list(item, "summary") {
         if !has_list(item, "content") { fail invalid("item['content'] is not an array") }
@@ -291,9 +291,9 @@ fn add_item(mut out: Vec<bllama.json.Json>, given: bllama.json.Json) fails { Api
 }
 
 /// The functions among the tools. Others have no equivalent in chats.
-fn functions_of(tools: bllama.json.Json) -> Vec<bllama.json.Json> fails { ApiError } {
+fn functions_of(tools: llama.blood.json.Json) -> Vec<llama.blood.json.Json> fails { ApiError } {
     let .List(items) = tools else { fail invalid("'tools' must be an array of objects") }
-    let out: Vec<bllama.json.Json> = []
+    let out: Vec<llama.blood.json.Json> = []
     for t in items {
         if text_or(t, "type", "") != "function" { continue }
         let function = t.clone()
@@ -305,7 +305,7 @@ fn functions_of(tools: bllama.json.Json) -> Vec<bllama.json.Json> fails { ApiErr
 }
 
 /// The `response_format` for the field `text`, if it asks for one.
-fn format_of(text: bllama.json.Json) -> std.Option<bllama.json.Json> fails { ApiError } {
+fn format_of(text: llama.blood.json.Json) -> std.Option<llama.blood.json.Json> fails { ApiError } {
     if !text.is_object() { fail invalid("'text' must be an object") }
     let .Some(format) = text.get("format") else { return .None }
     if !format.is_object() { fail invalid("'text.format' must be an object") }
@@ -322,11 +322,11 @@ fn format_of(text: bllama.json.Json) -> std.Option<bllama.json.Json> fails { Api
 }
 
 /// Rewrites a request to `/v1/responses`.
-pub fn from_responses(body: bllama.json.Json) -> bllama.json.Json fails { ApiError } {
+pub fn from_responses(body: llama.blood.json.Json) -> llama.blood.json.Json fails { ApiError } {
     let .Some(input) = body.get("input") else { fail invalid("'input' is required") }
     if !text_or(body, "previous_response_id", "").is_empty() { fail invalid("llama.cpp does not support 'previous_response_id'.") }
     let out = body.clone()
-    let messages: Vec<bllama.json.Json> = []
+    let messages: Vec<llama.blood.json.Json> = []
     if body.has("instructions") { messages.push(made([("role", .Text("system")), ("content", .Text(text_or(body, "instructions", "")))])) }
     match input {
         .Text(_) => messages.push(made([("role", .Text("user")), ("content", input.to_owned())])),

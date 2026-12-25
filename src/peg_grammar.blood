@@ -1,12 +1,12 @@
 /// The grammars that keep a model to what a parser can read, the same as llama.cpp's.
-namespace bllama.peg
+namespace llama.blood.peg
 
 const DEEP: u64 = 512
 
 /// The rules and tokens that a grammar needs.
 struct Needed { rules: Set<str>, tokens: Vec<u32> }
 
-struct Maker { w: bllama.schema.Writer, needed: Needed, depth: u64 }
+struct Maker { w: llama.blood.schema.Writer, needed: Needed, depth: u64 }
 
 fn joined(parts: [Vec<u8>], between: str) -> Vec<u8> {
     let out: Vec<u8> = []
@@ -18,15 +18,15 @@ fn joined(parts: [Vec<u8>], between: str) -> Vec<u8> {
 }
 
 /// The grammar of the whole parser. If `lazy`, that of its tool calls, for a grammar that starts at the first of them.
-pub fn Parser.grammar(mut p: Parser, lazy: bool) -> Vec<u8> fails { PegError, bllama.schema.SchemaError } {
-    let m = Maker { w: bllama.schema.Writer.new(std.mem.take(mut p.docs)), needed: Needed { rules: Set.new(), tokens: [] }, depth: 0 }
+pub fn Parser.grammar(mut p: Parser, lazy: bool) -> Vec<u8> fails { PegError, llama.blood.schema.SchemaError } {
+    let m = Maker { w: llama.blood.schema.Writer.new(std.mem.take(mut p.docs)), needed: Needed { rules: Set.new(), tokens: [] }, depth: 0 }
     p.write_grammar(mut m, lazy)?
     let text = m.w.finish()?
     p.docs = std.mem.take(mut m.w.docs)
     text
 }
 
-fn Parser.write_grammar(mut p: Parser, mut m: Maker, lazy: bool) fails { PegError, bllama.schema.SchemaError } {
+fn Parser.write_grammar(mut p: Parser, mut m: Maker, lazy: bool) fails { PegError, llama.blood.schema.SchemaError } {
     let names = p.rules.keys()
     names.sort()
     let triggers: Vec<(str, u32, u32, u32)> = []
@@ -65,7 +65,7 @@ fn Parser.write_grammar(mut p: Parser, mut m: Maker, lazy: bool) fails { PegErro
         }
     }
     if lazy && scans {
-        let starts = bllama.trie.Trie.new()
+        let starts = llama.blood.trie.Trie.new()
         let rests: Vec<str> = []
         for i in 0..triggers.len() {
             let (name, _id, start, rest) = triggers[i]
@@ -129,7 +129,7 @@ fn Parser.is_compound(p: Parser, m: Maker, id: u32, sequences: bool) -> bool {
     }
 }
 
-fn Parser.term(p: Parser, mut m: Maker, id: u32, sequences: bool) -> Vec<u8> fails { PegError, bllama.schema.SchemaError } {
+fn Parser.term(p: Parser, mut m: Maker, id: u32, sequences: bool) -> Vec<u8> fails { PegError, llama.blood.schema.SchemaError } {
     let text = p.gbnf_of(mut m, id)?
     if text.is_empty() && sequences || !p.is_compound(m, id, sequences) { return text }
     let out: Vec<u8> = ['(']
@@ -155,7 +155,7 @@ fn times(move out: Vec<u8>, least: i64, most: i64) -> Vec<u8> {
     out
 }
 
-fn Parser.gbnf_of(p: Parser, mut m: Maker, id: u32) -> Vec<u8> fails { PegError, bllama.schema.SchemaError } {
+fn Parser.gbnf_of(p: Parser, mut m: Maker, id: u32) -> Vec<u8> fails { PegError, llama.blood.schema.SchemaError } {
     m.depth += 1
     if m.depth > DEEP { fail PegError { why: "parser is nested more than ${DEEP} levels deep" } }
     let text = p.write_part(mut m, id)?
@@ -163,7 +163,7 @@ fn Parser.gbnf_of(p: Parser, mut m: Maker, id: u32) -> Vec<u8> fails { PegError,
     text
 }
 
-fn Parser.write_part(p: Parser, mut m: Maker, id: u32) -> Vec<u8> fails { PegError, bllama.schema.SchemaError } {
+fn Parser.write_part(p: Parser, mut m: Maker, id: u32) -> Vec<u8> fails { PegError, llama.blood.schema.SchemaError } {
     match p.parts[id.to_u64()] {
         .Empty | .Start | .End | .Ahead(_) | .NotAhead(_) => [],
         .Any => ['.'],
@@ -288,7 +288,7 @@ struct Symbols { chars: Vec<u64>, tokens: Vec<u32> }
 
 fn Symbols.new() -> Symbols { Symbols { chars: [], tokens: [] } }
 
-fn Symbols.add(mut s: Symbols, symbol: u64) { if symbol >= bllama.trie.TOKEN { s.tokens.push((symbol - bllama.trie.TOKEN).to_u32()) } else { s.chars.push(symbol) } }
+fn Symbols.add(mut s: Symbols, symbol: u64) { if symbol >= llama.blood.trie.TOKEN { s.tokens.push((symbol - llama.blood.trie.TOKEN).to_u32()) } else { s.chars.push(symbol) } }
 
 fn Symbols.write(s: Symbols, mut out: Vec<str>, next: str) {
     let tail = if next.is_empty() { "" } else { " $next" }
@@ -308,10 +308,10 @@ fn state_name(prefix: str, state: u32) -> str { if state == 0 { prefix.clone() }
 
 /// Rules for a text without any of the trie's patterns, or, if there are `rests`, for a text up to the first pattern
 /// and then the rest that belongs to it. Gives the name of the first rule.
-fn write_scan(mut m: Maker, prefix: str, trie: bllama.trie.Trie, rests: std.Option<Vec<str>>, optional: bool) -> str fails { bllama.schema.SchemaError } {
-    let a = bllama.trie.Automaton.of(trie.clone())
+fn write_scan(mut m: Maker, prefix: str, trie: llama.blood.trie.Trie, rests: std.Option<Vec<str>>, optional: bool) -> str fails { llama.blood.schema.SchemaError } {
+    let a = llama.blood.trie.Automaton.of(trie.clone())
     let only_tokens = true
-    for s in a.alphabet { if s < bllama.trie.TOKEN { only_tokens = false } }
+    for s in a.alphabet { if s < llama.blood.trie.TOKEN { only_tokens = false } }
     for q in 0..a.count() {
         if a.is_end(q) { continue }
         let going: Vec<(u32, Symbols)> = []
@@ -363,7 +363,7 @@ fn write_scan(mut m: Maker, prefix: str, trie: bllama.trie.Trie, rests: std.Opti
 }
 
 /// What follows each pattern that ends at a state, and whether nothing follows one of them.
-fn rests_at(a: bllama.trie.Automaton, from: u32, rests: [str]) -> (Vec<str>, bool) {
+fn rests_at(a: llama.blood.trie.Automaton, from: u32, rests: [str]) -> (Vec<str>, bool) {
     let out: Vec<str> = []
     let stops = false
     let state = from

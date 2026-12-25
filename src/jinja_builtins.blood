@@ -1,5 +1,5 @@
 /// The functions, tests and filters of Jinja templates, as in llama.cpp's `common/jinja/value.cpp`.
-namespace bllama.jinja
+namespace llama.blood.jinja
 
 const GLOBALS: [str; 38] = [
     "raise_exception", "dict", "namespace", "strftime_now", "range", "tojson", "test_is_boolean", "test_is_callable", "test_is_odd",
@@ -540,13 +540,13 @@ fn text_method(mut h: Heap, name: str, a: Args) -> u32 fails { Stop } {
             let base = if h.is_undefined(given) { 10 } else { low_half(h.as_int(given)?) }
             if base != 0 && (base < 2 || base > 36) { fail wrong("int() base must be 0 or between 2 and 36") }
             let text = h.bytes(of)?
-            let n = if bllama.c_numbers.whole(text, base.to_u64()) is .Some(n) { n } else if h.is_undefined(otherwise) { 0 } else { h.as_int(otherwise)? }
+            let n = if llama.blood.c_numbers.whole(text, base.to_u64()) is .Some(n) { n } else if h.is_undefined(otherwise) { 0 } else { h.as_int(otherwise)? }
             h.int(n)?
         },
         "float" => {
             let otherwise = a.pick(h, "default", 1)
             let text = h.bytes(of)?
-            let x = if bllama.c_numbers.fraction(text) is .Some(x) { x } else if h.is_undefined(otherwise) { 0.0 } else { h.as_float(otherwise)? }
+            let x = if llama.blood.c_numbers.fraction(text) is .Some(x) { x } else if h.is_undefined(otherwise) { 0.0 } else { h.as_float(otherwise)? }
             h.float(x)?
         },
         "string" => {

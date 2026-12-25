@@ -2,7 +2,7 @@
 ///
 /// These come in a GGUF file of their own, which llama.cpp calls `mmproj`. The kind supported here is SigLIP
 /// with the projector of Idefics 3, as in SmolVLM.
-namespace bllama.vision
+namespace llama.blood.vision
 
 /// The longest side of a tile.
 const MOST_SIDE: u64 = 8192
@@ -18,11 +18,11 @@ pub struct Encoder {
     merge: u64,
     /// The size of the vectors, which must be that of the text model's.
     pub out_width: u64,
-    patches: Dense, positions: Vec<f32>, tower: Tower, projector: bllama.weights.Matrix,
+    patches: Dense, positions: Vec<f32>, tower: Tower, projector: llama.blood.weights.Matrix,
 }
 
-/// Reads the settings of an `mmproj` file, which `bllama.loader.open_vision` checked, and finds its tensors.
-pub fn Encoder.load(file: [u8], info: gguf.Info, threads: u64) -> Encoder fails { bllama.model.ModelError } {
+/// Reads the settings of an `mmproj` file, which `llama.blood.loader.open_vision` checked, and finds its tensors.
+pub fn Encoder.load(file: [u8], info: gguf.Info, threads: u64) -> Encoder fails { llama.blood.model.ModelError } {
     let kind = gguf.get_str(file, "clip.vision.projector_type") ?? (gguf.get_str(file, "clip.projector_type") ?? "")
     if !(gguf.get_bool(file, "clip.has_vision_encoder") ?? false) || kind != "idefics3" { fail .Unsupported }
     if !(gguf.get_bool(file, "clip.use_gelu") ?? false) { fail .Unsupported }
@@ -36,7 +36,7 @@ pub fn Encoder.load(file: [u8], info: gguf.Info, threads: u64) -> Encoder fails 
     // With fewer patches, ggml computes attention in another way.
     if across * across < CELLS { fail .Unsupported }
 
-    let tower = Tower.load(file, info, "vision", "v", .Table(bllama.backend.gelu_table()), true, threads)?
+    let tower = Tower.load(file, info, "vision", "v", .Table(llama.blood.backend.gelu_table()), true, threads)?
     let width = tower.width
     let .Some(end) = gguf.find_tensor(file, info, "mm.model.fc.weight") else { fail .MissingTensor }
     let out_width = end.dims[1]
@@ -56,15 +56,15 @@ pub fn Encoder.vectors(e: Encoder) -> u64 {
 }
 
 /// The first three numbers of a list.
-fn three(file: [u8], name: str) -> [f32; 3] fails { bllama.model.ModelError } {
+fn three(file: [u8], name: str) -> [f32; 3] fails { llama.blood.model.ModelError } {
     let .Some(list) = gguf.get_array_info(file, name) else { fail .MissingKey }
     if list.count < 3 || list.elem_type.to_u32() != 6 { fail .Unsupported }
     let at = list.data_offset
-    [bllama.quant.f32_le(file, at), bllama.quant.f32_le(file, at + 4), bllama.quant.f32_le(file, at + 8)]
+    [llama.blood.quant.f32_le(file, at), llama.blood.quant.f32_le(file, at + 4), llama.blood.quant.f32_le(file, at + 8)]
 }
 
 /// Turns a tile into vectors for the text model. `file` is what the encoder was opened with.
-pub fn Encoder.encode(e: Encoder, file: [u8], tile: bllama.image.Picture) -> Vec<f32> needs { std.tasks.Tasks, bllama.backend.ComputeBackend } {
+pub fn Encoder.encode(e: Encoder, file: [u8], tile: llama.blood.image.Picture) -> Vec<f32> needs { std.tasks.Tasks, llama.blood.backend.ComputeBackend } {
     assert(tile.width == e.side && tile.height == e.side)
     let x = e.tower.apply(file, e.patches, e.cut_patches(tile))
     for i in 0..x.len() { x[i] += e.positions[i] }
@@ -73,7 +73,7 @@ pub fn Encoder.encode(e: Encoder, file: [u8], tile: bllama.image.Picture) -> Vec
 }
 
 /// The pixels of each patch: all of its reds, then the greens and the blues. ggml rounds them to F16.
-fn Encoder.cut_patches(e: Encoder, tile: bllama.image.Picture) -> Vec<f32> {
+fn Encoder.cut_patches(e: Encoder, tile: llama.blood.image.Picture) -> Vec<f32> {
     let levels: Vec<f32> = Vec.with_capacity(768)
     for c in 0..3u64 { for v in 0..256u32 { levels.push(((v.to_f32() / 255.0 - e.mean[c]) / e.spread[c]).to_f16().to_f32()) } }
     let across = e.side / e.patch

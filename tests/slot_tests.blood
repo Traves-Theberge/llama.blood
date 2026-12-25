@@ -1,5 +1,5 @@
 /// Tests of which slot a prompt gets, and of conversations kept in memory.
-namespace bllama.slot_tests
+namespace llama.blood.slot_tests
 
 /// A small model without a chat template.
 const SMALL: str = "stories15M-q4_0.gguf"
@@ -8,36 +8,36 @@ const GEMMA: str = "gemma-3-270m-it-Q8_0.gguf"
 
 struct Quiet {}
 
-impl bllama.server.Listener for Quiet {
-    fn halt(_q: Quiet, _now: u64) -> std.Option<bllama.server.Halt> { .None }
+impl llama.blood.server.Listener for Quiet {
+    fn halt(_q: Quiet, _now: u64) -> std.Option<llama.blood.server.Halt> { .None }
     fn hurry(mut _q: Quiet, _index: u64) -> bool { false }
-    fn progress(mut _q: Quiet, _index: u64, _p: bllama.server.Progress, _so_far: std.Option<bllama.server.Ending>) {}
-    fn text(mut _q: Quiet, _index: u64, _piece: bllama.server.Piece) fails { bllama.server.ApiError } {}
-    fn done(mut _q: Quiet, _index: u64, _e: bllama.server.Ending, _verbose: str) fails { bllama.server.ApiError } {}
+    fn progress(mut _q: Quiet, _index: u64, _p: llama.blood.server.Progress, _so_far: std.Option<llama.blood.server.Ending>) {}
+    fn text(mut _q: Quiet, _index: u64, _piece: llama.blood.server.Piece) fails { llama.blood.server.ApiError } {}
+    fn done(mut _q: Quiet, _index: u64, _e: llama.blood.server.Ending, _verbose: str) fails { llama.blood.server.ApiError } {}
 }
 
 /// Gives up after a few tokens.
 struct Leaver { left: u64 }
 
-impl bllama.server.Listener for Leaver {
-    fn halt(l: Leaver, _now: u64) -> std.Option<bllama.server.Halt> { if l.left == 0 { .Some(.Cancelled) } else { .None } }
+impl llama.blood.server.Listener for Leaver {
+    fn halt(l: Leaver, _now: u64) -> std.Option<llama.blood.server.Halt> { if l.left == 0 { .Some(.Cancelled) } else { .None } }
     fn hurry(mut _l: Leaver, _index: u64) -> bool { false }
-    fn progress(mut _l: Leaver, _index: u64, _p: bllama.server.Progress, _so_far: std.Option<bllama.server.Ending>) {}
-    fn text(mut l: Leaver, _index: u64, _piece: bllama.server.Piece) fails { bllama.server.ApiError } { if l.left > 0 { l.left -= 1 } }
-    fn done(mut _l: Leaver, _index: u64, _e: bllama.server.Ending, _verbose: str) fails { bllama.server.ApiError } {}
+    fn progress(mut _l: Leaver, _index: u64, _p: llama.blood.server.Progress, _so_far: std.Option<llama.blood.server.Ending>) {}
+    fn text(mut l: Leaver, _index: u64, _piece: llama.blood.server.Piece) fails { llama.blood.server.ApiError } { if l.left > 0 { l.left -= 1 } }
+    fn done(mut _l: Leaver, _index: u64, _e: llama.blood.server.Ending, _verbose: str) fails { llama.blood.server.ApiError } {}
 }
 
-fn engine(name: str) -> bllama.server.Engine
-needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bllama.server.EngineError } {
-    bllama.server.Engine.load(bllama.testing_tests.model(name)?, name, 256, false, bllama.server.ChatOptions.standard(), bllama.strftime.Moment.now())?
+fn engine(name: str) -> llama.blood.server.Engine
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, llama.blood.server.EngineError } {
+    llama.blood.server.Engine.load(llama.blood.testing_tests.model(name)?, name, 256, false, llama.blood.server.ChatOptions.standard(), llama.blood.strftime.Moment.now())?
 }
 
-fn job(e: bllama.server.Engine, prompt: str, more: str) -> bllama.server.Job fails { bllama.server.ApiError } {
-    let body = "{\"prompt\":${bllama.json.quoted(prompt)},\"temperature\":0,\"n_predict\":6$more}"
+fn job(e: llama.blood.server.Engine, prompt: str, more: str) -> llama.blood.server.Job fails { llama.blood.server.ApiError } {
+    let body = "{\"prompt\":${llama.blood.json.quoted(prompt)},\"temperature\":0,\"n_predict\":6$more}"
     e.read_text(std.bytes.of_str(body), .Raw, 7, std.bytes.of_str("key"))?.jobs[0].clone()
 }
 
-fn take(mut r: bllama.server.Rack, prompt: [u32], count: u64, wanted: std.Option<u64>) -> Vec<bllama.server.Slot> fails { std.NotFound } {
+fn take(mut r: llama.blood.server.Rack, prompt: [u32], count: u64, wanted: std.Option<u64>) -> Vec<llama.blood.server.Slot> fails { std.NotFound } {
     let .Some(slots) = r.take(prompt, count, wanted) else { fail std.NotFound {} }
     slots
 }
@@ -45,8 +45,8 @@ fn take(mut r: bllama.server.Rack, prompt: [u32], count: u64, wanted: std.Option
 /// What a request gets: the slot, how many tokens were cached, and the text.
 struct Served { slot: u64, cached: u64, text: str }
 
-fn serve(e: bllama.server.Engine, mut r: bllama.server.Rack, prompt: str, more: str) -> Served
-needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { bllama.server.ApiError, bllama.server.GenerateError, std.NotFound } {
+fn serve(e: llama.blood.server.Engine, mut r: llama.blood.server.Rack, prompt: str, more: str) -> Served
+needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fails { llama.blood.server.ApiError, llama.blood.server.GenerateError, std.NotFound } {
     let j = job(e, prompt, more)?
     let slots = take(mut r, j.prompt, j.request.replies, j.request.slot)?
     let id = slots[0].id
@@ -61,9 +61,9 @@ const DOG: str = "The dog ran quickly over the green hill to find his little blu
 const SUN: str = "Every morning Lily looked at the sun and asked her mother why it was so warm."
 
 test "a prompt gets the slot that has most of it, or else an empty one, or the one used longest ago" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
         let e = engine(SMALL)?
-        let r = bllama.server.Rack.new(e, 2, .Nothing, 0.1)
+        let r = llama.blood.server.Rack.new(e, 2, .Nothing, 0.1)
         let cat = serve(e, mut r, CAT, "")?
         assert cat.slot == 0 && cat.cached == 0
         // Nothing in common but the start: the empty slot.
@@ -89,11 +89,11 @@ test "a prompt gets the slot that has most of it, or else an empty one, or the o
 
 /// Whether a conversation that lost its slot comes back as it was, when there is room to keep it.
 fn comes_back(name: str) -> bool
-needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend }
-fails { std.sys.IoError, bllama.server.EngineError, bllama.server.ApiError, bllama.server.GenerateError, std.NotFound } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend }
+fails { std.sys.IoError, llama.blood.server.EngineError, llama.blood.server.ApiError, llama.blood.server.GenerateError, std.NotFound } {
     let e = engine(name)?
-    let r = bllama.server.Rack.new(e, 1, .Bytes(1073741824), 0.1)
-    let bare = bllama.server.Rack.new(e, 1, .Nothing, 0.1)
+    let r = llama.blood.server.Rack.new(e, 1, .Bytes(1073741824), 0.1)
+    let bare = llama.blood.server.Rack.new(e, 1, .Nothing, 0.1)
     let first = serve(e, mut r, CAT, "")?
     let _ = serve(e, mut bare, CAT, "")?
     let _ = serve(e, mut r, DOG, "")?
@@ -106,31 +106,31 @@ fails { std.sys.IoError, bllama.server.EngineError, bllama.server.ApiError, blla
 }
 
 test "a conversation that lost its slot comes back from memory with the same reply" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
         assert comes_back(SMALL)?
         assert comes_back(GEMMA)?
     }
 }
 
 test "the oldest conversations go when there is no more room" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
         let e = engine(SMALL)?
         // Room for about two of them.
         let one = serve_size(e)?
-        let r = bllama.server.Rack.new(e, 1, .Bytes(one * 5 / 2), 0.1)
+        let r = llama.blood.server.Rack.new(e, 1, .Bytes(one * 5 / 2), 0.1)
         for p in [CAT, DOG, SUN, "A tiny bird sang a new song for all of the people in the old town today."] { let _ = serve(e, mut r, p, "")? }
         // The bird has the slot, the sun and the dog are kept.
         assert serve(e, mut r, CAT, "")?.cached < 5
-        let r = bllama.server.Rack.new(e, 1, .Bytes(10), 0.1)
+        let r = llama.blood.server.Rack.new(e, 1, .Bytes(10), 0.1)
         for p in [CAT, DOG] { let _ = serve(e, mut r, p, "")? }
         assert serve(e, mut r, CAT, "")?.cached < 5
     }
 }
 
 /// The bytes that the cat's conversation takes.
-fn serve_size(e: bllama.server.Engine) -> u64
-needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { bllama.server.ApiError, bllama.server.GenerateError, std.NotFound } {
-    let r = bllama.server.Rack.new(e, 1, .Nothing, 0.1)
+fn serve_size(e: llama.blood.server.Engine) -> u64
+needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fails { llama.blood.server.ApiError, llama.blood.server.GenerateError, std.NotFound } {
+    let r = llama.blood.server.Rack.new(e, 1, .Nothing, 0.1)
     let _ = serve(e, mut r, CAT, "")?
     let slots = take(mut r, [1], 1, .None)?
     let size = slots[0].session.saved_bytes(slots[0].held())
@@ -139,51 +139,51 @@ needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { 
 }
 
 test "a request for several replies that is given up leaves nothing wrong behind" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
         let e = engine(SMALL)?
         e.chat.replies = 2
-        let slots: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 0), bllama.server.Slot.new(e, 1)]
+        let slots: Vec<llama.blood.server.Slot> = [llama.blood.server.Slot.new(e, 0), llama.blood.server.Slot.new(e, 1)]
         let quiet = Quiet {}
         // Slot 1 gets the dog, then a part of a reply to the cat.
-        let dog: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 1)]
+        let dog: Vec<llama.blood.server.Slot> = [llama.blood.server.Slot.new(e, 1)]
         let want = std.text.from_utf8_lossy(e.generate(mut dog, job(e, DOG, "")?, mut quiet)?[0].written.text)
         slots[1] = dog[0].clone()
         let leaver = Leaver { left: 4 }
         let halted = (try e.generate(mut slots, job(e, CAT, ",\"n\":2")?, mut leaver)).is_err()
         assert halted
-        let second: Vec<bllama.server.Slot> = [slots[1].clone()]
+        let second: Vec<llama.blood.server.Slot> = [slots[1].clone()]
         let done = e.generate(mut second, job(e, DOG, "")?, mut quiet)?
         assert std.text.from_utf8_lossy(done[0].written.text) == want
     }
 }
 
 test "slot numbers are read like llama-server's" {
-    for (text, want) in [("0", 0i64), ("12", 12), ("-1", -1), ("+3x", 3), (" 4", 4)] { assert bllama.server.slot_number(text)? == want }
+    for (text, want) in [("0", 0i64), ("12", 12), ("-1", -1), ("+3x", 3), (" 4", 4)] { assert llama.blood.server.slot_number(text)? == want }
     for text in ["", "x", "-", "99999999999", "2147483648"] {
-        let refused = try { let _ = bllama.server.slot_number(text)?; false } catch { bllama.server.ApiError { .. } => true }
+        let refused = try { let _ = llama.blood.server.slot_number(text)?; false } catch { llama.blood.server.ApiError { .. } => true }
         assert refused
     }
     // 2^64 - 1 is a multiple of 3, but not of 4.
     for (id, slots, want) in [(0i64, 1u64, 0u64), (7, 3, 1), (-1, 3, 0), (-2, 3, 2), (-1, 4, 3), (-5, 4, 3), (-2147483648, 1, 0)] {
-        assert bllama.server.slot_place(id, slots) == want
+        assert llama.blood.server.slot_place(id, slots) == want
     }
 }
 
 test "file names lead nowhere else" {
-    for name in ["a", "a.bin", "talk 1.bin", "\u{e9}.bin", ".hidden"] { assert bllama.server.is_file_name(name) }
-    for name in ["", ".", "..", "a..b", "a/b", "a\\b", "a:b", "a\n", "a ", " a", "a.", "a\u{0}b", "a\u{2215}b", "x".repeat(256)] { assert !bllama.server.is_file_name(name) }
+    for name in ["a", "a.bin", "talk 1.bin", "\u{e9}.bin", ".hidden"] { assert llama.blood.server.is_file_name(name) }
+    for name in ["", ".", "..", "a..b", "a/b", "a\\b", "a:b", "a\n", "a ", " a", "a.", "a\u{0}b", "a\u{2215}b", "x".repeat(256)] { assert !llama.blood.server.is_file_name(name) }
 }
 
 test "only whole files of the same model are read" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
         let e = engine(SMALL)?
-        let r = bllama.server.Rack.new(e, 1, .Nothing, 0.0)
+        let r = llama.blood.server.Rack.new(e, 1, .Nothing, 0.0)
         let first = serve(e, mut r, CAT, "")?
         let .Some(s) = r.take_out(0) else { fail std.NotFound {} }
         let mark = e.mark()
         let .Some(bytes) = s.to_file(mark) else { fail std.NotFound {} }
         let whole = bytes.view_of().to_vec()
-        let t = bllama.server.Slot.new(e, 0)
+        let t = llama.blood.server.Slot.new(e, 0)
         // Cut short, too long, of another version or model, or with a wrong number of tokens or an unknown one.
         for n in [0u64, 13, 49, 50, 61, 62, whole.len() - 1] { assert !t.from_file(e, mark, whole[0..n]) && t.length() == 0 }
         let longer = whole.clone()
@@ -195,7 +195,7 @@ test "only whole files of the same model are read" {
             assert !t.from_file(e, mark, changed) && t.length() == 0
         }
         assert t.from_file(e, mark, whole) && t.length() == s.length()
-        let again = bllama.server.Rack.new(e, 1, .Nothing, 0.0)
+        let again = llama.blood.server.Rack.new(e, 1, .Nothing, 0.0)
         assert again.take_out(0).is_some() && again.take_out(0).is_none()
         again.put_back(t)
         let second = serve(e, mut again, CAT, "")?
@@ -204,11 +204,11 @@ test "only whole files of the same model are read" {
 }
 
 test "layers that keep a state continue from memory and files, but can't go back" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
         for name in ["arch/jamba.gguf", "arch/mamba2.gguf", "arch/falcon-h1.gguf", "arch/lfm2-window.gguf", "arch/rwkv6.gguf", "arch/rwkv7.gguf", "arch/qwen35.gguf", "arch/kimi-linear.gguf"] {
-            let file = bllama.testing_tests.model(name)?
-            let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
-            let s = bllama.model.Session.new(model.config, 256)
+            let file = llama.blood.testing_tests.model(name)?
+            let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
+            let s = llama.blood.model.Session.new(model.config, 256)
             for id in 1..12u32 { model.forward(file, mut s, id * 7)? }
             assert s.can_continue(11) && !s.can_continue(10) && s.can_continue(0) && s.save(10).is_none()
             let .Some(saved) = s.save(11) else { fail std.NotFound {} }
@@ -216,9 +216,9 @@ test "layers that keep a state continue from memory and files, but can't go back
             saved.push_to(mut bytes)
             assert bytes.len() == saved.bytes() && bytes.len() == s.saved_bytes(11)
             let all = bytes.view_of().to_vec()
-            assert bllama.model.Saved.read(model.config, 11, all[4..all.len()]).is_none() && bllama.model.Saved.read(model.config, 12, all).is_none() == (model.config.kv_heads != 0)
-            let .Some(read) = bllama.model.Saved.read(model.config, 11, all) else { fail std.NotFound {} }
-            let t = bllama.model.Session.new(model.config, 256)
+            assert llama.blood.model.Saved.read(model.config, 11, all[4..all.len()]).is_none() && llama.blood.model.Saved.read(model.config, 12, all).is_none() == (model.config.kv_heads != 0)
+            let .Some(read) = llama.blood.model.Saved.read(model.config, 11, all) else { fail std.NotFound {} }
+            let t = llama.blood.model.Session.new(model.config, 256)
             t.restore(read)
             for id in [5u32, 9] {
                 model.forward(file, mut s, id)?
@@ -230,10 +230,10 @@ test "layers that keep a state continue from memory and files, but can't go back
             assert s.pos == 0
 
             let e = engine(name)?
-            let r = bllama.server.Rack.new(e, 1, .Nothing, 0.0)
+            let r = llama.blood.server.Rack.new(e, 1, .Nothing, 0.0)
             let _ = serve(e, mut r, CAT, "")?
             let back = serve(e, mut r, "Once upon a time", "")?
-            let fresh = serve(e, mut bllama.server.Rack.new(e, 1, .Nothing, 0.0), "Once upon a time", "")?
+            let fresh = serve(e, mut llama.blood.server.Rack.new(e, 1, .Nothing, 0.0), "Once upon a time", "")?
             assert back.cached == 0 && back.text == fresh.text
         }
     }

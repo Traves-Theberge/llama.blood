@@ -5,7 +5,7 @@
 /// finishing one of the four before starting the next. The 12 products of 3 rows and 4 vectors then need
 /// 12 totals, 3 groups of weights and 1 of values: exactly the 16 registers. That takes 7 loads for
 /// 12 multiplications, where a row and two vectors with all their totals take 12 loads for 8.
-namespace bllama.quant
+namespace llama.blood.quant
 
 /// How many rows `Activations.dot_three` takes.
 pub const THREE: u64 = 3
@@ -75,7 +75,7 @@ pub fn Activations.dot_three(a: Activations, kind: u32, rows: [u8]) -> [f32; 12]
 }
 
 /// The sum of each vector. After its halves are added, the first two lanes come first for F32, as in
-/// `sum_vectors`, and the even ones for F16, as in `bllama.mathf.sum8`.
+/// `sum_vectors`, and the even ones for F16, as in `llama.blood.mathf.sum8`.
 @inline(always)
 fn sum_four_vectors(v: [simd<f32, 8>; 4], neighbours: bool) -> [f32; 4] {
     let (a, b, c, d) = (v[0], v[1], v[2], v[3])
@@ -120,21 +120,21 @@ fn running<F: Floats>(rows: [u8], x: [f32], len: u64, j: u64, f: F) -> [simd<f32
         let b = f.eight(row1, i * f.size())
         let c = f.eight(row2, i * f.size())
         let v = std.simd.f32x8.load_slice(x0, i)
-        a0 = bllama.fma.x8(a, v, a0)
-        b0 = bllama.fma.x8(b, v, b0)
-        c0 = bllama.fma.x8(c, v, c0)
+        a0 = llama.blood.fma.x8(a, v, a0)
+        b0 = llama.blood.fma.x8(b, v, b0)
+        c0 = llama.blood.fma.x8(c, v, c0)
         v = std.simd.f32x8.load_slice(x1, i)
-        a1 = bllama.fma.x8(a, v, a1)
-        b1 = bllama.fma.x8(b, v, b1)
-        c1 = bllama.fma.x8(c, v, c1)
+        a1 = llama.blood.fma.x8(a, v, a1)
+        b1 = llama.blood.fma.x8(b, v, b1)
+        c1 = llama.blood.fma.x8(c, v, c1)
         v = std.simd.f32x8.load_slice(x2, i)
-        a2 = bllama.fma.x8(a, v, a2)
-        b2 = bllama.fma.x8(b, v, b2)
-        c2 = bllama.fma.x8(c, v, c2)
+        a2 = llama.blood.fma.x8(a, v, a2)
+        b2 = llama.blood.fma.x8(b, v, b2)
+        c2 = llama.blood.fma.x8(c, v, c2)
         v = std.simd.f32x8.load_slice(x3, i)
-        a3 = bllama.fma.x8(a, v, a3)
-        b3 = bllama.fma.x8(b, v, b3)
-        c3 = bllama.fma.x8(c, v, c3)
+        a3 = llama.blood.fma.x8(a, v, a3)
+        b3 = llama.blood.fma.x8(b, v, b3)
+        c3 = llama.blood.fma.x8(c, v, c3)
         i += 32
     }
     [a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3]

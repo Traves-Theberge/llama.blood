@@ -1,5 +1,5 @@
-/// Runs the layers of a model on a GPU: a whole batch at a time, each with the results of `bllama.model.Group`.
-namespace bllama.gpu
+/// Runs the layers of a model on a GPU: a whole batch at a time, each with the results of `llama.blood.model.Group`.
+namespace llama.blood.gpu
 
 /// Most vectors in a batch.
 const BATCH: u64 = 512
@@ -13,27 +13,27 @@ const MARGIN: u64 = 256 * 1048576
 /// Where a layer is in the GPU's memory. Vectors that it doesn't have are at 0.
 @derive(Copy)
 struct LayerAt {
-    heads: u64, kv_heads: u64, look: bllama.model.Look,
+    heads: u64, kv_heads: u64, look: llama.blood.model.Look,
     q: Placed, k: Placed, v: Placed, attn_out: Placed, attn_gate: Option<Placed>, packer: Option<PackerAt>, network: Option<NetworkAt>, experts: Option<ExpertsAt>, helpers: Option<ExpertsAt>,
     attn_norm: LevelAt, ffn_norm: LevelAt, q_norm: LevelAt, k_norm: LevelAt, attn_late_norm: LevelAt, attn_post_norm: LevelAt, ffn_post_norm: LevelAt,
     q_bias: u64, k_bias: u64, v_bias: u64, attn_out_bias: u64, sinks: u64,
-    /// `bllama.model.Layer.query_scales` for each value of a head.
+    /// `llama.blood.model.Layer.query_scales` for each value of a head.
     query_scales: u64, start_scale: f32, round_norm: LevelAt,
 }
 
-/// See `bllama.model.Norm`. `size` is how many weights there are.
+/// See `llama.blood.model.Norm`. `size` is how many weights there are.
 @derive(Copy)
 struct LevelAt { there: bool, weights: u64, size: u64, bias: u64, centers: bool, eps: f32 }
 
-/// See `bllama.model.Packer`.
+/// See `llama.blood.model.Packer`.
 @derive(Copy)
 struct PackerAt { query: Option<Placed>, query_norm: LevelAt, both: Placed, norm: LevelAt }
 
-/// See `bllama.model.Network`.
+/// See `llama.blood.model.Network`.
 @derive(Copy)
-struct NetworkAt { gate: Option<Placed>, up: Placed, down: Placed, gate_bias: u64, up_bias: u64, down_bias: u64, late_norm: LevelAt, curve: Option<bllama.backend.Curve>, limit: f32, levels: bool }
+struct NetworkAt { gate: Option<Placed>, up: Placed, down: Placed, gate_bias: u64, up_bias: u64, down_bias: u64, late_norm: LevelAt, curve: Option<llama.blood.backend.Curve>, limit: f32, levels: bool }
 
-/// See `bllama.model.Experts`.
+/// See `llama.blood.model.Experts`.
 @derive(Copy)
 struct ExpertsAt { router: Placed, gate: Placed, up: Placed, merged: bool, down: Placed, shared_router: Option<Placed>, norm: LevelAt, router_bias: u64, gate_bias: u64, up_bias: u64, down_bias: u64, shrink: Option<Placed>, grow: Option<Placed>, limit: f32 }
 
@@ -78,8 +78,8 @@ struct ExpertDesk { odds: u64, inputs: u64, results: u64, list: u64, places: u64
 @derive(Copy)
 struct SightAt { turns: u64, places: u64, reach: u64, holes: u64, cells: u64 }
 
-fn desk(mut s: Shelf, m: bllama.model.Model, layers: u64, ctx: u64) -> Desk {
-    let c: view bllama.model.Config = m.config
+fn desk(mut s: Shelf, m: llama.blood.model.Model, layers: u64, ctx: u64) -> Desk {
+    let c: view llama.blood.model.Config = m.config
     let hidden = std.num.max(std.num.max(c.hidden, c.expert_hidden), std.num.max(std.num.max(c.shared_hidden, c.helper_hidden), if c.gates_attention { c.inner() } else { 0 }))
     // What the short vectors of a batch are unpacked with takes as much as a network.
     if c.squeeze is .Some(s) { hidden = std.num.max(hidden, std.num.max(s.query_rank, std.num.max(s.rank + s.query_dim, c.heads * (s.query_dim + s.value_dim)))) }
@@ -110,10 +110,10 @@ fn desk(mut s: Shelf, m: bllama.model.Model, layers: u64, ctx: u64) -> Desk {
 }
 
 /// Tokens whose attention over `cells` cells is worked out at the same time.
-fn most_together(c: bllama.model.Config, cells: u64) -> u64 { std.num.clamp(SCORES / (c.heads * cells * 4), 1, BATCH) }
+fn most_together(c: llama.blood.model.Config, cells: u64) -> u64 { std.num.clamp(SCORES / (c.heads * cells * 4), 1, BATCH) }
 
 /// Whether a layer is something that the programs can do.
-fn is_supported(c: bllama.model.Config, w: bllama.model.Layer) -> bool {
+fn is_supported(c: llama.blood.model.Config, w: llama.blood.model.Layer) -> bool {
     if c.dim % 4 != 0 || c.narrow % 4 != 0 || c.head_dim % 4 != 0 || c.value_dim % 4 != 0 { return false }
     if c.centers && c.dim % 8 != 0 { return false }
     if c.centers || c.centers_queries {
@@ -139,14 +139,14 @@ fn is_supported(c: bllama.model.Config, w: bllama.model.Layer) -> bool {
 }
 
 /// Whether there are programs for all of these matrices.
-fn can_multiply(all: [bllama.weights.Matrix]) -> bool {
-    for m in all { if bllama.ptx.block_size(m.kind).is_none() { return false } }
+fn can_multiply(all: [llama.blood.weights.Matrix]) -> bool {
+    for m in all { if llama.blood.ptx.block_size(m.kind).is_none() { return false } }
     true
 }
 
 fn Board.place_vector(mut b: Board, file: [u8], span: Option<gguf.Span>) -> u64 needs { Accelerator } fails { GpuError } {
     let .Some(span) = span else { return 0 }
-    let m = bllama.weights.Matrix { span, kind: bllama.quant.F32, interleaved: false, batched: false, stride: span.len }
+    let m = llama.blood.weights.Matrix { span, kind: llama.blood.quant.F32, interleaved: false, batched: false, stride: span.len }
     b.place(file, m, 1)?.numbers
 }
 
@@ -155,28 +155,28 @@ fn Board.place_numbers(mut b: Board, numbers: [f32]) -> u64 needs { Accelerator 
     if numbers.is_empty() { return 0 }
     let at = Accelerator.reserve(numbers.len() * 4)?
     // No matrix has 0 rows, so these are never taken for one.
-    b.matrices.push(Placed { offset: 0, rows: 0, kind: bllama.quant.F32, interleaved: false, numbers: at, stride: 0, heads: 0, head_stride: 0 })
+    b.matrices.push(Placed { offset: 0, rows: 0, kind: llama.blood.quant.F32, interleaved: false, numbers: at, stride: 0, heads: 0, head_stride: 0 })
     Accelerator.write_floats(at, numbers)?
     at
 }
 
 const NO_NORM: LevelAt = LevelAt { there: false, weights: 0, size: 0, bias: 0, centers: false, eps: 0.0 }
 
-fn Board.place_norm(mut b: Board, file: [u8], norm: Option<bllama.model.Norm>) -> LevelAt needs { Accelerator } fails { GpuError } {
+fn Board.place_norm(mut b: Board, file: [u8], norm: Option<llama.blood.model.Norm>) -> LevelAt needs { Accelerator } fails { GpuError } {
     let .Some(norm) = norm else { return NO_NORM }
     let size = if norm.weights is .Some(span) { span.len / 4 } else { 0 }
     LevelAt { there: true, weights: if norm.weights.is_none() { b.ones } else { b.place_vector(file, norm.weights)? }, size, bias: b.place_vector(file, norm.bias)?, centers: norm.centers, eps: norm.eps }
 }
 
-const NO_MATRIX: Placed = Placed { offset: 0, rows: 0, kind: bllama.quant.F32, interleaved: false, numbers: 0, stride: 0, heads: 0, head_stride: 0 }
+const NO_MATRIX: Placed = Placed { offset: 0, rows: 0, kind: llama.blood.quant.F32, interleaved: false, numbers: 0, stride: 0, heads: 0, head_stride: 0 }
 
 /// `place`, unless the layer doesn't have the matrix.
-fn Board.place_any(mut b: Board, file: [u8], m: bllama.weights.Matrix, rows: u64) -> Placed needs { Accelerator } fails { GpuError } {
+fn Board.place_any(mut b: Board, file: [u8], m: llama.blood.weights.Matrix, rows: u64) -> Placed needs { Accelerator } fails { GpuError } {
     if m.span.len == 0 { NO_MATRIX } else { b.place(file, m, rows)? }
 }
 
 /// Copies `count` experts to the GPU, except what not all models have.
-fn Board.place_experts(mut b: Board, file: [u8], c: bllama.model.Config, e: bllama.model.Experts, count: u64, hidden: u64) -> ExpertsAt
+fn Board.place_experts(mut b: Board, file: [u8], c: llama.blood.model.Config, e: llama.blood.model.Experts, count: u64, hidden: u64) -> ExpertsAt
 needs { Accelerator } fails { GpuError } {
     // One matrix with both is placed once.
     let rows = hidden * count * (if e.merged { 2 } else { 1 })
@@ -189,7 +189,7 @@ needs { Accelerator } fails { GpuError } {
     }
 }
 
-fn Board.place_layer(mut b: Board, file: [u8], c: bllama.model.Config, w: bllama.model.Layer) -> LayerAt needs { Accelerator } fails { GpuError } {
+fn Board.place_layer(mut b: Board, file: [u8], c: llama.blood.model.Config, w: llama.blood.model.Layer) -> LayerAt needs { Accelerator } fails { GpuError } {
     let (inner, kv_dim) = (w.inner(), w.kv_heads * c.head_dim)
     let network: Option<NetworkAt> = .None
     if w.network is .Some(n) {
@@ -244,9 +244,9 @@ fn Board.place_layer(mut b: Board, file: [u8], c: bllama.model.Config, w: bllama
 }
 
 /// Decides which layers the GPU runs: as many as fit besides what the card leaves room for, with `ctx` tokens for each session.
-fn Board.settle(mut b: Board, file: [u8], m: bllama.model.Model, card: Card, ctx: u64) needs { Accelerator } {
+fn Board.settle(mut b: Board, file: [u8], m: llama.blood.model.Model, card: Card, ctx: u64) needs { Accelerator } {
     b.settled = true
-    let c: view bllama.model.Config = m.config
+    let c: view llama.blood.model.Config = m.config
     let supported: u64 = 0
     while supported < std.num.min(card.most, c.layers) && is_supported(c, m.layers[supported]) { supported += 1 }
     if supported == 0 { return }
@@ -265,8 +265,8 @@ fn Board.settle(mut b: Board, file: [u8], m: bllama.model.Model, card: Card, ctx
             b.ones = b.place_numbers(ones)?
         }
         if c.levels_experts {
-            let ends = bllama.backend.level_ends()
-            for step in 0..128u32 { ends.push(bllama.backend.level_by(step.to_f32())) }
+            let ends = llama.blood.backend.level_ends()
+            for step in 0..128u32 { ends.push(llama.blood.backend.level_by(step.to_f32())) }
             b.ends = b.place_numbers(ends)?
         }
         // Held while the layers are placed, so that they leave this much.
@@ -283,7 +283,7 @@ fn Board.settle(mut b: Board, file: [u8], m: bllama.model.Model, card: Card, ctx
         b.layers.push(at)
         b.leanings.push(if m.layers[l].experts is .Some(e) { e.leaning.clone() } else { [] })
     }
-    if b.layers.len() == c.layers && bllama.ptx.block_size(m.output.kind).is_some() {
+    if b.layers.len() == c.layers && llama.blood.ptx.block_size(m.output.kind).is_some() {
         let placed = try { (b.place_norm(file, m.output_norm)?, b.place(file, m.output, c.vocab)?) }
         if placed is .Ok(output) { b.output = .Some(output) }
     }
@@ -291,11 +291,11 @@ fn Board.settle(mut b: Board, file: [u8], m: bllama.model.Model, card: Card, ctx
 }
 
 /// Bytes for the keys and values of `ctx` tokens in `layers` layers.
-fn mirror_bytes(c: bllama.model.Config, layers: u64, ctx: u64) -> u64 { layers * ctx * c.kv_heads * (c.head_dim + c.value_dim) * 4 }
+fn mirror_bytes(c: llama.blood.model.Config, layers: u64, ctx: u64) -> u64 { layers * ctx * c.kv_heads * (c.head_dim + c.value_dim) * 4 }
 
 /// The copy of the batch's session, brought up to date. Returns its place in `mirrors`, or nothing if there is no room for it.
 fn Board.mirror(
-    mut b: Board, c: bllama.model.Config, cache: [bllama.backend.HeadCache], batch: bllama.model.Batch, ctx: u64, d: Desk,
+    mut b: Board, c: llama.blood.model.Config, cache: [llama.blood.backend.HeadCache], batch: llama.blood.model.Batch, ctx: u64, d: Desk,
 ) -> Option<u64> needs { Accelerator } fails { GpuError } {
     let latest: u64 = 0
     let found: Option<u64> = .None
@@ -328,7 +328,7 @@ fn Board.mirror(
         let kv_heads = b.layers[l].kv_heads
         if kv_heads == 0 { continue }
         let kind: u64 = if c.windowed[l] { 1 } else { 0 }
-        let sight: view bllama.model.Sight = batch.sights[kind]
+        let sight: view llama.blood.model.Sight = batch.sights[kind]
         let cells: u64 = 0
         for r in sight.reach { cells = std.num.max(cells, r.cells) }
         let start: u64 = 0
@@ -339,7 +339,7 @@ fn Board.mirror(
                 let values: Vec<f32> = Vec.with_capacity(count * kv_heads * size)
                 for cell in start..start + count {
                     for h in 0..kv_heads {
-                        let from: view bllama.backend.HeadCache = cache[l * c.kv_heads + h]
+                        let from: view llama.blood.backend.HeadCache = cache[l * c.kv_heads + h]
                         for i in cell * size..(cell + 1) * size { values.push(if part == 0 { from.keys[i] } else { from.values[i] }) }
                     }
                 }
@@ -368,14 +368,14 @@ fn grid(name: str, across: u64, down: u64, args: [u64]) needs { Accelerator } fa
 fn bits(x: f32) -> u64 { x.to_bits().to_u64() }
 
 /// Puts the keys at `k` and the values at `v` into the cells listed at `places`.
-fn store(c: bllama.model.Config, m: Mirror, layer: u64, kv_heads: u64, k: u64, v: u64, places: u64, count: u64) needs { Accelerator } fails { GpuError } {
+fn store(c: llama.blood.model.Config, m: Mirror, layer: u64, kv_heads: u64, k: u64, v: u64, places: u64, count: u64) needs { Accelerator } fails { GpuError } {
     let start = layer * m.ctx * c.kv_heads * 4
     grid("store_keys", kv_heads * c.head_dim, count, [k, m.keys + start * c.head_dim, places, count, kv_heads, c.head_dim, m.ctx])?
     grid("store_values", kv_heads * c.value_dim, count, [v, m.values + start * c.value_dim, places, count, kv_heads, c.value_dim, m.ctx])?
 }
 
 /// `out = normalize(x)` for `count` vectors of `len` values, if the model does that.
-fn normalize(out: u64, x: u64, w: LevelAt, count: u64, len: u64, _c: bllama.model.Config, d: Desk) needs { Accelerator } fails { GpuError } {
+fn normalize(out: u64, x: u64, w: LevelAt, count: u64, len: u64, _c: llama.blood.model.Config, d: Desk) needs { Accelerator } fails { GpuError } {
     if !w.there { return }
     let eps = w.eps
     // There may be numbers for each head.
@@ -386,7 +386,7 @@ fn normalize(out: u64, x: u64, w: LevelAt, count: u64, len: u64, _c: bllama.mode
         add(out, w.bias, count * len, added)?
         return
     }
-    if len % 32 == 0 && len >= 256 && len <= bllama.ptx.LONGEST {
+    if len % 32 == 0 && len >= 256 && len <= llama.blood.ptx.LONGEST {
         each("square", count * len / 32, [x, d.squares, count * len / 32])?
         Accelerator.start("measure_long", (groups(count, 32), 1), (32, 1), [x, d.scales, count, len, bits(eps), d.squares])?
     } else {
@@ -411,7 +411,7 @@ fn scale(x: u64, count: u64, by: f32) needs { Accelerator } fails { GpuError } {
 }
 
 /// Normalizes the queries, and the keys at `k`, if the model does.
-fn norm_queries(c: bllama.model.Config, w: LayerAt, k: u64, n: u64, d: Desk) needs { Accelerator } fails { GpuError } {
+fn norm_queries(c: llama.blood.model.Config, w: LayerAt, k: u64, n: u64, d: Desk) needs { Accelerator } fails { GpuError } {
     let (inner, kv_dim) = (w.heads * c.head_dim, w.kv_heads * c.head_dim)
     let (q_len, k_len) = (c.normed_together(inner, c.head_dim), c.normed_together(kv_dim, c.head_dim))
     normalize(d.q, d.q, w.q_norm, n * inner / q_len, q_len, c, d)?
@@ -425,9 +425,9 @@ fn move_part(to: u64, from: u64, width: u64, rows: u64, strides: (u64, u64), rep
     grid("move_part", width, rows, [to, from, width, rows, strides.0, strides.1, repeats])?
 }
 
-/// Makes queries, keys and values from the `n` vectors at `read`. See `bllama.model.Group.unpack`.
+/// Makes queries, keys and values from the `n` vectors at `read`. See `llama.blood.model.Group.unpack`.
 fn Board.unpack(
-    mut b: Board, c: bllama.model.Config, w: LayerAt, p: PackerAt, s: bllama.model.Squeeze, read: u64, k: u64, v: u64, n: u64, d: Desk,
+    mut b: Board, c: llama.blood.model.Config, w: LayerAt, p: PackerAt, s: llama.blood.model.Squeeze, read: u64, k: u64, v: u64, n: u64, d: Desk,
 ) needs { Accelerator } fails { GpuError } {
     let turned = c.rope.dims
     let still = s.query_dim - turned
@@ -471,8 +471,8 @@ fn Board.unpack(
     b.last = (0, 0)
 }
 
-/// Makes what attention found as long as the model's last matrix expects, and returns where it is. See `bllama.model.Group.lengthen`.
-fn Board.lengthen(mut b: Board, c: bllama.model.Config, w: LayerAt, s: bllama.model.Squeeze, n: u64, d: Desk) -> u64 needs { Accelerator } fails { GpuError } {
+/// Makes what attention found as long as the model's last matrix expects, and returns where it is. See `llama.blood.model.Group.lengthen`.
+fn Board.lengthen(mut b: Board, c: llama.blood.model.Config, w: LayerAt, s: llama.blood.model.Squeeze, n: u64, d: Desk) -> u64 needs { Accelerator } fails { GpuError } {
     let made = d.gate + n * s.rank * 4
     for h in 0..c.heads {
         move_part(d.gate, d.attn + h * s.rank * 4, s.rank, n, (s.rank, c.heads * s.rank), 1)?
@@ -486,7 +486,7 @@ fn Board.lengthen(mut b: Board, c: bllama.model.Config, w: LayerAt, s: bllama.mo
 
 /// Finds out what each of the `n` vectors at `read` gets from the others, for `d.attn`.
 fn Board.look(
-    mut b: Board, c: bllama.model.Config, l: u64, mirror: u64, rope: bllama.backend.Rope, read: u64, n: u64, d: Desk,
+    mut b: Board, c: llama.blood.model.Config, l: u64, mirror: u64, rope: llama.blood.backend.Rope, read: u64, n: u64, d: Desk,
 ) needs { Accelerator } fails { GpuError } {
     let w = b.layers[l]
     let inner = w.heads * c.head_dim
@@ -535,7 +535,7 @@ fn Board.look(
         let holes = if sight.holes == 0 { 0 } else { sight.holes + start * cells / 8 }
         // Several tokens at once are faster if there are any.
         let tiled = count > 1 && c.head_dim % 32 == 0
-        let tiles = groups(count, bllama.ptx.TOGETHER)
+        let tiles = groups(count, llama.blood.ptx.TOGETHER)
         grid(if tiled { "score_tile" } else { "score" }, cells, if tiled { tiles * w.heads } else { rows }, [
             d.scores, d.q + start * inner * 4, keys, sight.reach + start * 4, holes, count, w.heads, shared, c.head_dim, m.ctx, cells,
             bits(if c.score_cap == 0.0 { c.score_scale } else { 1.0 }),
@@ -556,7 +556,7 @@ fn Board.look(
 }
 
 /// Runs `n` vectors at `d.x` through layer `l`.
-fn Board.run_layer(mut b: Board, c: bllama.model.Config, l: u64, mirror: u64, rope: bllama.backend.Rope, n: u64, d: Desk) needs { Accelerator } fails { GpuError } {
+fn Board.run_layer(mut b: Board, c: llama.blood.model.Config, l: u64, mirror: u64, rope: llama.blood.backend.Rope, n: u64, d: Desk) needs { Accelerator } fails { GpuError } {
     let w = b.layers[l]
     let inner = w.heads * c.head_dim
 
@@ -631,8 +631,8 @@ fn Board.run_layer(mut b: Board, c: bllama.model.Config, l: u64, mirror: u64, ro
     normalize(d.x, d.x, w.round_norm, n, c.dim, c, d)?
 }
 
-/// Runs `n` vectors of `dim` values at `x` through a feed-forward network. See `bllama.model.Group.feed`.
-fn Board.feed(mut b: Board, out: u64, w: NetworkAt, x: u64, dim: u64, c: bllama.model.Config, n: u64, d: Desk) needs { Accelerator } fails { GpuError } {
+/// Runs `n` vectors of `dim` values at `x` through a feed-forward network. See `llama.blood.model.Group.feed`.
+fn Board.feed(mut b: Board, out: u64, w: NetworkAt, x: u64, dim: u64, c: llama.blood.model.Config, n: u64, d: Desk) needs { Accelerator } fails { GpuError } {
     let hidden = w.up.rows
     b.last = (0, 0)
     if w.gate is .Some(gate) {
@@ -664,10 +664,10 @@ fn Board.feed(mut b: Board, out: u64, w: NetworkAt, x: u64, dim: u64, c: bllama.
     add(out, w.down_bias, n * dim, dim)?
 }
 
-/// Runs the `n` vectors at `read` through their experts. See `bllama.model.Group.consult`. The CPU chooses the experts, so it
+/// Runs the `n` vectors at `read` through their experts. See `llama.blood.model.Group.consult`. The CPU chooses the experts, so it
 /// has to wait for what the routers say.
 fn Board.consult(
-    mut b: Board, c: bllama.model.Config, l: u64, w: ExpertsAt, helpers: Option<ExpertsAt>, read: u64, n: u64, d: Desk,
+    mut b: Board, c: llama.blood.model.Config, l: u64, w: ExpertsAt, helpers: Option<ExpertsAt>, read: u64, n: u64, d: Desk,
 ) needs { Accelerator } fails { GpuError } {
     let e = d.experts
     b.last = (0, 0)
@@ -675,7 +675,7 @@ fn Board.consult(
         b.product(e.odds, router, read, c.dim, n, d.rounded)?
         let shares: Vec<f32> = Vec.filled(n, 0.0f32)
         Accelerator.read_floats(mut shares, e.odds)?
-        for s in mut shares { s = bllama.model.share_of(s) }
+        for s in mut shares { s = llama.blood.model.share_of(s) }
         Accelerator.write_floats(e.odds, shares)?
         grid("share", c.dim, n, [e.shared, e.odds, n, c.dim])?
     }
@@ -685,20 +685,20 @@ fn Board.consult(
     Accelerator.read_floats(mut odds, e.odds)?
     let picks: Vec<u64> = []
     let weights: Vec<f32> = []
-    bllama.model.choose_experts(c, b.leanings[l], mut odds, mut picks, mut weights)
+    llama.blood.model.choose_experts(c, b.leanings[l], mut odds, mut picks, mut weights)
     b.mix(c, w, picks, weights, c.experts, c.expert_hidden, read, n, d)?
     let .Some(helpers) = helpers else { return }
     let all = n * c.dim
     each("copy", all, [d.normed, d.projected, all])?
-    let (picks, weights) = bllama.model.helpers_for(c, odds, picks)
+    let (picks, weights) = llama.blood.model.helpers_for(c, odds, picks)
     b.mix(c, helpers, picks, weights, c.experts / c.helped, c.helper_hidden, d.normed, n, d)?
     scale(d.projected, all, c.help_scale)?
     add(d.projected, d.normed, all, all)?
 }
 
-/// Runs the `n` vectors at `read` through those of `experts` networks that `picks` lists for each. See `bllama.model.Group.mix`.
+/// Runs the `n` vectors at `read` through those of `experts` networks that `picks` lists for each. See `llama.blood.model.Group.mix`.
 fn Board.mix(
-    mut b: Board, c: bllama.model.Config, w: ExpertsAt, picks: [u64], weights: [f32], experts: u64, hidden: u64, read: u64, n: u64, d: Desk,
+    mut b: Board, c: llama.blood.model.Config, w: ExpertsAt, picks: [u64], weights: [f32], experts: u64, hidden: u64, read: u64, n: u64, d: Desk,
 ) needs { Accelerator } fails { GpuError } {
     let e = d.experts
     let used = picks.len() / n
@@ -762,7 +762,7 @@ fn Placed.part(p: Placed, i: u64, rows: u64) -> Placed {
 }
 
 /// Copies what the batch sees to the GPU and returns where it is. `rope` turns the token at `start` and those after it.
-fn SightAt.fill(at: SightAt, s: bllama.model.Sight, rope: bllama.backend.Rope, start: u64, head_dim: u64) -> SightAt
+fn SightAt.fill(at: SightAt, s: llama.blood.model.Sight, rope: llama.blood.backend.Rope, start: u64, head_dim: u64) -> SightAt
 needs { Accelerator } fails { GpuError } {
     let places: Vec<u32> = []
     for p in s.places { places.push(p.to_u32()) }
@@ -783,12 +783,12 @@ needs { Accelerator } fails { GpuError } {
         Accelerator.write_numbers(at.holes, marks)?
     }
     // Rotating the vector (1, 0) gives the cosine and the sine. They start where a head does, whatever part of it turns.
-    let rope = bllama.backend.Rope { first: 0, ..rope.clone() }
+    let rope = llama.blood.backend.Rope { first: 0, ..rope.clone() }
     let turns: Vec<f32> = Vec.with_capacity(s.places.len() * head_dim)
     for i in 0..s.places.len() {
         let from = turns.len()
         for d in 0..head_dim { turns.push(if (if rope.split { d < rope.dims / 2 } else { d % 2 == 0 }) { 1.0 } else { 0.0 }) }
-        bllama.backend.rotate(mut turns.slice_mut(from, from + head_dim), (start + i).to_i64(), head_dim, rope)
+        llama.blood.backend.rotate(mut turns.slice_mut(from, from + head_dim), (start + i).to_i64(), head_dim, rope)
     }
     Accelerator.write_floats(at.turns, turns)?
     SightAt { cells, holes: if holes == 0 { 0 } else { at.holes }, ..at }
@@ -799,8 +799,8 @@ const READ: u64 = 4194304
 
 /// `ComputeBackend.layers` on the GPU.
 pub fn Card.run(
-    card: Card, m: bllama.model.Model, file: [u8], mut groups: [bllama.model.Group], mut cache: [bllama.backend.HeadCache],
-    rope: bllama.backend.Rope, batch: bllama.model.Batch, mut logits: [f32],
+    card: Card, m: llama.blood.model.Model, file: [u8], mut groups: [llama.blood.model.Group], mut cache: [llama.blood.backend.HeadCache],
+    rope: llama.blood.backend.Rope, batch: llama.blood.model.Batch, mut logits: [f32],
 ) -> u64 needs { Accelerator } {
     // The kernels round like llama.cpp does for one token at a time.
     if m.config.sees_all || m.config.carries() || m.config.stacks.is_some() || m.config.links.is_some() || m.config.norms_values || m.config.runs_on_cpu() || m.known() < m.config.vocab { return 0 }
@@ -817,10 +817,10 @@ pub fn Card.run(
 
 /// `Card.run`, once it is settled which layers the GPU runs.
 fn Board.run(
-    mut b: Board, m: bllama.model.Model, mut groups: [bllama.model.Group], mut cache: [bllama.backend.HeadCache],
-    rope: bllama.backend.Rope, batch: bllama.model.Batch, ctx: u64, mut logits: [f32],
+    mut b: Board, m: llama.blood.model.Model, mut groups: [llama.blood.model.Group], mut cache: [llama.blood.backend.HeadCache],
+    rope: llama.blood.backend.Rope, batch: llama.blood.model.Batch, ctx: u64, mut logits: [f32],
 ) -> u64 needs { Accelerator } fails { GpuError } {
-    let c: view bllama.model.Config = m.config
+    let c: view llama.blood.model.Config = m.config
     let n = batch.sights[0].places.len()
     if n > BATCH || ctx * c.kv_heads * std.num.max(c.head_dim, c.value_dim) > 0x7FFFFFFF { return 0 }
     let layers = b.layers.len()
@@ -857,7 +857,7 @@ fn Board.run(
     Accelerator.write_floats(d.x, x)?
     if c.remembers_start { each("copy", n * c.dim, [d.start, d.x, n * c.dim])? }
     for l in 0..layers {
-        let turning: view bllama.backend.Rope = if c.windowed[l] { c.window_rope } else { rope }
+        let turning: view llama.blood.backend.Rope = if c.windowed[l] { c.window_rope } else { rope }
         b.run_layer(c, l, mirror, turning, n, d)?
     }
 
@@ -880,7 +880,7 @@ fn Board.run(
 fn groups_of_32(n: u64) -> u64 { (n + 31) / 32 * 32 }
 
 /// Copies the new keys and values into the session's own cache.
-fn read_kept(c: bllama.model.Config, mut cache: [bllama.backend.HeadCache], batch: bllama.model.Batch, kept: u64, layers: u64, n: u64)
+fn read_kept(c: llama.blood.model.Config, mut cache: [llama.blood.backend.HeadCache], batch: llama.blood.model.Batch, kept: u64, layers: u64, n: u64)
 needs { Accelerator } fails { GpuError } {
     let size = n * c.kv_heads * (c.head_dim + c.value_dim)
     let most = std.num.clamp(READ / size, 1, layers)
@@ -909,13 +909,13 @@ needs { Accelerator } fails { GpuError } {
 }
 
 /// Runs what `card` can on the GPU, and the rest with the backend that is there.
-pub layer GpuBackend(card: Card): bllama.backend.ComputeBackend needs { bllama.backend.ComputeBackend, Accelerator } {
+pub layer GpuBackend(card: Card): llama.blood.backend.ComputeBackend needs { llama.blood.backend.ComputeBackend, Accelerator } {
     fn layers(
-        m: bllama.model.Model, file: [u8], mut groups: [bllama.model.Group], mut cache: [bllama.backend.HeadCache],
-        rope: bllama.backend.Rope, batch: bllama.model.Batch, mut logits: [f32],
+        m: llama.blood.model.Model, file: [u8], mut groups: [llama.blood.model.Group], mut cache: [llama.blood.backend.HeadCache],
+        rope: llama.blood.backend.Rope, batch: llama.blood.model.Batch, mut logits: [f32],
     ) -> u64 {
         card.run(m, file, mut groups, mut cache, rope, batch, mut logits)
     }
-    fn tower(t: bllama.vision.Tower, file: [u8], mut x: [f32]) -> bool { card.run_tower(t, file, mut x) }
+    fn tower(t: llama.blood.vision.Tower, file: [u8], mut x: [f32]) -> bool { card.run_tower(t, file, mut x) }
     ..
 }

@@ -1,5 +1,5 @@
 // What llama.cpp makes of an image: the decoded pixels, how the prompt is split up, and the
-// embeddings each piece turns into. bllama's own are compared with these files, bit for bit.
+// embeddings each piece turns into. llama.blood's own are compared with these files, bit for bit.
 //
 // L=/path/to/llama.cpp
 // g++ -O2 -std=c++17 parity/ref_vision.cpp -o ref_vision -I$L/include -I$L/ggml/include -I$L/tools/mtmd \

@@ -1,5 +1,5 @@
 /// Gate G3: greedy tokens and every step's logits are identical to llama.cpp's F32 output.
-namespace bllama.golden_parity_tests
+namespace llama.blood.golden_parity_tests
 
 @derive(std.Json)
 struct Golden {
@@ -8,11 +8,11 @@ struct Golden {
 }
 
 test "stories15M matches the golden run" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
-        let file = bllama.testing_tests.model("stories15M.gguf")?
-        let info = bllama.loader.open(file)?
-        let tokenizer = bllama.tokenizer.Tokenizer.load(file)?
-        let model = bllama.model.Model.load(file, info)?
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
+        let file = llama.blood.testing_tests.model("stories15M.gguf")?
+        let info = llama.blood.loader.open(file)?
+        let tokenizer = llama.blood.tokenizer.Tokenizer.load(file)?
+        let model = llama.blood.model.Model.load(file, info)?
         let golden = std.json.decode<Golden>(std.sys.Fs.read_text("parity/fixtures/golden/ref_golden.json")?)?
         let expected = std.sys.Fs.read("parity/fixtures/golden/ref_logits.f32")?
         assert golden.generated_tokens.len() == 32
@@ -20,11 +20,11 @@ test "stories15M matches the golden run" {
 
         let prompt = tokenizer.encode(golden.prompt, false)
         assert prompt == golden.prompt_tokens
-        let s = bllama.model.Session.new(model.config, 64)
+        let s = llama.blood.model.Session.new(model.config, 64)
         for id in prompt { model.forward(file, mut s, id)? }
-        let settings = bllama.sampler.Settings.standard()
+        let settings = llama.blood.sampler.Settings.standard()
         settings.temp = 0.0
-        let sampler = bllama.sampler.Sampler.new(settings, tokenizer)?
+        let sampler = llama.blood.sampler.Sampler.new(settings, tokenizer)?
         let r = std.bytes.Reader.new(expected)
         for step in 0..32u64 {
             for v in s.logits {

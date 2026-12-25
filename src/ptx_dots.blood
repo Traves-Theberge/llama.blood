@@ -1,8 +1,8 @@
 /// GPU programs that multiply matrices with vectors. Those for blocks that the CPU unpacks first are in `ptx_blocks.blood`.
 ///
-/// On a GPU, a row's whole numbers and its scales are apart: see `Rows`. The vectors are rounded as `bllama.quant.Activations`
+/// On a GPU, a row's whole numbers and its scales are apart: see `Rows`. The vectors are rounded as `llama.blood.quant.Activations`
 /// does it, with 16 sums of 16 values for each block of the K-quants.
-namespace bllama.ptx
+namespace llama.blood.ptx
 
 /// Rows as the GPU gets them.
 pub struct Rows {
@@ -18,20 +18,20 @@ pub struct Rows {
 /// multiply it here.
 pub fn block_size(kind: u32) -> Option<u64> {
     if is_float(kind) { return .Some(0) }
-    if kind == bllama.quant.Q8_0 || kind == bllama.quant.Q5_0 || kind == bllama.quant.Q4_0 { return .Some(32) }
-    if kind == bllama.quant.Q4_K || kind == bllama.quant.Q6_K { return .Some(256) }
-    if bllama.blocks.layout(kind) is .Some((values, _)) { return .Some(values) }
+    if kind == llama.blood.quant.Q8_0 || kind == llama.blood.quant.Q5_0 || kind == llama.blood.quant.Q4_0 { return .Some(32) }
+    if kind == llama.blood.quant.Q4_K || kind == llama.blood.quant.Q6_K { return .Some(256) }
+    if llama.blood.blocks.layout(kind) is .Some((values, _)) { return .Some(values) }
     .None
 }
 
 /// Whether a row of this format is made of single numbers instead of blocks.
-fn is_float(kind: u32) -> bool { kind == bllama.quant.F32 || kind == bllama.quant.F16 || kind == bllama.quant.BF16 }
+fn is_float(kind: u32) -> bool { kind == llama.blood.quant.F32 || kind == llama.blood.quant.F16 || kind == llama.blood.quant.BF16 }
 
 /// The program for a format.
 pub fn dot_name(kind: u32, interleaved: bool) -> str { "dot_$kind${if interleaved { "_i" } else { "" }}" }
 
 /// The format that rows have on the GPU. Those of Q5_0, for example, become Q8_0, which is multiplied the same way.
-pub fn stored(kind: u32) -> u32 { if kind == bllama.quant.Q5_0 { bllama.quant.Q8_0 } else { family(kind) } }
+pub fn stored(kind: u32) -> u32 { if kind == llama.blood.quant.Q5_0 { llama.blood.quant.Q8_0 } else { family(kind) } }
 
 /// Rearranges `rows` rows from a file.
 pub fn arrange(kind: u32, d: [u8], rows: u64) -> Rows {
@@ -46,35 +46,35 @@ pub fn arrange(kind: u32, d: [u8], rows: u64) -> Rows {
         }
         return Rows { numbers, stride: padded, heads: [], head_stride: 0 }
     }
-    if bllama.blocks.layout(kind) is .Some((values, bytes)) { return unpack_rows(kind, d, rows, values, bytes) }
+    if llama.blood.blocks.layout(kind) is .Some((values, bytes)) { return unpack_rows(kind, d, rows, values, bytes) }
     // The bytes of a block, how many of them are numbers, where those start, and the size of its head on the GPU.
-    let (bytes, size, from, head): (u64, u64, u64, u64) = if kind == bllama.quant.Q8_0 { (34, 32, 2, 4) } else if kind == bllama.quant.Q4_0 { (18, 16, 2, 4) }
-        else if kind == bllama.quant.Q5_0 { (22, 32, 0, 4) } else if kind == bllama.quant.Q4_K { (144, 128, 16, 32) } else { (210, 192, 0, 32) }
+    let (bytes, size, from, head): (u64, u64, u64, u64) = if kind == llama.blood.quant.Q8_0 { (34, 32, 2, 4) } else if kind == llama.blood.quant.Q4_0 { (18, 16, 2, 4) }
+        else if kind == llama.blood.quant.Q5_0 { (22, 32, 0, 4) } else if kind == llama.blood.quant.Q4_K { (144, 128, 16, 32) } else { (210, 192, 0, 32) }
     let blocks = d.len() / bytes
     let numbers: Vec<u8> = Vec.with_capacity(blocks * size)
     let heads: Vec<u8> = Vec.with_capacity(blocks * head)
     for b in 0..blocks {
         let block = d[b * bytes..(b + 1) * bytes]
-        if kind == bllama.quant.Q5_0 {
+        if kind == llama.blood.quant.Q5_0 {
             let w: [i8; 32] = [0; 32]
-            bllama.quant.unpack_q5_0(block, mut w)
+            llama.blood.quant.unpack_q5_0(block, mut w)
             for v in w { numbers.push((v.to_i32() & 255).to_u8()) }
         } else {
             numbers.push_bytes(block[from..from + size])
         }
-        if kind == bllama.quant.Q4_K {
-            let (scales, mins) = bllama.quant.scales_mins_k4(block)
-            heads.push_u32_le(bllama.quant.f16_le(block, 0).to_bits())
-            heads.push_u32_le(bllama.quant.f16_le(block, 2).to_bits())
+        if kind == llama.blood.quant.Q4_K {
+            let (scales, mins) = llama.blood.quant.scales_mins_k4(block)
+            heads.push_u32_le(llama.blood.quant.f16_le(block, 0).to_bits())
+            heads.push_u32_le(llama.blood.quant.f16_le(block, 2).to_bits())
             heads.push_u64_le(scales)
             heads.push_u64_le(mins)
             heads.push_u64_le(0)
-        } else if kind == bllama.quant.Q6_K {
+        } else if kind == llama.blood.quant.Q6_K {
             heads.push_bytes(block[192..208])
-            heads.push_u32_le(bllama.quant.f16_le(block, 208).to_bits())
+            heads.push_u32_le(llama.blood.quant.f16_le(block, 208).to_bits())
             heads.push_bytes([0u8; 12])
         } else {
-            heads.push_u32_le(bllama.quant.f16_le(block, 0).to_bits())
+            heads.push_u32_le(llama.blood.quant.f16_le(block, 0).to_bits())
         }
     }
     Rows { numbers, stride: stride / bytes * size, heads, head_stride: stride / bytes * head }
@@ -85,11 +85,11 @@ pub fn dots() -> str {
     let out = "${round_small()}${round_large()}${unpacked_dots()}"
     for odd in [false, true] { out.push("${dot_f32(odd)}${dot_f16(odd)}${dot_bf16(odd)}") }
     for interleaved in [false, true] {
-        out.push(dot_blocks(bllama.quant.Q4_0, interleaved, 32, body_q4_0(interleaved)))
-        out.push(dot_blocks(bllama.quant.Q4_K, interleaved, 256, body_q4_k(interleaved)))
+        out.push(dot_blocks(llama.blood.quant.Q4_0, interleaved, 32, body_q4_0(interleaved)))
+        out.push(dot_blocks(llama.blood.quant.Q4_K, interleaved, 256, body_q4_k(interleaved)))
     }
-    out.push(dot_blocks(bllama.quant.Q8_0, false, 32, body_q8_0()))
-    out.push(dot_blocks(bllama.quant.Q6_K, false, 256, body_q6_k()))
+    out.push(dot_blocks(llama.blood.quant.Q8_0, false, 32, body_q8_0()))
+    out.push(dot_blocks(llama.blood.quant.Q6_K, false, 256, body_q6_k()))
     out
 }
 
@@ -150,12 +150,12 @@ fn begin() -> str {
 
 /// A program for a format with blocks. `body` adds a block to the 8 totals from `%f0` on and to the 4 from `%f8` on.
 fn dot_blocks(kind: u32, interleaved: bool, values: u64, body: str) -> str {
-    let (size, head): (u64, u64) = if kind == bllama.quant.Q8_0 { (32, 4) } else if kind == bllama.quant.Q4_0 { (16, 4) }
-        else if kind == bllama.quant.Q4_K { (128, 32) } else { (192, 32) }
+    let (size, head): (u64, u64) = if kind == llama.blood.quant.Q8_0 { (32, 4) } else if kind == llama.blood.quant.Q4_0 { (16, 4) }
+        else if kind == llama.blood.quant.Q4_K { (128, 32) } else { (192, 32) }
     let step = "add.u64 %d20, %d20, $size;\nadd.u64 %d21, %d21, $head;\nadd.u64 %d22, %d22, $values;\nadd.u64 %d23, %d23, 4;\nadd.u64 %d24, %d24, 64;\n"
     let end = if interleaved {
-        if kind == bllama.quant.Q4_K { "sub.rn.f32 %f0, %f0, %f8;\n" } else { "" }
-    } else if kind == bllama.quant.Q4_K {
+        if kind == llama.blood.quant.Q4_K { "sub.rn.f32 %f0, %f0, %f8;\n" } else { "" }
+    } else if kind == llama.blood.quant.Q4_K {
         "${sum8(0)}${add(8, 8, 10)}${add(9, 9, 11)}${add(8, 8, 9)}${add(0, 0, 8)}"
     } else { sum8(0) }
     kernel(dot_name(kind, interleaved), 13, "${begin()}${clear_floats(0, 12)}${repeat("block", "%r25", "$body$step")}${end}st.global.f32 [%d25], %f0;\n")
@@ -258,7 +258,7 @@ fn dot_f32(odd: bool) -> str {
     let body = "${load_floats(32, 32, "%d20", 0)}${load_vector(odd, 64, 32)}"
     for i in 0..32u64 { body.push("fma.rn.f32 %f$i, %f${32 + i}, %f${64 + i}, %f$i;\n") }
     body.push("add.u64 %d20, %d20, 128;\nadd.u64 %d22, %d22, 128;\n")
-    kernel(float_name(bllama.quant.F32, odd), 13, "${begin()}${clear_floats(0, 32)}${repeat("block", "%r25", body)}${sum32(0)}shr.u32 %r26, %r11, 2;\nand.b32 %r26, %r26, 31;\n${last_products(26, "%d20", "%d22")}st.global.f32 [%d25], %f0;\n")
+    kernel(float_name(llama.blood.quant.F32, odd), 13, "${begin()}${clear_floats(0, 32)}${repeat("block", "%r25", body)}${sum32(0)}shr.u32 %r26, %r11, 2;\nand.b32 %r26, %r26, 31;\n${last_products(26, "%d20", "%d22")}st.global.f32 [%d25], %f0;\n")
 }
 
 fn dot_f16(odd: bool) -> str {
@@ -279,7 +279,7 @@ fn dot_f16(odd: bool) -> str {
     for l in 0..8u64 { end.push("${add(l, l, 8 + l)}${add(16 + l, 16 + l, 24 + l)}${add(l, l, 16 + l)}") }
     let load = "ld.global.b16 %h0, [%d20];\ncvt.f32.f16 %f32, %h0;\nld.global.f32 %f33, [%d22];\n"
     end.push("${sum8(0)}${last_singles(7, load)}")
-    kernel(float_name(bllama.quant.F16, odd), 13, "${begin()}${clear_floats(0, 32)}${repeat("block", "%r25", body)}${end}st.global.f32 [%d25], %f0;\n")
+    kernel(float_name(llama.blood.quant.F16, odd), 13, "${begin()}${clear_floats(0, 32)}${repeat("block", "%r25", body)}${end}st.global.f32 [%d25], %f0;\n")
 }
 
 /// Adds the products of the last values to `%f0`, with a sum of 64 bits. `mask` says how many there can be. `load` puts one of the

@@ -1,7 +1,7 @@
 /// NVIDIA's CUDA driver, found when the program runs, so that computers without one can run it too.
 ///
-/// This is the only part of bllama that calls foreign code.
-namespace bllama_cuda
+/// This is the only part of llama.blood that calls foreign code.
+namespace llama_blood_cuda
 
 /// Finds the driver's functions and calls them by address. What they take is in the names of these. Each returns 0, or an error's
 /// number.
@@ -52,14 +52,14 @@ pub struct Cuda {
     programs: Vec<(str, u64)>,
 }
 
-fn failed(what: str, code: i32) -> bllama.gpu.GpuError { bllama.gpu.GpuError { why: "$what failed with CUDA's error $code" } }
+fn failed(what: str, code: i32) -> llama.blood.gpu.GpuError { llama.blood.gpu.GpuError { why: "$what failed with CUDA's error $code" } }
 
-fn check(what: str, code: i32) fails { bllama.gpu.GpuError } { if code != 0 { fail failed(what, code) } }
+fn check(what: str, code: i32) fails { llama.blood.gpu.GpuError } { if code != 0 { fail failed(what, code) } }
 
 /// Finds the first GPU and compiles `programs` for it.
-pub fn Cuda.open(programs: str) -> Cuda needs { Driver } fails { bllama.gpu.GpuError } {
+pub fn Cuda.open(programs: str) -> Cuda needs { Driver } fails { llama.blood.gpu.GpuError } {
     let library = Driver.dlopen(c"libcuda.so.1", 2)
-    if library == 0 { fail bllama.gpu.GpuError { why: NO_DRIVER } }
+    if library == 0 { fail llama.blood.gpu.GpuError { why: NO_DRIVER } }
     let init = found(library, c"cuInit", "cuInit")?
     check("cuInit", Driver.flags(init, 0))?
     let device: i32 = 0
@@ -78,7 +78,7 @@ pub fn Cuda.open(programs: str) -> Cuda needs { Driver } fails { bllama.gpu.GpuE
     check("cuModuleLoadData", Driver.load(found(library, c"cuModuleLoadData", "cuModuleLoadData")?, mut module, text))?
     let find = found(library, c"cuModuleGetFunction", "cuModuleGetFunction")?
     let entries: Vec<(str, u64)> = []
-    for name in bllama.ptx.names(programs) {
+    for name in llama.blood.ptx.names(programs) {
         let text = std.bytes.of_str(name)
         text.push(0)
         let f: u64 = 0
@@ -99,15 +99,15 @@ pub fn Cuda.open(programs: str) -> Cuda needs { Driver } fails { bllama.gpu.GpuE
     }
 }
 
-fn found(library: u64, name: std.ffi.CStr, shown: str) -> u64 needs { Driver } fails { bllama.gpu.GpuError } {
+fn found(library: u64, name: std.ffi.CStr, shown: str) -> u64 needs { Driver } fails { llama.blood.gpu.GpuError } {
     let f = Driver.dlsym(library, name)
-    if f == 0 { fail bllama.gpu.GpuError { why: "NVIDIA's driver has no $shown" } }
+    if f == 0 { fail llama.blood.gpu.GpuError { why: "NVIDIA's driver has no $shown" } }
     f
 }
 
-/// `Accelerator` with a GPU of NVIDIA's. Only one thread at a time may start programs, which `bllama.gpu.Card` sees to.
-pub layer Nvidia(c: Cuda): bllama.gpu.Accelerator needs { Driver } {
-    fn reserve(bytes: u64) -> u64 fails { bllama.gpu.GpuError } {
+/// `Accelerator` with a GPU of NVIDIA's. Only one thread at a time may start programs, which `llama.blood.gpu.Card` sees to.
+pub layer Nvidia(c: Cuda): llama.blood.gpu.Accelerator needs { Driver } {
+    fn reserve(bytes: u64) -> u64 fails { llama.blood.gpu.GpuError } {
         check("cuCtxSetCurrent", Driver.number(c.set_context, c.context))?
         let at: u64 = 0
         check("reserving $bytes bytes", Driver.get_u64_for(c.reserve, mut at, bytes))?
@@ -118,26 +118,26 @@ pub layer Nvidia(c: Cuda): bllama.gpu.Accelerator needs { Driver } {
         let _ = Driver.number(c.set_context, c.context)
         let _ = Driver.number(c.release, at)
     }
-    fn write(at: u64, d: [u8]) -> () fails { bllama.gpu.GpuError } {
+    fn write(at: u64, d: [u8]) -> () fails { llama.blood.gpu.GpuError } {
         check("cuCtxSetCurrent", Driver.number(c.set_context, c.context))?
         check("writing ${d.len()} bytes", Driver.write(c.write, at, d, d.len()))?
     }
-    fn write_floats(at: u64, d: [f32]) -> () fails { bllama.gpu.GpuError } {
+    fn write_floats(at: u64, d: [f32]) -> () fails { llama.blood.gpu.GpuError } {
         check("cuCtxSetCurrent", Driver.number(c.set_context, c.context))?
         check("writing ${d.len()} values", Driver.write_floats(c.write, at, d, d.len() * 4))?
     }
-    fn write_numbers(at: u64, d: [u32]) -> () fails { bllama.gpu.GpuError } {
+    fn write_numbers(at: u64, d: [u32]) -> () fails { llama.blood.gpu.GpuError } {
         check("cuCtxSetCurrent", Driver.number(c.set_context, c.context))?
         check("writing ${d.len()} numbers", Driver.write_numbers(c.write, at, d, d.len() * 4))?
     }
-    fn read_floats(mut d: [f32], at: u64) -> () fails { bllama.gpu.GpuError } {
+    fn read_floats(mut d: [f32], at: u64) -> () fails { llama.blood.gpu.GpuError } {
         check("cuCtxSetCurrent", Driver.number(c.set_context, c.context))?
         check("cuCtxSynchronize", Driver.nothing(c.finish))?
         let bytes = d.len() * 4
         check("reading $bytes bytes", Driver.read_floats(c.read, mut d, at, bytes))?
     }
-    fn start(name: str, groups: (u64, u64), threads: (u64, u64), args: [u64]) -> () fails { bllama.gpu.GpuError } {
-        if args.len() > MOST_ARGS { fail bllama.gpu.GpuError { why: "$name takes too much" } }
+    fn start(name: str, groups: (u64, u64), threads: (u64, u64), args: [u64]) -> () fails { llama.blood.gpu.GpuError } {
+        if args.len() > MOST_ARGS { fail llama.blood.gpu.GpuError { why: "$name takes too much" } }
         check("cuCtxSetCurrent", Driver.number(c.set_context, c.context))?
         for (n, f) in c.programs {
             if n != name { continue }
@@ -146,6 +146,6 @@ pub layer Nvidia(c: Cuda): bllama.gpu.Accelerator needs { Driver } {
             check("starting $name", Driver.launch(c.launch, f, groups.0.to_u32(), groups.1.to_u32(), 1, threads.0.to_u32(), threads.1.to_u32(), 1, 0, 0, c.args + MOST_ARGS * 8, 0))?
             return
         }
-        fail bllama.gpu.GpuError { why: "there is no program $name" }
+        fail llama.blood.gpu.GpuError { why: "there is no program $name" }
     }
 }

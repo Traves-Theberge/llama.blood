@@ -1,7 +1,7 @@
 /// Parts for replies of chat models: what is reasoning, content or a tool call, and the usual ways to write a call.
 ///
 /// The same as llama.cpp's `common/chat-peg-parser.cpp`, down to the names of the rules.
-namespace bllama.peg
+namespace llama.blood.peg
 
 /// More parts than this are not accepted in every order.
 const MAX_PERMUTE: u64 = 6
@@ -10,7 +10,7 @@ const MAX_PERMUTE: u64 = 6
 pub struct Function {
     pub index: u64,
     pub name: str,
-    pub parameters: bllama.json.Json,
+    pub parameters: llama.blood.json.Json,
 }
 
 /// A parameter of a tool. `doc` is the schema that has it.
@@ -22,12 +22,12 @@ pub struct Argument {
     pub node: u64,
     /// Whether it may be a text.
     pub is_text: bool,
-    /// The types that it can have, as in `bllama.schema`.
+    /// The types that it can have, as in `llama.blood.schema`.
     pub types: u32,
 }
 
 /// The functions in a list of tools.
-pub fn functions(tools: bllama.json.Json) -> Vec<Function> fails { PegError } {
+pub fn functions(tools: llama.blood.json.Json) -> Vec<Function> fails { PegError } {
     let out: Vec<Function> = []
     if tools is .List(items) {
         for i in 0..items.len() {
@@ -42,17 +42,17 @@ pub fn functions(tools: bllama.json.Json) -> Vec<Function> fails { PegError } {
 }
 
 /// The schema of a function's arguments. Without one, there are no arguments.
-pub fn parameters(function: bllama.json.Json) -> bllama.json.Json {
+pub fn parameters(function: llama.blood.json.Json) -> llama.blood.json.Json {
     if function.get("parameters") is .Some(given) { if !given.is_null() && !(given.is_object() && given.is_empty()) { return given.to_owned() } }
     .Object([
-        bllama.json.Field { key: "type", value: .Text("object") },
-        bllama.json.Field { key: "properties", value: .Object([]) },
+        llama.blood.json.Field { key: "type", value: .Text("object") },
+        llama.blood.json.Field { key: "properties", value: .Object([]) },
     ])
 }
 
 /// What a tool's parameters are, to make parts of. Takes in their schema.
 pub fn Parser.arguments(mut p: Parser, f: Function) -> Vec<Argument> fails { PegError } {
-    let doc = bllama.schema.Document.read(f.parameters) catch { e => fail PegError { why: e.why.clone() } }
+    let doc = llama.blood.schema.Document.read(f.parameters) catch { e => fail PegError { why: e.why.clone() } }
     let out: Vec<Argument> = []
     let id = p.docs.len()
     for a in doc.parameters() {
@@ -71,7 +71,7 @@ pub fn Parser.arguments(mut p: Parser, f: Function) -> Vec<Argument> fails { Peg
 }
 
 /// JSON that fits a schema.
-pub fn Parser.json_of(mut p: Parser, name: str, schema: bllama.json.Json) -> u32 fails { PegError } {
+pub fn Parser.json_of(mut p: Parser, name: str, schema: llama.blood.json.Json) -> u32 fails { PegError } {
     p.schema(p.json(), name, schema) catch { e => fail PegError { why: e.why.clone() } }
 }
 
@@ -84,11 +84,11 @@ pub fn Parser.json_arg(mut p: Parser, name: str, a: Argument) -> u32 { p.tool_ar
 /// JSON values of the types that the argument can have besides text.
 pub fn Parser.json_kinds(mut p: Parser, a: Argument) -> u32 {
     let kinds: Vec<u32> = []
-    if a.types & bllama.schema.OBJECT != 0 { kinds.push(p.json_object()) }
-    if a.types & bllama.schema.LIST != 0 { kinds.push(p.json_array()) }
-    if a.types & (bllama.schema.NUMBER | bllama.schema.INTEGER) != 0 { kinds.push(p.json_number()) }
-    if a.types & bllama.schema.BOOLEAN != 0 { kinds.push(p.json_bool()) }
-    if a.types & bllama.schema.NULL != 0 { kinds.push(p.json_null()) }
+    if a.types & llama.blood.schema.OBJECT != 0 { kinds.push(p.json_object()) }
+    if a.types & llama.blood.schema.LIST != 0 { kinds.push(p.json_array()) }
+    if a.types & (llama.blood.schema.NUMBER | llama.blood.schema.INTEGER) != 0 { kinds.push(p.json_number()) }
+    if a.types & llama.blood.schema.BOOLEAN != 0 { kinds.push(p.json_bool()) }
+    if a.types & llama.blood.schema.NULL != 0 { kinds.push(p.json_null()) }
     p.choice(kinds)
 }
 
@@ -112,7 +112,7 @@ pub fn Parser.until_texts(mut p: Parser, texts: [str]) -> u32 {
 /// The text, if it is there.
 pub fn Parser.one(mut p: Parser, text: str) -> u32 { p.maybe(p.lit(text)) }
 
-// Tags that the mappers in `bllama.reply` look for.
+// Tags that the mappers in `llama.blood.reply` look for.
 
 pub fn Parser.reasoning(mut p: Parser, child: u32) -> u32 { p.tag("reasoning", child) }
 
@@ -260,7 +260,7 @@ fn Parser.id_field(mut p: Parser, key: str, count: bool) -> u32 {
 fn Parser.quoted_name(mut p: Parser, name: str) -> u32 { p.atomic(p.seq([p.lit("\""), p.named_tool(name), p.lit("\"")])) }
 
 /// Calls of the tools as JSON, between `start` and `end`.
-pub fn Parser.json_calls(mut p: Parser, tools: bllama.json.Json, c: JsonCalls) -> u32 fails { PegError } {
+pub fn Parser.json_calls(mut p: Parser, tools: llama.blood.json.Json, c: JsonCalls) -> u32 fails { PegError } {
     if tools.is_empty() || !(tools is .List(_)) { return p.eps() }
     let name_key = if c.name_key.is_empty() { "name" } else { c.name_key.clone() }
     let args_key = if c.args_key.is_empty() { "arguments" } else { c.args_key.clone() }
@@ -356,7 +356,7 @@ fn place(order: [str], key: str) -> u64 {
 // Calls as in Python.
 
 /// `[name(arg="text", other=1)]`. If `undeclared`, a call can be of any function.
-pub fn Parser.python_calls(mut p: Parser, tools: bllama.json.Json, parallel: bool, undeclared: bool) -> u32 fails { PegError } {
+pub fn Parser.python_calls(mut p: Parser, tools: llama.blood.json.Json, parallel: bool, undeclared: bool) -> u32 fails { PegError } {
     if tools.is_empty() || !(tools is .List(_)) { return p.eps() }
     let ways: Vec<u32> = []
     for f in functions(tools)? {

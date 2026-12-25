@@ -1,5 +1,5 @@
 /// WAV files: whole numbers, floats, A-law, mu-law, and the ADPCM of Microsoft and of IMA.
-namespace bllama.sound
+namespace llama.blood.sound
 
 const PCM: u64 = 1
 const MS_ADPCM: u64 = 2
@@ -105,7 +105,7 @@ fn Wav.sample(w: Wav, d: [u8], at: u64, width: u64) -> f32 fails { SoundError } 
         if width == 8 { return std.f64.from_bits(le(d, at, 8)).to_f32() }
         return 0.0
     }
-    if w.kind != PCM { fail damaged("bllama can't read its kind of samples") }
+    if w.kind != PCM { fail damaged("llama.blood can't read its kind of samples") }
     if width == 1 { return (d[at].to_f32() - 128.0) * 0.0078125 }
     if width > 8 { return 0.0 }
     // All the way up in 64 bits, for the sign.

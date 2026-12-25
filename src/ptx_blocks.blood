@@ -1,17 +1,17 @@
-/// GPU programs for the formats of `bllama.blocks`, and for BF16.
+/// GPU programs for the formats of `llama.blood.blocks`, and for BF16.
 ///
 /// The CPU unpacks their blocks once, when it copies a matrix to the GPU: a byte for each weight, and a head with the scales. The
 /// formats that are then multiplied the same way share a program. See `Activations.dot_blocks` and `dot_small_blocks` for the order
 /// of the sums.
-namespace bllama.ptx
+namespace llama.blood.ptx
 
 /// The format whose program multiplies `kind`.
 fn family(kind: u32) -> u32 {
-    if kind == bllama.blocks.Q5_1 { return bllama.blocks.Q4_1 }
-    if kind == bllama.blocks.MXFP4 { return bllama.blocks.IQ4_NL }
-    if kind == bllama.blocks.IQ3_S || kind == bllama.blocks.IQ4_XS { return bllama.blocks.Q3_K }
-    if kind == bllama.blocks.IQ2_XS || kind == bllama.blocks.IQ2_S { return bllama.blocks.IQ2_XXS }
-    if kind == bllama.blocks.TQ2_0 { return bllama.blocks.TQ1_0 }
+    if kind == llama.blood.blocks.Q5_1 { return llama.blood.blocks.Q4_1 }
+    if kind == llama.blood.blocks.MXFP4 { return llama.blood.blocks.IQ4_NL }
+    if kind == llama.blood.blocks.IQ3_S || kind == llama.blood.blocks.IQ4_XS { return llama.blood.blocks.Q3_K }
+    if kind == llama.blood.blocks.IQ2_XS || kind == llama.blood.blocks.IQ2_S { return llama.blood.blocks.IQ2_XXS }
+    if kind == llama.blood.blocks.TQ2_0 { return llama.blood.blocks.TQ1_0 }
     kind
 }
 
@@ -19,14 +19,14 @@ fn family(kind: u32) -> u32 {
 /// what else the format has.
 fn unpacked_head(values: u64) -> u64 { if values == 32 { 8 } else { 80 } }
 
-/// Unpacks `rows` rows of a format of `bllama.blocks`.
+/// Unpacks `rows` rows of a format of `llama.blood.blocks`.
 @overflow(wrap)
 fn unpack_rows(kind: u32, d: [u8], rows: u64, values: u64, bytes: u64) -> Rows {
     let head = unpacked_head(values)
     let blocks = d.len() / bytes
     let numbers: Vec<u8> = Vec.with_capacity(blocks * values)
     let heads: Vec<u8> = Vec.with_capacity(blocks * head)
-    let block = bllama.blocks.Block.new()
+    let block = llama.blood.blocks.Block.new()
     for b in 0..blocks {
         block.unpack(kind, d[b * bytes..(b + 1) * bytes])
         for i in 0..values { numbers.push((block.v[i].to_i32() & 255).to_u8()) }
@@ -36,7 +36,7 @@ fn unpack_rows(kind: u32, d: [u8], rows: u64, values: u64, bytes: u64) -> Rows {
         heads.push_u64_le(0)
         for by in block.by { heads.push((by.to_i32() & 255).to_u8()) }
         for g in 0..32u64 {
-            let more = if kind == bllama.blocks.IQ1_S || kind == bllama.blocks.IQ1_M { block.nudge[g] * block.by[g] } else if g < 16 { block.mins[g] } else { 0 }
+            let more = if kind == llama.blood.blocks.IQ1_S || kind == llama.blood.blocks.IQ1_M { block.nudge[g] * block.by[g] } else if g < 16 { block.mins[g] } else { 0 }
             heads.push((more.to_i32() & 255).to_u8())
         }
     }
@@ -46,7 +46,7 @@ fn unpack_rows(kind: u32, d: [u8], rows: u64, values: u64, bytes: u64) -> Rows {
 /// Every program of this file.
 fn unpacked_dots() -> str {
     let out = "${dot_pairs(false)}${dot_pairs(true)}${dot_minimum()}"
-    for kind in [bllama.blocks.Q2_K, bllama.blocks.Q3_K, bllama.blocks.Q5_K, bllama.blocks.IQ2_XXS, bllama.blocks.IQ3_XXS, bllama.blocks.IQ1_S, bllama.blocks.IQ1_M, bllama.blocks.TQ1_0] {
+    for kind in [llama.blood.blocks.Q2_K, llama.blood.blocks.Q3_K, llama.blood.blocks.Q5_K, llama.blood.blocks.IQ2_XXS, llama.blood.blocks.IQ3_XXS, llama.blood.blocks.IQ1_S, llama.blood.blocks.IQ1_M, llama.blood.blocks.TQ1_0] {
         out.push(dot_large(kind))
     }
     out
@@ -66,7 +66,7 @@ fn small_sums() -> str {
 
 /// IQ4_NL and MXFP4. Blocks take turns between two sets of totals, and the last of an odd number is added at the end.
 fn dot_pairs(interleaved: bool) -> str {
-    let name = dot_name(bllama.blocks.IQ4_NL, interleaved)
+    let name = dot_name(llama.blood.blocks.IQ4_NL, interleaved)
     if interleaved { return kernel(name, 13, "${begin()}${clear_floats(0, 1)}${repeat("block", "%r25", "${small_sums()}${take(true)}${next_block(32)}")}st.global.f32 [%d25], %f0;\n") }
     let b = "${small_sums()}setp.eq.u32 %p4, %r25, 1;\nand.b32 %r60, %r8, 1;\nsetp.eq.u32 %p5, %r60, 1;\nand.pred %p4, %p4, %p5;\n@%p4 bra alone;\n"
     // The two sets change places after each block. They are added up in the end, so it doesn't matter which is which.
@@ -83,12 +83,12 @@ fn dot_pairs(interleaved: bool) -> str {
 /// each scale.
 fn dot_minimum() -> str {
     let b = "${small_sums()}${take(false)}ld.global.f32 %f21, [%d21+4];\nld.global.f32 %f22, [%d24];\nfma.rn.f32 %f8, %f21, %f22, %f8;\n${next_block(32)}"
-    kernel(dot_name(bllama.blocks.Q4_1, false), 13, "${begin()}${address("%d24", "%d5", "%r20", "%r12")}${clear_floats(0, 9)}${repeat("block", "%r25", b)}${sum8(0)}${add(0, 0, 8)}st.global.f32 [%d25], %f0;\n")
+    kernel(dot_name(llama.blood.blocks.Q4_1, false), 13, "${begin()}${address("%d24", "%d5", "%r20", "%r12")}${clear_floats(0, 9)}${repeat("block", "%r25", b)}${sum8(0)}${add(0, 0, 8)}st.global.f32 [%d25], %f0;\n")
 }
 
 /// Formats with 256 values in a block. The totals are in `%f0` and on, and those of what the format adds in `%f8` and on.
 fn dot_large(kind: u32) -> str {
-    let signs = kind == bllama.blocks.IQ1_M
+    let signs = kind == llama.blood.blocks.IQ1_M
     let b = "${load_words(30, 20, "%d21", 0)}mov.b32 %f20, %r30;\nld.global.f32 %f21, [%d23];\nmul.rn.f32 %f20, %f21, %f20;\n"
     for i in 0..8u64 { b.push("mov.u32 %r${70 + i}, 0;\nmov.u32 %r${90 + i}, 0;\n") }
     if signs { b.push("mov.u32 %r60, 0x01010101;\n") }
@@ -106,23 +106,23 @@ fn dot_large(kind: u32) -> str {
     }
     b.push("${extras(kind)}${take(false)}${next_block(256)}")
     let end = sum8(0)
-    if kind == bllama.blocks.Q5_K { end.push(add(0, 0, 8)) }
-    if kind == bllama.blocks.IQ2_XXS { end.push("mul.rn.f32 %f0, ${float(0.125)}, %f0;\n") }
-    if kind == bllama.blocks.IQ3_XXS { end.push("mul.rn.f32 %f0, ${float(0.25)}, %f0;\n") }
+    if kind == llama.blood.blocks.Q5_K { end.push(add(0, 0, 8)) }
+    if kind == llama.blood.blocks.IQ2_XXS { end.push("mul.rn.f32 %f0, ${float(0.125)}, %f0;\n") }
+    if kind == llama.blood.blocks.IQ3_XXS { end.push("mul.rn.f32 %f0, ${float(0.25)}, %f0;\n") }
     if signs { end.push(sum8(8)) }
-    if signs || kind == bllama.blocks.IQ1_S { end.push("fma.rn.f32 %f0, ${float(0.125)}, %f8, %f0;\n") }
+    if signs || kind == llama.blood.blocks.IQ1_S { end.push("fma.rn.f32 %f0, ${float(0.125)}, %f8, %f0;\n") }
     kernel(dot_name(kind, false), 13, "${begin()}${clear_floats(0, 16)}${repeat("block", "%r25", b)}${end}st.global.f32 [%d25], %f0;\n")
 }
 
 /// What a block of a large format adds to the totals, or takes from the 8 sums in `%r70` and on, before those are added.
 fn extras(kind: u32) -> str {
     let b = ""
-    if kind == bllama.blocks.IQ1_M {
+    if kind == llama.blood.blocks.IQ1_M {
         for i in 0..8u64 { b.push("cvt.rn.f32.s32 %f22, %r${90 + i};\nfma.rn.f32 %f${8 + i}, %f20, %f22, %f${8 + i};\n") }
         return b
     }
-    let minimum = kind == bllama.blocks.Q2_K || kind == bllama.blocks.Q5_K
-    if !minimum && kind != bllama.blocks.TQ1_0 && kind != bllama.blocks.IQ1_S { return b }
+    let minimum = kind == llama.blood.blocks.Q2_K || kind == llama.blood.blocks.Q5_K
+    if !minimum && kind != llama.blood.blocks.TQ1_0 && kind != llama.blood.blocks.IQ1_S { return b }
     b.push(load_words(120, 16, "%d24", 0))
     if minimum { b.push("mov.b32 %f23, %r31;\nmul.rn.f32 %f23, %f21, %f23;\nneg.f32 %f23, %f23;\n") }
     for j in 0..8u64 {
@@ -131,19 +131,19 @@ fn extras(kind: u32) -> str {
         } else {
             b.push("add.s32 %r${90 + j}, %r${120 + j * 2}, %r${121 + j * 2};\n")
         }
-        if kind == bllama.blocks.Q2_K { b.push("cvt.rn.f32.s32 %f22, %r${90 + j};\nfma.rn.f32 %f$j, %f23, %f22, %f$j;\n") }
-        if kind == bllama.blocks.TQ1_0 { b.push("sub.s32 %r${70 + j}, %r${70 + j}, %r${90 + j};\n") }
+        if kind == llama.blood.blocks.Q2_K { b.push("cvt.rn.f32.s32 %f22, %r${90 + j};\nfma.rn.f32 %f$j, %f23, %f22, %f$j;\n") }
+        if kind == llama.blood.blocks.TQ1_0 { b.push("sub.s32 %r${70 + j}, %r${70 + j}, %r${90 + j};\n") }
         // Each 32 values of an IQ1_S block have one scale and one nudge.
-        if kind == bllama.blocks.IQ1_S { b.push("bfe.s32 %r81, %r${42 + j}, 0, 8;\nmul.lo.s32 %r${90 + j}, %r${90 + j}, %r81;\n") }
+        if kind == llama.blood.blocks.IQ1_S { b.push("bfe.s32 %r81, %r${42 + j}, 0, 8;\nmul.lo.s32 %r${90 + j}, %r${90 + j}, %r81;\n") }
     }
-    if kind == bllama.blocks.Q5_K || kind == bllama.blocks.IQ1_S {
+    if kind == llama.blood.blocks.Q5_K || kind == llama.blood.blocks.IQ1_S {
         for j in 1..8u64 { b.push("add.s32 %r90, %r90, %r${90 + j};\n") }
         b.push("cvt.rn.f32.s32 %f22, %r90;\nfma.rn.f32 %f8, ${if minimum { "%f23" } else { "%f20" }}, %f22, %f8;\n")
     }
     b
 }
 
-/// See `bllama.quant.dot_bf16`, and `dot_f32` for what it takes.
+/// See `llama.blood.quant.dot_bf16`, and `dot_f32` for what it takes.
 fn dot_bf16(odd: bool) -> str {
     let body = "${load_words(40, 16, "%d20", 0)}${load_vector(odd, 64, 32)}"
     for i in 0..32u64 {
@@ -155,7 +155,7 @@ fn dot_bf16(odd: bool) -> str {
     for l in 0..8u64 { end.push("${add(l, l, 16 + l)}${add(8 + l, 8 + l, 24 + l)}${add(l, l, 8 + l)}") }
     let last = "ld.global.u16 %h0, [%d20];\ncvt.u32.u16 %r60, %h0;\nshl.b32 %r60, %r60, 16;\nmov.b32 %f32, %r60;\nld.global.f32 %f64, [%d22];\n${round_bf16(64)}"
     end.push("${sum8(0)}${last_singles(31, last)}")
-    kernel(float_name(bllama.quant.BF16, odd), 13, "${begin()}${clear_floats(0, 32)}${repeat("block", "%r25", body)}${end}st.global.f32 [%d25], %f0;\n")
+    kernel(float_name(llama.blood.quant.BF16, odd), 13, "${begin()}${clear_floats(0, 32)}${repeat("block", "%r25", body)}${end}st.global.f32 [%d25], %f0;\n")
 }
 
 /// Rounds `%f<from>` to BF16, into `%f33`.

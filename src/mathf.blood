@@ -2,7 +2,7 @@
 ///
 /// 8-bit activation rounding turns a last-bit difference into a visible one, so parity needs the
 /// same bits, not just a close answer.
-namespace bllama.mathf
+namespace llama.blood.mathf
 
 const SIN: [f64; 3] = [-0.16666654943701084, 0.008332178146138854, -0.00019517298981385725]
 const COS: [f64; 5] = [1.0, -0.49999999725108224, 0.041666623324344516, -0.001388676379437604, 2.4390450703564542e-05]
@@ -96,18 +96,18 @@ pub fn exp_x8(x: simd<f32, 8>) -> simd<f32, 8> {
     let near = (v < std.simd.f32x8.splat(87.0)) & (v > std.simd.f32x8.splat(-87.0))
     if !std.simd.boolx8.all(near) { return exp_far(x) }
     let shifter = std.simd.f32x8.splat(12582912.0)
-    let z = bllama.fma.x8(v, std.simd.f32x8.splat(1.44269502), shifter)
+    let z = llama.blood.fma.x8(v, std.simd.f32x8.splat(1.44269502), shifter)
     let n = std.simd.f32x8.sub(shifter, z)
-    let b = bllama.fma.x8(n, std.simd.f32x8.splat(1.42860677e-06), bllama.fma.x8(n, std.simd.f32x8.splat(0.693145752), v))
+    let b = llama.blood.fma.x8(n, std.simd.f32x8.splat(1.42860677e-06), llama.blood.fma.x8(n, std.simd.f32x8.splat(0.693145752), v))
     let powers: [f32; 8] = [0.0; 8]
     let bits = z.to_array()
     for k in 0..8u64 { powers[k] = std.f32.from_bits(std.u32.wrapping_add((bits[k].to_bits() & 0x1ff) << 23, 0x3f800000)) }
     let k = std.simd.f32x8.from_array(powers)
     let u = std.simd.f32x8.mul(b, b)
-    let high = bllama.fma.x8(std.simd.f32x8.splat(0.00824739039), b, std.simd.f32x8.splat(0.0418997668))
-    let low = bllama.fma.x8(std.simd.f32x8.splat(0.166683957), b, std.simd.f32x8.splat(0.499991268))
-    let j = bllama.fma.x8(bllama.fma.x8(high, u, low), u, std.simd.f32x8.mul(std.simd.f32x8.splat(0.999999404), b))
-    std.simd.f32x8.select(none, zero, bllama.fma.x8(k, j, k))
+    let high = llama.blood.fma.x8(std.simd.f32x8.splat(0.00824739039), b, std.simd.f32x8.splat(0.0418997668))
+    let low = llama.blood.fma.x8(std.simd.f32x8.splat(0.166683957), b, std.simd.f32x8.splat(0.499991268))
+    let j = llama.blood.fma.x8(llama.blood.fma.x8(high, u, low), u, std.simd.f32x8.mul(std.simd.f32x8.splat(0.999999404), b))
+    std.simd.f32x8.select(none, zero, llama.blood.fma.x8(k, j, k))
 }
 
 /// `exp_x8` when some value needs `exp`'s last steps.

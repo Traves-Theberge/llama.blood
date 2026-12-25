@@ -1,7 +1,7 @@
 /// GPT-2 style byte-level BPE: how text is split into words, and how bytes are spelled in vocabularies.
 ///
 /// The splitters give the same words as llama.cpp's hand-written versions of the usual regular expressions.
-namespace bllama.bpe
+namespace llama.blood.bpe
 
 // Rules that have a hand-written version, which is faster and is what llama.cpp uses too.
 const GPT2: str = "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)"
@@ -17,7 +17,7 @@ pub enum Rule {
     Digits,
     /// Kimi K2's: Chinese characters apart from other letters.
     Kimi,
-    Pattern(bllama.regex.Regex),
+    Pattern(llama.blood.regex.Regex),
 }
 
 /// What differs between Llama 3 and the ones like it.
@@ -30,7 +30,7 @@ pub struct Style {
     joiners: bool,
 }
 
-/// The rule for a regular expression of `bllama.splitters`, or none if we can't follow it.
+/// The rule for a regular expression of `llama.blood.splitters`, or none if we can't follow it.
 pub fn rule(pattern: str) -> Option<Rule> {
     if pattern == GPT2 { return .Some(.Gpt2) }
     if pattern == "\\p{AFMoE_digits}" || pattern == "\\d{1,3}(?=(?:\\d{3})*\\b)" { return .Some(.Digits) }
@@ -44,7 +44,7 @@ pub fn rule(pattern: str) -> Option<Rule> {
             return .Some(.Llama3(Style { max_digits: 3, marks: true, joiners: true }))
         }
     }
-    let .Some(x) = bllama.regex.Regex.parse(pattern) else { return .None }
+    let .Some(x) = llama.blood.regex.Regex.parse(pattern) else { return .None }
     .Some(.Pattern(x))
 }
 
@@ -62,13 +62,13 @@ fn Chars.code_at(c: Chars, i: u64) -> u32 { if i < c.end { c.code[i] } else { EN
 /// Letter, number, space or anything else.
 fn Chars.class_at(c: Chars, i: u64) -> u32 {
     if i >= c.end { return END }
-    if c.kind[i] > bllama.unicode.SPACE { bllama.unicode.OTHER } else { c.kind[i] }
+    if c.kind[i] > llama.blood.unicode.SPACE { llama.blood.unicode.OTHER } else { c.kind[i] }
 }
 
 /// Whether a word like those of `style` can have this character.
 fn Chars.is_word(c: Chars, i: u64, style: Style) -> bool {
     if i >= c.end { return false }
-    if c.kind[i] == bllama.unicode.LETTER || (style.marks && c.kind[i] == bllama.unicode.MARK) { return true }
+    if c.kind[i] == llama.blood.unicode.LETTER || (style.marks && c.kind[i] == llama.blood.unicode.MARK) { return true }
     style.joiners && (c.code[i] == 0x200C || c.code[i] == 0x200D)
 }
 
@@ -82,7 +82,7 @@ pub fn split(rules: [Rule], text: str) -> Vec<u64> {
         let code: u32 = d.c
         at.push(byte)
         c.code.push(code)
-        c.kind.push(bllama.unicode.kind_of(code))
+        c.kind.push(llama.blood.unicode.kind_of(code))
         byte += d.len
     }
     at.push(byte)
@@ -94,7 +94,7 @@ pub fn split(rules: [Rule], text: str) -> Vec<u64> {
         let start: u64 = 0
         let seen: Vec<u32> = []
         if rule is .Pattern(x) {
-            for code in c.code { seen.push(if x.has_categories { bllama.regex.collapsed(code) } else { bllama.regex.plain(code) }) }
+            for code in c.code { seen.push(if x.has_categories { llama.blood.regex.collapsed(code) } else { llama.blood.regex.plain(code) }) }
         }
         for end in ends {
             c.end = end
@@ -129,7 +129,7 @@ fn split_digits(c: Chars, start: u64, mut ends: Vec<u64>) {
     let done = start
     let pos = start
     while pos < c.end {
-        let end = run(c, pos, bllama.unicode.NUMBER)
+        let end = run(c, pos, llama.blood.unicode.NUMBER)
         let over = (end - pos) % 3
         let cut = if over > 0 { pos + over } else { pos + 3 }
         while cut <= end {
@@ -169,7 +169,7 @@ fn run(c: Chars, pos: u64, class: u32) -> u64 {
 
 /// End of a run of whitespace, leaving its last character to the word that follows.
 fn spaces(c: Chars, pos: u64) -> u64 {
-    let end = run(c, pos, bllama.unicode.SPACE)
+    let end = run(c, pos, llama.blood.unicode.SPACE)
     if end - pos > 1 && end < c.end { end - 1 } else { end }
 }
 
@@ -178,7 +178,7 @@ fn next_gpt2(c: Chars, pos: u64) -> u64 {
     if short > 0 { return pos + short }
     let start = if c.code_at(pos) == SPACE { pos + 1 } else { pos }
     let class = c.class_at(start)
-    if class != END && class != bllama.unicode.SPACE { return run(c, start, class) }
+    if class != END && class != llama.blood.unicode.SPACE { return run(c, start, class) }
     spaces(c, pos)
 }
 
@@ -189,7 +189,7 @@ fn next_llama3(c: Chars, pos: u64, style: Style) -> u64 {
     if short > 0 { return pos + short }
     let code = c.code_at(pos)
     let class = c.class_at(pos)
-    if class == bllama.unicode.NUMBER { return std.num.min(run(c, pos, class), pos + style.max_digits) }
+    if class == llama.blood.unicode.NUMBER { return std.num.min(run(c, pos, class), pos + style.max_digits) }
     let line_end = is_line_end(code)
     if !line_end && (c.is_word(pos, style) || c.is_word(pos + 1, style)) {
         let end = pos + 1
@@ -197,9 +197,9 @@ fn next_llama3(c: Chars, pos: u64, style: Style) -> u64 {
         return end
     }
     let start = if code == SPACE { pos + 1 } else { pos }
-    if c.class_at(start) == bllama.unicode.OTHER {
+    if c.class_at(start) == llama.blood.unicode.OTHER {
         let end = start
-        while c.class_at(end) == bllama.unicode.OTHER && (style.joiners || !c.is_word(end, style)) { end += 1 }
+        while c.class_at(end) == llama.blood.unicode.OTHER && (style.joiners || !c.is_word(end, style)) { end += 1 }
         while is_line_end(c.code_at(end)) { end += 1 }
         return end
     }
@@ -208,7 +208,7 @@ fn next_llama3(c: Chars, pos: u64, style: Style) -> u64 {
 
 /// End of the white space at `pos`: after its last line end if it has one.
 fn lines(c: Chars, pos: u64) -> u64 {
-    let end = run(c, pos, bllama.unicode.SPACE)
+    let end = run(c, pos, llama.blood.unicode.SPACE)
     let i = end
     while i > pos {
         if is_line_end(c.code_at(i - 1)) { return i }
@@ -217,30 +217,30 @@ fn lines(c: Chars, pos: u64) -> u64 {
     spaces(c, pos)
 }
 
-/// Whether llama.cpp takes a character for a Chinese one here. `bllama.wordpiece` has slightly different ranges.
+/// Whether llama.cpp takes a character for a Chinese one here. `llama.blood.wordpiece` has slightly different ranges.
 fn is_han(c: u32) -> bool {
     if c == END { return false }
     c >= 0x4E00 && c <= 0x9FFF || c >= 0x3400 && c <= 0x4DBF || c >= 0x20000 && c <= 0x2A6DF || c >= 0x2A700 && c <= 0x2EBEF
         || c >= 0xF900 && c <= 0xFAFF || c >= 0x2F800 && c <= 0x2FA1F
 }
 
-fn Chars.is_other_letter(c: Chars, i: u64) -> bool { c.class_at(i) == bllama.unicode.LETTER && !is_han(c.code_at(i)) }
+fn Chars.is_other_letter(c: Chars, i: u64) -> bool { c.class_at(i) == llama.blood.unicode.LETTER && !is_han(c.code_at(i)) }
 
 fn next_kimi(c: Chars, pos: u64) -> u64 {
     let end = pos
     while is_han(c.code_at(end)) { end += 1 }
     if end > pos { return end }
     let class = c.class_at(pos)
-    if class == bllama.unicode.NUMBER { return std.num.min(run(c, pos, class), pos + 3) }
-    let leads = class != bllama.unicode.LETTER && !is_line_end(c.code_at(pos)) && c.is_other_letter(pos + 1)
+    if class == llama.blood.unicode.NUMBER { return std.num.min(run(c, pos, class), pos + 3) }
+    let leads = class != llama.blood.unicode.LETTER && !is_line_end(c.code_at(pos)) && c.is_other_letter(pos + 1)
     if leads || c.is_other_letter(pos) {
         end = pos + 1
         while c.is_other_letter(end) { end += 1 }
         return end + contraction(c, end, true)
     }
     let start = if c.code_at(pos) == SPACE { pos + 1 } else { pos }
-    if c.class_at(start) == bllama.unicode.OTHER {
-        end = run(c, start, bllama.unicode.OTHER)
+    if c.class_at(start) == llama.blood.unicode.OTHER {
+        end = run(c, start, llama.blood.unicode.OTHER)
         while is_line_end(c.code_at(end)) { end += 1 }
         return end
     }

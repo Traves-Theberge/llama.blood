@@ -1,5 +1,5 @@
 /// Saved sessions as bytes, for files.
-namespace bllama.model
+namespace llama.blood.model
 
 /// Adds the keys and values of every head to `out`, and what layers with a state carry.
 pub fn Saved.push_to(s: Saved, mut out: std.bytes.Bytes) {
@@ -31,21 +31,21 @@ pub fn Saved.read(c: Config, tokens: u64, bytes: [u8]) -> Option<Saved> {
         states += (recent + state) * 4
     }
     if states > bytes.len() || size != bytes.len() - states { return .None }
-    let cache: Vec<bllama.backend.HeadCache> = Vec.with_capacity(c.layers * c.kv_heads)
+    let cache: Vec<llama.blood.backend.HeadCache> = Vec.with_capacity(c.layers * c.kv_heads)
     let start: u64 = 0
     for s in c.sizes {
         let (keys, all) = (tokens * s.head_dim * 4, tokens * (s.head_dim + s.value_dim) * 4)
         for h in 0..c.kv_heads {
             let size = if h < s.kept() { (keys, all) } else { (0u64, 0u64) }
             let from = bytes[start..start + size.1]
-            cache.push(bllama.backend.HeadCache { keys: floats(from[0..size.0]), values: floats(from[size.0..size.1]) })
+            cache.push(llama.blood.backend.HeadCache { keys: floats(from[0..size.0]), values: floats(from[size.0..size.1]) })
             start += size.1
         }
     }
     if c.index is .Some(x) {
         for l in 0..c.layers {
             let all = tokens * x.kept(l) * 4
-            cache.push(bllama.backend.HeadCache { keys: floats(bytes[start..start + all]), values: [] })
+            cache.push(llama.blood.backend.HeadCache { keys: floats(bytes[start..start + all]), values: [] })
             start += all
         }
     }
@@ -53,7 +53,7 @@ pub fn Saved.read(c: Config, tokens: u64, bytes: [u8]) -> Option<Saved> {
         for s in c.sizes {
             let sizes = p.kept(s.block, s.head_dim)
             let (keys, all) = (tokens * sizes.0 * 4, tokens * (sizes.0 + sizes.1) * 4)
-            cache.push(bllama.backend.HeadCache { keys: floats(bytes[start..start + keys]), values: floats(bytes[start + keys..start + all]) })
+            cache.push(llama.blood.backend.HeadCache { keys: floats(bytes[start..start + keys]), values: floats(bytes[start + keys..start + all]) })
             start += all
         }
     }
@@ -71,6 +71,6 @@ pub fn Saved.read(c: Config, tokens: u64, bytes: [u8]) -> Option<Saved> {
 
 fn floats(bytes: [u8]) -> Vec<f32> {
     let v: Vec<f32> = Vec.with_capacity(bytes.len() / 4)
-    for i in 0..bytes.len() / 4 { v.push(bllama.quant.f32_le(bytes, i * 4)) }
+    for i in 0..bytes.len() / 4 { v.push(llama.blood.quant.f32_le(bytes, i * 4)) }
     v
 }

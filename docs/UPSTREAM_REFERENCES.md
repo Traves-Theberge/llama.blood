@@ -1,4 +1,4 @@
-# Upstream Reference Map for `bllama` Parity
+# Upstream Reference Map for `llama.blood` Parity
 
 Compiled December 2026 against the `ggml-org` and `anomalyco/blood` repository layouts.
 

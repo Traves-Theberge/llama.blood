@@ -1,12 +1,12 @@
 /// What the model computed for each token instead of the next one, for embeddings and reranking.
 ///
 /// Follows `llm_graph_context::build_pooling` in llama.cpp's `src/llama-graph.cpp`.
-namespace bllama.model
+namespace llama.blood.model
 
 /// Like `Model.feed`, but returns the last layer's normalized state of the last token, or of `all` tokens in turn. If the model sees all
 /// of a text at once, `tokens` are all of it, and whatever the session had is forgotten.
 pub fn Model.states(m: Model, file: [u8], mut s: Session, tokens: [u32], all: bool) -> Vec<f32>
-needs { bllama.backend.ComputeBackend } fails { ModelError } {
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     if m.config.sees_all { s.clear() }
     m.check(s, tokens)?
     let dim = m.config.out_dim
@@ -35,14 +35,14 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
 
 /// What a model that sees all of a text at once has for each of its tokens: the logits for what should be there, or if it has none, the states.
 pub fn Model.read(m: Model, file: [u8], mut s: Session, tokens: [u32]) -> Vec<f32>
-needs { bllama.backend.ComputeBackend } fails { ModelError } {
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     let states = m.states(file, mut s, tokens, true)?
     if !m.config.guesses { return m.refiner.refine(file, m.config, states) }
     m.guesses(file, states, tokens.len() > 1)
 }
 
 /// The logits for only some tokens, those at `places`, from the `states` of all. They are the same as in `read`.
-pub fn Model.guess(m: Model, file: [u8], states: [f32], places: [u64]) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+pub fn Model.guess(m: Model, file: [u8], states: [f32], places: [u64]) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
     let dim = m.config.dim
     let some: Vec<f32> = Vec.with_capacity(places.len() * dim)
     for at in places { for v in states[at * dim..(at + 1) * dim] { some.push(v) } }
@@ -50,14 +50,14 @@ pub fn Model.guess(m: Model, file: [u8], states: [f32], places: [u64]) -> Vec<f3
 }
 
 /// Logits for some normalized states. `batched` says whether the text has more than one token.
-fn Model.guesses(m: Model, file: [u8], states: [f32], batched: bool) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+fn Model.guesses(m: Model, file: [u8], states: [f32], batched: bool) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
     let vocab = m.config.vocab
     let count = states.len() / m.config.dim
     let states = states.to_vec()
     scale(mut states, m.config.state_scale)
     let out = zeros(count * vocab)
-    let scratch: Vec<bllama.quant.Activations> = []
-    bllama.backend.ComputeBackend.matmul(mut out, mut scratch, file, bllama.weights.Matrix { batched, ..m.output }, states, count)
+    let scratch: Vec<llama.blood.quant.Activations> = []
+    llama.blood.backend.ComputeBackend.matmul(mut out, mut scratch, file, llama.blood.weights.Matrix { batched, ..m.output }, states, count)
     for i in 0..count { m.finish(file, mut out.slice_mut(i * vocab, (i + 1) * vocab)) }
     out
 }
@@ -67,12 +67,12 @@ pub struct Judge {
     /// Whether it is the average.
     pub averages: bool,
     /// Another matrix before the last one, what is done to its results, and a norm for those.
-    priv first: Option<bllama.weights.Matrix>,
+    priv first: Option<llama.blood.weights.Matrix>,
     priv first_bias: Option<gguf.Span>,
     priv bend: Bend,
     priv norm: Option<Norm>,
     /// Has a row for each answer, the first of which counts.
-    priv head: Option<bllama.weights.Matrix>,
+    priv head: Option<llama.blood.weights.Matrix>,
     priv head_bias: Option<gguf.Span>,
     /// Whether the scores of the answers are made to add up to 1.
     priv softens: bool,
@@ -89,8 +89,8 @@ pub fn Judge.load(file: [u8], info: gguf.Info, c: Config) -> Judge fails { Model
     j.softens = arch == "qwen3"
     if gguf.find_tensor(file, info, "cls.output.weight") is .Some(t) {
         if t.dims[1] > MAX_SIZE { fail .BadShape }
-        j.head = .Some(bllama.weights.matrix(file, info, "cls.output.weight", c.out_dim, t.dims[1])?)
-        if !c.guesses { j.head_bias = bllama.weights.optional(file, info, "cls.output.bias", t.dims[1])? }
+        j.head = .Some(llama.blood.weights.matrix(file, info, "cls.output.weight", c.out_dim, t.dims[1])?)
+        if !c.guesses { j.head_bias = llama.blood.weights.optional(file, info, "cls.output.bias", t.dims[1])? }
     }
     if c.guesses { return j }
     j.averages = (gguf.get_u32(file, "$arch.classifier.pooling_type") ?? (if arch == "modern-bert" { 1 } else { 0 })) == 1
@@ -103,33 +103,33 @@ pub fn Judge.load(file: [u8], info: gguf.Info, c: Config) -> Judge fails { Model
     if gguf.find_tensor(file, info, "cls.weight") is .Some(t) {
         let rows = t.dims[1]
         if rows != c.out_dim && (rows != 1 || j.head.is_some()) { fail .BadShape }
-        j.first = .Some(bllama.weights.matrix(file, info, "cls.weight", c.out_dim, rows)?)
-        j.first_bias = bllama.weights.optional(file, info, "cls.bias", rows)?
+        j.first = .Some(llama.blood.weights.matrix(file, info, "cls.weight", c.out_dim, rows)?)
+        j.first_bias = llama.blood.weights.optional(file, info, "cls.bias", rows)?
         // llama.cpp doesn't use its bias.
-        if gguf.find_tensor(file, info, "cls.norm.weight").is_some() { j.norm = .Some(Norm { weights: .Some(bllama.weights.norm(file, info, "cls.norm.weight", rows)?), bias: .None, centers: c.centers, eps: c.eps }) }
+        if gguf.find_tensor(file, info, "cls.norm.weight").is_some() { j.norm = .Some(Norm { weights: .Some(llama.blood.weights.norm(file, info, "cls.norm.weight", rows)?), bias: .None, centers: c.centers, eps: c.eps }) }
     }
     j
 }
 
 /// `m` times `count` vectors.
-fn times(file: [u8], m: bllama.weights.Matrix, x: [f32], count: u64, batched: bool) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+fn times(file: [u8], m: llama.blood.weights.Matrix, x: [f32], count: u64, batched: bool) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
     let out = zeros(m.span.len / m.stride * count)
-    let scratch: Vec<bllama.quant.Activations> = []
-    bllama.backend.ComputeBackend.matmul(mut out, mut scratch, file, bllama.weights.Matrix { batched, ..m }, x, count)
+    let scratch: Vec<llama.blood.quant.Activations> = []
+    llama.blood.backend.ComputeBackend.matmul(mut out, mut scratch, file, llama.blood.weights.Matrix { batched, ..m }, x, count)
     out
 }
 
-pub fn Judge.score(j: Judge, file: [u8], c: Config, state: [f32]) -> f32 needs { bllama.backend.ComputeBackend } {
+pub fn Judge.score(j: Judge, file: [u8], c: Config, state: [f32]) -> f32 needs { llama.blood.backend.ComputeBackend } {
     let scores = state.to_vec()
     if j.first is .Some(first) {
         scores = times(file, first, scores, 1, false)
         add_bias(mut scores, file, j.first_bias)
         match j.bend {
-            .Tanh => for v in mut scores { v = bllama.mathf.tanh(v) },
-            .Gelu => for v in mut scores { v = bllama.backend.exact_gelu(v) },
+            .Tanh => for v in mut scores { v = llama.blood.mathf.tanh(v) },
+            .Gelu => for v in mut scores { v = llama.blood.backend.exact_gelu(v) },
             .Silu => {
                 let ones: Vec<f32> = Vec.filled(scores.len(), 1.0f32)
-                bllama.backend.gate_silu(mut scores, ones)
+                llama.blood.backend.gate_silu(mut scores, ones)
             },
         }
         let len = scores.len()
@@ -139,7 +139,7 @@ pub fn Judge.score(j: Judge, file: [u8], c: Config, state: [f32]) -> f32 needs {
         scores = times(file, head, scores, 1, false)
         add_bias(mut scores, file, j.head_bias)
     }
-    if j.softens { bllama.backend.softmax(mut scores, false) }
+    if j.softens { llama.blood.backend.softmax(mut scores, false) }
     scores[0]
 }
 
@@ -151,13 +151,13 @@ pub fn average(states: [f32], dim: u64) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(dim)
     for d in 0..dim {
         for i in 0..count { row[i] = states[i * dim + d] }
-        out.push(bllama.backend.dot(row, shares))
+        out.push(llama.blood.backend.dot(row, shares))
     }
     out
 }
 
 /// Matrices that the vector for a text, or that of every token, goes through in the end, which only some files of EmbeddingGemma have.
-pub struct Refiner { priv steps: Vec<bllama.weights.Matrix> }
+pub struct Refiner { priv steps: Vec<llama.blood.weights.Matrix> }
 
 pub fn Refiner.load(file: [u8], info: gguf.Info, c: Config) -> Refiner fails { ModelError } {
     let r = Refiner { steps: [] }
@@ -166,7 +166,7 @@ pub fn Refiner.load(file: [u8], info: gguf.Info, c: Config) -> Refiner fails { M
     for name in ["dense_2.weight", "dense_3.weight"] {
         let .Some(t) = gguf.find_tensor(file, info, name) else { continue }
         if t.dims[1] > MAX_SIZE { fail .BadShape }
-        r.steps.push(bllama.weights.matrix(file, info, name, len, t.dims[1])?)
+        r.steps.push(llama.blood.weights.matrix(file, info, name, len, t.dims[1])?)
         len = t.dims[1]
     }
     if len != c.dim { fail .BadShape }
@@ -174,7 +174,7 @@ pub fn Refiner.load(file: [u8], info: gguf.Info, c: Config) -> Refiner fails { M
 }
 
 /// What `r` makes of each of some vectors.
-pub fn Refiner.refine(r: Refiner, file: [u8], c: Config, vectors: [f32]) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+pub fn Refiner.refine(r: Refiner, file: [u8], c: Config, vectors: [f32]) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
     let count = vectors.len() / c.out_dim
     let out = vectors.to_vec()
     for m in r.steps { out = times(file, m, out, count, count > 1) }

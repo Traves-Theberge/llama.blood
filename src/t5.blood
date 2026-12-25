@@ -2,7 +2,7 @@
 /// Neither knows positions, but scores depend on how far apart two tokens are.
 ///
 /// Follows llama.cpp's `src/models/t5.cpp` and `src/models/t5encoder.cpp`.
-namespace bllama.model
+namespace llama.blood.model
 
 /// Tokens further apart than this count as equally far. llama.cpp has the same limit for all files.
 const FARTHEST: u64 = 128
@@ -10,10 +10,10 @@ const FARTHEST: u64 = 128
 /// The matrices of attention, and the norm of what it reads.
 struct Looks {
     norm: gguf.Span,
-    q: bllama.weights.Matrix,
-    k: bllama.weights.Matrix,
-    v: bllama.weights.Matrix,
-    out: bllama.weights.Matrix,
+    q: llama.blood.weights.Matrix,
+    k: llama.blood.weights.Matrix,
+    v: llama.blood.weights.Matrix,
+    out: llama.blood.weights.Matrix,
 }
 
 struct Step {
@@ -24,9 +24,9 @@ struct Step {
     across: Option<Looks>,
     norm: gguf.Span,
     /// Without a gate, the network takes what is positive instead of using GELU.
-    gate: Option<bllama.weights.Matrix>,
-    up: bllama.weights.Matrix,
-    down: bllama.weights.Matrix,
+    gate: Option<llama.blood.weights.Matrix>,
+    up: llama.blood.weights.Matrix,
+    down: llama.blood.weights.Matrix,
 }
 
 pub struct Talk {
@@ -51,8 +51,8 @@ fn distance_kinds(count: u64) -> Vec<u64> {
     let kinds: Vec<u64> = []
     for away in 0..=FARTHEST {
         if away < exact { kinds.push(away) } else {
-            let log = bllama.mathf.log((away.to_f64() / exact.to_f64()).to_f32())
-            let wide = (log * (count - exact).to_f32()).to_f64() / bllama.mathf.log_f64(FARTHEST.to_f64() / exact.to_f64())
+            let log = llama.blood.mathf.log((away.to_f64() / exact.to_f64()).to_f32())
+            let wide = (log * (count - exact).to_f32()).to_f64() / llama.blood.mathf.log_f64(FARTHEST.to_f64() / exact.to_f64())
             kinds.push(std.num.min(std.f32.floor((exact.to_f64() + wide).to_f32()).to_u64(), count - 1))
         }
     }
@@ -62,11 +62,11 @@ fn distance_kinds(count: u64) -> Vec<u64> {
 fn read_looks(file: [u8], info: gguf.Info, c: Config, name: str) -> Looks fails { ModelError } {
     let inner = c.heads * c.head_dim
     Looks {
-        norm: bllama.weights.norm(file, info, "${name}_norm.weight", c.dim)?,
-        q: bllama.weights.matrix(file, info, "${name}_q.weight", c.dim, inner)?,
-        k: bllama.weights.matrix(file, info, "${name}_k.weight", c.dim, inner)?,
-        v: bllama.weights.matrix(file, info, "${name}_v.weight", c.dim, inner)?,
-        out: bllama.weights.matrix(file, info, "${name}_o.weight", inner, c.dim)?,
+        norm: llama.blood.weights.norm(file, info, "${name}_norm.weight", c.dim)?,
+        q: llama.blood.weights.matrix(file, info, "${name}_q.weight", c.dim, inner)?,
+        k: llama.blood.weights.matrix(file, info, "${name}_k.weight", c.dim, inner)?,
+        v: llama.blood.weights.matrix(file, info, "${name}_v.weight", c.dim, inner)?,
+        out: llama.blood.weights.matrix(file, info, "${name}_o.weight", inner, c.dim)?,
     }
 }
 
@@ -77,21 +77,21 @@ fn read_steps(file: [u8], info: gguf.Info, c: Config, side: str, layers: u64) ->
         let b = "$side.blk.$l"
         let near: Vec<f32> = []
         if gguf.find_tensor(file, info, "$b.attn_rel_b.weight").is_some() {
-            let table = bllama.weights.matrix(file, info, "$b.attn_rel_b.weight", c.heads, c.distances)?
+            let table = llama.blood.weights.matrix(file, info, "$b.attn_rel_b.weight", c.heads, c.distances)?
             near = zeros(c.heads * c.distances)
             for i in 0..c.distances {
                 let row = table.span.offset + i * table.stride
-                bllama.quant.decode_row(table.kind, file[row..row + table.stride], mut near.slice_mut(i * c.heads, (i + 1) * c.heads))
+                llama.blood.quant.decode_row(table.kind, file[row..row + table.stride], mut near.slice_mut(i * c.heads, (i + 1) * c.heads))
             }
         } else if l == 0 { fail .MissingTensor }
         steps.push(Step {
             own: read_looks(file, info, c, "$b.attn")?,
             near,
             across: if side == "dec" { .Some(read_looks(file, info, c, "$b.cross_attn")?) } else { .None },
-            norm: bllama.weights.norm(file, info, "$b.ffn_norm.weight", c.dim)?,
-            gate: if gguf.find_tensor(file, info, "$b.ffn_gate.weight").is_some() { .Some(bllama.weights.matrix(file, info, "$b.ffn_gate.weight", c.dim, c.hidden)?) } else { .None },
-            up: bllama.weights.matrix(file, info, "$b.ffn_up.weight", c.dim, c.hidden)?,
-            down: bllama.weights.matrix(file, info, "$b.ffn_down.weight", c.hidden, c.dim)?,
+            norm: llama.blood.weights.norm(file, info, "$b.ffn_norm.weight", c.dim)?,
+            gate: if gguf.find_tensor(file, info, "$b.ffn_gate.weight").is_some() { .Some(llama.blood.weights.matrix(file, info, "$b.ffn_gate.weight", c.dim, c.hidden)?) } else { .None },
+            up: llama.blood.weights.matrix(file, info, "$b.ffn_up.weight", c.dim, c.hidden)?,
+            down: llama.blood.weights.matrix(file, info, "$b.ffn_down.weight", c.hidden, c.dim)?,
         })
     }
     steps
@@ -102,34 +102,34 @@ fn read_talk(file: [u8], info: gguf.Info, c: Config) -> Talk fails { ModelError 
     Talk {
         readers: read_steps(file, info, c, "enc", if c.listens == 0 { c.layers } else { c.listens })?,
         writers: if c.listens == 0 { [] } else { read_steps(file, info, c, "dec", c.layers)? },
-        norm: bllama.weights.norm(file, info, "enc.output_norm.weight", c.dim)?,
+        norm: llama.blood.weights.norm(file, info, "enc.output_norm.weight", c.dim)?,
         kinds: (distance_kinds(half), distance_kinds(c.distances)),
         half,
     }
 }
 
 /// `m` times each of the `count` vectors in `x`. llama.cpp rounds differently if it has all of them at once.
-fn all_times(file: [u8], m: bllama.weights.Matrix, x: [f32], count: u64, together: bool) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+fn all_times(file: [u8], m: llama.blood.weights.Matrix, x: [f32], count: u64, together: bool) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
     times(file, m, x, count, together && count > 1)
 }
 
 fn normed(file: [u8], norm: gguf.Span, x: [f32], c: Config) -> Vec<f32> {
     let out = zeros(x.len())
-    let weights = bllama.weights.bytes(file, norm)
+    let weights = llama.blood.weights.bytes(file, norm)
     for i in 0..x.len() / c.dim {
-        bllama.backend.normalize(mut out.slice_mut(i * c.dim, (i + 1) * c.dim), x[i * c.dim..(i + 1) * c.dim], weights, c.eps)
+        llama.blood.backend.normalize(mut out.slice_mut(i * c.dim, (i + 1) * c.dim), x[i * c.dim..(i + 1) * c.dim], weights, c.eps)
     }
     out
 }
 
 /// Adds the network's results to `x`.
-fn Step.think(s: Step, file: [u8], mut x: Vec<f32>, c: Config, together: bool) needs { bllama.backend.ComputeBackend } {
+fn Step.think(s: Step, file: [u8], mut x: Vec<f32>, c: Config, together: bool) needs { llama.blood.backend.ComputeBackend } {
     let n = x.len() / c.dim
     let read = normed(file, s.norm, x, c)
     let wide = all_times(file, s.up, read, n, together)
     if s.gate is .Some(gate) {
         let opens = all_times(file, gate, read, n, together)
-        bllama.backend.gate_gelu(mut opens, wide, c.gelu)
+        llama.blood.backend.gate_gelu(mut opens, wide, c.gelu)
         wide = opens
     } else { for v in mut wide { v = if v > 0.0 { v } else { 0.0 } } }
     let said = all_times(file, s.down, wide, n, together)
@@ -137,7 +137,7 @@ fn Step.think(s: Step, file: [u8], mut x: Vec<f32>, c: Config, together: bool) n
 }
 
 /// Runs the first stack over the vectors of a whole text, without its last norm.
-fn Talk.listen(t: Talk, file: [u8], mut x: Vec<f32>, c: Config) needs { bllama.backend.ComputeBackend } {
+fn Talk.listen(t: Talk, file: [u8], mut x: Vec<f32>, c: Config) needs { llama.blood.backend.ComputeBackend } {
     let (n, dim, inner) = (x.len() / c.dim, c.head_dim, c.heads * c.head_dim)
     let together = n > 1
     for s in t.readers {
@@ -158,13 +158,13 @@ fn Talk.listen(t: Talk, file: [u8], mut x: Vec<f32>, c: Config) needs { bllama.b
                 let at = i * inner + h * dim
                 for j in 0..n {
                     let key = keys[j * dim..(j + 1) * dim]
-                    let score = if together && c.heads == 1 { bllama.vision.dot_single(q[at..at + dim], key) } else { bllama.backend.dot(q[at..at + dim], key) }
+                    let score = if together && c.heads == 1 { llama.blood.vision.dot_single(q[at..at + dim], key) } else { llama.blood.backend.dot(q[at..at + dim], key) }
                     let kind = if j > i { t.half + t.kinds.0[std.num.min(j - i, FARTHEST)] } else { t.kinds.0[std.num.min(i - j, FARTHEST)] }
                     scores[j] = score + near[kind * c.heads + h]
                 }
-                bllama.backend.softmax(mut scores, true)
-                if together && dim % 4 == 0 { bllama.vision.mix_batch(mut found.slice_mut(at, at + dim), scores, values) }
-                else { bllama.backend.mix(mut found.slice_mut(at, at + dim), scores, values) }
+                llama.blood.backend.softmax(mut scores, true)
+                if together && dim % 4 == 0 { llama.blood.vision.mix_batch(mut found.slice_mut(at, at + dim), scores, values) }
+                else { llama.blood.backend.mix(mut found.slice_mut(at, at + dim), scores, values) }
             }
         }
         let said = all_times(file, s.own.out, found, n, true)
@@ -174,7 +174,7 @@ fn Talk.listen(t: Talk, file: [u8], mut x: Vec<f32>, c: Config) needs { bllama.b
 }
 
 /// Reads the text that the next tokens of `s` are about, instead of any before it. The tokens in `s` stay.
-pub fn Model.hear(m: Model, file: [u8], mut s: Session, tokens: [u32]) -> () needs { bllama.backend.ComputeBackend } fails { ModelError } {
+pub fn Model.hear(m: Model, file: [u8], mut s: Session, tokens: [u32]) -> () needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     let c: view Config = m.config
     let .Some(t) = m.talk else { fail .Unsupported }
     if t.writers.is_empty() || tokens.is_empty() { fail .Unsupported }
@@ -184,7 +184,7 @@ pub fn Model.hear(m: Model, file: [u8], mut s: Session, tokens: [u32]) -> () nee
     let row_bytes = m.embedding.span.len / c.vocab
     for i in 0..tokens.len() {
         let row = m.embedding.span.offset + tokens[i].to_u64() * row_bytes
-        bllama.quant.decode_row(m.embedding.kind, file[row..row + row_bytes], mut x.slice_mut(i * c.dim, (i + 1) * c.dim))
+        llama.blood.quant.decode_row(m.embedding.kind, file[row..row + row_bytes], mut x.slice_mut(i * c.dim, (i + 1) * c.dim))
     }
     t.listen(file, mut x, c)
     let (n, dim, inner) = (tokens.len(), c.head_dim, c.heads * c.head_dim)
@@ -209,8 +209,8 @@ pub fn Model.hear(m: Model, file: [u8], mut s: Session, tokens: [u32]) -> () nee
 
 /// Runs the second stack over a group of tokens.
 fn Talk.answer(
-    t: Talk, file: [u8], mut g: Group, mut cache: [bllama.backend.HeadCache], heard: Heard, sight: Sight, c: Config,
-) needs { bllama.backend.ComputeBackend } {
+    t: Talk, file: [u8], mut g: Group, mut cache: [llama.blood.backend.HeadCache], heard: Heard, sight: Sight, c: Config,
+) needs { llama.blood.backend.ComputeBackend } {
     let (n, dim, inner) = (g.count, c.head_dim, c.heads * c.head_dim)
     let scores: Vec<f32> = []
     for l in 0..t.writers.len() {
@@ -229,17 +229,17 @@ fn Talk.answer(
                 }
             }
             for i in 0..n {
-                let r: view bllama.backend.Reach = sight.reach[g.first + i]
+                let r: view llama.blood.backend.Reach = sight.reach[g.first + i]
                 let at = i * inner + h * dim
                 resize(mut scores, r.cells)
                 for j in 0..r.cells {
                     // A negative number: how far back it is.
                     let away = std.num.min((0.0f32 - r.gaps[j]).to_u64(), FARTHEST)
-                    scores[j] = bllama.backend.dot(q[at..at + dim], cache[own].keys[j * dim..(j + 1) * dim]) + near[t.kinds.1[away] * c.heads + h]
+                    scores[j] = llama.blood.backend.dot(q[at..at + dim], cache[own].keys[j * dim..(j + 1) * dim]) + near[t.kinds.1[away] * c.heads + h]
                 }
                 for j in r.holes { scores[j] = std.f32.NEG_INFINITY }
-                bllama.backend.softmax(mut scores, true)
-                bllama.backend.mix(mut found.slice_mut(at, at + dim), scores, cache[own].values[0..r.cells * dim])
+                llama.blood.backend.softmax(mut scores, true)
+                llama.blood.backend.mix(mut found.slice_mut(at, at + dim), scores, cache[own].values[0..r.cells * dim])
             }
         }
         let said = all_times(file, s.own.out, found, n, false)
@@ -253,10 +253,10 @@ fn Talk.answer(
             for h in 0..c.heads {
                 for i in 0..n {
                     let at = i * inner + h * dim
-                    for j in 0..many { scores[j] = bllama.backend.dot(q[at..at + dim], keys[(h * many + j) * dim..(h * many + j + 1) * dim]) }
+                    for j in 0..many { scores[j] = llama.blood.backend.dot(q[at..at + dim], keys[(h * many + j) * dim..(h * many + j + 1) * dim]) }
                     // These rows end with the text, so ggml rounds the last few in another way.
-                    bllama.backend.softmax(mut scores, false)
-                    for d in 0..dim { found[at + d] = bllama.backend.dot(values[(h * dim + d) * many..(h * dim + d + 1) * many], scores) }
+                    llama.blood.backend.softmax(mut scores, false)
+                    for d in 0..dim { found[at + d] = llama.blood.backend.dot(values[(h * dim + d) * many..(h * dim + d + 1) * many], scores) }
                 }
             }
             let said = all_times(file, across.out, found, n, false)

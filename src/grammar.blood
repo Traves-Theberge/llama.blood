@@ -2,7 +2,7 @@
 ///
 /// Reads and applies grammars like llama.cpp, whose format they follow. A grammar comes from a request, so
 /// its size and the work it can cause are limited; llama.cpp would use memory without end for some.
-namespace bllama.grammar
+namespace llama.blood.grammar
 
 /// Most elements in all rules together, and most in one set of alternatives being followed.
 const MAX_ELEMENTS: u64 = 1000000
@@ -56,7 +56,7 @@ pub struct Grammar {
 
 /// What starts a lazy grammar.
 @derive(Eq)
-pub enum Start { Token { id: u32 }, Word { text: Vec<u8> }, Pattern { pattern: bllama.pattern.Pattern } }
+pub enum Start { Token { id: u32 }, Word { text: Vec<u8> }, Pattern { pattern: llama.blood.pattern.Pattern } }
 
 /// `places` has the end of each token in `seen`.
 @derive(Eq)
@@ -65,14 +65,14 @@ struct Wait { starts: Vec<Start>, seen: Vec<u8>, places: Vec<(u32, u64)> }
 struct Parser {
     source: Vec<u8>,
     at: u64,
-    tokenizer: view bllama.tokenizer.Tokenizer,
+    tokenizer: view llama.blood.tokenizer.Tokenizer,
     ids: Map<str, u32>,
     rules: Vec<Vec<Element>>,
     size: u64,
 }
 
 /// Parses a grammar, whose text must start with the rule `root`.
-pub fn Grammar.parse(source: [u8], tokenizer: bllama.tokenizer.Tokenizer) -> Grammar fails { GrammarError } {
+pub fn Grammar.parse(source: [u8], tokenizer: llama.blood.tokenizer.Tokenizer) -> Grammar fails { GrammarError } {
     let p = Parser { source: source.to_vec(), at: 0, tokenizer, ids: Map.new(), rules: [], size: 0 }
     p.skip_space(true)
     while p.peek(0) != 0 { p.rule()? }
@@ -719,7 +719,7 @@ pub fn Grammar.wait_for(mut g: Grammar, move starts: Vec<Start>) { g.wait = .Som
 pub fn Grammar.is_waiting(g: Grammar) -> bool { g.wait.is_some() }
 
 /// Which of `ids` may come next, in the same order.
-pub fn Grammar.allowed(g: Grammar, t: bllama.tokenizer.Tokenizer, ids: [u32]) -> Vec<bool> fails { GrammarError } {
+pub fn Grammar.allowed(g: Grammar, t: llama.blood.tokenizer.Tokenizer, ids: [u32]) -> Vec<bool> fails { GrammarError } {
     if g.is_waiting() {
         let all: Vec<bool> = Vec.with_capacity(ids.len())
         for _id in ids { all.push(true) }
@@ -814,7 +814,7 @@ fn Grammar.rejects(g: Grammar, all: [Candidate], codes: [u32], move left: Vec<u6
 }
 
 /// Moves on past a token.
-pub fn Grammar.accept(mut g: Grammar, t: bllama.tokenizer.Tokenizer, id: u32) fails { GrammarError } {
+pub fn Grammar.accept(mut g: Grammar, t: llama.blood.tokenizer.Tokenizer, id: u32) fails { GrammarError } {
     let piece = std.bytes.Bytes.new()
     t.push_named_piece(id, mut piece)
     if g.is_waiting() { return g.watch(id, piece)? }

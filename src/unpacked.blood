@@ -3,7 +3,7 @@
 /// A K-quant row takes nearly as long to unpack as to multiply with a tile of vectors. When there are
 /// more tiles, its weights are kept as whole numbers here, already times their scales. The sums stay
 /// exact and the F32 operations are those of the kernels in `quant.blood`, so results have the same bits.
-namespace bllama.quant
+namespace llama.blood.quant
 
 /// A few rows of Q4_K or Q6_K blocks, one after another.
 pub struct Unpacked {
@@ -123,8 +123,8 @@ fn Activations.dot_unpacked_q4_k(a: Activations, weights: [i16], minimums: [i16]
         let mins = std.simd.i16x16.load_slice(minimums, b * 16)
         let ints = sum_four(low[0] + high[0], low[1] + high[1], low[2] + high[2], low[3] + high[3])
         let less = sum_four(madd(mins, sums, 0), madd(mins, sums, 16), madd(mins, sums, 32), madd(mins, sums, 48))
-        total = bllama.fma.x8(ints, std.simd.f32x8.splat(scale[b]) * by, total)
-        min_total = bllama.fma.x8(less, std.simd.f32x8.splat(min_scale[b]) * by, min_total)
+        total = llama.blood.fma.x8(ints, std.simd.f32x8.splat(scale[b]) * by, total)
+        min_total = llama.blood.fma.x8(less, std.simd.f32x8.splat(min_scale[b]) * by, min_total)
     }
     let v = std.simd.f32x8.to_array(total - min_total)
     [v[0], v[1], v[2], v[3]]
@@ -143,7 +143,7 @@ fn Activations.dot_unpacked_q6_k(a: Activations, weights: [i16], group_scales: [
         let sides = std.simd.i16x16.load_slice(group_scales, b * 16)
         for k in 0..4u64 {
             let ints = add_neighbours(low[k], high[k]) - (in_quads_order(madd(sides, sums, k * 16)) << std.simd.i32x8.splat(5))
-            acc[k] = bllama.fma.x8(std.simd.f32x8.splat(scale[b] * by[k]), ints.to_f32(), acc[k])
+            acc[k] = llama.blood.fma.x8(std.simd.f32x8.splat(scale[b] * by[k]), ints.to_f32(), acc[k])
         }
     }
     totals_of(acc, Four {})

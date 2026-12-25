@@ -6,252 +6,190 @@
 
 **LLM inference in [Blood](https://github.com/anomalyco/blood)**
 
-[Quick start](#quick-start) / [Parity](#parity-with-llamacpp) / [Status](#status) / [Checklist](docs/CHECKLIST.md) / [Design](docs/HANDOFF_AND_PARITY.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+[Quick start](#quick-start) / [Models](docs/MODELS.md) / [Benchmarks](#benchmarks) / [Improvements](#improvements) / [For AI agents](#for-ai-agents) / [Changelog](CHANGELOG.md)
 
 </div>
 
 ## Description
 
-`bllama` runs [GGUF](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) language models on the CPU, like [llama.cpp](https://github.com/ggml-org/llama.cpp), but is written in Blood, a memory-safe language.
+`llama.blood` runs GGUF language models on your own computer. It does the job of [llama.cpp](https://github.com/ggml-org/llama.cpp), but is written from scratch in Blood, a memory-safe language.
 
-- **Same answers:** the goal is identical logits, not similar ones. A test harness compares every step with llama.cpp.
-- **Untrusted files stay harmless:** the GGUF loader checks every length and offset before use, and is tested against millions of generated files and 20 handmade ones, including cases modelled on CVE-2024-25664 to CVE-2024-25668.
-- **No C or C++ in the engine:** parsing, tokenization, maths and threading are all Blood.
-- **Swappable backend:** the model only sees a `ComputeBackend` service, so other backends can be added without touching it.
+It has one rule: **the same numbers as llama.cpp, down to the last bit.**
+
+- **Exact:** 372 test models give the same logits as llama.cpp's CPU backend at every compared step
+- **Safe with untrusted files:** every length and offset in a model file is checked before use
+- **Many models:** [175 architectures and 22 weight formats](docs/MODELS.md), with images, audio, embeddings and reranking
+- **Drop-in server:** works with OpenAI, Anthropic and llama.cpp clients
+- **Runs on** x86-64 CPUs, NVIDIA GPUs and in the browser
+- **All Blood:** no C or C++ in the engine
 
 > [!WARNING]
-> This is an early project in a pre-alpha language. Expect breaking changes, and don't use it in production.
+> Early project, pre-alpha language: expect breaking changes, and don't use it in production.
 
 ## Quick start
 
-You need Linux or WSL, Clang and lld, and [Blood](https://github.com/anomalyco/blood) 0.0.21 in `~/.blood/bin`.
+You need Linux or WSL on x86-64, Clang, lld, rsync, and [Blood](https://github.com/anomalyco/blood) 0.0.21 in `~/.blood/bin`. There are no ready-made downloads yet.
 
 ```sh
+# Get the code and a small chat model (105 MB)
 git clone https://github.com/Traves-Theberge/llama.blood
 cd llama.blood
-
-# Get a small model (98 MB)
 mkdir -p models
-curl -fL -o models/stories15M.gguf https://huggingface.co/ggml-org-dev/stories15M/resolve/main/stories15M.gguf
+curl -fL -o models/SmolLM2-135M-Instruct-Q4_K_M.gguf \
+    https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf
 
-# Build and run
-./blood.sh build bllama_cli.main -o "$HOME/bllama-cli"
-~/bllama-cli -m models/stories15M.gguf -p "Once upon a time" -n 40 --temp 0
+# Build
+./blood.sh build llama_blood_cli.main --release -o "$HOME/llama-blood-cli"
+./blood.sh build llama_blood_server.main --release -o "$HOME/llama-blood-server"
 ```
 
-```text
-, there was a little girl named Lily. She loved to play outside in the sunshine. One day, she saw a big, red ball in the sky. It was the sun!
-```
-
-`blood.sh` runs `blood` on a copy of the project in `~/.cache`, because Blood can't build from WSL's Windows drives.
-
-| Option | Meaning |
-| :--- | :--- |
-| `-m, --model` | Path to a GGUF model |
-| `-p, --prompt` | Text to continue |
-| `--chat`, `--system` | Send the prompt as a chat message, optionally with a system message |
-| `--no-jinja`, `--chat-template-file` | Use a built-in chat format, or another chat template |
-| `--grammar`, `--grammar-file`, `--json-schema` | Only write text that follows a grammar or a JSON schema |
-| `--mmproj`, `--image`, `--audio` | A vision or audio model, and the PNG, JPEG, WAV, FLAC or MP3 files to give it, separated by commas |
-| `-n, --max-tokens` | Most tokens to generate (default 32) |
-| `--context-shift`, `--keep` | When the context is full, drop older tokens instead of stopping |
-| `-c, --ctx` | Context size in tokens (default: the model's own) |
-| `-t, --threads` | Threads that do the maths (default: half of the CPUs, at most seven eighths) |
-| `--gpu-layers` | Most layers to run on an NVIDIA GPU (default 0) |
-| `-s, --seed` | Random seed (default: a new one each time) |
-| `--temp`, `--top-k`, `--top-p`, `--min-p` | Sampling, with llama.cpp's defaults: 0.8, 40, 0.95 and 0.05 |
-| `--repeat-penalty`, `--frequency-penalty`, `--presence-penalty` | Repetition penalties (default: off) |
-| `--logits-out` | Write every step's logits as little-endian F32 |
-| `--tokens-out` | Write prompt and generated token IDs as JSON |
-
-`--help` also lists typical, top-n-sigma, XTC, DRY, dynamic temperature and Mirostat sampling. The same seed picks the same tokens as llama.cpp.
-
-### As a server
-
-`bllama-server` answers the same chat requests as llama.cpp's `llama-server`, so OpenAI clients work with it.
+Ask a question:
 
 ```sh
-./blood.sh build bllama_server.main --release -o "$HOME/bllama-server"
-~/bllama-server -m models/SmolLM2-135M-Instruct-Q4_K_M.gguf --port 8080
-
-curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user", "content": "Hello!"}], "stream": true}'
+~/llama-blood-cli -m models/SmolLM2-135M-Instruct-Q4_K_M.gguf --chat -p "What is the capital of France?" --temp 0
+# The capital of France is Paris.
 ```
 
-- **Chats and texts:** `/v1/chat/completions`, `/v1/completions`, llama.cpp's own `/completion`, and `/infill` for models that can fill in the middle. All of them can stream.
-- **Other chat APIs:** Anthropic's `/v1/messages` and OpenAI's `/v1/responses`, with streams, tools and token counts.
-- **Other endpoints:** `/tokenize`, `/detokenize`, `/apply-template`, `/v1/models`, `/props`, `/slots` and `/health`, and `/metrics` for Prometheus with `--metrics`.
-- **Embeddings and reranking:** `--embeddings` turns on `/embeddings` and `/v1/embeddings`, and `--reranking` turns on `/rerank`, each for models trained for it, including the BERT family: BERT, Nomic Embed, Jina 2 and 3, ModernBERT, NeoBERT, EuroBERT and EmbeddingGemma. `--pooling` picks the vector that stands for a text: `mean`, `cls`, `last`, or `none` for one per token.
-- **Local only:** it listens on 127.0.0.1 without encryption or keys. To share it, put a proxy such as Caddy or nginx in front.
-- **Structured replies:** `grammar` takes a [GBNF grammar](https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md), and `response_format` a JSON schema.
-- **Log probabilities:** `logprobs` with `top_logprobs`.
-- **Tool calls:** `tools`, `tool_choice` and `parallel_tool_calls`, in the format that the model was trained on.
-- **Reasoning:** thoughts arrive in `reasoning_content`. `reasoning_budget_tokens` limits them, and `chat_template_kwargs` can turn them off.
-- **Sampling:** all of llama.cpp's samplers, in the order that `samplers` gives.
-- **Several replies:** `n`, up to the number of slots that `--parallel` sets. `return_progress` tells how much of a long prompt has run.
-- **Many conversations:** a prompt gets the slot that already has most of it. Conversations that lose their slot stay in memory, up to `--cache-ram` MiB, and come back without running again. With `--slot-save-path DIR`, clients can also save a slot's conversation to a file, restore it and erase it (`POST /slots/ID?action=save`).
-- **Images:** with `--mmproj FILE`, chats and prompts can have PNG and JPEG images, sent as `data:` URLs. The server never downloads images.
-- **Audio:** with an audio model as `--mmproj`, chats and prompts can have WAV, FLAC and MP3 files as `input_audio`, and `/v1/audio/transcriptions` takes uploads.
-- **Not supported:** video and speech. Requests that need them get an error.
-
-### On a GPU
-
-With `--gpu-layers 99`, the command line and the server run a model's layers on an NVIDIA GPU, as many as fit in its memory. The results have the same bits as on the CPU.
-
-- **What you need:** NVIDIA's driver on 64-bit Linux or WSL. There is nothing else to install: `bllama` writes the GPU programs itself and finds the driver when it starts.
-- **On the GPU:** every matrix format and nearly every model architecture that runs on the CPU, including mixtures of experts, whose experts the CPU chooses, and the layers of image and audio models. The less common formats are unpacked to a byte for each weight, so they take more of the GPU's memory than of the file.
-- **On the CPU:** text diffusion models, and choosing the experts of a mixture.
-- **When it helps:** long prompts, and larger models. On a laptop's RTX 5070, limited to 30 W, Llama 3.2 1B (`Q4_K_M`) read prompts about 7 times as fast as on 8 CPU threads and generated about twice as fast. SmolLM2 135M generated faster on the CPU.
-
-### Text diffusion
-
-Models such as Dream and LLaDA read the whole text at every step and fill in some of its masked tokens. `bllama-diffusion-cli` runs them. It takes the settings of llama.cpp's `llama-diffusion-cli`, and the same seed picks the same tokens.
+Or start a server, then point any OpenAI client at `http://127.0.0.1:8080/v1`:
 
 ```sh
-./blood.sh build bllama_diffusion.main --release -o "$HOME/bllama-diffusion-cli"
-~/bllama-diffusion-cli -m dream.gguf -p "Why is the sky blue?" --length 256 --diffusion-eps 0.001
-~/bllama-diffusion-cli -m llada.gguf -p "Why is the sky blue?" --length 256 --diffusion-block-length 32
+~/llama-blood-server -m models/SmolLM2-135M-Instruct-Q4_K_M.gguf --port 8080
 ```
 
-### In the browser
+To use an NVIDIA GPU, add `--gpu-layers 99` to either program. You only need NVIDIA's driver, and the results have the same bits.
 
-The same engine builds to WebAssembly, with a small page that runs a model from your disk in a browser tab. Nothing is uploaded.
+## Tools
 
-```sh
-bash tools/web/build.sh
-python3 -m http.server 8080 --bind 127.0.0.1 -d out/web    # then open http://127.0.0.1:8080
-```
+| Tool | What it does | Build target |
+| :--- | :--- | :--- |
+| [`llama-blood-cli`](tools/cli/README.md) | Chat, continue text, write JSON, read images and audio | `llama_blood_cli.main` |
+| [`llama-blood-server`](tools/server/README.md) | HTTP server for OpenAI, Anthropic and llama.cpp clients | `llama_blood_server.main` |
+| [`llama-blood-diffusion-cli`](tools/cli/README.md#text-diffusion) | Runs text diffusion models such as Dream and LLaDA | `llama_blood_diffusion.main` |
+| [Browser page](tools/cli/README.md#in-the-browser) | Runs a model in a browser tab; nothing is uploaded | `bash tools/web/build.sh` |
+| `llama-blood-bench` | Measures speed | `llama_blood_bench.main` |
 
-Its logits are bit for bit the same as llama.cpp's too, but it runs on one thread and is much slower than the native build.
+## Benchmarks
 
-## Supported models
+Tokens per second on an 8-core laptop CPU (AMD Ryzen AI 7 350, under WSL), with an empty context: reading a 512-token prompt, and generating 128 tokens. **Bold** is the faster one.
 
-- **Architectures:** `llama` (Llama 1 to 3.3, Mistral, SmolLM), `mistral3`, `qwen`, `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3`, `phi3`, `smollm3`, `olmo2` (OLMo 2 and 3), `granite`, `exaone`, `exaone4`, `internlm2`, `ernie4_5`, `hunyuan-dense`, `seed_oss`, `minicpm`, `minicpm3`, `arcee`, `baichuan`, `xverse`, `maincoder`, `pangu-embedded`, `gpt2`, `starcoder`, `starcoder2`, `codeshell`, `falcon`, `gptneox`, `phi2`, `stablelm`, `orion`, `olmo`, `nemotron`, `command-r`, `cohere2`, `chatglm`, `glm4`, `plamo`, `plamo3`, `plm`, `openelm`, `deci`, `apertus`, `nanbeige`, `spark2_5`, `talkie`, `bitnet`, `bloom`, `mpt`, `refact`, `jais`, `jais2`, `gemma3n`, `gemma4` (with or without experts), `muse-glimmer`, `ricursive`, `domynedge`, `hrm_text` and `limite`.
-- **Mixtures of experts:** `llama` (Mixtral), `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `hunyuan-moe`, `hy_v3`, `dbrx`, `gpt-oss`, `deepseek` (the first one), `glm4moe`, `minimax-m2`, `ernie4_5-moe`, `exaone-moe`, `dots1`, `bailingmoe`, `bailingmoe2`, `phimoe`, `arctic`, `deepseek2` (DeepSeek 2, 3 and R1), `cohere2moe`, `grok`, `afmoe`, `smallthinker`, `mistral4`, `granite_swa`, `mellum`, `laguna`, `flint`, `maion-coder`, `step35`, `muse-spark`, `beam` and `clover_moe`.
-- **Text diffusion:** `dream`, `llada`, `llada-moe` and `rnd1`, which fill in masked tokens instead of adding one after another. They have [their own program](#text-diffusion) and run on the CPU only.
-- **RoPE scaling:** linear, YaRN, LongRoPE and Llama 3's frequency factors. Other kinds are refused, not ignored.
-- **Vision models:** SmolVLM and others with the Idefics 3 projector, from an `mmproj` file. Other kinds are refused.
-- **Tensor types:** `F32`, `F16`, `BF16`, `Q8_0`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `Q2_K` to `Q6_K`, every IQ type from `IQ1_S` to `IQ4_XS`, `TQ1_0`, `TQ2_0` and `MXFP4`, mixed freely within a file.
-- **Tokenizer:** SentencePiece (pairs and unigrams), BERT's WordPiece, the tokenizers of PLaMo and RWKV, HybridDNA's six bases for each token, and BPE with all 100 of llama.cpp's pre-tokenizers.
-- **Chat templates:** the Jinja template in the model file runs as in llama.cpp. With `--no-jinja`, one of the 55 formats that llama.cpp has built in is used instead.
-
-## Parity with llama.cpp
-
-Each model gets 8 prompts (7 for SmolLM2 and Qwen, which can't take an empty one) and 48 greedy steps per prompt. Both engines are fed the same tokens, and every logit is compared at every step.
-
-| Model | Type | Largest difference | Identical logits |
-| :--- | :--- | ---: | ---: |
-| stories15M | F32 | 0.0 | 100% |
-| stories15M | Q8_0 | 0.0 | 100% |
-| stories15M | Q4_0 | 0.0 | 100% |
-| stories110M | Q8_0 | 0.0 | 100% |
-| stories110M | Q6_K | 0.0 | 100% |
-| stories110M | Q4_K_M | 0.0 | 100% |
-| stories110M | F16 | 0.0 | 100% |
-| SmolLM2-135M-Instruct | F16 | 0.0 | 100% |
-| SmolLM2-135M-Instruct | Q4_K_M | 0.0 | 100% |
-| Llama-3.2-1B-Instruct | Q4_K_M | 0.0 | 100% |
-| Qwen2.5-0.5B-Instruct | Q4_K_M | 0.0 | 100% |
-| Qwen3-0.6B | Q8_0 | 0.0 | 100% |
-| Gemma-3-270m-it | Q8_0 | 0.0 | 100% |
-| SmolLM2-135M-Instruct | Q2_K, Q3_K_S, Q3_K_M, Q3_K_L, Q5_K_S, Q5_K_M, IQ3_XS, IQ3_M, IQ4_XS | 0.0 | 100% |
-| 303 tiny random models, covering all 169 architectures and every RoPE scaling | F32 | 0.0 | 100% |
-| 24 tiny random models, one for each tensor type | all but F32 | 0.0 | 100% |
-
-What "the same as llama.cpp" means here:
-
-- The reference is llama.cpp's CPU backend on x86-64 with AVX2, as built by `llama-cpp-python` 0.3.38, with an `F32` KV cache.
-- Layers with a sliding window (Gemma 2 and 3) follow llama.cpp's full-size cache (`--swa-full`).
-- The reference evaluates one token at a time. `bllama` gives the same bits however it splits a prompt, but llama.cpp uses different kernels for batches, so its own results change with batching: by up to 0.49 for one `Q4_K_M` logit.
-
-- Images give the same pixels, tokens and vectors as llama.cpp, bit for bit. `parity/vision_suite.py` compares them. Sounds do too, compared by `parity/sound_suite.py`.
-- Seeded sampling picks the same tokens too, with two exceptions: llama.cpp leaves the order of exactly equal logits to the C++ library, and its typical sampler produces NaN scores when top-n-sigma has masked tokens.
-
-To run the comparison yourself, in a Python environment with `llama-cpp-python` and `numpy`:
-
-```sh
-./blood.sh build parity_tool.main -o "$HOME/bllama-parity"
-python3 parity/bllama_parity.py parity-suite -m models/stories15M.gguf --tool "$HOME/bllama-parity" --tier exact
-
-./blood.sh build bllama_cli.main -o "$HOME/bllama-cli"
-python3 parity/bllama_parity.py sampler-suite -m models/stories15M.gguf --cli "$HOME/bllama-cli"
-```
-
-## Performance
-
-Tokens per second on an 8-core laptop CPU (Ryzen AI 7 350, under WSL), for a 512-token prompt and for generating 128 tokens. llama.cpp was timed by its own `llama-bench`, in turns with `bllama`; each number is the median of 18 runs.
-
-| Model | Threads | Prompt: bllama | Prompt: llama.cpp | Generation: bllama | Generation: llama.cpp |
+| Model | Threads | Prompt: llama.blood | Prompt: llama.cpp | Generation: llama.blood | Generation: llama.cpp |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| stories15M F32 | 1 | 2,488 | 2,645 | 474 | 419 |
-| stories15M F32 | 8 | 8,891 | 10,735 | 494 | 495 |
-| stories15M Q8_0 | 1 | 3,280 | 2,927 | 954 | 852 |
-| stories15M Q8_0 | 8 | 12,178 | 12,422 | 1,600 | 1,725 |
-| stories110M Q8_0 | 1 | 309 | 363 | 157 | 140 |
-| stories110M Q8_0 | 8 | 1,514 | 1,639 | 232 | 205 |
-| stories110M Q4_K_M | 1 | 344 | 384 | 114 | 138 |
-| stories110M Q4_K_M | 8 | 1,777 | 2,023 | 302 | 342 |
+| stories15M F32 | 1 | 3,850 | **4,559** | **570** | 559 |
+| stories15M F32 | 8 | 12,101 | **16,080** | 605 | **607** |
+| stories15M Q8_0 | 1 | **4,880** | 4,787 | **1,500** | 1,379 |
+| stories15M Q8_0 | 8 | 15,123 | **16,192** | 2,343 | **2,658** |
+| stories110M Q8_0 | 1 | 503 | **575** | **252** | 209 |
+| stories110M Q8_0 | 8 | 1,637 | **1,733** | 235 | **254** |
+| stories110M Q4_K_M | 1 | 572 | **636** | 196 | **202** |
+| stories110M Q4_K_M | 8 | 1,767 | **2,217** | 312 | **346** |
 
-Generation runs at 83% to 113% of llama.cpp's speed on one thread and at 88% to 113% on eight. After 512 tokens of context, that is 80% to 115% and 87% to 102%. Prompts run at 83% to 112%, and at 88% to 115% after 512 tokens: llama.cpp has special kernels for batches, whose results differ slightly from its own one-token-at-a-time results, while a batch in `bllama` gives exactly the same bits.
+- **Generation** is about level: 97% to 120% of llama.cpp's speed on 1 thread, and 88% to 100% on 8.
+- **Prompts** are usually slower: 84% to 102% on 1 thread, and 75% to 94% on 8. llama.cpp has special kernels for reading many tokens at once, whose results differ slightly from its own one-token results. `llama.blood` keeps the exact bits.
 
-`llama-bench` can't use the `F32` KV cache of the parity tests, so it ran with its default, `F16`. [`parity/bench_history.jsonl`](parity/bench_history.jsonl) has every measurement, by commit. To add one, build `llama-bench` from llama.cpp and run:
+**How it was measured:** by `bench-suite` at commit `8763b36`, with llama.cpp's own `llama-bench`. The two programs took turns, and each number is the median of 18 runs. `llama-bench` used its default `F16` KV cache. Laptop timings are noisy, so treat differences of a few percent as a tie. Larger models haven't been measured. Every measurement, also with 512 tokens already in the context, is in [`parity/bench_history.jsonl`](parity/bench_history.jsonl).
 
-```sh
-./blood.sh build bllama_bench.main -o "$HOME/bllama-bench"
-python3 parity/bllama_parity.py bench-suite -m models/stories15M.gguf --tool "$HOME/bllama-bench" \
-    --llama-bench /path/to/llama-bench --commit $(git rev-parse --short HEAD) --rounds 9 --record
-```
+[Measure your own computer](docs/DEVELOPMENT.md#measuring-speed).
 
-It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in the last record on the same CPU.
+## Improvements
 
-## Status
+### Since the first benchmark
 
-| Part | State |
+Share of llama.cpp's speed on 1 thread, from the first record (`b169430`) to the latest (`8763b36`):
+
+| Model | Prompts: first | Prompts: latest | Generation: first | Generation: latest |
+| :--- | ---: | ---: | ---: | ---: |
+| stories15M F32 | 11% | 84% | 102% | 102% |
+| stories15M Q8_0 | 11% | 102% | 43% | 109% |
+| stories110M Q8_0 | 14% | 88% | 42% | 120% |
+| stories110M Q4_K_M | 14% | 90% | 49% | 97% |
+
+These steps brought the latest gains in reading prompts. Each was kept only because it changed no bit of the results:
+
+| Step | Speedup on 1 thread | On 8 threads |
+| :--- | :--- | :--- |
+| Attention for 8 queries at once | F32 1.28× | F32 1.10× |
+| A few rows at a time, unpacked once | F32 1.20×, Q8_0 1.08×, Q4_K_M 1.21×, Q6_K 1.23× | Q4_K_M 1.15×, Q6_K 1.14× |
+| Three rows multiplied at once | F32 1.16×, F16 1.19× | F32 1.13×, F16 1.22× |
+| A better layout for Q8_0 | 1.10× to 1.13× | 1.04× to 1.12× |
+
+[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) has the rules, every result, and the ideas that didn't work.
+
+### What's next
+
+- **The remaining architectures** that llama.cpp can run: 3 of 178.
+- **Faster `Q4_K_M` and `Q6_K` prompts:** an 8-bit multiply-add made them 1.30 to 1.36 times as fast in a test, with the same bits. It needs a new instruction in Blood, [proposed here](https://github.com/anomalyco/blood/issues/3545).
+- **Better use of 8 threads** for prompts.
+- **Speculative decoding**, with draft models.
+- **More kinds of image and audio models.**
+
+[`docs/CHECKLIST.md`](docs/CHECKLIST.md) lists what is done, with the recorded test results.
+
+## Documentation
+
+#### Using it
+
+- [Command line](tools/cli/README.md)
+- [Server](tools/server/README.md)
+- [Supported models and limits](docs/MODELS.md)
+- [Changelog](CHANGELOG.md)
+
+#### Development
+
+- [Building, testing and checking parity](docs/DEVELOPMENT.md)
+- [Design and parity plan](docs/HANDOFF_AND_PARITY.md)
+- [Checklist, with recorded results](docs/CHECKLIST.md)
+- [Speed work](docs/PERFORMANCE.md)
+- [References](docs/UPSTREAM_REFERENCES.md)
+
+## For AI agents
+
+**Running it.** Facts you can rely on:
+
+| Fact | Value |
 | :--- | :--- |
-| GGUF v3 loader | Done |
-| Tokenizers | Done; 30 vocabularies match llama.cpp on every token and thousands of random texts |
-| Transformer for 169 architectures, KV cache, multithreaded CPU backend | Done |
-| Streaming CLI | Done |
-| Quantized models | Done; 22 formats |
-| Chat templates | Done; Jinja, and all 55 of llama.cpp's built-in formats |
-| Sampling | Done; llama.cpp's whole default chain, and Mirostat |
-| OpenAI-compatible HTTP server | Done; chat completions with grammars, JSON schemas and log probabilities, tool calls and reasoning |
-| KV cache shift, truncate and clear | Done; bookkeeping proved correct for caches of up to 6 tokens |
-| Parser fuzzing | Done; 20 million generated files, no crashes |
-| Images | SmolVLM's kind of vision model |
-| Audio | Ultravox's kind of audio model |
-| WebAssembly build | Done |
-| NVIDIA GPUs | Every format and nearly every model, including images and audio |
+| Platform | Linux or WSL, x86-64. On Windows, run every command inside WSL |
+| Build | `./blood.sh build <target> --release -o <output path>`, from the repository root |
+| Model | Any local GGUF file; nothing is downloaded for you |
+| CLI output | The reply on stdout, errors on stderr |
+| CLI exit codes | `0` success, `1` failure such as an unreadable model, `2` wrong arguments |
+| Same answer every time | `--temp 0`, or a fixed `--seed` |
+| Machine-readable reply | `--json-schema '<schema>'`; allow enough tokens with `-n`, or the JSON is cut off |
+| Reply length | 32 tokens unless you pass `-n` |
+| Server address | `127.0.0.1` only, port 8080 unless you pass `--port` |
+| Server is ready when | `GET /health` returns `200` and `{"status":"ok"}` |
+| Server errors | JSON: `{"error": {"code", "message", "type"}}` |
+| Endpoint returns `501` | It needs a flag, which the message names: `--embeddings`, `--reranking` or `--metrics` |
 
-## Development
+**Changing it.** Read [`AGENTS.md`](AGENTS.md) first; its rules are binding. In short:
 
-```sh
-./blood.sh check               # types and ownership
-./blood.sh test                # unit and golden tests; needs the models listed below
-./blood.sh lint
-./blood.sh bench tests/kernel_bench.blood
-bash parity/run_parity.sh      # checks the harness and its fixtures; Python 3.10+ only
-```
+1. Check Blood's syntax with `blood guide` before writing any: the language changes often.
+2. Never change a bit of the logits. Never use `unsafe`, or C in the engine.
+3. Run `./blood.sh check` and `./blood.sh test`, and `parity-suite --tier exact` after touching the maths.
+4. Update this README, `CHANGELOG.md` and the docs in the same change.
 
-The tests read these files from `models/`:
-
-- `stories15M.gguf`, from the quick start
-- `SmolLM2-135M-Instruct-Q4_K_M.gguf`, from [unsloth/SmolLM2-135M-Instruct-GGUF](https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF)
-- `arch/*.gguf`, tiny random models for every architecture: `python3 parity/make_models.py models/stories15M.gguf models/arch`, with llama.cpp's `gguf-py` on `PYTHONPATH`
-- `vocab/gpt-2.gguf`, `vocab/llama-bpe.gguf`, `vocab/qwen2.gguf`, `vocab/bert-bge.gguf`, `vocab/nomic-bert-moe.gguf` and `vocab/gemma-4.gguf`: llama.cpp's [`models/ggml-vocab-*.gguf`](https://github.com/ggml-org/llama.cpp/tree/master/models) without the `ggml-vocab-` prefix
-
-| Path | Contents |
+| To change | Look in |
 | :--- | :--- |
-| `src/` | The engine: loader, tokenizer, kernels, model, CLI |
-| `tests/` | Blood tests |
-| `tools/parity/`, `tools/bench/`, `tools/vision/` | Run saved token sequences, speed measurements, pictures and sounds for the harness |
-| `parity/` | Python harness, reference data and malformed files |
-| `docs/` | [Design and parity plan](docs/HANDOFF_AND_PARITY.md), [checklist](docs/CHECKLIST.md), [speed plan](docs/PERFORMANCE.md), [references](docs/UPSTREAM_REFERENCES.md) |
-| `AGENTS.md` | Rules for coding agents working here |
+| Reading model files | `src/gguf.blood`, `src/weights.blood`, `src/config.blood` |
+| Running models | `src/model.blood`, `src/kv.blood` |
+| CPU maths | `src/backend.blood`, `src/quant.blood`, `src/mathf.blood` |
+| GPU | `src/gpu.blood`, `src/ptx*.blood`, `tools/cuda/` |
+| Tokenizers and sampling | `src/tokenizer.blood`, `src/bpe.blood`, `src/sampler.blood` |
+| Chat templates | `src/jinja*.blood`, `src/template.blood`, `src/chat.blood` |
+| Server | `src/server.blood`, `src/request.blood`, `tools/server/` |
+| Comparing with llama.cpp | `parity/llama_blood_parity.py` |
+
+## Contributing
+
+- Issues and pull requests are welcome
+- Keep the logits bit-identical, and include the results of the checks
+- [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) explains how to build and test
 
 ## Acknowledgements
 
-- [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp): the reference, and the source of the kernel algorithms. MIT License.
-- [Arm Optimized Routines](https://github.com/ARM-software/optimized-routines): the `sinf` and `cosf` algorithm also used by glibc. MIT License.
-- [llama2.c](https://github.com/karpathy/llama2.c): the TinyStories models. MIT License.
+- [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp) - The reference, and the source of the kernel algorithms - MIT License
+- [Arm Optimized Routines](https://github.com/ARM-software/optimized-routines) - The `sinf` and `cosf` algorithm also used by glibc - MIT License
+- [llama2.c](https://github.com/karpathy/llama2.c) - The TinyStories models - MIT License
 
-See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) has the full notices. `llama.blood` itself is under the [MIT License](LICENSE).

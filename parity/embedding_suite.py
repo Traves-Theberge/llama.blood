@@ -4,8 +4,8 @@
 llama-server can't be compared this closely: it computes at least 2 tokens at once when it makes embeddings, and how many are
 computed together changes llama.cpp's last digits. Here llama.cpp gets one token at a time, as in the other exact checks.
 
-  bllama-server -m MODEL --embeddings --pooling none --port 8080      then   embedding_suite.py -m MODEL --pooling none
-  bllama-server -m MODEL --reranking --port 8080                      then   embedding_suite.py -m MODEL --pooling rank
+  llama-blood-server -m MODEL --embeddings --pooling none --port 8080      then   embedding_suite.py -m MODEL --pooling none
+  llama-blood-server -m MODEL --reranking --port 8080                      then   embedding_suite.py -m MODEL --pooling rank
 
 `--pooling` is `none`, `last` or `rank`. The other kinds are made from the vectors that `none` returns.
 

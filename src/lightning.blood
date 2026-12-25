@@ -2,7 +2,7 @@
 /// products of all keys and values as a matrix for each head. The matrix fades with every token, for some heads faster than for others.
 ///
 /// Follows llama.cpp's `src/models/minimax-01.cpp` for one token at a time.
-namespace bllama.model
+namespace llama.blood.model
 
 fn read_lightning(file: [u8], k: Keys, dim: u64, head_counts: [u64]) -> Scan fails { ModelError } {
     let heads = head_counts[0]
@@ -15,10 +15,10 @@ fn read_lightning(file: [u8], k: Keys, dim: u64, head_counts: [u64]) -> Scan fai
 
 /// How much of its matrix each head of layer `l` keeps.
 fn fades(heads: u64, l: u64, layers: u64) -> Vec<f32> {
-    let start = bllama.mathf.pow(2.0, -bllama.mathf.pow(2.0, -(bllama.mathf.log2(heads.to_f32()) - 3.0f32)))
+    let start = llama.blood.mathf.pow(2.0, -llama.blood.mathf.pow(2.0, -(llama.blood.mathf.log2(heads.to_f32()) - 3.0f32)))
     let by = (1.0 - l.to_f64() / (layers - 1).to_f64() + 0.00001).to_f32()
     let all: Vec<f32> = Vec.with_capacity(heads)
-    for h in 0..heads { all.push(bllama.mathf.libm_exp(-(start * bllama.mathf.pow(start, h.to_f32())) * by)) }
+    for h in 0..heads { all.push(llama.blood.mathf.libm_exp(-(start * llama.blood.mathf.pow(start, h.to_f32())) * by)) }
     all
 }
 
@@ -27,11 +27,11 @@ fn read_bolt(file: [u8], info: gguf.Info, c: Config, s: Scan, l: u64) -> Scanner
     if c.layers < 2 { fail .Unsupported }
     let b = "blk.$l"
     Scanner {
-        input: bllama.weights.NOTHING,
-        output: bllama.weights.matrix(file, info, "$b.attn_output.weight", s.inner, c.dim)?,
+        input: llama.blood.weights.NOTHING,
+        output: llama.blood.weights.matrix(file, info, "$b.attn_output.weight", s.inner, c.dim)?,
         kernel: [], kernel_bias: [], mixer: .None, steps: .None, step_bias: [], pass: [], levels: .None,
         fade: fades(s.heads, l, c.layers),
-        norm: .Some(bllama.weights.norm(file, info, "$b.attn_norm_2.weight", s.inner)?),
+        norm: .Some(llama.blood.weights.norm(file, info, "$b.attn_norm_2.weight", s.inner)?),
         deltas: .Some(Deltas {
             sources: [source(file, info, "$b.attn_qkv.weight", c.dim, 3 * s.inner)?, source(file, info, "$b.attn_gate.weight", c.dim, s.inner)?],
             shuffled: false, paired: false,
@@ -43,30 +43,30 @@ fn read_bolt(file: [u8], info: gguf.Info, c: Config, s: Scan, l: u64) -> Scanner
 fn lightning_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Scanner, s: Scan, c: Config) {
     let (size, rows) = (s.state, s.rows())
     let .Some(span) = w.norm else { return }
-    let weights = bllama.weights.bytes(file, span)
+    let weights = llama.blood.weights.bytes(file, span)
     let ones = Vec.filled(3 * s.inner, 1.0f32)
     for g in mut groups {
         let made = zeros(g.count * s.inner)
         let opens = zeros(g.count * s.inner)
         for i in 0..g.count {
             let row = g.mixed[i * rows..i * rows + 3 * s.inner].to_vec()
-            bllama.backend.gate_silu(mut row, ones)
+            llama.blood.backend.gate_silu(mut row, ones)
             for h in 0..s.heads {
                 let at = h * 3 * size
                 let (query, key, value) = (row[at..at + size], row[at + size..at + 2 * size], row[at + 2 * size..at + 3 * size])
                 let faded = zeros(size)
                 for d in 0..size { faded[d] = query[d] * w.fade[h] }
-                let same = bllama.backend.dot(key, query)
+                let same = llama.blood.backend.dot(key, query)
                 for v in 0..size {
                     let from = (h * size + v) * size
-                    made[i * s.inner + h * size + v] = bllama.backend.dot(carried.state[from..from + size], faded) + value[v] * same
+                    made[i * s.inner + h * size + v] = llama.blood.backend.dot(carried.state[from..from + size], faded) + value[v] * same
                     for d in 0..size { carried.state[from + d] = carried.state[from + d] * w.fade[h] + key[d] * value[v] }
                 }
             }
-            bllama.backend.normalize_in_place(mut made.slice_mut(i * s.inner, (i + 1) * s.inner), weights, c.eps)
+            llama.blood.backend.normalize_in_place(mut made.slice_mut(i * s.inner, (i + 1) * s.inner), weights, c.eps)
             for d in 0..s.inner { opens[i * s.inner + d] = g.mixed[i * rows + 3 * s.inner + d] }
         }
-        bllama.backend.let_through(mut made, opens, 1, false)
+        llama.blood.backend.let_through(mut made, opens, 1, false)
         g.mixed = made
     }
 }

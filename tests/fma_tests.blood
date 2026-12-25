@@ -1,4 +1,4 @@
-namespace bllama.fma_tests
+namespace llama.blood.fma_tests
 
 /// A random F32 with an exponent field in `low..low + span` and only its top `bits` fraction bits set.
 @overflow(wrap)
@@ -12,7 +12,7 @@ fn random(mut state: u32, low: u32, span: u32, bits: u32) -> f32 {
 /// Compares the WebAssembly version with this machine's instruction, lane by lane.
 fn agrees(a: [f32; 8], b: [f32; 8], c: [f32; 8]) -> bool {
     let (x, y, z) = (std.simd.f32x8.from_array(a), std.simd.f32x8.from_array(b), std.simd.f32x8.from_array(c))
-    let got = bllama.fma.paired_x8(x, y, z).to_array()
+    let got = llama.blood.fma.paired_x8(x, y, z).to_array()
     let same = true
     for i in 0..8u64 {
         if got[i].to_bits() != std.f32.fma(a[i], b[i], c[i]).to_bits() { same = false }

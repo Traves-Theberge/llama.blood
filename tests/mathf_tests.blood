@@ -1,5 +1,5 @@
 /// The elementary functions return the same bits as glibc, and stay close to the true value.
-namespace bllama.mathf_tests
+namespace llama.blood.mathf_tests
 
 @derive(Copy, std.Json)
 struct Case { x: u32, sin: u32, cos: u32 }
@@ -13,7 +13,7 @@ test "sin_cos matches glibc" {
             let golden = std.json.decode<Cases>(std.sys.Fs.read_text("parity/fixtures/golden/$name.json")?)?
             assert golden.cases.len() == count
             for c in golden.cases {
-                let (sin, cos) = bllama.mathf.sin_cos(std.f32.from_bits(c.x))
+                let (sin, cos) = llama.blood.mathf.sin_cos(std.f32.from_bits(c.x))
                 std.test.assert_eq("sin of bits ${c.x}", sin.to_bits(), c.sin)
                 std.test.assert_eq("cos of bits ${c.x}", cos.to_bits(), c.cos)
             }
@@ -22,18 +22,18 @@ test "sin_cos matches glibc" {
 }
 
 test "exp over its whole range" {
-    assert bllama.mathf.exp(0.0) == 1.0
-    assert bllama.mathf.exp(std.f32.NEG_INFINITY) == 0.0
-    assert bllama.mathf.exp(-150.0) == 0.0
-    assert bllama.mathf.exp(100.0) == std.f32.INFINITY
+    assert llama.blood.mathf.exp(0.0) == 1.0
+    assert llama.blood.mathf.exp(std.f32.NEG_INFINITY) == 0.0
+    assert llama.blood.mathf.exp(-150.0) == 0.0
+    assert llama.blood.mathf.exp(100.0) == std.f32.INFINITY
     for i in 0..1740i64 {
         // From -87 to 87, where results are normal numbers.
         let x = (i - 870).to_f32() / 10.0
         let want = std.f64.exp(x.to_f64())
-        assert std.f64.abs(bllama.mathf.exp(x).to_f64() - want) <= 2.4e-7 * want
+        assert std.f64.abs(llama.blood.mathf.exp(x).to_f64() - want) <= 2.4e-7 * want
     }
     // Results below the normal range lose precision gradually instead of dropping to zero.
-    assert std.f64.abs(bllama.mathf.exp(-95.0).to_f64() - std.f64.exp(-95.0)) <= 1.5e-45
+    assert std.f64.abs(llama.blood.mathf.exp(-95.0).to_f64() - std.f64.exp(-95.0)) <= 1.5e-45
 }
 
 @derive(std.Json)
@@ -44,40 +44,40 @@ test "libm functions match glibc" {
         let golden = std.json.decode<Libm>(std.sys.Fs.read_text("parity/fixtures/golden/ref_libm.json")?)?
         assert golden.expf.len() == 400 && golden.logf.len() == 400 && golden.log2f.len() == 400 && golden.powf.len() == 400 && golden.expm1f.len() == 400 && golden.log1pf.len() == 400
         for c in golden.expf {
-            std.test.assert_eq("expf of bits ${c[0]}", bllama.mathf.libm_exp(std.f32.from_bits(c[0])).to_bits(), c[1])
+            std.test.assert_eq("expf of bits ${c[0]}", llama.blood.mathf.libm_exp(std.f32.from_bits(c[0])).to_bits(), c[1])
         }
         for c in golden.logf {
-            std.test.assert_eq("logf of bits ${c[0]}", bllama.mathf.log(std.f32.from_bits(c[0])).to_bits(), c[1])
+            std.test.assert_eq("logf of bits ${c[0]}", llama.blood.mathf.log(std.f32.from_bits(c[0])).to_bits(), c[1])
         }
         for c in golden.log2f {
-            std.test.assert_eq("log2f of bits ${c[0]}", bllama.mathf.log2(std.f32.from_bits(c[0])).to_bits(), c[1])
+            std.test.assert_eq("log2f of bits ${c[0]}", llama.blood.mathf.log2(std.f32.from_bits(c[0])).to_bits(), c[1])
         }
         for c in golden.expm1f {
-            std.test.assert_eq("expm1f of bits ${c[0]}", bllama.mathf.expm1(std.f32.from_bits(c[0])).to_bits(), c[1])
+            std.test.assert_eq("expm1f of bits ${c[0]}", llama.blood.mathf.expm1(std.f32.from_bits(c[0])).to_bits(), c[1])
         }
         for c in golden.log1pf {
-            std.test.assert_eq("log1pf of bits ${c[0]}", bllama.mathf.log1p(std.f32.from_bits(c[0])).to_bits(), c[1])
+            std.test.assert_eq("log1pf of bits ${c[0]}", llama.blood.mathf.log1p(std.f32.from_bits(c[0])).to_bits(), c[1])
         }
         for c in golden.powf {
-            let got = bllama.mathf.pow(std.f32.from_bits(c[0]), std.f32.from_bits(c[1]))
+            let got = llama.blood.mathf.pow(std.f32.from_bits(c[0]), std.f32.from_bits(c[1]))
             std.test.assert_eq("powf of bits ${c[0]}, ${c[1]}", got.to_bits(), c[2])
         }
     }
 }
 
 test "logarithms of whole numbers" {
-    assert bllama.mathf.log_f64(1.0) == 0.0
+    assert llama.blood.mathf.log_f64(1.0) == 0.0
     // 0 to 36 halvings, whose logarithms are known, and sums of logarithms.
     for i in 0..37u64 {
-        let wrong = bllama.mathf.log_f64((1u64 << i).to_f64()) - i.to_f64() * 0.6931471805599453
+        let wrong = llama.blood.mathf.log_f64((1u64 << i).to_f64()) - i.to_f64() * 0.6931471805599453
         assert std.f64.abs(wrong) < 1e-14
     }
     for i in 2..200u64 {
         let (x, y) = (i.to_f64(), (i + 1).to_f64())
-        assert std.f64.abs(bllama.mathf.log_f64(x * y) - bllama.mathf.log_f64(x) - bllama.mathf.log_f64(y)) < 1e-14
+        assert std.f64.abs(llama.blood.mathf.log_f64(x * y) - llama.blood.mathf.log_f64(x) - llama.blood.mathf.log_f64(y)) < 1e-14
     }
-    assert std.f64.abs(bllama.mathf.log_f64(10.0) - 2.302585092994046) < 1e-15
-    assert std.f64.abs(bllama.mathf.log_f64(3.0) - 1.0986122886681098) < 1e-15
+    assert std.f64.abs(llama.blood.mathf.log_f64(10.0) - 2.302585092994046) < 1e-15
+    assert std.f64.abs(llama.blood.mathf.log_f64(3.0) - 1.0986122886681098) < 1e-15
 }
 
 test "exp8 gives the same bits as exp" {
@@ -86,12 +86,12 @@ test "exp8 gives the same bits as exp" {
         // From -100 to 100, so that some groups need the slow path; the first half stays close to 0.
         let spread: f32 = if i < 10000 { 86.9 } else { 100.0 }
         for k in 0..8u64 { x[k] = ((i * 8 + k) * 7919 % 200003).to_f32() / 100001.0 * spread - spread }
-        let got = bllama.mathf.exp8(x)
-        for k in 0..8u64 { assert got[k].to_bits() == bllama.mathf.exp(x[k]).to_bits() }
+        let got = llama.blood.mathf.exp8(x)
+        for k in 0..8u64 { assert got[k].to_bits() == llama.blood.mathf.exp(x[k]).to_bits() }
     }
     for odd in [std.f32.NEG_INFINITY, std.f32.INFINITY, -0.0f32, 1.0e-40f32, -87.0f32] {
         x[3] = odd
-        let got = bllama.mathf.exp8(x)
-        for k in 0..8u64 { assert got[k].to_bits() == bllama.mathf.exp(x[k]).to_bits() }
+        let got = llama.blood.mathf.exp8(x)
+        for k in 0..8u64 { assert got[k].to_bits() == llama.blood.mathf.exp(x[k]).to_bits() }
     }
 }

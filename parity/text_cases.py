@@ -1,4 +1,4 @@
-"""Random JSON schemas, values, grammars and texts to split for `bllama_parity.py text-suite`, valid and broken ones alike."""
+"""Random JSON schemas, values, grammars and texts to split for `llama_blood_parity.py text-suite`, valid and broken ones alike."""
 
 from __future__ import annotations
 

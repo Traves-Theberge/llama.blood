@@ -2,46 +2,46 @@
 ///
 /// This part is pure Blood. It reaches the GPU only through `Accelerator`, which `tools/cuda` implements with NVIDIA's driver.
 /// Whatever a GPU can't do here, or fails to do, runs on the CPU instead.
-namespace bllama.gpu
+namespace llama.blood.gpu
 
 /// Something the GPU's driver refused.
 @derive(Show)
 pub struct GpuError { pub why: str }
 
-/// A GPU with the programs of `bllama.ptx`. Addresses are those of its own memory.
+/// A GPU with the programs of `llama.blood.ptx`. Addresses are those of its own memory.
 pub shareable service Accelerator {
-    fn reserve(bytes: u64) -> u64 fails { bllama.gpu.GpuError }
+    fn reserve(bytes: u64) -> u64 fails { llama.blood.gpu.GpuError }
     fn release(at: u64) -> ()
-    fn write(at: u64, d: [u8]) -> () fails { bllama.gpu.GpuError }
-    fn write_floats(at: u64, d: [f32]) -> () fails { bllama.gpu.GpuError }
-    fn write_numbers(at: u64, d: [u32]) -> () fails { bllama.gpu.GpuError }
+    fn write(at: u64, d: [u8]) -> () fails { llama.blood.gpu.GpuError }
+    fn write_floats(at: u64, d: [f32]) -> () fails { llama.blood.gpu.GpuError }
+    fn write_numbers(at: u64, d: [u32]) -> () fails { llama.blood.gpu.GpuError }
     /// Waits until everything started before is done.
-    fn read_floats(mut d: [f32], at: u64) -> () fails { bllama.gpu.GpuError }
+    fn read_floats(mut d: [f32], at: u64) -> () fails { llama.blood.gpu.GpuError }
     /// Starts a program after those started before. Threads in a group share what they load.
-    fn start(name: str, groups: (u64, u64), threads: (u64, u64), args: [u64]) -> () fails { bllama.gpu.GpuError }
+    fn start(name: str, groups: (u64, u64), threads: (u64, u64), args: [u64]) -> () fails { llama.blood.gpu.GpuError }
 }
 
 /// For computers without a GPU.
 pub layer Absent(): Accelerator {
-    fn reserve(_bytes: u64) -> u64 fails { bllama.gpu.GpuError } { fail missing() }
+    fn reserve(_bytes: u64) -> u64 fails { llama.blood.gpu.GpuError } { fail missing() }
     fn release(_at: u64) -> () {}
-    fn write(_at: u64, _d: [u8]) -> () fails { bllama.gpu.GpuError } { fail missing() }
-    fn write_floats(_at: u64, _d: [f32]) -> () fails { bllama.gpu.GpuError } { fail missing() }
-    fn write_numbers(_at: u64, _d: [u32]) -> () fails { bllama.gpu.GpuError } { fail missing() }
-    fn read_floats(mut _d: [f32], _at: u64) -> () fails { bllama.gpu.GpuError } { fail missing() }
-    fn start(_name: str, _groups: (u64, u64), _threads: (u64, u64), _args: [u64]) -> () fails { bllama.gpu.GpuError } { fail missing() }
+    fn write(_at: u64, _d: [u8]) -> () fails { llama.blood.gpu.GpuError } { fail missing() }
+    fn write_floats(_at: u64, _d: [f32]) -> () fails { llama.blood.gpu.GpuError } { fail missing() }
+    fn write_numbers(_at: u64, _d: [u32]) -> () fails { llama.blood.gpu.GpuError } { fail missing() }
+    fn read_floats(mut _d: [f32], _at: u64) -> () fails { llama.blood.gpu.GpuError } { fail missing() }
+    fn start(_name: str, _groups: (u64, u64), _threads: (u64, u64), _args: [u64]) -> () fails { llama.blood.gpu.GpuError } { fail missing() }
 }
 
 fn missing() -> GpuError { GpuError { why: "there is no GPU" } }
 
 /// Every program that `Accelerator` has to know.
-pub fn programs() -> str { "${bllama.ptx.HEAD}${bllama.ptx.dots()}${bllama.ptx.tiles()}${bllama.ptx.layers()}${bllama.ptx.limits_and_experts()}${bllama.ptx.tower()}" }
+pub fn programs() -> str { "${llama.blood.ptx.HEAD}${llama.blood.ptx.dots()}${llama.blood.ptx.tiles()}${llama.blood.ptx.layers()}${llama.blood.ptx.limits_and_experts()}${llama.blood.ptx.tower()}" }
 
 /// A matrix in the GPU's memory.
 @derive(Copy)
 struct Placed {
     offset: u64, rows: u64, kind: u32, interleaved: bool,
-    /// Addresses and bytes for each row. See `bllama.ptx.Rows`.
+    /// Addresses and bytes for each row. See `llama.blood.ptx.Rows`.
     numbers: u64, stride: u64, heads: u64, head_stride: u64,
 }
 
@@ -56,14 +56,14 @@ struct Board {
     matrices: Vec<Placed>,
     /// The first layers of the model, those that the GPU runs.
     layers: Vec<LayerAt>,
-    /// `bllama.model.Experts.leaning` for each of them.
+    /// `llama.blood.model.Experts.leaning` for each of them.
     leanings: Vec<Vec<f32>>,
     /// The model's last norm and matrix, if the GPU does that too.
     output: Option<(LevelAt, Placed)>,
     gelu: u64,
     /// Ones, for norms without weights.
     ones: u64,
-    /// `bllama.backend.level_ends`, then what each of its steps divides by.
+    /// `llama.blood.backend.level_ends`, then what each of its steps divides by.
     ends: u64,
     /// Whether it is settled which layers fit.
     settled: bool,
@@ -162,14 +162,14 @@ fn Board.fit(mut b: Board, bytes: u64) needs { Accelerator } fails { GpuError } 
 fn groups(count: u64, threads: u64) -> u64 { (count + threads - 1) / threads }
 
 /// The matrix in the GPU's memory. It is copied there when it is first used.
-fn Board.place(mut b: Board, file: [u8], m: bllama.weights.Matrix, rows: u64) -> Placed needs { Accelerator } fails { GpuError } {
+fn Board.place(mut b: Board, file: [u8], m: llama.blood.weights.Matrix, rows: u64) -> Placed needs { Accelerator } fails { GpuError } {
     for p in b.matrices { if p.offset == m.span.offset && p.rows == rows { return p } }
-    let r = bllama.ptx.arrange(m.kind, bllama.weights.bytes(file, m.span), rows)
+    let r = llama.blood.ptx.arrange(m.kind, llama.blood.weights.bytes(file, m.span), rows)
     // The heads follow the numbers.
     let start = (r.numbers.len() + 255) / 256 * 256
     let at = Accelerator.reserve(start + r.heads.len())?
     let p = Placed {
-        offset: m.span.offset, rows, kind: bllama.ptx.stored(m.kind), interleaved: m.interleaved,
+        offset: m.span.offset, rows, kind: llama.blood.ptx.stored(m.kind), interleaved: m.interleaved,
         numbers: at, stride: r.stride, heads: at + start, head_stride: r.head_stride,
     }
     b.matrices.push(p)
@@ -180,24 +180,24 @@ fn Board.place(mut b: Board, file: [u8], m: bllama.weights.Matrix, rows: u64) ->
 
 /// Multiplies a matrix of the GPU with the `count` vectors at `x`, of `cols` values.
 fn Board.product(mut b: Board, out: u64, m: Placed, x: u64, cols: u64, count: u64, r: Rounded) needs { Accelerator } fails { GpuError } {
-    let size = bllama.ptx.block_size(m.kind) ?? 0
+    let size = llama.blood.ptx.block_size(m.kind) ?? 0
     let blocks = cols / (if size == 0 { 32 } else { size })
     if size != 0 && b.last != (x, size) {
         if size == 32 { Accelerator.start("round_small", (groups(blocks * count, 64), 1), (64, 1), [x, r.at, r.scales, blocks * count, r.sums])? }
         else {
-            let threads = bllama.ptx.LARGE_THREADS
+            let threads = llama.blood.ptx.LARGE_THREADS
             Accelerator.start("round_large", (groups(blocks * count * 16, threads), 1), (threads, 1), [x, r.at, r.scales, blocks * count, r.sums])?
         }
         b.last = (x, size)
     }
-    let name = "${bllama.ptx.dot_name(m.kind, m.interleaved)}${if size == 0 && cols % 4 != 0 { bllama.ptx.ODD } else { "" }}"
+    let name = "${llama.blood.ptx.dot_name(m.kind, m.interleaved)}${if size == 0 && cols % 4 != 0 { llama.blood.ptx.ODD } else { "" }}"
     let args = [
         out, m.numbers, m.heads, if size == 0 { x } else { r.at }, r.scales, r.sums, count, m.rows, blocks, m.stride, m.head_stride,
-        if size == 0 { cols * 4 } else { cols }, blocks * 4, std.num.max(1, bllama.ptx.ROW_THREADS / std.num.max(1, blocks)),
+        if size == 0 { cols * 4 } else { cols }, blocks * 4, std.num.max(1, llama.blood.ptx.ROW_THREADS / std.num.max(1, blocks)),
     ]
-    let tile = bllama.ptx.tile_rows(m.kind, m.interleaved)
-    if count == 1 && blocks <= bllama.ptx.ROW_THREADS && bllama.ptx.has_row(m.kind, m.interleaved) {
-        Accelerator.start("row_$name", (groups(m.rows, args[13]), 1), (bllama.ptx.ROW_THREADS, 1), args)?
+    let tile = llama.blood.ptx.tile_rows(m.kind, m.interleaved)
+    if count == 1 && blocks <= llama.blood.ptx.ROW_THREADS && llama.blood.ptx.has_row(m.kind, m.interleaved) {
+        Accelerator.start("row_$name", (groups(m.rows, args[13]), 1), (llama.blood.ptx.ROW_THREADS, 1), args)?
     } else if count > 1 && tile > 0 && m.rows % tile == 0 {
         Accelerator.start("tile_$name", (groups(count, 32), groups(m.rows / tile, 4)), (32, 4), args[..13])?
     } else {
@@ -225,9 +225,9 @@ fn Shelf.rounded(mut s: Shelf, cols: u64, count: u64) -> Rounded {
 
 /// `ComputeBackend.matmul` on the GPU, for tests. Returns false, with nothing in `out`, if it can't do that. Every matrix has to
 /// be from the same file.
-pub fn Card.matmul(c: Card, mut out: [f32], file: [u8], m: bllama.weights.Matrix, x: [f32], count: u64) -> bool needs { Accelerator } {
+pub fn Card.matmul(c: Card, mut out: [f32], file: [u8], m: llama.blood.weights.Matrix, x: [f32], count: u64) -> bool needs { Accelerator } {
     let (rows, cols) = (out.len() / count, x.len() / count)
-    if bllama.ptx.block_size(m.kind).is_none() { return false }
+    if llama.blood.ptx.block_size(m.kind).is_none() { return false }
     let b = c.take()
     let done = try {
         let p = b.place(file, m, rows)?

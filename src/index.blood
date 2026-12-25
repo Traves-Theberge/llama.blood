@@ -1,7 +1,7 @@
 /// The sparse attention of DeepSeek 3.2, GLM 5, dots 3, Mistral Large 4, Kimi K3.1, Hunyuan 4 and GLM 5 Next: a small index of its own finds the tokens that a layer looks at.
 ///
 /// Follows llama.cpp's `src/models/deepseek32.cpp`, `glm-dsa.cpp`, `dots3note.cpp`, `mistral-large4.cpp`, `kimi-k31.cpp`, `hy-v4.cpp`, `glm5-next.cpp` and `llama-memory-hybrid-idx.cpp`.
-namespace bllama.model
+namespace llama.blood.model
 
 /// The sizes of the index.
 pub struct Index {
@@ -30,15 +30,15 @@ pub struct Index {
 
 /// The matrices of a layer's index.
 pub struct Indexer {
-    q: bllama.weights.Matrix,
-    k: bllama.weights.Matrix,
+    q: llama.blood.weights.Matrix,
+    k: llama.blood.weights.Matrix,
     norm: Norm,
-    shares: bllama.weights.Matrix,
+    shares: llama.blood.weights.Matrix,
     /// For what `q` reads, if that is a layer's vectors.
     query_norm: Option<Norm>,
     sharpness: Option<Sharpness>,
     /// For `Index.pool`: what decides how much each token counts for its block, and what is added to that by its place there.
-    gate: Option<bllama.weights.Matrix>,
+    gate: Option<llama.blood.weights.Matrix>,
     places: Option<Vec<f32>>,
 }
 
@@ -47,15 +47,15 @@ pub struct Sharpness { by: Vec<f32>, from: Vec<f32> }
 
 fn read_sharpness(file: [u8], info: gguf.Info, name: str, heads: u64) -> Sharpness fails { ModelError } {
     Sharpness {
-        by: read_numbers(file, .Some(bllama.weights.norm(file, info, "$name.weight", heads)?)),
-        from: read_numbers(file, .Some(bllama.weights.norm(file, info, "$name.bias", heads)?)),
+        by: read_numbers(file, .Some(llama.blood.weights.norm(file, info, "$name.weight", heads)?)),
+        from: read_numbers(file, .Some(llama.blood.weights.norm(file, info, "$name.bias", heads)?)),
     }
 }
 
 /// Multiplies the queries of all heads, for the token at `pos`.
 fn Sharpness.apply(s: Sharpness, mut q: [f32], pos: u64) {
     // llama.cpp adds 1 and takes it away again.
-    let place = (bllama.mathf.log_f64(pos.to_f64() + 1.0) + 1.0).to_f32() - 1.0f32
+    let place = (llama.blood.mathf.log_f64(pos.to_f64() + 1.0) + 1.0).to_f32() - 1.0f32
     let each = q.len() / s.by.len()
     for i in 0..q.len() { q[i] *= place * s.by[i / each] + s.from[i / each] }
 }
@@ -136,28 +136,28 @@ fn read_indexer(file: [u8], info: gguf.Info, c: Config, x: Index, query_rank: u6
     let sharpness: Option<Sharpness> = .None
     if c.sharpens {
         query_norm = .Some(Norm {
-            weights: .Some(bllama.weights.norm(file, info, "$b.q_norm.weight", c.dim)?), bias: .Some(bllama.weights.norm(file, info, "$b.q_norm.bias", c.dim)?),
+            weights: .Some(llama.blood.weights.norm(file, info, "$b.q_norm.weight", c.dim)?), bias: .Some(llama.blood.weights.norm(file, info, "$b.q_norm.bias", c.dim)?),
             centers: true, eps: x.eps,
         })
         sharpness = .Some(read_sharpness(file, info, "$b.ssmax", x.heads)?)
     }
     Indexer {
-        q: bllama.weights.matrix(file, info, "$b.attn_q_b.weight", if query_rank == 0 { c.dim } else { query_rank }, x.heads * x.size)?,
-        k: bllama.weights.matrix(file, info, "$b.attn_k.weight", c.dim, x.size)?,
+        q: llama.blood.weights.matrix(file, info, "$b.attn_q_b.weight", if query_rank == 0 { c.dim } else { query_rank }, x.heads * x.size)?,
+        k: llama.blood.weights.matrix(file, info, "$b.attn_k.weight", c.dim, x.size)?,
         norm: Norm {
-            weights: .Some(bllama.weights.norm(file, info, "$b.k_norm.weight", x.size)?), bias: .Some(bllama.weights.norm(file, info, "$b.k_norm.bias", x.size)?),
+            weights: .Some(llama.blood.weights.norm(file, info, "$b.k_norm.weight", x.size)?), bias: .Some(llama.blood.weights.norm(file, info, "$b.k_norm.bias", x.size)?),
             centers: true, eps: x.eps,
         },
-        shares: bllama.weights.matrix(file, info, "$b.proj.weight", c.dim, x.heads)?,
+        shares: llama.blood.weights.matrix(file, info, "$b.proj.weight", c.dim, x.heads)?,
         query_norm, sharpness,
-        gate: if x.pool != 0 { .Some(bllama.weights.matrix(file, info, "blk.$l.indexer_compressor_gate.weight", c.dim, x.size)?) } else { .None },
-        places: if x.pool != 0 { .Some(read_numbers(file, .Some(bllama.weights.norms(file, info, "blk.$l.indexer_compressor_ape.weight", x.size, x.pool)?))) } else { .None },
+        gate: if x.pool != 0 { .Some(llama.blood.weights.matrix(file, info, "blk.$l.indexer_compressor_gate.weight", c.dim, x.size)?) } else { .None },
+        places: if x.pool != 0 { .Some(read_numbers(file, .Some(llama.blood.weights.norms(file, info, "blk.$l.indexer_compressor_ape.weight", x.size, x.pool)?))) } else { .None },
     }
 }
 
 /// How the index turns its queries and keys, for a model that turns its own by `rope`.
-fn Index.rope(x: Index, rope: bllama.backend.Rope) -> bllama.backend.Rope {
-    let own = bllama.backend.Rope { first: x.first, split: x.split, ..rope.clone() }
+fn Index.rope(x: Index, rope: llama.blood.backend.Rope) -> llama.blood.backend.Rope {
+    let own = llama.blood.backend.Rope { first: x.first, split: x.split, ..rope.clone() }
     if !x.divides { own.factors.clear() }
     own
 }
@@ -176,7 +176,7 @@ fn Index.pool_block(x: Index, mut keys: Vec<f32>, cell: u64, places: [f32]) {
     let odds = zeros(x.pool)
     for d in 0..x.size {
         for t in 0..x.pool { odds[t] = keys[from + t * row + x.size + d] + places[t * x.size + d] }
-        bllama.backend.softmax(mut odds, false)
+        llama.blood.backend.softmax(mut odds, false)
         let sum: f64 = 0.0
         for t in 0..x.pool { sum += (odds[t] * keys[from + t * row + d]).to_f64() }
         keys[cell * row + 2 * x.size + d] = sum.to_f32()
@@ -184,30 +184,30 @@ fn Index.pool_block(x: Index, mut keys: Vec<f32>, cell: u64, places: [f32]) {
 }
 
 /// `find` for blocks. The cache holds `cells` tokens, and there are no holes before `reach.cells`.
-fn Index.find_blocks(x: Index, asked: Asked, i: u64, keys: [f32], reach: bllama.backend.Reach, cells: u64) -> bllama.backend.Reach {
+fn Index.find_blocks(x: Index, asked: Asked, i: u64, keys: [f32], reach: llama.blood.backend.Reach, cells: u64) -> llama.blood.backend.Reach {
     let (all, whole) = (x.heads * x.size, reach.cells / x.pool)
     // llama.cpp also sorts blocks that this token can't see, and some that don't exist.
     let count = (cells / x.pool + 64) / 64 * 64
     let most = std.num.min(count, x.most / x.pool)
-    let order: Vec<bllama.sampler.Keyed> = Vec.with_capacity(count)
+    let order: Vec<llama.blood.sampler.Keyed> = Vec.with_capacity(count)
     for b in 0..count {
         let score: f32 = 0.0
         if b < whole {
             let at = (b + 1) * x.pool * x.row() - x.size
             for h in 0..x.heads {
                 let from = i * all + h * x.size
-                score = std.f32.fma(std.f32.max(bllama.backend.dot(asked.queries[from..from + x.size], keys[at..at + x.size]), 0.0), asked.shares[i * x.heads + h], score)
+                score = std.f32.fma(std.f32.max(llama.blood.backend.dot(asked.queries[from..from + x.size], keys[at..at + x.size]), 0.0), asked.shares[i * x.heads + h], score)
             }
         }
-        order.push(bllama.sampler.Keyed { key: if b < whole { 0.0f32 - score } else { std.f32.INFINITY }, at: b })
+        order.push(llama.blood.sampler.Keyed { key: if b < whole { 0.0f32 - score } else { std.f32.INFINITY }, at: b })
     }
-    bllama.sampler.partial_sort(mut order, 0, most, count)
+    llama.blood.sampler.partial_sort(mut order, 0, most, count)
     let skipped: Vec<bool> = Vec.filled(reach.cells, true)
     for j in 0..most { if order[j].at < whole { for t in 0..x.pool { skipped[order[j].at * x.pool + t] = false } } }
     if x.tail { for cell in whole * x.pool..reach.cells { skipped[cell] = false } }
     let holes: Vec<u64> = []
     for cell in 0..reach.cells { if skipped[cell] { holes.push(cell) } }
-    bllama.backend.Reach { cells: reach.cells, holes, gaps: [], spot: .None }
+    llama.blood.backend.Reach { cells: reach.cells, holes, gaps: [], spot: .None }
 }
 
 /// Multiplies each vector in `v` by the Hadamard matrix. See `product` for `many`.
@@ -221,11 +221,11 @@ fn Index.spread_all(x: Index, mut v: [f32], many: bool) {
 }
 
 /// Moves the keys of the first `cells` cells. Those that stay where they are are rounded once more too.
-fn Index.shift(x: Index, mut keys: Vec<f32>, cells: u64, turns: [bllama.kv.Turn], rope: bllama.backend.Rope) needs { bllama.backend.ComputeBackend } {
+fn Index.shift(x: Index, mut keys: Vec<f32>, cells: u64, turns: [llama.blood.kv.Turn], rope: llama.blood.backend.Rope) needs { llama.blood.backend.ComputeBackend } {
     let own = x.rope(rope)
     x.spread_all(mut keys.slice_mut(0, cells * x.size), true)
     for turn in turns {
-        bllama.backend.ComputeBackend.rope(mut keys.slice_mut(turn.from * x.size, turn.to * x.size), -turn.by.to_i64(), x.size, own)
+        llama.blood.backend.ComputeBackend.rope(mut keys.slice_mut(turn.from * x.size, turn.to * x.size), -turn.by.to_i64(), x.size, own)
     }
     x.spread_all(mut keys.slice_mut(0, cells * x.size), true)
 }
@@ -233,8 +233,8 @@ fn Index.shift(x: Index, mut keys: Vec<f32>, cells: u64, turns: [bllama.kv.Turn]
 /// Makes what the index needs from `normed` and from `gate`, which has the short vectors that queries are made from, if there are any.
 /// Only layers that turn their own keys turn those of the index.
 fn Group.ask(
-    mut g: Group, file: [u8], w: Indexer, x: Index, c: Config, rope: bllama.backend.Rope, start: u64, turns: bool,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    mut g: Group, file: [u8], w: Indexer, x: Index, c: Config, rope: llama.blood.backend.Rope, start: u64, turns: bool,
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) {
     let (n, all) = (g.count, x.heads * x.size)
     let own = x.rope(rope)
@@ -250,8 +250,8 @@ fn Group.ask(
     normalize_all(mut asked.keys, file, .Some(w.norm), c, x.size)
     for i in 0..(if turns { n } else { 0 }) {
         let pos = (start + g.first + i).to_i64()
-        bllama.backend.rotate(mut asked.queries.slice_mut(i * all, (i + 1) * all), pos, x.size, own)
-        bllama.backend.rotate(mut asked.keys.slice_mut(i * x.size, (i + 1) * x.size), pos, x.size, own)
+        llama.blood.backend.rotate(mut asked.queries.slice_mut(i * all, (i + 1) * all), pos, x.size, own)
+        llama.blood.backend.rotate(mut asked.keys.slice_mut(i * x.size, (i + 1) * x.size), pos, x.size, own)
     }
     x.spread_all(mut asked.queries, x.heads > 1)
     x.spread_all(mut asked.keys, false)
@@ -271,28 +271,28 @@ fn Group.ask(
 }
 
 /// The cells that token `i` of a group looks at, of those in `reach`.
-fn Index.find(x: Index, asked: Asked, i: u64, keys: [f32], reach: bllama.backend.Reach) -> bllama.backend.Reach {
+fn Index.find(x: Index, asked: Asked, i: u64, keys: [f32], reach: llama.blood.backend.Reach) -> llama.blood.backend.Reach {
     let all = x.heads * x.size
-    if reach.cells - reach.holes.len() <= x.most { return bllama.backend.Reach { cells: reach.cells, holes: reach.holes.clone(), gaps: [], spot: .None } }
+    if reach.cells - reach.holes.len() <= x.most { return llama.blood.backend.Reach { cells: reach.cells, holes: reach.holes.clone(), gaps: [], spot: .None } }
     let hidden: Vec<bool> = Vec.filled(reach.cells, false)
     for h in reach.holes { hidden[h] = true }
     // The best come first in this order.
-    let order: Vec<bllama.sampler.Keyed> = Vec.with_capacity(reach.cells)
+    let order: Vec<llama.blood.sampler.Keyed> = Vec.with_capacity(reach.cells)
     for cell in 0..reach.cells {
         let score: f32 = 0.0
         if !hidden[cell] {
             let key = keys[cell * x.size..(cell + 1) * x.size]
             for h in 0..x.heads {
                 let from = i * all + h * x.size
-                score = std.f32.fma(std.f32.max(bllama.backend.dot(asked.queries[from..from + x.size], key), 0.0), asked.shares[i * x.heads + h], score)
+                score = std.f32.fma(std.f32.max(llama.blood.backend.dot(asked.queries[from..from + x.size], key), 0.0), asked.shares[i * x.heads + h], score)
             }
         }
-        order.push(bllama.sampler.Keyed { key: if hidden[cell] { std.f32.INFINITY } else { 0.0f32 - score }, at: cell })
+        order.push(llama.blood.sampler.Keyed { key: if hidden[cell] { std.f32.INFINITY } else { 0.0f32 - score }, at: cell })
     }
-    bllama.sampler.partial_sort(mut order, 0, x.most, reach.cells)
+    llama.blood.sampler.partial_sort(mut order, 0, x.most, reach.cells)
     let skipped: Vec<bool> = Vec.filled(reach.cells, true)
     for j in 0..x.most { skipped[order[j].at] = false }
     let holes: Vec<u64> = Vec.with_capacity(reach.cells - x.most)
     for cell in 0..reach.cells { if skipped[cell] { holes.push(cell) } }
-    bllama.backend.Reach { cells: reach.cells, holes, gaps: [], spot: .None }
+    llama.blood.backend.Reach { cells: reach.cells, holes, gaps: [], spot: .None }
 }

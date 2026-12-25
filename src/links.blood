@@ -2,7 +2,7 @@
 /// Limite, whose layers also read what earlier ones read.
 ///
 /// Follows llama.cpp's `src/models/hrm-text.cpp` and `src/models/limite.cpp`.
-namespace bllama.model
+namespace llama.blood.model
 
 /// llama.cpp's `LLAMA_MAX_LAYERS`.
 const MAX_LAYERS: u64 = 512
@@ -54,11 +54,11 @@ pub struct Links {
 /// What a layer of a Limite has besides the usual.
 struct Linked {
     /// Make the weights for the vectors, first those for what attention reads and then those for what its result is added to.
-    down: Option<bllama.weights.Matrix>,
-    up: bllama.weights.Matrix,
+    down: Option<llama.blood.weights.Matrix>,
+    up: llama.blood.weights.Matrix,
     up_bias: Option<gguf.Span>,
     /// How much of its token's own values each head adds to what the values are made from. See `Model.values`.
-    gate: Option<bllama.weights.Matrix>,
+    gate: Option<llama.blood.weights.Matrix>,
     /// How much of its own value each head takes out of what attention finds, if any.
     removes: Vec<f32>,
     /// What the vectors are multiplied by before the results of attention and of the network are added.
@@ -82,7 +82,7 @@ fn read_links(file: [u8], k: Keys, arch: str, layers: u64) -> Option<Links> fail
         for j in 0..count {
             let at = l * count + j
             // Those that the list leaves out are -1.
-            let from = if at < list.count { bllama.quant.u32_le(file, list.data_offset + at * 4).to_u64() } else { NOWHERE }
+            let from = if at < list.count { llama.blood.quant.u32_le(file, list.data_offset + at * 4).to_u64() } else { NOWHERE }
             if j == 0 && from >= 0x80000000 { break }
             // llama.cpp ends with a failed assertion.
             if from > l { fail .Unsupported }
@@ -97,14 +97,14 @@ fn read_linked(file: [u8], info: gguf.Info, c: Config, links: Links, l: u64) -> 
     let b = "blk.$l"
     let mixes = !links.sources[l].is_empty()
     Linked {
-        down: if mixes { .Some(bllama.weights.matrix(file, info, "$b.mudd_down.weight", c.dim, links.hidden)?) } else { .None },
-        up: if mixes { bllama.weights.matrix(file, info, "$b.mudd_up.weight", links.hidden, 2 * links.count)? } else { bllama.weights.NOTHING },
-        up_bias: if mixes { .Some(bllama.weights.norm(file, info, "$b.mudd_up.bias", 2 * links.count)?) } else { .None },
-        gate: if gguf.find_tensor(file, info, "$b.attn_ve_gate.weight").is_some() { .Some(bllama.weights.matrix(file, info, "$b.attn_ve_gate.weight", c.dim, c.sizes[l].kv_heads)?) } else { .None },
-        removes: read_numbers(file, bllama.weights.optional(file, info, "$b.attn_xsa_alpha.weight", c.sizes[l].heads)?),
+        down: if mixes { .Some(llama.blood.weights.matrix(file, info, "$b.mudd_down.weight", c.dim, links.hidden)?) } else { .None },
+        up: if mixes { llama.blood.weights.matrix(file, info, "$b.mudd_up.weight", links.hidden, 2 * links.count)? } else { llama.blood.weights.NOTHING },
+        up_bias: if mixes { .Some(llama.blood.weights.norm(file, info, "$b.mudd_up.bias", 2 * links.count)?) } else { .None },
+        gate: if gguf.find_tensor(file, info, "$b.attn_ve_gate.weight").is_some() { .Some(llama.blood.weights.matrix(file, info, "$b.attn_ve_gate.weight", c.dim, c.sizes[l].kv_heads)?) } else { .None },
+        removes: read_numbers(file, llama.blood.weights.optional(file, info, "$b.attn_xsa_alpha.weight", c.sizes[l].heads)?),
         scales: [
-            read_numbers(file, .Some(bllama.weights.norm(file, info, "$b.attn_resid_scale.weight", 1)?))[0],
-            read_numbers(file, .Some(bllama.weights.norm(file, info, "$b.ffn_resid_scale.weight", 1)?))[0],
+            read_numbers(file, .Some(llama.blood.weights.norm(file, info, "$b.attn_resid_scale.weight", 1)?))[0],
+            read_numbers(file, .Some(llama.blood.weights.norm(file, info, "$b.ffn_resid_scale.weight", 1)?))[0],
         ],
     }
 }
@@ -129,7 +129,7 @@ fn mix_vectors(all: [f32], weights: [f32], size: u64) -> Vec<f32> {
 }
 
 /// Before layer `l`: mixes what it and earlier layers read into `x`, and what attention's result is added to into `start`.
-fn Group.link(mut g: Group, file: [u8], w: Linked, links: Links, c: Config, l: u64) needs { bllama.backend.ComputeBackend } {
+fn Group.link(mut g: Group, file: [u8], w: Linked, links: Links, c: Config, l: u64) needs { llama.blood.backend.ComputeBackend } {
     if l == 0 { g.past.truncate(0) }
     g.start = g.x.clone()
     if links.count == 0 { return }
@@ -139,7 +139,7 @@ fn Group.link(mut g: Group, file: [u8], w: Linked, links: Links, c: Config, l: u
     let normed = g.x.clone()
     normalize_all(mut normed, file, .Some(Norm { weights: .None, bias: .None, centers: false, eps: c.eps }), c, c.dim)
     let short = through(file, down, normed, n, links.hidden)
-    for v in mut short { v = bllama.backend.exact_gelu(v) }
+    for v in mut short { v = llama.blood.backend.exact_gelu(v) }
     let weights = through(file, w.up, short, n, 2 * links.count)
     for i in 0..n {
         let own = i * 2 * links.count
@@ -155,7 +155,7 @@ fn Group.link(mut g: Group, file: [u8], w: Linked, links: Links, c: Config, l: u
 }
 
 /// After the queries, keys and values are there: adds each token's own `values` to its values, and gets `x` ready for attention's result.
-fn Group.add_values(mut g: Group, file: [u8], w: Linked, c: Config, values: [f32]) needs { bllama.backend.ComputeBackend } {
+fn Group.add_values(mut g: Group, file: [u8], w: Linked, c: Config, values: [f32]) needs { llama.blood.backend.ComputeBackend } {
     if w.gate is .Some(gate) {
         let heads = g.v.len() / c.value_dim / g.count
         let opens = through(file, gate, g.normed, g.count, heads)

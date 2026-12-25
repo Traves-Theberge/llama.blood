@@ -2,7 +2,7 @@
 ///
 /// The queries of a batch look at the same keys and values, so lane `i` of every vector here belongs to
 /// query `i`. Each lane adds in the order of `attend_cells`, which is ggml's, so all results have the same bits.
-namespace bllama.backend
+namespace llama.blood.backend
 
 /// How many queries go together.
 const QUERIES: u64 = 8
@@ -94,8 +94,8 @@ fn score_some<W: Width>(mut scores: [f32], q: [f32], keys: [f32], scale: f32, wi
             let a = std.simd.f32x8.load_slice(q, j * QUERIES)
             for c in 0..n {
                 let b = std.simd.f32x8.splat(some[c * dim + j])
-                // As in `bllama.quant.add_last`.
-                total[c] = if j < dim / 4 * 4 { std.simd.f32x8.add(total[c], std.simd.f32x8.mul(a, b)) } else { bllama.fma.x8(a, b, total[c]) }
+                // As in `llama.blood.quant.add_last`.
+                total[c] = if j < dim / 4 * 4 { std.simd.f32x8.add(total[c], std.simd.f32x8.mul(a, b)) } else { llama.blood.fma.x8(a, b, total[c]) }
             }
         }
         for c in 0..n { std.simd.f32x8.store_slice(std.simd.f32x8.mul(total[c], by), mut scores, (part * n + c) * QUERIES) }
@@ -120,16 +120,16 @@ fn add_two<W: Width>(q: [f32], keys: [f32], dim: u64, j: u64, width: W) -> [simd
     let i = j
     while i + 16 < dim / 32 * 32 {
         let a = std.simd.f32x8.load_slice(q, i * QUERIES)
-        for c in 0..n { low[c] = bllama.fma.x8(a, std.simd.f32x8.splat(keys[c * dim + i]), low[c]) }
+        for c in 0..n { low[c] = llama.blood.fma.x8(a, std.simd.f32x8.splat(keys[c * dim + i]), low[c]) }
         let b = std.simd.f32x8.load_slice(q, (i + 16) * QUERIES)
-        for c in 0..n { high[c] = bllama.fma.x8(b, std.simd.f32x8.splat(keys[c * dim + i + 16]), high[c]) }
+        for c in 0..n { high[c] = llama.blood.fma.x8(b, std.simd.f32x8.splat(keys[c * dim + i + 16]), high[c]) }
         i += 32
     }
     for c in 0..n { low[c] = std.simd.f32x8.add(low[c], high[c]) }
     low
 }
 
-/// How many cells a kernel works on, as a type. See `bllama.quant.Width`.
+/// How many cells a kernel works on, as a type. See `llama.blood.quant.Width`.
 trait Width { fn count(w: Self) -> u64 }
 
 @derive(Copy)
@@ -160,7 +160,7 @@ fn weigh_cells(mut x: [f32], sinks: [f32; 8]) {
         let v: [simd<f32, 8>; 8] = [zero; 8]
         for k in 0..std.num.min(8u64, cells - start) {
             let at = (start + k) * QUERIES
-            v[k] = bllama.mathf.exp_x8(std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, at), max))
+            v[k] = llama.blood.mathf.exp_x8(std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, at), max))
             std.simd.f32x8.store_slice(v[k], mut x, at)
         }
         let left = std.simd.f32x8.add(std.simd.f32x8.add(v[0], v[4]), std.simd.f32x8.add(v[2], v[6]))
@@ -170,7 +170,7 @@ fn weigh_cells(mut x: [f32], sinks: [f32; 8]) {
         start += 8
     }
     let tops = max.to_array()
-    for i in 0..QUERIES { if sinks[i] != std.f32.NEG_INFINITY { sums[i] += bllama.mathf.libm_exp(sinks[i] - tops[i]).to_f64() } }
+    for i in 0..QUERIES { if sinks[i] != std.f32.NEG_INFINITY { sums[i] += llama.blood.mathf.libm_exp(sinks[i] - tops[i]).to_f64() } }
     let scale: [f32; 8] = [0.0; 8]
     for i in 0..QUERIES { scale[i] = (1.0f64 / sums[i]).to_f32() }
     let by = std.simd.f32x8.from_array(scale)
@@ -209,7 +209,7 @@ fn mix_lane(weights: [f32], values: [f32], dim: u64, start: u64, lane: u64) -> [
     while t < weights.len() / QUERIES {
         let w = std.simd.f32x8.load_slice(weights, t * QUERIES)
         let row = values[t * dim + start..t * dim + start + MIX_DIMS]
-        for d in 0..MIX_DIMS { acc[d] = bllama.fma.x8(w, std.simd.f32x8.splat(row[d]), acc[d]) }
+        for d in 0..MIX_DIMS { acc[d] = llama.blood.fma.x8(w, std.simd.f32x8.splat(row[d]), acc[d]) }
         t += 32
     }
     acc
@@ -222,7 +222,7 @@ fn mix_last(weights: [f32], values: [f32], dim: u64, start: u64, lane: u64) -> [
     while t < weights.len() / QUERIES {
         let w = std.simd.f32x8.load_slice(weights, t * QUERIES)
         let row = values[t * dim + start..(t + 1) * dim]
-        for d in 0..row.len() { acc[d] = bllama.fma.x8(w, std.simd.f32x8.splat(row[d]), acc[d]) }
+        for d in 0..row.len() { acc[d] = llama.blood.fma.x8(w, std.simd.f32x8.splat(row[d]), acc[d]) }
         t += 32
     }
     acc

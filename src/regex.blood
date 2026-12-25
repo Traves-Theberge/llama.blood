@@ -1,8 +1,8 @@
-/// The part of ECMAScript's regular expressions that the rules in `bllama.splitters` use.
+/// The part of ECMAScript's regular expressions that the rules in `llama.blood.splitters` use.
 ///
 /// Like C++'s `std::regex`, a match takes the first alternative that works and repeats as often as it can. A search
 /// takes time linear in the text, because no loop is tried twice at the same place.
-namespace bllama.regex
+namespace llama.blood.regex
 
 /// One step of a program. Distances are relative to the step, so that a piece of a program can be copied.
 @derive(Copy)
@@ -64,17 +64,17 @@ const BLANK: u32 = 0x0B
 /// A character as a regular expression with categories sees it.
 pub fn collapsed(code: u32) -> u32 {
     if code < 128 { return code }
-    let kind = bllama.unicode.kind_of(code)
-    if kind == bllama.unicode.SPACE { return BLANK }
-    if kind == bllama.unicode.NUMBER { return NUMBER }
-    if kind == bllama.unicode.LETTER { return LETTER }
-    if kind == bllama.unicode.PUNCTUATION { return PUNCTUATION }
-    if kind == bllama.unicode.MARK { return MARK }
-    if kind == bllama.unicode.SYMBOL { SYMBOL } else { REST }
+    let kind = llama.blood.unicode.kind_of(code)
+    if kind == llama.blood.unicode.SPACE { return BLANK }
+    if kind == llama.blood.unicode.NUMBER { return NUMBER }
+    if kind == llama.blood.unicode.LETTER { return LETTER }
+    if kind == llama.blood.unicode.PUNCTUATION { return PUNCTUATION }
+    if kind == llama.blood.unicode.MARK { return MARK }
+    if kind == llama.blood.unicode.SYMBOL { SYMBOL } else { REST }
 }
 
 /// A character as any other regular expression sees it: `\s` only knows ASCII.
-pub fn plain(code: u32) -> u32 { if code >= 128 && bllama.unicode.kind_of(code) == bllama.unicode.SPACE { BLANK } else { code } }
+pub fn plain(code: u32) -> u32 { if code >= 128 && llama.blood.unicode.kind_of(code) == llama.blood.unicode.SPACE { BLANK } else { code } }
 
 // Reading.
 

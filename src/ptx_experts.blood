@@ -1,5 +1,5 @@
 /// GPU programs for Gemma 2's limits on scores, and for mixtures of experts.
-namespace bllama.ptx
+namespace llama.blood.ptx
 
 /// Every program of this file.
 pub fn limits_and_experts() -> str { "${soften()}${gather()}${share("share", "mul")}${share("split", "div")}${blend()}" }
@@ -17,9 +17,9 @@ const TANH: [f64; 7] = [
     -929569.0 / 638512875.0, 21844.0 / 6081075.0, -1382.0 / 155925.0, 62.0 / 2835.0, -17.0 / 315.0, 2.0 / 15.0, -1.0 / 3.0,
 ]
 
-/// `soften(x, count, 1 / cap, cap)`: see `bllama.backend.soften`. Minus infinity, the score of cells that a token doesn't see, stays.
+/// `soften(x, count, 1 / cap, cap)`: see `llama.blood.backend.soften`. Minus infinity, the score of cells that a token doesn't see, stays.
 ///
-/// `bllama.mathf.tanh` rounds correctly, so this only has to be close enough to round to the same F32. The tests compare them.
+/// `llama.blood.mathf.tanh` rounds correctly, so this only has to be close enough to round to the same F32. The tests compare them.
 fn soften() -> str {
     let b = "${place("%r1", "1")}${address("%d20", "%d0", "%r20", "4")}ld.global.f32 %f0, [%d20];\nsetp.eq.f32 %p3, %f0, 0fFF800000;\n@%p3 ret;\n"
     b.push("mov.b32 %f1, %r2;\nmul.rn.f32 %f0, %f0, %f1;\ncvt.f64.f32 %g0, %f0;\nabs.f64 %g0, %g0;\nsetp.lt.f64 %p4, %g0, ${double(0.125)};\n@%p4 bra small;\n")

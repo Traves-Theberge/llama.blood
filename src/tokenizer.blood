@@ -3,8 +3,8 @@
 /// Matches llama.cpp's SentencePiece (`llama`) and byte-level BPE (`gpt2`) vocabularies. Both split
 /// text into characters and then keep joining the best neighbouring pair: the pair whose piece
 /// scores highest for SentencePiece, or the pair that comes first in the merge list for BPE.
-/// `bllama.wordpiece` and `bllama.unigram` have the other two kinds, `bert` and `t5`.
-namespace bllama.tokenizer
+/// `llama.blood.wordpiece` and `llama.blood.unigram` have the other two kinds, `bert` and `t5`.
+namespace llama.blood.tokenizer
 
 const SPACE: str = "\u{2581}"
 const NONE: u64 = std.u64.MAX
@@ -67,10 +67,10 @@ pub struct Tokenizer {
     /// The token for each byte, in vocabularies with tokens like `<0x0A>`.
     priv byte_ids: Vec<u32>,
     priv bpe: std.Option<Bpe>,
-    priv wordpiece: std.Option<bllama.wordpiece.WordPiece>,
-    priv unigram: std.Option<bllama.unigram.Unigram>,
-    priv plamo: std.Option<bllama.plamo.Plamo>,
-    priv rwkv: std.Option<bllama.plamo.Longest>,
+    priv wordpiece: std.Option<llama.blood.wordpiece.WordPiece>,
+    priv unigram: std.Option<llama.blood.unigram.Unigram>,
+    priv plamo: std.Option<llama.blood.plamo.Plamo>,
+    priv rwkv: std.Option<llama.blood.plamo.Longest>,
     /// Control, unknown and user-defined tokens, longest first.
     priv special: Vec<u32>,
     /// Special tokens that swallow the white space after them.
@@ -107,20 +107,20 @@ pub struct Fim {
 }
 
 struct Bpe {
-    rules: Vec<bllama.bpe.Rule>,
+    rules: Vec<llama.blood.bpe.Rule>,
     /// Whether a word that is a token needs no merging.
     keeps_whole_words: bool,
-    spelling: bllama.splitters.Spelling,
+    spelling: llama.blood.splitters.Spelling,
     /// Whether white space only separates words, and whether they are then written in lower case.
     drops_space: bool,
     lowers: bool,
-    dna: std.Option<bllama.dna.Dna>,
+    dna: std.Option<llama.blood.dna.Dna>,
     /// Rank of each `left right` pair; lower ranks merge first.
     ranks: std.SecureMap<str, u32>,
     byte_chars: Vec<str>,
 }
 
-/// Reads the vocabulary of a file already accepted by `bllama.loader.open`.
+/// Reads the vocabulary of a file already accepted by `llama.blood.loader.open`.
 pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
     let model = gguf.get_str(file, "tokenizer.ggml.model") ?? ""
     let is_bpe = model == "gpt2" || model == "gemma4" || model == "hybriddna" || model == "whitespace"
@@ -144,7 +144,7 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
     let needs_bos = false
     if is_bpe {
         // Wrong rules give slightly wrong tokens, so refuse the ones we don't know.
-        let .Some(rules) = bllama.splitters.rules(pre) else { fail .Unsupported }
+        let .Some(rules) = llama.blood.splitters.rules(pre) else { fail .Unsupported }
         needs_bos = rules.spelling == .Lines
         bos_by_default = rules.adds_bos
         cleans_by_default = rules.cleans_spaces
@@ -227,7 +227,7 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
 
     for id in 0..count {
         let piece: view str = pieces[id]
-        if spells && piece.len() > MAX_UNSPELLABLE && is_spelled(kinds[id]) && !bllama.bpe.is_spellable(piece) { fail .BadVocab }
+        if spells && piece.len() > MAX_UNSPELLABLE && is_spelled(kinds[id]) && !llama.blood.bpe.is_spellable(piece) { fail .BadVocab }
     }
 
     let special: Vec<u32> = []
@@ -273,24 +273,24 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
     if bpe is .Some(b) && b.dna is .Some(d) { d.name_pieces(mut pieces) }
     let scheme = gguf.get_str(file, "tokenizer.ggml.metaspace.prepend_scheme") ?? "never"
     if scheme != "never" && scheme != "first" && (scheme != "always" || is_bpe) { fail .Unsupported }
-    let wordpiece: std.Option<bllama.wordpiece.WordPiece> = .None
-    let unigram: std.Option<bllama.unigram.Unigram> = .None
+    let wordpiece: std.Option<llama.blood.wordpiece.WordPiece> = .None
+    let unigram: std.Option<llama.blood.unigram.Unigram> = .None
     if is_words {
         let lowers = gguf.get_bool(file, "tokenizer.ggml.normalizer.lowercase") ?? true
         let strips_accents = gguf.get_bool(file, "tokenizer.ggml.normalizer.strip_accents") ?? lowers
-        wordpiece = .Some(bllama.wordpiece.WordPiece.new(pieces, unknown, lowers, strips_accents))
+        wordpiece = .Some(llama.blood.wordpiece.WordPiece.new(pieces, unknown, lowers, strips_accents))
     } else if model == "t5" {
         unigram = .Some(load_unigram(file, pieces, scores, kinds, unknown, adds_space)?)
     }
-    let plamo: std.Option<bllama.plamo.Plamo> = .None
-    let rwkv: std.Option<bllama.plamo.Longest> = .None
+    let plamo: std.Option<llama.blood.plamo.Plamo> = .None
+    let rwkv: std.Option<llama.blood.plamo.Longest> = .None
     if is_plamo {
         let of_bytes: Vec<bool> = []
         for kind in kinds { of_bytes.push(kind == KIND_BYTE) }
-        plamo = bllama.plamo.Plamo.new(pieces, scores, of_bytes, model == "plamo3")
+        plamo = llama.blood.plamo.Plamo.new(pieces, scores, of_bytes, model == "plamo3")
         if plamo.is_none() { fail .BadVocab }
     } else if is_rwkv {
-        rwkv = bllama.plamo.Longest.new(pieces)
+        rwkv = llama.blood.plamo.Longest.new(pieces)
         if rwkv.is_none() { fail .BadVocab }
         // llama.cpp never adds these.
         add_bos = false
@@ -312,7 +312,7 @@ fn named(file: [u8], key: str, usual: u32, count: u64) -> u32 {
     if usual.to_u64() < count { usual } else { NO_TOKEN }
 }
 
-fn load_unigram(file: [u8], pieces: [str], scores: [f32], kinds: [u32], unknown: u32, adds_space: bool) -> bllama.unigram.Unigram
+fn load_unigram(file: [u8], pieces: [str], scores: [f32], kinds: [u32], unknown: u32, adds_space: bool) -> llama.blood.unigram.Unigram
 fails { TokenizerError } {
     let normal: Vec<f32> = []
     let all: Vec<u32> = []
@@ -327,11 +327,11 @@ fails { TokenizerError } {
     if gguf.find_kv(file, "tokenizer.ggml.precompiled_charsmap").is_some() {
         let .Some(info) = gguf.get_array_info(file, "tokenizer.ggml.precompiled_charsmap") else { fail .BadVocab }
         if info.elem_type != .Uint8 && info.elem_type != .Int8 || info.count == 0 { fail .BadVocab }
-        charsmap = (bllama.weights.slice(file, info.data_offset, info.count) catch { _ => fail .BadVocab }).to_vec()
+        charsmap = (llama.blood.weights.slice(file, info.data_offset, info.count) catch { _ => fail .BadVocab }).to_vec()
     }
     let composes = gguf.get_bool(file, "tokenizer.ggml.normalizer.nfc") ?? false
     let merges = gguf.get_bool(file, "tokenizer.ggml.remove_extra_whitespaces") ?? false
-    let .Some(made) = bllama.unigram.Unigram.new(pieces, normal, move all, move added, unknown, charsmap, composes, adds_space, merges)
+    let .Some(made) = llama.blood.unigram.Unigram.new(pieces, normal, move all, move added, unknown, charsmap, composes, adds_space, merges)
         else { fail .BadVocab }
     made
 }
@@ -363,12 +363,12 @@ fn unend(ends: [u32], pieces: [str], mut kinds: Vec<u32>, name: str, kind: u32) 
     out
 }
 
-fn is_by_bytes(s: bllama.splitters.Spelling) -> bool { s == .Bytes || s == .Unbroken }
+fn is_by_bytes(s: llama.blood.splitters.Spelling) -> bool { s == .Bytes || s == .Unbroken }
 
-fn load_bpe(file: [u8], kind: bllama.splitters.Rules, model: str, pre: str, ids: std.SecureMap<str, u32>) -> Bpe fails { TokenizerError } {
-    let rules: Vec<bllama.bpe.Rule> = []
+fn load_bpe(file: [u8], kind: llama.blood.splitters.Rules, model: str, pre: str, ids: std.SecureMap<str, u32>) -> Bpe fails { TokenizerError } {
+    let rules: Vec<llama.blood.bpe.Rule> = []
     for pattern in kind.patterns {
-        let .Some(rule) = bllama.bpe.rule(pattern) else { fail .Unsupported }
+        let .Some(rule) = llama.blood.bpe.rule(pattern) else { fail .Unsupported }
         rules.push(rule)
     }
     // Kimi K2's words are never merged, so its files can leave these out.
@@ -383,9 +383,9 @@ fn load_bpe(file: [u8], kind: bllama.splitters.Rules, model: str, pre: str, ids:
     if rank > 16777216 { fail .BadVocab }
     let drops_space = model == "whitespace"
     Bpe {
-        rules, keeps_whole_words: kind.keeps_whole_words, ranks, byte_chars: bllama.bpe.byte_chars(), spelling: kind.spelling,
+        rules, keeps_whole_words: kind.keeps_whole_words, ranks, byte_chars: llama.blood.bpe.byte_chars(), spelling: kind.spelling,
         drops_space, lowers: drops_space && (gguf.get_bool(file, "tokenizer.ggml.normalizer.lowercase") ?? pre != "whitespace"),
-        dna: if model == "hybriddna" { bllama.dna.Dna.new(ids, gguf.get_bool(file, "tokenizer.ggml.dna_auto_tags") ?? false) } else { .None },
+        dna: if model == "hybriddna" { llama.blood.dna.Dna.new(ids, gguf.get_bool(file, "tokenizer.ggml.dna_auto_tags") ?? false) } else { .None },
     }
 }
 
@@ -443,7 +443,7 @@ fn strings(file: [u8], key: str) -> Vec<str> fails { TokenizerError } {
 fn words(file: [u8], key: str, kind: gguf.ValueType, count: u64) -> Vec<u32> fails { TokenizerError } {
     let .Some(info) = gguf.get_array_info(file, key) else { fail .BadVocab }
     if info.elem_type != kind || info.count != count { fail .BadVocab }
-    let bytes = bllama.weights.slice(file, info.data_offset, count * 4) catch { _ => fail .BadVocab }
+    let bytes = llama.blood.weights.slice(file, info.data_offset, count * 4) catch { _ => fail .BadVocab }
     let r = std.bytes.Reader.new(bytes)
     let out: Vec<u32> = []
     for _i in 0..count {
@@ -533,8 +533,8 @@ fn Tokenizer.push_text(t: Tokenizer, text: str, special: bool, mut out: Vec<u32>
             } else if bpe.drops_space {
                 let segment = ""
                 for code: u32 in written.chars() {
-                    if bllama.unicode.kind_of(code) != bllama.unicode.SPACE {
-                        segment.push(std.text.from_scalar(std.text.Char(if bpe.lowers { bllama.letters.lower(code) } else { code })))
+                    if llama.blood.unicode.kind_of(code) != llama.blood.unicode.SPACE {
+                        segment.push(std.text.from_scalar(std.text.Char(if bpe.lowers { llama.blood.letters.lower(code) } else { code })))
                     } else if !segment.is_empty() {
                         t.push_words(bpe, segment, mut out)
                         segment = ""
@@ -568,7 +568,7 @@ fn Tokenizer.push_words(t: Tokenizer, bpe: Bpe, text: str, mut out: Vec<u32>) {
         else if bpe.spelling == .Unbroken { text.replace("[\u{200C}", "[").replace("<\u{200C}", "<") } else { text.clone() }
     let by_bytes = is_by_bytes(bpe.spelling)
     let start: u64 = 0
-    for end in bllama.bpe.split(bpe.rules, normal) {
+    for end in llama.blood.bpe.split(bpe.rules, normal) {
         let part: view str = normal[start..end]
         start = end
         let word = ""
@@ -599,13 +599,13 @@ fn in_lower_case(text: str) -> str {
     let out = ""
     let after_space = false
     for code: u32 in text.chars() {
-        let is_space = bllama.unicode.kind_of(code) == bllama.unicode.SPACE
+        let is_space = llama.blood.unicode.kind_of(code) == llama.blood.unicode.SPACE
         if is_space {
             if !after_space { out.push(" ") }
         } else if code == 0x130 {
             out.push("i\u{307}")
         } else {
-            out.push(std.text.from_scalar(std.text.Char(bllama.letters.lower(code))))
+            out.push(std.text.from_scalar(std.text.Char(llama.blood.letters.lower(code))))
         }
         after_space = is_space
     }
@@ -739,7 +739,7 @@ fn Tokenizer.push_known(t: Tokenizer, id: u32, mut out: std.bytes.Bytes) {
     let kind = t.kinds[i]
     if kind == KIND_CONTROL || kind == KIND_UNKNOWN || kind == KIND_UNUSED { return }
     if t.rwkv.is_some() {
-        for b in bllama.plamo.unescape(t.pieces[i]) { out.push_byte(b) }
+        for b in llama.blood.plamo.unescape(t.pieces[i]) { out.push_byte(b) }
         return
     }
     if kind == KIND_USER || t.plamo.is_some() && kind != KIND_BYTE {
@@ -756,7 +756,7 @@ fn Tokenizer.push_known(t: Tokenizer, id: u32, mut out: std.bytes.Bytes) {
     }
     if t.bpe is .Some(b) && (is_by_bytes(b.spelling) || b.spelling == .Plain) {
         for code: u32 in t.pieces[i].chars() {
-            if bllama.bpe.char_byte(code) is .Some(b) {
+            if llama.blood.bpe.char_byte(code) is .Some(b) {
                 out.push_byte(b)
             } else {
                 // llama.cpp prints this for a character that stands for no byte.

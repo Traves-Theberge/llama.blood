@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compares what bllama makes of sound with llama.cpp, exactly.
+"""Compares what llama.blood makes of sound with llama.cpp, exactly.
 
     sound_suite.py samples --tool vision_tool --ref ref_sound [--count 300] [--seed 1] [--files FOLDER]
     sound_suite.py encode --tool vision_tool --ref ref_vision -m model.gguf --mmproj mmproj.gguf [--count 4]
@@ -155,7 +155,7 @@ def split_sounds(data):
 
 def difference(a, b):
     if len(a) != len(b):
-        return f"{len(a) // 4} numbers in llama.cpp, {len(b) // 4} in bllama"
+        return f"{len(a) // 4} numbers in llama.cpp, {len(b) // 4} in llama.blood"
     pairs = [(i // 4, struct.unpack_from("<f", a, i)[0], struct.unpack_from("<f", b, i)[0]) for i in range(0, len(a), 4) if a[i : i + 4] != b[i : i + 4]]
     # The sign and the spare bits of "not a number" depend on the compiler, and nothing that follows looks at them.
     pairs = [(i, x, y) for i, x, y in pairs if x == x or y == y]

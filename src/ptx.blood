@@ -1,9 +1,9 @@
 /// Writes programs for NVIDIA GPUs, in PTX, the assembly language that their driver compiles.
 ///
-/// The programs do every addition and multiplication in the order in which the kernels of `bllama.quant` and
-/// `bllama.backend` do, with the same rounding, so that a GPU gives the same bits as the CPU. Many rows, vectors and cells
+/// The programs do every addition and multiplication in the order in which the kernels of `llama.blood.quant` and
+/// `llama.blood.backend` do, with the same rounding, so that a GPU gives the same bits as the CPU. Many rows, vectors and cells
 /// are worked on at the same time instead.
-namespace bllama.ptx
+namespace llama.blood.ptx
 
 /// What every module starts with. Any GPU since 2018 can run it.
 pub const HEAD: str = ".version 7.0\n.target sm_70\n.address_size 64\n"
@@ -83,7 +83,7 @@ pub fn repeat(label: str, times: str, body: str) -> str {
 /// `%f<to> = %f<a> + %f<b>`.
 pub fn add(to: u64, a: u64, b: u64) -> str { "add.rn.f32 %f$to, %f$a, %f$b;\n" }
 
-/// Adds the 8 values from `v` on into the first, like `bllama.mathf.sum8`.
+/// Adds the 8 values from `v` on into the first, like `llama.blood.mathf.sum8`.
 pub fn sum8(v: u64) -> str {
     let out = ""
     for i in 0..4u64 { out.push(add(v + i, v + i, v + i + 4)) }
@@ -91,7 +91,7 @@ pub fn sum8(v: u64) -> str {
     out
 }
 
-/// Adds the 32 values from `v` on into the first, like `bllama.quant.sum_vectors`.
+/// Adds the 32 values from `v` on into the first, like `llama.blood.quant.sum_vectors`.
 pub fn sum32(v: u64) -> str {
     let out = ""
     for l in 0..8u64 { out.push("${add(v + l, v + l, v + 16 + l)}${add(v + 8 + l, v + 8 + l, v + 24 + l)}${add(v + l, v + l, v + 8 + l)}") }
@@ -100,7 +100,7 @@ pub fn sum32(v: u64) -> str {
     out
 }
 
-/// Adds the products of the last `%r<left>` values at `a` and `b`, fewer than 32, to `%f0`, like `bllama.quant.add_last`: groups of
+/// Adds the products of the last `%r<left>` values at `a` and `b`, fewer than 32, to `%f0`, like `llama.blood.quant.add_last`: groups of
 /// four are rounded before they are added. Changes `%r<left>`, `%r60`, `%f32` and `%f33`.
 pub fn last_products(left: u64, a: str, b: str) -> str {
     let load = "ld.global.f32 %f32, [$a];\nld.global.f32 %f33, [$b];\nadd.u64 $a, $a, 4;\nadd.u64 $b, $b, 4;\n"

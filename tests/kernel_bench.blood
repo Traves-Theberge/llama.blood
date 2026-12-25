@@ -1,25 +1,25 @@
 /// Speed of one 768-value row product per tensor type: `./blood.sh bench tests/kernel_bench.blood`.
-namespace bllama.kernel_bench
+namespace llama.blood.kernel_bench
 
 fn run(mut b: std.perf.Bencher, kind: u32, row_bytes: u64) -> u64 {
     let row: Vec<u8> = []
     for i in 0..row_bytes { row.push((i * 37 % 61).to_u8()) }
     let x: Vec<f32> = []
     for i in 0..768u64 { x.push((i * 13 % 101).to_f32() / 50.0 - 1.0) }
-    let a = bllama.quant.Activations.new()
+    let a = llama.blood.quant.Activations.new()
     a.set(kind, x)
-    let interleaved = bllama.quant.is_interleaved(kind, 8)
+    let interleaved = llama.blood.quant.is_interleaved(kind, 8)
     let sum: u64 = 0
     while b.step() { sum = sum ^ a.dot(kind, interleaved, row).to_bits().to_u64() }
     sum
 }
 
-pub fn bench_row_f32(mut b: std.perf.Bencher) -> u64 { run(mut b, bllama.quant.F32, 3072) }
-pub fn bench_row_f16(mut b: std.perf.Bencher) -> u64 { run(mut b, bllama.quant.F16, 1536) }
-pub fn bench_row_q8_0(mut b: std.perf.Bencher) -> u64 { run(mut b, bllama.quant.Q8_0, 816) }
-pub fn bench_row_q4_0(mut b: std.perf.Bencher) -> u64 { run(mut b, bllama.quant.Q4_0, 432) }
-pub fn bench_row_q4_k(mut b: std.perf.Bencher) -> u64 { run(mut b, bllama.quant.Q4_K, 432) }
-pub fn bench_row_q6_k(mut b: std.perf.Bencher) -> u64 { run(mut b, bllama.quant.Q6_K, 630) }
+pub fn bench_row_f32(mut b: std.perf.Bencher) -> u64 { run(mut b, llama.blood.quant.F32, 3072) }
+pub fn bench_row_f16(mut b: std.perf.Bencher) -> u64 { run(mut b, llama.blood.quant.F16, 1536) }
+pub fn bench_row_q8_0(mut b: std.perf.Bencher) -> u64 { run(mut b, llama.blood.quant.Q8_0, 816) }
+pub fn bench_row_q4_0(mut b: std.perf.Bencher) -> u64 { run(mut b, llama.blood.quant.Q4_0, 432) }
+pub fn bench_row_q4_k(mut b: std.perf.Bencher) -> u64 { run(mut b, llama.blood.quant.Q4_K, 432) }
+pub fn bench_row_q6_k(mut b: std.perf.Bencher) -> u64 { run(mut b, llama.blood.quant.Q6_K, 630) }
 
 /// The same row with four vectors at once. Divide by four to compare.
 fn run_four(mut b: std.perf.Bencher, kind: u32, row_bytes: u64) -> u64 {
@@ -27,9 +27,9 @@ fn run_four(mut b: std.perf.Bencher, kind: u32, row_bytes: u64) -> u64 {
     for i in 0..row_bytes { row.push((i * 37 % 61).to_u8()) }
     let x: Vec<f32> = []
     for i in 0..3072u64 { x.push((i * 13 % 101).to_f32() / 50.0 - 1.0) }
-    let a = bllama.quant.Activations.new()
+    let a = llama.blood.quant.Activations.new()
     a.set_many(kind, x, 4)
-    let interleaved = bllama.quant.is_interleaved(kind, 8)
+    let interleaved = llama.blood.quant.is_interleaved(kind, 8)
     let sum: u64 = 0
     while b.step() {
         let got = a.dot_many(kind, interleaved, row)
@@ -38,12 +38,12 @@ fn run_four(mut b: std.perf.Bencher, kind: u32, row_bytes: u64) -> u64 {
     sum
 }
 
-pub fn bench_four_f32(mut b: std.perf.Bencher) -> u64 { run_four(mut b, bllama.quant.F32, 3072) }
-pub fn bench_four_f16(mut b: std.perf.Bencher) -> u64 { run_four(mut b, bllama.quant.F16, 1536) }
-pub fn bench_four_q8_0(mut b: std.perf.Bencher) -> u64 { run_four(mut b, bllama.quant.Q8_0, 816) }
-pub fn bench_four_q4_0(mut b: std.perf.Bencher) -> u64 { run_four(mut b, bllama.quant.Q4_0, 432) }
-pub fn bench_four_q4_k(mut b: std.perf.Bencher) -> u64 { run_four(mut b, bllama.quant.Q4_K, 432) }
-pub fn bench_four_q6_k(mut b: std.perf.Bencher) -> u64 { run_four(mut b, bllama.quant.Q6_K, 630) }
+pub fn bench_four_f32(mut b: std.perf.Bencher) -> u64 { run_four(mut b, llama.blood.quant.F32, 3072) }
+pub fn bench_four_f16(mut b: std.perf.Bencher) -> u64 { run_four(mut b, llama.blood.quant.F16, 1536) }
+pub fn bench_four_q8_0(mut b: std.perf.Bencher) -> u64 { run_four(mut b, llama.blood.quant.Q8_0, 816) }
+pub fn bench_four_q4_0(mut b: std.perf.Bencher) -> u64 { run_four(mut b, llama.blood.quant.Q4_0, 432) }
+pub fn bench_four_q4_k(mut b: std.perf.Bencher) -> u64 { run_four(mut b, llama.blood.quant.Q4_K, 432) }
+pub fn bench_four_q6_k(mut b: std.perf.Bencher) -> u64 { run_four(mut b, llama.blood.quant.Q6_K, 630) }
 
 /// A whole 768 x 768 matrix with 32 vectors, as in a prompt. Divide by 24576 to compare with one row.
 fn run_matrix(mut b: std.perf.Bencher, kind: u32, row_bytes: u64) -> u64 {
@@ -52,19 +52,19 @@ fn run_matrix(mut b: std.perf.Bencher, kind: u32, row_bytes: u64) -> u64 {
     let x: Vec<f32> = []
     for i in 0..24576u64 { x.push((i * 13 % 101).to_f32() / 50.0 - 1.0) }
     let out: Vec<f32> = x.clone()
-    let scratch: Vec<bllama.quant.Activations> = []
-    let m = bllama.weights.Matrix {
+    let scratch: Vec<llama.blood.quant.Activations> = []
+    let m = llama.blood.weights.Matrix {
         kind: kind.black_box(), span: gguf.Span { offset: 0, len: file.len() },
-        interleaved: bllama.quant.is_interleaved(kind, 768), batched: false, stride: row_bytes,
+        interleaved: llama.blood.quant.is_interleaved(kind, 768), batched: false, stride: row_bytes,
     }
-    while b.step() { bllama.backend.multiply(mut out, mut scratch, file, m, x, 32) }
+    while b.step() { llama.blood.backend.multiply(mut out, mut scratch, file, m, x, 32) }
     out[0].to_bits().to_u64()
 }
 
-pub fn bench_matrix_f32(mut b: std.perf.Bencher) -> u64 { run_matrix(mut b, bllama.quant.F32, 3072) }
-pub fn bench_matrix_q8_0(mut b: std.perf.Bencher) -> u64 { run_matrix(mut b, bllama.quant.Q8_0, 816) }
-pub fn bench_matrix_q4_0(mut b: std.perf.Bencher) -> u64 { run_matrix(mut b, bllama.quant.Q4_0, 432) }
-pub fn bench_matrix_q4_k(mut b: std.perf.Bencher) -> u64 { run_matrix(mut b, bllama.quant.Q4_K, 432) }
+pub fn bench_matrix_f32(mut b: std.perf.Bencher) -> u64 { run_matrix(mut b, llama.blood.quant.F32, 3072) }
+pub fn bench_matrix_q8_0(mut b: std.perf.Bencher) -> u64 { run_matrix(mut b, llama.blood.quant.Q8_0, 816) }
+pub fn bench_matrix_q4_0(mut b: std.perf.Bencher) -> u64 { run_matrix(mut b, llama.blood.quant.Q4_0, 432) }
+pub fn bench_matrix_q4_k(mut b: std.perf.Bencher) -> u64 { run_matrix(mut b, llama.blood.quant.Q4_K, 432) }
 
 /// Attention of one 64-value head over 256 cells.
 pub fn bench_attention(mut b: std.perf.Bencher) -> u64 {
@@ -73,12 +73,12 @@ pub fn bench_attention(mut b: std.perf.Bencher) -> u64 {
     let keys: Vec<f32> = []
     for i in 0..16384u64 { keys.push((i * 31 % 103).to_f32() / 50.0 - 1.0) }
     let values = keys.clone()
-    let cache = bllama.backend.HeadCache { keys, values }
+    let cache = llama.blood.backend.HeadCache { keys, values }
     let out: Vec<f32> = q.clone()
-    let heads = bllama.backend.Heads { count: 1, kv_count: 1, dim: 64, value_dim: 64, scale: 0.125, cap: 0.0, squeeze: 1.0, tilt: 0.0 }
+    let heads = llama.blood.backend.Heads { count: 1, kv_count: 1, dim: 64, value_dim: 64, scale: 0.125, cap: 0.0, squeeze: 1.0, tilt: 0.0 }
     let scores: Vec<f32> = []
-    let reach = bllama.backend.Reach { cells: 256, holes: [], gaps: [], spot: .None }
-    while b.step() { bllama.backend.attend_shared(mut out, mut scores, q, cache, heads, [], 0, reach) }
+    let reach = llama.blood.backend.Reach { cells: 256, holes: [], gaps: [], spot: .None }
+    while b.step() { llama.blood.backend.attend_shared(mut out, mut scores, q, cache, heads, [], 0, reach) }
     out[0].to_bits().to_u64()
 }
 
@@ -88,12 +88,12 @@ fn run_attention(mut b: std.perf.Bencher, dim: u64) -> u64 {
     for i in 0..32 * dim { q.push((i * 13 % 101).to_f32() / 50.0 - 1.0) }
     let keys: Vec<f32> = []
     for i in 0..256 * dim { keys.push((i * 31 % 103).to_f32() / 50.0 - 1.0) }
-    let cache = [bllama.backend.HeadCache { keys: keys.clone(), values: keys }]
+    let cache = [llama.blood.backend.HeadCache { keys: keys.clone(), values: keys }]
     let out: Vec<f32> = q.clone()
-    let heads = bllama.backend.Heads { count: 1, kv_count: 1, dim, value_dim: dim, scale: 0.125, cap: 0.0, squeeze: 1.0, tilt: 0.0 }
-    let reach: Vec<bllama.backend.Reach> = []
-    for i in 0..32u64 { reach.push(bllama.backend.Reach { cells: 225 + i, holes: [], gaps: [], spot: .None }) }
-    while b.step() { bllama.backend.attend(mut out, q, cache, heads, [], reach) }
+    let heads = llama.blood.backend.Heads { count: 1, kv_count: 1, dim, value_dim: dim, scale: 0.125, cap: 0.0, squeeze: 1.0, tilt: 0.0 }
+    let reach: Vec<llama.blood.backend.Reach> = []
+    for i in 0..32u64 { reach.push(llama.blood.backend.Reach { cells: 225 + i, holes: [], gaps: [], spot: .None }) }
+    while b.step() { llama.blood.backend.attend(mut out, q, cache, heads, [], reach) }
     let sum: u64 = 0
     for v in out { sum = sum.wrapping_mul(31).wrapping_add(v.to_bits().to_u64()) }
     sum
@@ -106,7 +106,7 @@ pub fn bench_batch_attention_64(mut b: std.perf.Bencher) -> u64 { run_attention(
 pub fn bench_softmax(mut b: std.perf.Bencher) -> u64 {
     let x: Vec<f32> = []
     for i in 0..256u64 { x.push((i * 13 % 101).to_f32() / 50.0 - 1.0) }
-    while b.step() { bllama.backend.softmax(mut x, true) }
+    while b.step() { llama.blood.backend.softmax(mut x, true) }
     x[0].to_bits().to_u64()
 }
 
@@ -114,7 +114,7 @@ pub fn bench_softmax(mut b: std.perf.Bencher) -> u64 {
 fn run_set(mut b: std.perf.Bencher, kind: u32) -> u64 {
     let x: Vec<f32> = []
     for i in 0..768u64 { x.push((i * 13 % 101).to_f32() / 50.0 - 1.0) }
-    let a = bllama.quant.Activations.new()
+    let a = llama.blood.quant.Activations.new()
     while b.step() {
         x[0] = x[0].black_box()
         a.set(kind, x)
@@ -122,5 +122,5 @@ fn run_set(mut b: std.perf.Bencher, kind: u32) -> u64 {
     a.dot(kind, false, [0u8; 864]).to_bits().to_u64()
 }
 
-pub fn bench_set_q8_0(mut b: std.perf.Bencher) -> u64 { run_set(mut b, bllama.quant.Q8_0) }
-pub fn bench_set_q8_k(mut b: std.perf.Bencher) -> u64 { run_set(mut b, bllama.quant.Q4_K) }
+pub fn bench_set_q8_0(mut b: std.perf.Bencher) -> u64 { run_set(mut b, llama.blood.quant.Q8_0) }
+pub fn bench_set_q8_k(mut b: std.perf.Bencher) -> u64 { run_set(mut b, llama.blood.quant.Q4_K) }

@@ -1,7 +1,7 @@
 /// Gemma 3n's four vectors for each token. Layers read the first one, once it is corrected by all of them, and then correct all four.
 ///
 /// Follows llama.cpp's `src/models/gemma3n.cpp`.
-namespace bllama.model
+namespace llama.blood.model
 
 /// Vectors for each token. The files don't say how many there are, nor the next two.
 const STRANDS: u64 = 4
@@ -11,12 +11,12 @@ const DETOUR: u64 = 64
 const THINNED: u64 = 10
 
 /// Make the other three vectors from the first one, and turn them back in the end.
-struct Strands { split: [bllama.weights.Matrix; 3], merge: [bllama.weights.Matrix; 3] }
+struct Strands { split: [llama.blood.weights.Matrix; 3], merge: [llama.blood.weights.Matrix; 3] }
 
 fn read_strands(file: [u8], info: gguf.Info, dim: u64) -> Strands fails { ModelError } {
     // llama.cpp doesn't rearrange matrices that are stored together.
-    let split = bllama.weights.Matrix { interleaved: false, ..bllama.weights.stack(file, info, "altup_proj.weight", dim, dim, STRANDS - 1)? }
-    let merge = bllama.weights.Matrix { interleaved: false, ..bllama.weights.stack(file, info, "altup_unembd_proj.weight", dim, dim, STRANDS - 1)? }
+    let split = llama.blood.weights.Matrix { interleaved: false, ..llama.blood.weights.stack(file, info, "altup_proj.weight", dim, dim, STRANDS - 1)? }
+    let merge = llama.blood.weights.Matrix { interleaved: false, ..llama.blood.weights.stack(file, info, "altup_unembd_proj.weight", dim, dim, STRANDS - 1)? }
     Strands {
         split: [split.rows(0, dim), split.rows(dim, dim), split.rows(2 * dim, dim)],
         merge: [merge.rows(0, dim), merge.rows(dim, dim), merge.rows(2 * dim, dim)],
@@ -25,27 +25,27 @@ fn read_strands(file: [u8], info: gguf.Info, dim: u64) -> Strands fails { ModelE
 
 /// How a layer mixes and corrects the four vectors.
 struct Braid {
-    router: bllama.weights.Matrix,
+    router: llama.blood.weights.Matrix,
     router_norm: Norm,
-    predict: bllama.weights.Matrix,
-    correct: bllama.weights.Matrix,
+    predict: llama.blood.weights.Matrix,
+    correct: llama.blood.weights.Matrix,
     /// What the first vector is multiplied by for `Layer.reading`.
     sight: Vec<f32>,
     /// The shortcut around attention.
-    shrink: bllama.weights.Matrix,
-    grow: bllama.weights.Matrix,
+    shrink: llama.blood.weights.Matrix,
+    grow: llama.blood.weights.Matrix,
     detour_norm: Norm,
 }
 
 fn read_braid(file: [u8], info: gguf.Info, c: Config, l: u64) -> Braid fails { ModelError } {
     Braid {
-        router: bllama.weights.matrix(file, info, "blk.$l.altup_router.weight", c.dim, STRANDS)?,
+        router: llama.blood.weights.matrix(file, info, "blk.$l.altup_router.weight", c.dim, STRANDS)?,
         router_norm: read_norm(file, info, c, "blk.$l.altup_router_norm", c.dim)?,
-        predict: bllama.weights.matrix(file, info, "blk.$l.altup_predict_coef.weight", STRANDS, STRANDS * STRANDS)?,
-        correct: bllama.weights.matrix(file, info, "blk.$l.altup_correct_coef.weight", STRANDS, STRANDS)?,
-        sight: read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$l.altup_correct_scale.weight", c.dim)?)),
-        shrink: bllama.weights.matrix(file, info, "blk.$l.laurel_l.weight", c.dim, DETOUR)?,
-        grow: bllama.weights.matrix(file, info, "blk.$l.laurel_r.weight", DETOUR, c.dim)?,
+        predict: llama.blood.weights.matrix(file, info, "blk.$l.altup_predict_coef.weight", STRANDS, STRANDS * STRANDS)?,
+        correct: llama.blood.weights.matrix(file, info, "blk.$l.altup_correct_coef.weight", STRANDS, STRANDS)?,
+        sight: read_numbers(file, .Some(llama.blood.weights.norm(file, info, "blk.$l.altup_correct_scale.weight", c.dim)?)),
+        shrink: llama.blood.weights.matrix(file, info, "blk.$l.laurel_l.weight", c.dim, DETOUR)?,
+        grow: llama.blood.weights.matrix(file, info, "blk.$l.laurel_r.weight", DETOUR, c.dim)?,
         detour_norm: read_norm(file, info, c, "blk.$l.laurel_post_norm", c.dim)?,
     }
 }
@@ -65,26 +65,26 @@ fn match_lengths(mut x: [f32], like: [f32], dim: u64) {
 }
 
 /// Makes the four vectors from `x`.
-fn Group.split(mut g: Group, file: [u8], s: Strands, c: Config) needs { bllama.backend.ComputeBackend } {
+fn Group.split(mut g: Group, file: [u8], s: Strands, c: Config) needs { llama.blood.backend.ComputeBackend } {
     let size = g.count * c.dim
     resize(mut g.strands, STRANDS * size)
     for i in 0..size { g.strands[i] = g.x[i] }
     let made = zeros(size)
     for a in 1..STRANDS {
-        bllama.backend.ComputeBackend.matmul(mut made, mut g.scratch, file, s.split[a - 1], g.x, g.count)
+        llama.blood.backend.ComputeBackend.matmul(mut made, mut g.scratch, file, s.split[a - 1], g.x, g.count)
         match_lengths(mut made, g.x, c.dim)
         for i in 0..size { g.strands[a * size + i] = made[i] }
     }
 }
 
 /// Makes one vector of the four again, in `x`.
-fn Group.merge(mut g: Group, file: [u8], s: Strands, c: Config) needs { bllama.backend.ComputeBackend } {
+fn Group.merge(mut g: Group, file: [u8], s: Strands, c: Config) needs { llama.blood.backend.ComputeBackend } {
     let size = g.count * c.dim
     let made = zeros(size)
     let first = g.x.clone()
     for a in 1..STRANDS {
         let strand = g.strands[a * size..(a + 1) * size].to_vec()
-        bllama.backend.ComputeBackend.matmul(mut made, mut g.scratch, file, s.merge[a - 1], strand, g.count)
+        llama.blood.backend.ComputeBackend.matmul(mut made, mut g.scratch, file, s.merge[a - 1], strand, g.count)
         match_lengths(mut made, first, c.dim)
         for i in 0..size { g.x[i] += made[i] }
     }
@@ -94,21 +94,21 @@ fn Group.merge(mut g: Group, file: [u8], s: Strands, c: Config) needs { bllama.b
 /// How much each of the four vectors matters, given `x`.
 fn Group.route(
     mut g: Group, file: [u8], b: Braid, c: Config,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) -> Vec<f32> {
     let seen = g.x.clone()
     normalize_all(mut seen, file, .Some(b.router_norm), c, c.dim)
     scale(mut seen, 1.0f32 / c.dim.to_f32())
     let out = zeros(g.count * STRANDS)
     multiply(mut out, mut g.scratch, b.router, seen, g.count)
-    for v in mut out { v = bllama.mathf.tanh(v) }
+    for v in mut out { v = llama.blood.mathf.tanh(v) }
     out
 }
 
 /// Before a layer: mixes the four vectors, and leaves the first one in `x`.
 fn Group.predict(
     mut g: Group, file: [u8], b: Braid, c: Config,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) {
     let (n, size) = (g.count, g.count * c.dim)
     let odds = g.route(file, b, c, multiply)
@@ -122,7 +122,7 @@ fn Group.predict(
             for a in 0..STRANDS {
                 let part = share[a * STRANDS..(a + 1) * STRANDS]
                 // llama.cpp multiplies blocks of rows here if it can, which adds up in another order.
-                g.strands[a * size + d] = (if c.dim % 4 == 0 { bllama.vision.dot_single(old, part) } else { bllama.backend.dot(old, part) }) + old[a]
+                g.strands[a * size + d] = (if c.dim % 4 == 0 { llama.blood.vision.dot_single(old, part) } else { llama.blood.backend.dot(old, part) }) + old[a]
             }
             g.x[d] = g.strands[d]
         }
@@ -132,7 +132,7 @@ fn Group.predict(
 /// The shortcut around attention, from what attention reads.
 fn Group.detour(
     mut g: Group, file: [u8], b: Braid, c: Config,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) {
     let short = zeros(g.count * DETOUR)
     multiply(mut short, mut g.scratch, b.shrink, g.normed, g.count)
@@ -145,7 +145,7 @@ fn Group.detour(
 /// After a layer, whose result is in `x`: corrects the four vectors. The other three also get what the layer makes of its short vector.
 fn Group.correct(
     mut g: Group, file: [u8], b: Braid, r: Reading, c: Config,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) {
     let (n, size) = (g.count, g.count * c.dim)
     let odds = g.route(file, b, c, multiply)

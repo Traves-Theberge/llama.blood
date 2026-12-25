@@ -2,7 +2,7 @@
 ///
 /// Works step by step as llama.cpp's `common/peg-parser.cpp`, so that a reply is split at the same places at every
 /// token. A parser is a graph of small parts, which are known by their number.
-namespace bllama.peg
+namespace llama.blood.peg
 
 /// No part, no token.
 pub const NONE: u32 = 4294967295
@@ -40,9 +40,9 @@ pub enum Part {
     /// What is between two quotes.
     Quoted { quote: u8 },
     /// Everything before the first of the delimiters.
-    Until { branches: Vec<Branch>, matcher: bllama.trie.Trie },
+    Until { branches: Vec<Branch>, matcher: llama.blood.trie.Trie },
     /// `content`, then the first delimiter and what follows it.
-    Through { content: u32, branches: Vec<Branch>, optional: bool, matcher: bllama.trie.Trie },
+    Through { content: u32, branches: Vec<Branch>, optional: bool, matcher: llama.blood.trie.Trie },
     /// The child, with the grammar of a JSON schema. `raw` is for texts without quotes.
     Schema { child: u32, name: str, doc: u64, node: u64, raw: bool },
     Rule { name: str, child: u32, trigger: bool, start: u32, rest: u32 },
@@ -60,7 +60,7 @@ pub struct Parser {
     pub root: u32,
     /// The special tokens of the vocabulary.
     pub specials: Map<str, u32>,
-    pub docs: Vec<bllama.schema.Document>,
+    pub docs: Vec<llama.blood.schema.Document>,
     /// The first thing that went wrong while building.
     problem: std.Option<str>,
 }
@@ -289,8 +289,8 @@ pub fn Parser.through_any(mut p: Parser, content: u32, branches: [Branch], optio
 
 pub fn Parser.through(mut p: Parser, content: u32, delimiter: u32) -> u32 { p.through_any(content, [Branch { delimiter, rest: NONE }], false) }
 
-fn Parser.matcher(mut p: Parser, branches: [Branch], through: bool) -> bllama.trie.Trie {
-    let t = bllama.trie.Trie.new()
+fn Parser.matcher(mut p: Parser, branches: [Branch], through: bool) -> llama.blood.trie.Trie {
+    let t = llama.blood.trie.Trie.new()
     for i in 0..branches.len() {
         for end in p.insert_delimiter(mut t, branches[i].delimiter, [0]) {
             if end == 0 {
@@ -305,7 +305,7 @@ fn Parser.matcher(mut p: Parser, branches: [Branch], through: bool) -> bllama.tr
 }
 
 /// Adds everything that a delimiter matches, after each of the nodes `from`, and gives the nodes at the ends.
-pub fn Parser.insert_delimiter(mut p: Parser, mut t: bllama.trie.Trie, id: u32, from: [u32]) -> Vec<u32> {
+pub fn Parser.insert_delimiter(mut p: Parser, mut t: llama.blood.trie.Trie, id: u32, from: [u32]) -> Vec<u32> {
     match p.parts[id.to_u64()].clone() {
         .Tag { child, .. } => p.insert_delimiter(mut t, child, from),
         .Atomic(child) => p.insert_delimiter(mut t, child, from),
@@ -315,7 +315,7 @@ pub fn Parser.insert_delimiter(mut p: Parser, mut t: bllama.trie.Trie, id: u32, 
                 let node = start
                 let at: u64 = 0
                 while at < text.len() {
-                    let step = bllama.trie.read(text, at)
+                    let step = llama.blood.trie.read(text, at)
                     if step.state != .Good { break }
                     node = t.extend(node, step.symbol)
                     at += step.len
@@ -326,7 +326,7 @@ pub fn Parser.insert_delimiter(mut p: Parser, mut t: bllama.trie.Trie, id: u32, 
         },
         .Token(token) => {
             let ends: Vec<u32> = []
-            for start in from { ends.push(t.extend(start, bllama.trie.TOKEN + token.to_u64())) }
+            for start in from { ends.push(t.extend(start, llama.blood.trie.TOKEN + token.to_u64())) }
             distinct(ends)
         },
         .Choice(children) => {
@@ -364,14 +364,14 @@ pub fn Parser.trigger_rule(mut p: Parser, name: str, child: u32) -> u32 { p.name
 
 /// A trigger rule for `start` and then `rest`. A lazy grammar looks for `start` itself.
 pub fn Parser.trigger_start(mut p: Parser, name: str, start: u32, rest: u32) -> u32 {
-    let scratch = bllama.trie.Trie.new()
+    let scratch = llama.blood.trie.Trie.new()
     if p.insert_delimiter(mut scratch, start, [0]).contains(0) { p.wrong("trigger start must not match the empty string") }
     let whole = p.seq([start, rest])
     p.named(name, whole, true, start, rest)
 }
 
 fn Parser.named(mut p: Parser, name: str, child: u32, trigger: bool, start: u32, rest: u32) -> u32 {
-    let clean = bllama.schema.rule_name(name)
+    let clean = llama.blood.schema.rule_name(name)
     let id = p.add(.Rule { name: clean.clone(), child, trigger, start, rest })
     p.rules.insert(clean.clone(), id)
     p.ref(clean)
@@ -380,7 +380,7 @@ fn Parser.named(mut p: Parser, name: str, child: u32, trigger: bool, start: u32,
 /// For rules that contain themselves: gives the rule if it is known. If not, reserves its name, and the caller then
 /// makes it with `rule`.
 pub fn Parser.known(mut p: Parser, name: str) -> std.Option<u32> {
-    let clean = bllama.schema.rule_name(name)
+    let clean = llama.blood.schema.rule_name(name)
     if p.rules.contains(clean) { return .Some(p.ref(clean)) }
     let holder = p.any()
     let id = p.add(.Rule { name: clean.clone(), child: holder, trigger: false, start: NONE, rest: NONE })
@@ -389,12 +389,12 @@ pub fn Parser.known(mut p: Parser, name: str) -> std.Option<u32> {
 }
 
 /// `child`, whose grammar is that of a JSON schema.
-pub fn Parser.schema(mut p: Parser, child: u32, name: str, schema: bllama.json.Json) -> u32 fails { bllama.schema.SchemaError } {
-    let doc = p.document(bllama.schema.Document.read(schema)?)
+pub fn Parser.schema(mut p: Parser, child: u32, name: str, schema: llama.blood.json.Json) -> u32 fails { llama.blood.schema.SchemaError } {
+    let doc = p.document(llama.blood.schema.Document.read(schema)?)
     p.schema_part(child, name, doc, p.docs[doc].root, false)
 }
 
-pub fn Parser.document(mut p: Parser, move doc: bllama.schema.Document) -> u64 {
+pub fn Parser.document(mut p: Parser, move doc: llama.blood.schema.Document) -> u64 {
     p.docs.push(doc)
     p.docs.len() - 1
 }
@@ -699,7 +699,7 @@ fn Parser.run(p: Parser, mut c: Input, id: u32, start: u64) -> Match fails { Peg
         .Start => found(if start == 0 { .Done } else { .Failed }, start, start),
         .End => found(if start >= c.text.len() { .Done } else { .Failed }, start, start),
         .Any => {
-            let step = bllama.trie.read(c.text, start)
+            let step = llama.blood.trie.read(c.text, start)
             match step.state {
                 .Good => found(.Done, start, start + step.len),
                 .Cut => c.wanting(start, start),
@@ -867,7 +867,7 @@ fn match_chars(c: Input, ranges: [(u64, u64)], negated: bool, least: i64, most: 
     let at = start
     let count: i64 = 0
     while most == MANY || count < most {
-        let step = bllama.trie.read(c.text, at)
+        let step = llama.blood.trie.read(c.text, at)
         if step.state != .Good {
             if count >= least { return found(.Done, start, at) }
             return if step.state == .Cut { c.wanting(start, at) } else { failed(start) }
@@ -903,7 +903,7 @@ fn match_quoted(c: Input, quote: u8, start: u64) -> Match {
             }
             continue
         }
-        let step = bllama.trie.read(c.text, at)
+        let step = llama.blood.trie.read(c.text, at)
         match step.state {
             .Good => at += step.len,
             .Cut => return c.wanting(start, at),
@@ -913,7 +913,7 @@ fn match_quoted(c: Input, quote: u8, start: u64) -> Match {
     found(if c.lenient { .More } else { .Failed }, start, at)
 }
 
-fn match_until(c: Input, matcher: bllama.trie.Trie, start: u64) -> Match {
+fn match_until(c: Input, matcher: llama.blood.trie.Trie, start: u64) -> Match {
     let at = start
     let broken: Vec<Broken> = []
     let state: State = .Done

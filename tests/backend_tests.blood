@@ -1,5 +1,5 @@
 /// Checklist Item #7: each F32 kernel against values worked out by hand or in F64.
-namespace bllama.backend_tests
+namespace llama.blood.backend_tests
 
 fn le(v: [f32]) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
@@ -10,7 +10,7 @@ fn le(v: [f32]) -> Vec<u8> {
 fn near(a: f32, b: f64) -> bool { std.f64.abs(a.to_f64() - b) <= 1e-6 * std.f64.max(1.0, std.f64.abs(b)) }
 
 test "matvec covers whole blocks and the tail" {
-    provide { bllama.backend.SingleThread } {
+    provide { llama.blood.backend.SingleThread } {
         // Row r holds (r + 1) * c; whole numbers this small are exact in F32.
         for cols in [1u64, 7, 32, 45, 288] {
             let w: Vec<f32> = []
@@ -20,29 +20,29 @@ test "matvec covers whole blocks and the tail" {
             for r in 0..3u64 { for c in 0..cols { w.push(((r + 1) * c).to_f32()) } }
             let out: [f32; 3] = [9.0, 9.0, 9.0]
             let file = le(w)
-            let m = bllama.weights.Matrix { span: gguf.Span { offset: 0, len: file.len() }, kind: bllama.quant.F32, interleaved: false, batched: false, stride: cols * 4 }
-            bllama.backend.ComputeBackend.matmul(mut out, mut [], file, m, x, 1)
+            let m = llama.blood.weights.Matrix { span: gguf.Span { offset: 0, len: file.len() }, kind: llama.blood.quant.F32, interleaved: false, batched: false, stride: cols * 4 }
+            llama.blood.backend.ComputeBackend.matmul(mut out, mut [], file, m, x, 1)
             for r in 0..3u64 { assert out[r] == ((r + 1) * sum).to_f32() }
         }
     }
 }
 
 test "rmsnorm" {
-    provide { bllama.backend.SingleThread } {
+    provide { llama.blood.backend.SingleThread } {
         let out: [f32; 2] = [0.0, 0.0]
-        bllama.backend.normalize(mut out, [3.0f32, 4.0], le([1.0f32, 2.0]), 0.5)
+        llama.blood.backend.normalize(mut out, [3.0f32, 4.0], le([1.0f32, 2.0]), 0.5)
         assert near(out[0], 3.0 / std.f64.sqrt(13.0))
         assert near(out[1], 8.0 / std.f64.sqrt(13.0))
     }
 }
 
 test "rope rotates adjacent pairs in every head" {
-    provide { bllama.backend.SingleThread } {
+    provide { llama.blood.backend.SingleThread } {
         let x: [f32; 8] = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0]
-        let rope = bllama.backend.Rope { dims: 4, first: 0, base: 10000.0, scale: 1.0, magnitude: 1.0, split: false, factors: [], yarn: .None }
-        bllama.backend.ComputeBackend.rope(mut x, 0, 4, rope)
+        let rope = llama.blood.backend.Rope { dims: 4, first: 0, base: 10000.0, scale: 1.0, magnitude: 1.0, split: false, factors: [], yarn: .None }
+        llama.blood.backend.ComputeBackend.rope(mut x, 0, 4, rope)
         assert x[0] == 1.0 && x[1] == 0.0 && x[2] == 0.0 && x[3] == 1.0
-        bllama.backend.ComputeBackend.rope(mut x, 3, 4, rope)
+        llama.blood.backend.ComputeBackend.rope(mut x, 3, 4, rope)
         for head in [0u64, 4] {
             assert near(x[head], std.f64.cos(3.0))
             assert near(x[head + 1], std.f64.sin(3.0))
@@ -53,9 +53,9 @@ test "rope rotates adjacent pairs in every head" {
 }
 
 test "softmax handles large scores" {
-    provide { bllama.backend.SingleThread } {
+    provide { llama.blood.backend.SingleThread } {
         let x: [f32; 3] = [1000.0, 1001.0, 1002.0]
-        bllama.backend.softmax(mut x, true)
+        llama.blood.backend.softmax(mut x, true)
         let z = 1.0 + std.f64.exp(-1.0) + std.f64.exp(-2.0)
         assert near(x[2], 1.0 / z)
         assert near(x[0], std.f64.exp(-2.0) / z)
@@ -63,9 +63,9 @@ test "softmax handles large scores" {
 }
 
 test "silu_mul" {
-    provide { bllama.backend.SingleThread } {
+    provide { llama.blood.backend.SingleThread } {
         let gate: [f32; 3] = [0.0, 1.0, -2.0]
-        bllama.backend.gate_silu(mut gate, [5.0f32, 2.0, 3.0])
+        llama.blood.backend.gate_silu(mut gate, [5.0f32, 2.0, 3.0])
         assert gate[0] == 0.0
         assert near(gate[1], 2.0 / (1.0 + std.f64.exp(-1.0)))
         assert near(gate[2], -6.0 / (1.0 + std.f64.exp(2.0)))
@@ -73,13 +73,13 @@ test "silu_mul" {
 }
 
 test "attend mixes values by key similarity" {
-    provide { bllama.backend.SingleThread } {
+    provide { llama.blood.backend.SingleThread } {
         let out: [f32; 2] = [0.0, 0.0]
         // The third cell is a hole and the fourth is not in reach.
         let keys: Vec<f32> = [1.0, 0.0, 0.0, 1.0, 99.0, 99.0, 99.0, 99.0]
         let values: Vec<f32> = [10.0, 0.0, 0.0, 10.0, 99.0, 99.0, 99.0, 99.0]
-        let heads = bllama.backend.Heads { count: 1, kv_count: 1, dim: 2, value_dim: 2, scale: 1.0f32 / std.f32.sqrt(2.0), cap: 0.0, squeeze: 1.0, tilt: 0.0 }
-        bllama.backend.attend(mut out, [1.0f32, 0.0], [bllama.backend.HeadCache { keys, values }], heads, [], [bllama.backend.Reach { cells: 3, holes: [2], gaps: [], spot: .None }])
+        let heads = llama.blood.backend.Heads { count: 1, kv_count: 1, dim: 2, value_dim: 2, scale: 1.0f32 / std.f32.sqrt(2.0), cap: 0.0, squeeze: 1.0, tilt: 0.0 }
+        llama.blood.backend.attend(mut out, [1.0f32, 0.0], [llama.blood.backend.HeadCache { keys, values }], heads, [], [llama.blood.backend.Reach { cells: 3, holes: [2], gaps: [], spot: .None }])
         let a = std.f64.exp(1.0 / std.f64.sqrt(2.0))
         assert near(out[0], 10.0 * a / (a + 1.0))
         assert near(out[1], 10.0 / (a + 1.0))

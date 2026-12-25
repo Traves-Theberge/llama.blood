@@ -1,20 +1,20 @@
 /// Tests of the chat API without HTTP. `tools/server` tests it over a socket.
-namespace bllama.server_tests
+namespace llama.blood.server_tests
 
 /// The parameters of `body` without its messages.
-fn parse(body: str) -> bllama.server.Request fails { bllama.server.ApiError } {
-    bllama.server.Request.read(bllama.server.read_body(std.bytes.of_str(body))?, 7, 2, .Deepseek)?
+fn parse(body: str) -> llama.blood.server.Request fails { llama.blood.server.ApiError } {
+    llama.blood.server.Request.read(llama.blood.server.read_body(std.bytes.of_str(body))?, 7, 2, .Deepseek)?
 }
 
 /// The message of the error for `body`, or nothing if it is accepted.
 fn refusal(body: str) -> str {
     try {
-        let j = bllama.server.read_body(std.bytes.of_str(body))?
-        let _ = bllama.server.schema_of(j)?
-        let _ = bllama.server.messages_of(j, bllama.server.Allowed { images: false, sound: false, marker: "" })?
-        let _ = bllama.server.Request.read(j, 7, 2, .Deepseek)?
+        let j = llama.blood.server.read_body(std.bytes.of_str(body))?
+        let _ = llama.blood.server.schema_of(j)?
+        let _ = llama.blood.server.messages_of(j, llama.blood.server.Allowed { images: false, sound: false, marker: "" })?
+        let _ = llama.blood.server.Request.read(j, 7, 2, .Deepseek)?
         ""
-    } catch { bllama.server.ApiError { message, .. } => message }
+    } catch { llama.blood.server.ApiError { message, .. } => message }
 }
 
 /// A valid request with `fields` added.
@@ -72,9 +72,9 @@ test "bad requests are refused as in llama-server" {
 
 test "a request can change the order of the samplers" {
     let r = parse(with(r#""samplers":["top_k","Nucleus","what","min-p","temp"],"min_keep":3,"adaptive_target":0.5,"dry_sequence_breakers":["a","b","a"]"#))?
-    assert r.chain.steps == [bllama.sampler.Step.TopK, .TopP, .MinP, .Temperature]
+    assert r.chain.steps == [llama.blood.sampler.Step.TopK, .TopP, .MinP, .Temperature]
     assert r.chain.min_keep == 3 && r.chain.adaptive_target == 0.5 && r.chain.breakers == ["a", "b"]
-    assert parse(with(r#""samplers":"kt?""#))?.chain.steps == [bllama.sampler.Step.TopK, .Temperature]
+    assert parse(with(r#""samplers":"kt?""#))?.chain.steps == [llama.blood.sampler.Step.TopK, .Temperature]
     assert parse(with(r#""samplers":[]"#))?.chain.steps.is_empty()
     assert refusal(with(r#""adaptive_decay":-0.5"#)) == "Field 'adaptive_decay': Value must be between 0.000000 <= value <= 0.990000, but got -0.500000"
     assert refusal(with(r#""adaptive_decay":1.2345678"#)).ends_with("but got 1.234568")
@@ -89,7 +89,7 @@ test "a request can ask for as many replies as there are slots" {
     assert parse(with(r#""return_progress":true,"stream":true"#))?.progress
 }
 
-test "options without a use for bllama are accepted" {
+test "options without a use for llama.blood are accepted" {
     for field in ["\"n\":2", "\"return_progress\":true", "\"verbose\":true", "\"lora\":[{\"id\":0}]", "\"user\":\"u\"", "\"never_heard_of\":1"] {
         assert refusal(with(field)) == ""
     }
@@ -103,13 +103,13 @@ test "verbose needs a yes or a no, and the fields to report must be a list of na
 }
 
 test "a verbose report has the prompt, the tokens and only the fields asked for" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
         let e = engine(SMALL, 0, false)?
-        let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 5)]
+        let s: Vec<llama.blood.server.Slot> = [llama.blood.server.Slot.new(e, 5)]
         let r = read(e, with(r#""temperature":0,"max_tokens":3,"return_tokens":true,"seed":9"#))?
         let quiet = collector(1000)
         let ends = e.generate(mut s, r, mut quiet)?
-        let all = bllama.json.Json.parse(e.verbose_json(r, 1, ends[0], []))?
+        let all = llama.blood.json.Json.parse(e.verbose_json(r, 1, ends[0], []))?
         assert all.get("id_slot") is .Some(.Int { n: 5 }) && all.get("tokens_predicted") is .Some(.Int { n: 3 })
         assert all.get("tokens") is .Some(.List(ids)) && ids.len() == 3
         assert all.get("stop_type") is .Some(.Text("limit"))
@@ -126,7 +126,7 @@ test "a verbose report has the prompt, the tokens and only the fields asked for"
 fn filtered(stops: [str], pieces: [str]) -> str {
     let list: Vec<Vec<u8>> = []
     for s in stops { list.push(std.bytes.of_str(s)) }
-    let o = bllama.server.Output.new(list)
+    let o = llama.blood.server.Output.new(list)
     let out = ""
     for i in 0..pieces.len() {
         if i > 0 { out.push("|") }
@@ -147,7 +147,7 @@ test "stop strings never leak, even when split" {
 }
 
 test "errors have llama-server's shape" {
-    let e = bllama.server.invalid("a \"b\"\n")
+    let e = llama.blood.server.invalid("a \"b\"\n")
     assert e.json() == r#"{"error":{"code":400,"message":"a \"b\"\n","type":"invalid_request_error"}}"#
     assert e.event(.Chat) == "data: ${e.json()}\n\n"
     assert e.event(.Messages) == "event: error\ndata: {\"code\":400,\"message\":\"a \\\"b\\\"\\n\",\"type\":\"invalid_request_error\"}\n\n"
@@ -162,12 +162,12 @@ struct Collector {
 
 fn collector(patience: u64) -> Collector { Collector { text: "", odds: [], progress: [], pieces: 0, patience, thinking: 1000 } }
 
-impl bllama.server.Listener for Collector {
-    fn halt(l: Collector, _now: u64) -> std.Option<bllama.server.Halt> { if l.pieces >= l.patience { .Some(.Cancelled) } else { .None } }
+impl llama.blood.server.Listener for Collector {
+    fn halt(l: Collector, _now: u64) -> std.Option<llama.blood.server.Halt> { if l.pieces >= l.patience { .Some(.Cancelled) } else { .None } }
     fn hurry(mut l: Collector, _slot: u64) -> bool { l.pieces == l.thinking }
-    fn progress(mut l: Collector, _reply: u64, p: bllama.server.Progress, _so_far: std.Option<bllama.server.Ending>) { l.progress.push(p.processed) }
-    fn done(mut l: Collector, _reply: u64, _e: bllama.server.Ending, _verbose: str) fails { bllama.server.ApiError } {}
-    fn text(mut l: Collector, _reply: u64, piece: bllama.server.Piece) fails { bllama.server.ApiError } {
+    fn progress(mut l: Collector, _reply: u64, p: llama.blood.server.Progress, _so_far: std.Option<llama.blood.server.Ending>) { l.progress.push(p.processed) }
+    fn done(mut l: Collector, _reply: u64, _e: llama.blood.server.Ending, _verbose: str) fails { llama.blood.server.ApiError } {}
+    fn text(mut l: Collector, _reply: u64, piece: llama.blood.server.Piece) fails { llama.blood.server.ApiError } {
         l.text.push(std.text.from_utf8_lossy(piece.written.text))
         if !piece.odds.is_empty() { l.odds.push(piece.odds.clone()) }
         l.pieces += 1
@@ -179,19 +179,19 @@ const MODEL: str = "SmolLM2-135M-Instruct-Q4_K_M.gguf"
 /// A small model without a chat template, which therefore gets ChatML.
 const SMALL: str = "stories15M-q4_0.gguf"
 
-fn engine(name: str, ctx: u64, shift: bool) -> bllama.server.Engine
-needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bllama.server.EngineError } {
-    bllama.server.Engine.load(bllama.testing_tests.model(name)?, name, ctx, shift, bllama.server.ChatOptions.standard(), bllama.strftime.Moment.now())?
+fn engine(name: str, ctx: u64, shift: bool) -> llama.blood.server.Engine
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, llama.blood.server.EngineError } {
+    llama.blood.server.Engine.load(llama.blood.testing_tests.model(name)?, name, ctx, shift, llama.blood.server.ChatOptions.standard(), llama.blood.strftime.Moment.now())?
 }
 
-fn read(e: bllama.server.Engine, body: str) -> bllama.server.Job needs { std.sys.Clock } fails { bllama.server.ApiError } {
-    e.read(std.bytes.of_str(body), 7, std.bytes.of_str("key"), bllama.strftime.Moment.now())?
+fn read(e: llama.blood.server.Engine, body: str) -> llama.blood.server.Job needs { std.sys.Clock } fails { llama.blood.server.ApiError } {
+    e.read(std.bytes.of_str(body), 7, std.bytes.of_str("key"), llama.blood.strftime.Moment.now())?
 }
 
 test "generation obeys stop strings, limits and the listener" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
         let e = engine(SMALL, 0, false)?
-        let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 0)]
+        let s: Vec<llama.blood.server.Slot> = [llama.blood.server.Slot.new(e, 0)]
         let r = read(e, with(r#""temperature":0,"max_tokens":12"#))?
         let prompt = r.prompt.clone()
         let whole = collector(1000)
@@ -225,16 +225,16 @@ test "generation obeys stop strings, limits and the listener" {
         let halted = try {
             let _ = e.generate(mut s, r, mut brief)?
             false
-        } catch { bllama.server.GenerateError.Halted { why } => why == .Cancelled, e => fail e }
+        } catch { llama.blood.server.GenerateError.Halted { why } => why == .Cancelled, e => fail e }
         assert halted && s[0].session.pos < prompt.len() + 4
     }
 }
 
 test "the thinking can be ended from outside, if the request allows that" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
         let e = engine("Qwen3-0.6B-Q8_0.gguf", 256, false)?
         for (more, ends) in [(",\"reasoning_control\":true", true), ("", false)] {
-            let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 0)]
+            let s: Vec<llama.blood.server.Slot> = [llama.blood.server.Slot.new(e, 0)]
             let r = read(e, "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"temperature\":0,\"max_tokens\":12$more}")?
             let heard = collector(1000)
             heard.thinking = 5
@@ -266,12 +266,12 @@ test "a prompt that fills the context is refused, and a final assistant message 
 /// Collects several replies with their odds.
 struct Choir { texts: Vec<str>, progress: Vec<(u64, u64)>, done: Vec<u64> }
 
-impl bllama.server.Listener for Choir {
-    fn halt(_l: Choir, _now: u64) -> std.Option<bllama.server.Halt> { .None }
+impl llama.blood.server.Listener for Choir {
+    fn halt(_l: Choir, _now: u64) -> std.Option<llama.blood.server.Halt> { .None }
     fn hurry(mut _l: Choir, _slot: u64) -> bool { false }
-    fn progress(mut l: Choir, reply: u64, p: bllama.server.Progress, _so_far: std.Option<bllama.server.Ending>) { l.progress.push((reply, p.processed)) }
-    fn done(mut l: Choir, reply: u64, _e: bllama.server.Ending, _verbose: str) fails { bllama.server.ApiError } { l.done.push(reply) }
-    fn text(mut l: Choir, reply: u64, piece: bllama.server.Piece) fails { bllama.server.ApiError } {
+    fn progress(mut l: Choir, reply: u64, p: llama.blood.server.Progress, _so_far: std.Option<llama.blood.server.Ending>) { l.progress.push((reply, p.processed)) }
+    fn done(mut l: Choir, reply: u64, _e: llama.blood.server.Ending, _verbose: str) fails { llama.blood.server.ApiError } { l.done.push(reply) }
+    fn text(mut l: Choir, reply: u64, piece: llama.blood.server.Piece) fails { llama.blood.server.ApiError } {
         l.texts[reply].push("${std.text.from_utf8_lossy(piece.written.text)} ${piece.odds} ")
     }
 }
@@ -279,10 +279,10 @@ impl bllama.server.Listener for Choir {
 fn choir() -> Choir { Choir { texts: ["", "", ""], progress: [], done: [] } }
 
 test "several replies to one request are those of the next seeds" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
         let e = engine(SMALL, 0, false)?
         e.chat.replies = 3
-        let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 0), bllama.server.Slot.new(e, 1), bllama.server.Slot.new(e, 2)]
+        let s: Vec<llama.blood.server.Slot> = [llama.blood.server.Slot.new(e, 0), llama.blood.server.Slot.new(e, 1), llama.blood.server.Slot.new(e, 2)]
         let fields = r#""temperature":1.5,"max_tokens":10,"stop":["."],"logprobs":true,"top_logprobs":2"#
         let all = choir()
         let r = read(e, with("\"n\":3,\"seed\":9,\"stream\":true,\"return_progress\":true,$fields"))?
@@ -302,8 +302,8 @@ test "several replies to one request are those of the next seeds" {
 }
 
 /// Runs `r` on `s` and returns the text, the tokens reused, and the final logits as bits.
-fn run(e: bllama.server.Engine, mut s: Vec<bllama.server.Slot>, r: bllama.server.Job) -> (str, u64, Vec<u32>)
-needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { bllama.server.ApiError, bllama.server.GenerateError } {
+fn run(e: llama.blood.server.Engine, mut s: Vec<llama.blood.server.Slot>, r: llama.blood.server.Job) -> (str, u64, Vec<u32>)
+needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fails { llama.blood.server.ApiError, llama.blood.server.GenerateError } {
     let c = collector(1000)
     let end = e.generate(mut s, r, mut c)?[0].ending
     let bits: Vec<u32> = []
@@ -312,9 +312,9 @@ needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { 
 }
 
 test "a slot that is used again replies like a new one" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
         let e = engine(SMALL, 0, true)?
-        let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 0)]
+        let s: Vec<llama.blood.server.Slot> = [llama.blood.server.Slot.new(e, 0)]
         // The second request continues the first, the third shares only its start, the fourth
         // overflows the context, and the last two repeat the first with and without reuse.
         let first = r#"{"role":"user","content":"Tell me a story."}"#
@@ -327,7 +327,7 @@ test "a slot that is used again replies like a new one" {
             (first.clone(), r#""temperature":0,"max_tokens":8,"cache_prompt":false"#, false),
         ] {
             let r = read(e, "{\"messages\":[$messages],$fields}")?
-            let fresh: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 0)]
+            let fresh: Vec<llama.blood.server.Slot> = [llama.blood.server.Slot.new(e, 0)]
             let (want, none, want_bits) = run(e, mut fresh, r)?
             let (got, cached, bits) = run(e, mut s, r)?
             assert got == want && bits == want_bits
@@ -337,11 +337,11 @@ test "a slot that is used again replies like a new one" {
 }
 
 test "a full context ends the reply, or drops old tokens" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
         for shift in [false, true] {
             let e = engine(SMALL, 0, shift)?
             let r = read(e, with(r#""seed":5,"temperature":1.5,"max_tokens":300"#))?
-            let s: Vec<bllama.server.Slot> = [bllama.server.Slot.new(e, 0)]
+            let s: Vec<llama.blood.server.Slot> = [llama.blood.server.Slot.new(e, 0)]
             let prompt = r.prompt.clone()
             let c = collector(1000)
             let end = e.generate(mut s, r, mut c)?[0].ending

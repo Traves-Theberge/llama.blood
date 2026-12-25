@@ -1,11 +1,11 @@
-// The pixels that llama.cpp reads from picture files, for `vision_suite.py` to compare with bllama's.
+// The pixels that llama.cpp reads from picture files, for `vision_suite.py` to compare with llama.blood's.
 //
 // g++ -O2 -I/path/to/llama.cpp/vendor/stb parity/ref_pixels.cpp -o ref_pixels
 // ./ref_pixels list-of-paths.txt out.bin
 //
 // Writes each picture's width and height as U32 and then its pixels, or two zeros if it can't be read.
 #include <cstdlib>
-// stb_image shows whatever was in memory where a damaged file has no pixels. Here, as in bllama, that is black.
+// stb_image shows whatever was in memory where a damaged file has no pixels. Here, as in llama.blood, that is black.
 #define STBI_MALLOC(size) calloc(1, size)
 #define STBI_REALLOC(data, size) realloc(data, size)
 #define STBI_FREE(data) free(data)

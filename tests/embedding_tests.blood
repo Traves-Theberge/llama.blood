@@ -1,5 +1,5 @@
 /// Tests of embeddings and reranking. `parity/embedding_suite.py` compares the numbers with llama.cpp's.
-namespace bllama.embedding_tests
+namespace llama.blood.embedding_tests
 
 const SMALL: str = "stories15M-q4_0.gguf"
 const TEXT: str = "Once upon a time there was a cat"
@@ -7,15 +7,15 @@ const TEXT: str = "Once upon a time there was a cat"
 /// Gives up after being asked `left` times.
 struct Limit { left: std.sync.Atomic<u64> }
 
-impl bllama.server.Patience for Limit {
-    fn halt(l: Limit, _now: u64) -> std.Option<bllama.server.Halt> { if l.left.fetch_sub(1, .Relaxed) == 0 { .Some(.Cancelled) } else { .None } }
+impl llama.blood.server.Patience for Limit {
+    fn halt(l: Limit, _now: u64) -> std.Option<llama.blood.server.Halt> { if l.left.fetch_sub(1, .Relaxed) == 0 { .Some(.Cancelled) } else { .None } }
 }
 
 fn patient() -> Limit { Limit { left: std.sync.Atomic.new(1000) } }
 
-fn engine(pooling: bllama.server.Pooling) -> bllama.server.Engine
-needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bllama.server.EngineError } {
-    let e = bllama.server.Engine.load(bllama.testing_tests.model(SMALL)?, SMALL, 600, false, bllama.server.ChatOptions.standard(), bllama.strftime.Moment.now())?
+fn engine(pooling: llama.blood.server.Pooling) -> llama.blood.server.Engine
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, llama.blood.server.EngineError } {
+    let e = llama.blood.server.Engine.load(llama.blood.testing_tests.model(SMALL)?, SMALL, 600, false, llama.blood.server.ChatOptions.standard(), llama.blood.strftime.Moment.now())?
     e.embedder.on = true
     e.embedder.ranks = pooling == .Rank
     e.embedder.pooling = pooling
@@ -23,7 +23,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bllama
 }
 
 /// A prompt of more tokens than are computed at once.
-fn long(e: bllama.server.Engine) -> Vec<u32> {
+fn long(e: llama.blood.server.Engine) -> Vec<u32> {
     let text = TEXT.clone()
     for _i in 0..68 { text.push(" $TEXT") }
     e.tokenizer.encode(text, true)
@@ -33,20 +33,20 @@ fn close(a: f32, b: f32) -> bool { (a - b).abs() < 0.00001 }
 
 test "vectors are divided by the norm that is asked for" {
     let v = [3.0f32, -4.0]
-    assert bllama.server.normalized(v, -1) == [3.0f32, -4.0]
-    assert bllama.server.normalized(v, 2) == [0.6f32, -0.8]
-    assert bllama.server.normalized(v, 0) == [24570.0f32, -32760.0]
-    let taxicab = bllama.server.normalized(v, 1)
+    assert llama.blood.server.normalized(v, -1) == [3.0f32, -4.0]
+    assert llama.blood.server.normalized(v, 2) == [0.6f32, -0.8]
+    assert llama.blood.server.normalized(v, 0) == [24570.0f32, -32760.0]
+    let taxicab = llama.blood.server.normalized(v, 1)
     assert close(taxicab[0], 3.0 / 7.0) && close(taxicab[1], -4.0 / 7.0)
-    assert bllama.server.normalized([0.0f32, 0.0], 2) == [0.0f32, 0.0]
+    assert llama.blood.server.normalized([0.0f32, 0.0], 2) == [0.0f32, 0.0]
 }
 
 test "every kind of pooling is made from the states of the tokens" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         let e = engine(.Each)?
-        let s = bllama.server.Slot.new(e, 0)
+        let s = llama.blood.server.Slot.new(e, 0)
         let prompt = long(e)
-        assert prompt.len() > bllama.model.BATCH && prompt.len() < 600
+        assert prompt.len() > llama.blood.model.BATCH && prompt.len() < 600
         let each = e.vectors(mut s, prompt, -1, patient())?
         assert each.len() == prompt.len()
         e.embedder.pooling = .First
@@ -69,23 +69,23 @@ test "every kind of pooling is made from the states of the tokens" {
 }
 
 test "a request is given up between parts of a prompt" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         let e = engine(.Last)?
-        let s = bllama.server.Slot.new(e, 0)
+        let s = llama.blood.server.Slot.new(e, 0)
         let prompt = long(e)
         let gave_up = try { let _ = e.vectors(mut s, prompt, 2, Limit { left: std.sync.Atomic.new(1) })?; false } catch {
-            bllama.server.GenerateError.Halted { .. } => true,
-            bllama.server.GenerateError.Failed { .. } => false,
+            llama.blood.server.GenerateError.Halted { .. } => true,
+            llama.blood.server.GenerateError.Failed { .. } => false,
         }
         assert gave_up
     }
 }
 
-fn why_not(e: bllama.server.Engine, body: str, openai: bool) -> str {
+fn why_not(e: llama.blood.server.Engine, body: str, openai: bool) -> str {
     try { let _ = e.read_embeddings(std.bytes.of_str(body), openai)?; "" } catch { why => why.message }
 }
 
-fn why_not_rank(e: bllama.server.Engine, body: str) -> str {
+fn why_not_rank(e: llama.blood.server.Engine, body: str) -> str {
     try { let _ = e.read_ranking(std.bytes.of_str(body))?; "" } catch { why => why.message }
 }
 
@@ -108,9 +108,9 @@ test "requests are read like llama-server reads them" {
 }
 
 test "documents are ranked" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         let e = engine(.Rank)?
-        let s = bllama.server.Slot.new(e, 0)
+        let s = llama.blood.server.Slot.new(e, 0)
         assert why_not_rank(e, r#"{"documents":["a"]}"#) == "\"query\" must be provided"
         assert why_not_rank(e, r#"{"query":"a","documents":[]}"#).contains("non-empty array")
         assert why_not_rank(e, r#"{"query":"a","documents":5,"texts":["b"]}"#).contains("non-empty array")
@@ -130,6 +130,6 @@ test "documents are ranked" {
 }
 
 test "a template's texts are put in once" {
-    assert bllama.server.filled("é{query}|{document}|{query}", "{document}", "d{query}") == "é{document}|d{query}|{document}"
-    assert bllama.server.filled("{quer", "q", "d") == "{quer"
+    assert llama.blood.server.filled("é{query}|{document}|{query}", "{document}", "d{query}") == "é{document}|d{query}|{document}"
+    assert llama.blood.server.filled("{quer", "q", "d") == "{quer"
 }

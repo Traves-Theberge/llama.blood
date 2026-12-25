@@ -1,8 +1,8 @@
 /// Borrowed views of tensor data: Checklist Item #4.
-namespace bllama.weights
+namespace llama.blood.weights
 
 /// Borrows `len` bytes of `file` starting at `offset`.
-pub fn slice(file: [u8], offset: u64, len: u64) -> [u8] fails { bllama.loader.LoadError } {
+pub fn slice(file: [u8], offset: u64, len: u64) -> [u8] fails { llama.blood.loader.LoadError } {
     let end = std.u64.checked_add(offset, len) catch { std.Overflow => fail .OutOfBounds }
     if end > file.len() { fail .OutOfBounds }
     file[offset..end]
@@ -13,16 +13,16 @@ pub fn slice(file: [u8], offset: u64, len: u64) -> [u8] fails { bllama.loader.Lo
 pub struct Matrix {
     pub span: gguf.Span,
     pub kind: u32,
-    /// See `bllama.quant.is_interleaved`.
+    /// See `llama.blood.quant.is_interleaved`.
     pub interleaved: bool,
-    /// Whether llama.cpp multiplies it by several vectors at once, which rounds sums differently. See `bllama.vision.multiply_batch`.
+    /// Whether llama.cpp multiplies it by several vectors at once, which rounds sums differently. See `llama.blood.vision.multiply_batch`.
     pub batched: bool,
     /// Bytes per row.
     pub stride: u64,
 }
 
 /// Stands for a matrix that a layer doesn't have.
-pub const NOTHING: Matrix = Matrix { span: gguf.Span { offset: 0, len: 0 }, kind: bllama.quant.F32, interleaved: false, batched: false, stride: 0 }
+pub const NOTHING: Matrix = Matrix { span: gguf.Span { offset: 0, len: 0 }, kind: llama.blood.quant.F32, interleaved: false, batched: false, stride: 0 }
 
 /// `count` rows from `first` on, as a matrix that rounds sums like the whole one.
 pub fn Matrix.rows(m: Matrix, first: u64, count: u64) -> Matrix {
@@ -31,47 +31,47 @@ pub fn Matrix.rows(m: Matrix, first: u64, count: u64) -> Matrix {
 }
 
 /// Finds a tensor and checks it has exactly `cols` by `rows` elements in a format we can read.
-pub fn matrix(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Matrix fails { bllama.model.ModelError } {
+pub fn matrix(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Matrix fails { llama.blood.model.ModelError } {
     stack(file, info, name, cols, rows, 1)?
 }
 
 /// `matrix` for a tensor of `count` matrices, whose rows follow each other.
 pub fn stack(
     file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64, count: u64,
-) -> Matrix fails { bllama.model.ModelError } {
+) -> Matrix fails { llama.blood.model.ModelError } {
     let .Some(t) = gguf.find_tensor(file, info, name) else { fail .MissingTensor }
-    if !bllama.quant.is_supported(t.elem_type) { fail .Unsupported }
+    if !llama.blood.quant.is_supported(t.elem_type) { fail .Unsupported }
     if t.dims[0] != cols || t.dims[1] != rows || t.dims[2] != count || t.dims[3] != 1 { fail .BadShape }
     let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
     if rows == 0 || count == 0 { fail .BadShape }
-    Matrix { span, kind: t.elem_type, interleaved: bllama.quant.is_interleaved(t.elem_type, rows), batched: false, stride: span.len / rows / count }
+    Matrix { span, kind: t.elem_type, interleaved: llama.blood.quant.is_interleaved(t.elem_type, rows), batched: false, stride: span.len / rows / count }
 }
 
 /// Finds a normalization vector, which ggml always stores as F32.
-pub fn norm(file: [u8], info: gguf.Info, name: str, len: u64) -> gguf.Span fails { bllama.model.ModelError } {
+pub fn norm(file: [u8], info: gguf.Info, name: str, len: u64) -> gguf.Span fails { llama.blood.model.ModelError } {
     norms(file, info, name, len, 1)?
 }
 
 /// `norm` for `count` vectors, which follow each other.
-pub fn norms(file: [u8], info: gguf.Info, name: str, len: u64, count: u64) -> gguf.Span fails { bllama.model.ModelError } {
+pub fn norms(file: [u8], info: gguf.Info, name: str, len: u64, count: u64) -> gguf.Span fails { llama.blood.model.ModelError } {
     let m = matrix(file, info, name, len, count)?
-    if m.kind != bllama.quant.F32 { fail .Unsupported }
+    if m.kind != llama.blood.quant.F32 { fail .Unsupported }
     m.span
 }
 
 /// `norms` for vectors that are each a matrix with one row, which the kernels of Kimi's convolutions are.
-pub fn kernels(file: [u8], info: gguf.Info, name: str, len: u64, count: u64) -> gguf.Span fails { bllama.model.ModelError } {
+pub fn kernels(file: [u8], info: gguf.Info, name: str, len: u64, count: u64) -> gguf.Span fails { llama.blood.model.ModelError } {
     let .Some(t) = gguf.find_tensor(file, info, name) else { fail .MissingTensor }
-    if t.elem_type != bllama.quant.F32 { fail .Unsupported }
+    if t.elem_type != llama.blood.quant.F32 { fail .Unsupported }
     if t.dims[0] != len || t.dims[1] != 1 || t.dims[2] != count || t.dims[3] != 1 { fail .BadShape }
     let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
     span
 }
 
 /// `norms` for `depth` matrices of `count` vectors.
-pub fn cube(file: [u8], info: gguf.Info, name: str, len: u64, count: u64, depth: u64) -> gguf.Span fails { bllama.model.ModelError } {
+pub fn cube(file: [u8], info: gguf.Info, name: str, len: u64, count: u64, depth: u64) -> gguf.Span fails { llama.blood.model.ModelError } {
     let .Some(t) = gguf.find_tensor(file, info, name) else { fail .MissingTensor }
-    if t.elem_type != bllama.quant.F32 { fail .Unsupported }
+    if t.elem_type != llama.blood.quant.F32 { fail .Unsupported }
     if t.dims[0] != len || t.dims[1] != count || t.dims[2] != depth || t.dims[3] != 1 { fail .BadShape }
     let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
     span
@@ -81,16 +81,16 @@ pub fn cube(file: [u8], info: gguf.Info, name: str, len: u64, count: u64, depth:
 pub fn fused_count(info: gguf.Info, file: [u8], name: str) -> u64 { if gguf.find_tensor(file, info, name) is .Some(t) { t.dims[3] } else { 0 } }
 
 /// `count` vectors in a tensor with four dimensions, as RWKV has them.
-pub fn fused(file: [u8], info: gguf.Info, name: str, len: u64, count: u64) -> gguf.Span fails { bllama.model.ModelError } {
+pub fn fused(file: [u8], info: gguf.Info, name: str, len: u64, count: u64) -> gguf.Span fails { llama.blood.model.ModelError } {
     let .Some(t) = gguf.find_tensor(file, info, name) else { fail .MissingTensor }
-    if t.elem_type != bllama.quant.F32 { fail .Unsupported }
+    if t.elem_type != llama.blood.quant.F32 { fail .Unsupported }
     if t.dims[0] != len || t.dims[1] != 1 || t.dims[2] != 1 || t.dims[3] != count { fail .BadShape }
     let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
     span
 }
 
 /// `norm` for a vector that the file may leave out.
-pub fn optional(file: [u8], info: gguf.Info, name: str, len: u64) -> Option<gguf.Span> fails { bllama.model.ModelError } {
+pub fn optional(file: [u8], info: gguf.Info, name: str, len: u64) -> Option<gguf.Span> fails { llama.blood.model.ModelError } {
     if gguf.find_tensor(file, info, name).is_none() { return .None }
     .Some(norm(file, info, name, len)?)
 }

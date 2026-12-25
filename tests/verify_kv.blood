@@ -1,10 +1,10 @@
-/// Checklist Item #16: model checks of the KV cache bookkeeping in `bllama.kv`.
+/// Checklist Item #16: model checks of the KV cache bookkeeping in `llama.blood.kv`.
 ///
 /// Each step calls the shipped `Cells` and mirrors what `Model.forward` does with the result, next to
 /// a simple record of which token each cell should hold. The number of reachable states is finite, so
 /// `.Proved` covers every sequence of appends, shifts, truncations and clears, however long, for the
 /// cache sizes tested here. It says nothing directly about larger caches.
-namespace bllama.verify_kv
+namespace llama.blood.verify_kv
 
 /// What was really written to one cell.
 @derive(Copy, Eq, Hash)
@@ -17,7 +17,7 @@ struct Written {
 
 @derive(Eq, Hash)
 struct State {
-    cells: bllama.kv.Cells,
+    cells: llama.blood.kv.Cells,
     written: Vec<Option<Written>>,
     /// The cell each protected first token was written to.
     sinks: Vec<u64>,
@@ -49,7 +49,7 @@ impl verify.Model<State, Act> for Cache {
         let size = if m.bug == .ExtraCell { m.cap + 1 } else { m.cap }
         let written: Vec<Option<Written>> = []
         for _i in 0..size { written.push(.None) }
-        out.push(State { cells: bllama.kv.Cells.new(size), written, sinks: [] })
+        out.push(State { cells: llama.blood.kv.Cells.new(size), written, sinks: [] })
     }
 
     fn actions(m: Cache, s: State, mut out: Vec<Act>) {
@@ -101,7 +101,7 @@ impl verify.Model<State, Act> for Cache {
     }
 
     fn check(m: Cache, s: State, mut broken: Vec<verify.FailureId>) {
-        let c: view bllama.kv.Cells = s.cells
+        let c: view llama.blood.kv.Cells = s.cells
         let len = c.len()
         let live: u64 = 0
         let ordered = true

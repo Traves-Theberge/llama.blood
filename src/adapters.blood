@@ -2,7 +2,7 @@
 ///
 /// Follows llama.cpp's `src/models/granite-switch.cpp`. An attention head that only looks for those tokens finds which adapter a token uses.
 /// Its keys and values have one number each and are in the cache after those of the layers, so that they move with the tokens.
-namespace bllama.model
+namespace llama.blood.model
 
 /// Most adapters, and most numbers between the two matrices of one: as in llama.cpp.
 const MOST: u64 = 4096
@@ -53,12 +53,12 @@ fn Switches.stand_in(s: Switches, token: u32) -> u32 {
 }
 
 /// The two small matrices that change what a large one gives, for all adapters.
-pub struct Pair { shrink: bllama.weights.Matrix, grow: bllama.weights.Matrix, cols: u64, rows: u64 }
+pub struct Pair { shrink: llama.blood.weights.Matrix, grow: llama.blood.weights.Matrix, cols: u64, rows: u64 }
 
 fn read_pair(file: [u8], info: gguf.Info, s: Switches, name: str, cols: u64, rows: u64) -> Pair fails { ModelError } {
     Pair {
-        shrink: bllama.weights.stack(file, info, "$name.lora_a", cols, s.rank, s.count)?,
-        grow: bllama.weights.stack(file, info, "$name.lora_b", s.rank, rows, s.count)?,
+        shrink: llama.blood.weights.stack(file, info, "$name.lora_a", cols, s.rank, s.count)?,
+        grow: llama.blood.weights.stack(file, info, "$name.lora_b", s.rank, rows, s.count)?,
         cols, rows,
     }
 }
@@ -81,8 +81,8 @@ fn read_adapters(file: [u8], info: gguf.Info, c: Config, s: Switches, size: Size
 
 /// What the adapter of each token in `slots` adds to the product of a large matrix with `x`.
 fn Pair.changes(
-    p: Pair, slots: [u64], rank: u64, x: [f32], mut scratch: Vec<bllama.quant.Activations>,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    p: Pair, slots: [u64], rank: u64, x: [f32], mut scratch: Vec<llama.blood.quant.Activations>,
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) -> Vec<f32> {
     let all = zeros(slots.len() * p.rows)
     let short = zeros(rank)
@@ -94,19 +94,19 @@ fn Pair.changes(
 }
 
 /// Finds the adapter of each token in the groups.
-fn Switches.choose(s: Switches, mut groups: [Group], mut cache: bllama.backend.HeadCache, tokens: [u32], sight: Sight) {
+fn Switches.choose(s: Switches, mut groups: [Group], mut cache: llama.blood.backend.HeadCache, tokens: [u32], sight: Sight) {
     for i in 0..tokens.len() {
         let slot = s.find(tokens[i])
         cache.keys[sight.places[i]] = if slot == 0 { -s.gain } else { s.gain }
         cache.values[sight.places[i]] = slot.to_f32()
     }
-    let heads = bllama.backend.Heads { count: 1, kv_count: 1, dim: 1, value_dim: 1, scale: 1.0, cap: 0.0, squeeze: 0.0, tilt: 0.0 }
+    let heads = llama.blood.backend.Heads { count: 1, kv_count: 1, dim: 1, value_dim: 1, scale: 1.0, cap: 0.0, squeeze: 0.0, tilt: 0.0 }
     for g in mut groups {
         g.slots.clear()
         for i in 0..g.count {
             let found = zeros(1)
             let scores: Vec<f32> = []
-            bllama.backend.attend_shared(mut found, mut scores, [1.0f32], cache, heads, [], 0, sight.reach[g.first + i])
+            llama.blood.backend.attend_shared(mut found, mut scores, [1.0f32], cache, heads, [], 0, sight.reach[g.first + i])
             // Halves are rounded up, away from 0.
             let near = std.f32.min(std.f32.max(found[0], 0.0), (s.count - 1).to_f32())
             let whole = std.f32.floor(near)
@@ -118,7 +118,7 @@ fn Switches.choose(s: Switches, mut groups: [Group], mut cache: bllama.backend.H
 /// `Group.feed` with adapters.
 fn Group.feed_changed(
     mut g: Group, w: Network, a: Adapters, rank: u64, c: Config,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) {
     let n = g.count
     let .Some(gate) = w.gate else { return }

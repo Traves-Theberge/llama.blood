@@ -1,13 +1,13 @@
 // Runs the WebAssembly build without a browser and compares it with llama.cpp:
-//   node tools/web/check.mjs out/web/bllama.wasm [MODEL REFERENCE_DIR]...
-// REFERENCE_DIR holds the output of `parity/bllama_parity.py dump-ref` for MODEL. Always checks that
+//   node tools/web/check.mjs out/web/llama.blood.wasm [MODEL REFERENCE_DIR]...
+// REFERENCE_DIR holds the output of `parity/llama_blood_parity.py dump-ref` for MODEL. Always checks that
 // every file in parity/fixtures/malformed is refused with a message.
 import { openSync, readSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { Engine, EngineError } from './engine.js'
 
 const [wasmPath, ...pairs] = process.argv.slice(2)
 if (!wasmPath || pairs.length % 2) {
-  console.error('usage: node check.mjs BLLAMA_WASM [MODEL REFERENCE_DIR]...')
+  console.error('usage: node check.mjs LLAMA_BLOOD_WASM [MODEL REFERENCE_DIR]...')
   process.exit(2)
 }
 const wasm = readFileSync(wasmPath)

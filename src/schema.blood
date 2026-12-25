@@ -2,11 +2,11 @@
 ///
 /// Gives the same grammar, byte for byte, as llama.cpp's `json_schema_to_grammar`, and the same errors. As
 /// a schema comes from a request, the work it can cause is limited too.
-namespace bllama.schema
+namespace llama.blood.schema
 
 /// llama.cpp's limit on nesting of every kind.
 const MAX_DEPTH: u64 = 128
-/// bllama's own limits.
+/// llama.blood's own limits.
 const MAX_NODES: u64 = 100000
 const MAX_VISITS: u64 = 200000
 const MAX_BYTES: u64 = 16777216
@@ -70,7 +70,7 @@ struct Reader {
 }
 
 /// The grammar for a schema.
-pub fn to_grammar(schema: bllama.json.Json) -> Vec<u8> fails { SchemaError } {
+pub fn to_grammar(schema: llama.blood.json.Json) -> Vec<u8> fails { SchemaError } {
     let doc = Document.read(schema) catch { e => fail if e.why.starts_with("JSON schema error at ") { failed(e.why) } else { e } }
     let root = doc.root
     let w = Writer.new([doc])
@@ -78,7 +78,7 @@ pub fn to_grammar(schema: bllama.json.Json) -> Vec<u8> fails { SchemaError } {
     w.finish()?
 }
 
-pub fn Document.read(schema: bllama.json.Json) -> Document fails { SchemaError } {
+pub fn Document.read(schema: llama.blood.json.Json) -> Document fails { SchemaError } {
     let r = Reader { nodes: [], targets: Map.new(), depth: 0 }
     let root = r.node(schema, schema, .None, "#")?
     let doc = Document { nodes: std.mem.take(mut r.nodes), targets: Map.new(), root }
@@ -194,7 +194,7 @@ fn Document.types_in(d: Document, node: u64, mut seen: Set<u64>) -> u32 {
     }
 }
 
-fn type_of(value: bllama.json.Json) -> u32 {
+fn type_of(value: llama.blood.json.Json) -> u32 {
     match value {
         .Null => NULL,
         .Bool(_) => BOOLEAN,
@@ -206,7 +206,7 @@ fn type_of(value: bllama.json.Json) -> u32 {
     }
 }
 
-fn is_text(j: std.Option<view bllama.json.Json>) -> std.Option<str> {
+fn is_text(j: std.Option<view llama.blood.json.Json>) -> std.Option<str> {
     if j is .Some(j) { if j is .Text(s) { return .Some(s.clone()) } }
     .None
 }
@@ -218,7 +218,7 @@ fn Reader.push(mut r: Reader, move n: Node) -> u64 fails { SchemaError } {
 }
 
 /// Reads a schema that is part of `root`. `kind` replaces its `type`, for each one of a list of types.
-fn Reader.node(mut r: Reader, root: bllama.json.Json, schema: bllama.json.Json, kind: std.Option<view bllama.json.Json>, path: str) -> u64 fails { SchemaError } {
+fn Reader.node(mut r: Reader, root: llama.blood.json.Json, schema: llama.blood.json.Json, kind: std.Option<view llama.blood.json.Json>, path: str) -> u64 fails { SchemaError } {
     r.depth += 1
     if r.depth > MAX_DEPTH { fail refuse(TOO_DEEP) }
     let n = r.read(root, schema, kind, path)?
@@ -226,7 +226,7 @@ fn Reader.node(mut r: Reader, root: bllama.json.Json, schema: bllama.json.Json, 
     n
 }
 
-fn Reader.read(mut r: Reader, root: bllama.json.Json, schema: bllama.json.Json, kind: std.Option<view bllama.json.Json>, path: str) -> u64 fails { SchemaError } {
+fn Reader.read(mut r: Reader, root: llama.blood.json.Json, schema: llama.blood.json.Json, kind: std.Option<view llama.blood.json.Json>, path: str) -> u64 fails { SchemaError } {
     if !schema.is_object() { fail wrong(path, "schema must be an object") }
     if schema.get("$$ref") is .Some(ref) { return r.reference(root, ref, path)? }
     if schema.get("oneOf") is .Some(list) { return r.push(.AnyOf(r.alternatives(root, list, "$path/oneOf")?))? }
@@ -288,7 +288,7 @@ fn Reader.read(mut r: Reader, root: bllama.json.Json, schema: bllama.json.Json, 
     }
 }
 
-fn Reader.reference(mut r: Reader, root: bllama.json.Json, ref: bllama.json.Json, path: str) -> u64 fails { SchemaError } {
+fn Reader.reference(mut r: Reader, root: llama.blood.json.Json, ref: llama.blood.json.Json, path: str) -> u64 fails { SchemaError } {
     let .Some(name) = is_text(.Some(ref)) else { fail wrong(path, "$$ref must be a string") }
     if !name.starts_with("#/") { fail wrong(path, "unsupported $$ref $name, only references into the same document are supported") }
     if r.targets.lookup(name).is_none() {
@@ -301,8 +301,8 @@ fn Reader.reference(mut r: Reader, root: bllama.json.Json, ref: bllama.json.Json
 }
 
 /// The value that `ref` points to.
-fn find(root: bllama.json.Json, ref: str, path: str) -> view bllama.json.Json from { root } fails { SchemaError } {
-    let at: view bllama.json.Json = root
+fn find(root: llama.blood.json.Json, ref: str, path: str) -> view llama.blood.json.Json from { root } fails { SchemaError } {
+    let at: view llama.blood.json.Json = root
     let steps = ref.split("/")
     for k in 1..steps.len() {
         let step = steps[k]
@@ -333,7 +333,7 @@ fn leading_number(s: str) -> u64 {
     if at == from { std.u64.MAX } else { n }
 }
 
-fn Reader.alternatives(mut r: Reader, root: bllama.json.Json, list: bllama.json.Json, path: str) -> Vec<u64> fails { SchemaError } {
+fn Reader.alternatives(mut r: Reader, root: llama.blood.json.Json, list: llama.blood.json.Json, path: str) -> Vec<u64> fails { SchemaError } {
     let .List(items) = list else { fail wrong(path, "must be an array of schemas") }
     if items.is_empty() { fail wrong(path, "must not be empty") }
     let children: Vec<u64> = []
@@ -341,7 +341,7 @@ fn Reader.alternatives(mut r: Reader, root: bllama.json.Json, list: bllama.json.
     children
 }
 
-fn Reader.object(mut r: Reader, root: bllama.json.Json, schema: bllama.json.Json, path: str) -> u64 fails { SchemaError } {
+fn Reader.object(mut r: Reader, root: llama.blood.json.Json, schema: llama.blood.json.Json, path: str) -> u64 fails { SchemaError } {
     let required: Set<str> = Set.new()
     if schema.get("required") is .Some(names) {
         if names is .List(names) {
@@ -353,7 +353,7 @@ fn Reader.object(mut r: Reader, root: bllama.json.Json, schema: bllama.json.Json
     if given is .Some(given) {
         let .Object(fields) = given else { fail wrong(path, "properties must be an object") }
         for i in 0..fields.len() {
-            let f: view bllama.json.Field = fields[i]
+            let f: view llama.blood.json.Field = fields[i]
             let node = r.node(root, f.value, .None, "$path/properties/${f.key}")?
             properties.push(Property { name: f.key.clone(), node, required: required.contains(f.key) })
         }
@@ -373,7 +373,7 @@ fn Reader.object(mut r: Reader, root: bllama.json.Json, schema: bllama.json.Json
     r.push(.Object { properties, extra })?
 }
 
-fn Reader.list(mut r: Reader, root: bllama.json.Json, schema: bllama.json.Json, path: str) -> u64 fails { SchemaError } {
+fn Reader.list(mut r: Reader, root: llama.blood.json.Json, schema: llama.blood.json.Json, path: str) -> u64 fails { SchemaError } {
     let key = if schema.has("items") { "items" } else { "prefixItems" }
     let item = if schema.get(key) is .Some(given) {
         if given is .List(given) {
@@ -388,7 +388,7 @@ fn Reader.list(mut r: Reader, root: bllama.json.Json, schema: bllama.json.Json, 
     r.push(.List { item, least: count(schema, "minItems", path, 0)?, most: count(schema, "maxItems", path, -1)? })?
 }
 
-fn Reader.text(mut r: Reader, schema: bllama.json.Json, path: str) -> u64 fails { SchemaError } {
+fn Reader.text(mut r: Reader, schema: llama.blood.json.Json, path: str) -> u64 fails { SchemaError } {
     let pattern = ""
     if schema.get("pattern") is .Some(given) {
         let .Some(s) = is_text(.Some(given)) else { fail wrong(path, "pattern must be a string") }
@@ -397,7 +397,7 @@ fn Reader.text(mut r: Reader, schema: bllama.json.Json, path: str) -> u64 fails 
     r.push(.Text { pattern, format: format(schema, path)?, least: count(schema, "minLength", path, 0)?, most: count(schema, "maxLength", path, -1)? })?
 }
 
-fn Reader.integer(mut r: Reader, schema: bllama.json.Json, path: str) -> u64 fails { SchemaError } {
+fn Reader.integer(mut r: Reader, schema: llama.blood.json.Json, path: str) -> u64 fails { SchemaError } {
     let (low, high) = (std.i64.MIN, std.i64.MAX)
     if schema.get("minimum") is .Some(v) {
         low = bound(v, "minimum", path, true)?
@@ -412,7 +412,7 @@ fn Reader.integer(mut r: Reader, schema: bllama.json.Json, path: str) -> u64 fai
     r.push(.Integer { low, high })?
 }
 
-fn format(schema: bllama.json.Json, path: str) -> Format fails { SchemaError } {
+fn format(schema: llama.blood.json.Json, path: str) -> Format fails { SchemaError } {
     let .Some(given) = schema.get("format") else { return .Plain }
     let .Some(s) = is_text(.Some(given)) else { fail wrong(path, "format must be a string") }
     match s {
@@ -425,7 +425,7 @@ fn format(schema: bllama.json.Json, path: str) -> Format fails { SchemaError } {
 }
 
 /// The bits of a whole number, which C reads as an `int64_t` even if it is larger.
-fn whole(v: bllama.json.Json) -> std.Option<i64> {
+fn whole(v: llama.blood.json.Json) -> std.Option<i64> {
     match v {
         .Int(n) => .Some(n),
         .Big(n) => .Some(std.u64.cast_signed(n)),
@@ -434,7 +434,7 @@ fn whole(v: bllama.json.Json) -> std.Option<i64> {
 }
 
 /// A count, of which C keeps the lowest 32 bits.
-fn count(schema: bllama.json.Json, key: str, path: str, absent: i64) -> i64 fails { SchemaError } {
+fn count(schema: llama.blood.json.Json, key: str, path: str, absent: i64) -> i64 fails { SchemaError } {
     let .Some(v) = schema.get(key) else { return absent }
     let .Some(n) = whole(v) else { fail wrong(path, "$key must be a non-negative integer") }
     let low = n & 0xffffffff
@@ -443,7 +443,7 @@ fn count(schema: bllama.json.Json, key: str, path: str, absent: i64) -> i64 fail
 }
 
 /// A limit; a fraction is rounded towards the integers it still allows.
-fn bound(v: bllama.json.Json, key: str, path: str, up: bool) -> i64 fails { SchemaError } {
+fn bound(v: llama.blood.json.Json, key: str, path: str, up: bool) -> i64 fails { SchemaError } {
     if whole(v) is .Some(n) { return n }
     let .Float(x) = v else { fail wrong(path, "$key must be a number") }
     let rounded = if up { x.ceil() } else { x.floor() }
@@ -720,7 +720,7 @@ fn Writer.object(mut w: Writer, properties: [Property], required: Set<str>, name
     let pairs: Map<str, str> = Map.new()
     for p in properties {
         let value = w.visit(p.node, joined(name, p.name))?
-        let key = literal(bllama.json.quoted(p.name))
+        let key = literal(llama.blood.json.quoted(p.name))
         pairs.insert(p.name.clone(), w.add(joined(name, "${p.name}-kv"), "$key space \":\" space $value")?)
         if required.contains(p.name) { needed.push(p.name.clone()) } else { optional.push(p.name.clone()) }
     }

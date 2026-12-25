@@ -1,7 +1,7 @@
 /// WebAssembly entry points, called from `engine.js`: Checklist Item #17.
 ///
 /// JavaScript owns the model file's buffer and passes it to every call, so it is never copied.
-namespace bllama_web
+namespace llama_blood_web
 
 /// Most memory the KV cache may take.
 const MAX_CACHE_BYTES: u64 = 536870912
@@ -19,15 +19,15 @@ struct Failure { message: str }
 
 /// A loaded model with room for one sequence.
 struct Engine {
-    tokenizer: bllama.tokenizer.Tokenizer,
-    model: bllama.model.Model,
-    session: bllama.model.Session,
+    tokenizer: llama.blood.tokenizer.Tokenizer,
+    model: llama.blood.model.Model,
+    session: llama.blood.model.Session,
     /// The prompt followed by everything generated. The first `session.pos` tokens have been run.
     tokens: Vec<u32>,
     /// Stop once `tokens` is this long.
     limit: u64,
-    decoder: bllama.tokenizer.StreamDecoder,
-    sampler: bllama.sampler.Sampler,
+    decoder: llama.blood.tokenizer.StreamDecoder,
+    sampler: llama.blood.sampler.Sampler,
     /// The file's chat template, and the one for tools.
     template: (str, str),
 }
@@ -41,31 +41,31 @@ struct Request {
     temp: f32,
     seed: u32,
     /// For chat templates that tell the date.
-    now: bllama.strftime.Moment,
+    now: llama.blood.strftime.Moment,
 }
 
-fn sampler(t: bllama.tokenizer.Tokenizer, temp: f32, seed: u32) -> bllama.sampler.Sampler fails { Failure } {
-    let settings = bllama.sampler.Settings.standard()
+fn sampler(t: llama.blood.tokenizer.Tokenizer, temp: f32, seed: u32) -> llama.blood.sampler.Sampler fails { Failure } {
+    let settings = llama.blood.sampler.Settings.standard()
     settings.temp = temp
     settings.seed = seed
-    bllama.sampler.Sampler.new(settings, t) catch { e => fail Failure { message: "Cannot use these settings: $e" } }
+    llama.blood.sampler.Sampler.new(settings, t) catch { e => fail Failure { message: "Cannot use these settings: $e" } }
 }
 
 /// Checks the model in `file` and makes room for `ctx` tokens, or fewer if the model allows fewer.
 fn Engine.load(file: [u8], ctx: u64) -> Engine fails { Failure } {
-    let info = bllama.loader.open(file) catch { e => fail Failure { message: "Cannot load the model: $e" } }
-    let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch { e => fail Failure { message: "Cannot use the vocabulary: $e" } }
-    let model = bllama.model.Model.load(file, info) catch { e => fail Failure { message: "Cannot use the weights: $e" } }
+    let info = llama.blood.loader.open(file) catch { e => fail Failure { message: "Cannot load the model: $e" } }
+    let tokenizer = llama.blood.tokenizer.Tokenizer.load(file) catch { e => fail Failure { message: "Cannot use the vocabulary: $e" } }
+    let model = llama.blood.model.Model.load(file, info) catch { e => fail Failure { message: "Cannot use the weights: $e" } }
     let room = std.num.min(ctx, model.config.train_ctx)
     if room == 0 { fail Failure { message: "The context size must be at least 1" } }
     if model.config.cache_bytes(room) > MAX_CACHE_BYTES {
         fail Failure { message: "The model needs too much memory at this context size" }
     }
-    let session = bllama.model.Session.new(model.config, room)
+    let session = llama.blood.model.Session.new(model.config, room)
     let first = sampler(tokenizer, 0.0, 0)?
-    let .Some(template) = bllama.chat.sources(file) else { fail Failure { message: "The chat template is not valid UTF-8" } }
+    let .Some(template) = llama.blood.chat.sources(file) else { fail Failure { message: "The chat template is not valid UTF-8" } }
     Engine {
-        tokenizer, model, session, tokens: [], limit: 0, decoder: bllama.tokenizer.StreamDecoder.new(),
+        tokenizer, model, session, tokens: [], limit: 0, decoder: llama.blood.tokenizer.StreamDecoder.new(),
         sampler: first, template,
     }
 }
@@ -75,8 +75,8 @@ fn Engine.start(mut e: Engine, prompt: [u8], r: Request) -> () fails { Failure }
     let text = std.text.from_utf8_slice(prompt) catch { _ => fail Failure { message: "The prompt is not valid UTF-8" } }
     let tokens = if r.chat {
         let (usual, tools) = e.template
-        let ts = bllama.template.Templates.read(usual, tools, e.tokenizer, r.now) catch { x => fail Failure { message: "Cannot use the chat template: ${x.why}" } }
-        let shown = ts.prompt([bllama.template.Message.new("user", text)], r.now) catch { x => fail Failure { message: "Cannot use the chat template: ${x.why}" } }
+        let ts = llama.blood.template.Templates.read(usual, tools, e.tokenizer, r.now) catch { x => fail Failure { message: "Cannot use the chat template: ${x.why}" } }
+        let shown = ts.prompt([llama.blood.template.Message.new("user", text)], r.now) catch { x => fail Failure { message: "Cannot use the chat template: ${x.why}" } }
         e.tokenizer.encode(shown, true)
     } else {
         e.tokenizer.encode(text, false)
@@ -90,12 +90,12 @@ fn Engine.start(mut e: Engine, prompt: [u8], r: Request) -> () fails { Failure }
     e.limit = tokens.len() + r.max_tokens
     e.tokens = move tokens
     e.session.clear()
-    e.decoder = bllama.tokenizer.StreamDecoder.new()
+    e.decoder = llama.blood.tokenizer.StreamDecoder.new()
 }
 
 /// Runs one token, or a batch of the prompt. From the prompt's last token on, each call also picks a
 /// token and returns its text.
-fn Engine.step(mut e: Engine, file: [u8]) -> (i32, str) needs { bllama.backend.ComputeBackend } fails { Failure } {
+fn Engine.step(mut e: Engine, file: [u8]) -> (i32, str) needs { llama.blood.backend.ComputeBackend } fails { Failure } {
     let at = e.session.pos
     if at >= e.tokens.len() || e.tokens.len() >= e.limit || at >= e.session.ctx { return (FINISHED, e.decoder.finish()) }
     let last = e.tokens.len() - 1
@@ -123,7 +123,7 @@ fn put(text: str, mut out: [u8]) -> u32 {
 }
 
 /// Loads a model and returns its handle, or 0 with the reason in `message`.
-@export("bllama_load")
+@export("llama_blood_load")
 pub fn load(file: [u8], ctx: u32, mut message: [u8], mut message_len: u32) -> u64 {
     message_len = 0
     try { std.hot.box_new<Engine>(Engine.load(file, ctx.to_u64())?) } catch {
@@ -134,15 +134,15 @@ pub fn load(file: [u8], ctx: u32, mut message: [u8], mut message_len: u32) -> u6
     }
 }
 
-@export("bllama_free")
+@export("llama_blood_free")
 pub fn free(engine: u64) -> () { let _ = std.hot.try_box_drop<Engine>(engine) }
 
 /// Starts a new sequence. `now` is in seconds since 1970, and `offset` is what local time adds to that. Returns the
 /// length of an error written to `message`, or 0.
-@export("bllama_start")
+@export("llama_blood_start")
 pub fn start(engine: u64, prompt: [u8], max_tokens: u32, chat: u32, temp: f32, seed: u32, now: f64, offset: i32, mut message: [u8]) -> u32 {
     let seconds = if now.abs() < 9000000000.0 { now.to_i64() } else { 0 }
-    let moment = bllama.strftime.Moment.of(std.time.Timestamp { ns: seconds * 1000000000 }, offset.to_i64())
+    let moment = llama.blood.strftime.Moment.of(std.time.Timestamp { ns: seconds * 1000000000 }, offset.to_i64())
     let r = Request { max_tokens: max_tokens.to_u64(), chat: chat != 0, temp, seed, now: moment }
     let e = std.hot.box_take<Engine>(engine)
     let len = try { e.start(prompt, r)?; 0u32 } catch { Failure { message: m } => put(m, mut message) }
@@ -151,10 +151,10 @@ pub fn start(engine: u64, prompt: [u8], max_tokens: u32, chat: u32, temp: f32, s
 }
 
 /// Runs one token of the sequence, or some of its prompt, and writes the new text, or an error, to `text`.
-@export("bllama_step")
+@export("llama_blood_step")
 pub fn step(engine: u64, file: [u8], mut text: [u8], mut text_len: u32) -> i32 {
     let e = std.hot.box_take<Engine>(engine)
-    let (status, new) = provide { bllama.backend.SingleThread } {
+    let (status, new) = provide { llama.blood.backend.SingleThread } {
         try { e.step(file)? } catch { Failure { message } => (FAILED, message) }
     }
     std.hot.box_put<Engine>(engine, move e)
@@ -163,7 +163,7 @@ pub fn step(engine: u64, file: [u8], mut text: [u8], mut text_len: u32) -> i32 {
 }
 
 /// Copies the sequence so far, prompt included, into `out` and returns its length.
-@export("bllama_tokens")
+@export("llama_blood_tokens")
 pub fn tokens(engine: u64, mut out: [u32]) -> u32 {
     std.hot.with_box<Engine, u32>(engine) { e =>
         for i in 0..std.num.min(e.tokens.len(), out.len()) { out[i] = e.tokens[i] }
@@ -172,7 +172,7 @@ pub fn tokens(engine: u64, mut out: [u32]) -> u32 {
 }
 
 /// Copies the scores that chose the last token into `out` and returns how many there are.
-@export("bllama_logits")
+@export("llama_blood_logits")
 pub fn logits(engine: u64, mut out: [f32]) -> u32 {
     std.hot.with_box<Engine, u32>(engine) { e =>
         for i in 0..std.num.min(e.session.logits.len(), out.len()) { out[i] = e.session.logits[i] }

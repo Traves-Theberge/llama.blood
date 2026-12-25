@@ -1,14 +1,14 @@
 /// GPU programs for what a layer does besides multiplying matrices: norms, rotations, attention and gates.
 ///
-/// Each follows the function of `bllama.backend` that it names. Numbers of cells are multiples of 32, and sizes of vectors of 4.
-namespace bllama.ptx
+/// Each follows the function of `llama.blood.backend` that it names. Numbers of cells are multiples of 32, and sizes of vectors of 4.
+namespace llama.blood.ptx
 
 /// Every program of this file.
 pub fn layers() -> str {
     "${powers()}${measure()}${square()}${measure_long()}${normalize(false)}${normalize(true)}${by_vector("add_vector", "add")}${by_vector("mul_vector", "mul")}${scale()}${limit()}${tilt()}${square_positive()}${bend_along()}${rotate()}${store()}${move_part()}${score()}${score_tile()}${peak()}${weigh()}${raise()}${total("total", false)}${total("total_beside", true)}${mix()}${mix_tile()}${gate("gate_silu", 4, silu())}${gate("gate_gelu", 4, gelu())}${gate("gate_capped", 4, capped())}${gate("gate_positive", 3, positive())}${gate("gate_limited", 5, limited())}${through("let_through", opened())}${through("let_through_softly", softened())}${measure_level()}"
 }
 
-/// `%f<to> = exp(%f<x>)` for 32-bit numbers, like `bllama.mathf.exp`. Changes `%f100` to `%f112` and `%r190` to `%r193`.
+/// `%f<to> = exp(%f<x>)` for 32-bit numbers, like `llama.blood.mathf.exp`. Changes `%f100` to `%f112` and `%r190` to `%r193`.
 fn exp(to: u64, x: u64) -> str {
     let b = "mov.f32 %f100, ${float(12582912.0)};\nfma.rn.f32 %f101, %f$x, ${float(1.44269502)}, %f100;\nsub.rn.f32 %f102, %f101, %f100;\nneg.f32 %f103, %f102;\n"
     b.push("fma.rn.f32 %f104, %f103, ${float(0.693145752)}, %f$x;\nfma.rn.f32 %f104, %f103, ${float(1.42860677e-06)}, %f104;\n")
@@ -27,11 +27,11 @@ fn exp(to: u64, x: u64) -> str {
 /// The table for `libm_exp`.
 fn powers() -> str {
     let all: Vec<str> = []
-    for bits in bllama.mathf.EXP_TABLE { all.push("$bits") }
+    for bits in llama.blood.mathf.EXP_TABLE { all.push("$bits") }
     ".global .align 8 .u64 powers[32] = {${std.text.join(all, ", ")}};\n"
 }
 
-/// `%f<to> = exp(%f<x>)`, like `bllama.mathf.libm_exp` for numbers. `to` can't be `x`. Changes `%g10` to `%g15`, `%d50` to `%d52`,
+/// `%f<to> = exp(%f<x>)`, like `llama.blood.mathf.libm_exp` for numbers. `to` can't be `x`. Changes `%g10` to `%g15`, `%d50` to `%d52`,
 /// `%p10` and `%p11`.
 fn libm_exp(to: u64, x: u64) -> str {
     let shift = double(6755399441055744.0)
@@ -126,14 +126,14 @@ fn tilt() -> str {
     kernel("tilt", 6, b)
 }
 
-/// `square_positive(x, count)`: see `bllama.backend.square_positive`.
+/// `square_positive(x, count)`: see `llama.blood.backend.square_positive`.
 fn square_positive() -> str {
     let b = "${place("%r1", "1")}${address("%d20", "%d0", "%r20", "4")}ld.global.f32 %f0, [%d20];\nmul.rn.f32 %f1, %f0, %f0;\nsetp.gt.f32 %p3, %f0, 0f00000000;\n"
     b.push("selp.f32 %f0, %f1, 0f00000000, %p3;\nst.global.f32 [%d20], %f0;\n")
     kernel("square_positive", 2, b)
 }
 
-/// `bend_along(x, count, below, above, slope, cap)`: see `bllama.backend.bend_along`, and `bllama.mathf.expm1` for the middle.
+/// `bend_along(x, count, below, above, slope, cap)`: see `llama.blood.backend.bend_along`, and `llama.blood.mathf.expm1` for the middle.
 fn bend_along() -> str {
     let b = "${place("%r1", "1")}${address("%d20", "%d0", "%r20", "4")}ld.global.f32 %f0, [%d20];\n"
     for i in 0..4u64 { b.push("mov.b32 %f${10 + i}, %r${2 + i};\n") }
@@ -141,8 +141,8 @@ fn bend_along() -> str {
     let shift = double(6755399441055744.0)
     b.push("cvt.f64.f32 %g0, %f1;\nmul.rn.f64 %g1, %g0, ${double(1.4426950408889634)};\nadd.rn.f64 %g1, %g1, $shift;\nsub.rn.f64 %g2, %g1, $shift;\n")
     b.push("mul.rn.f64 %g3, %g2, ${double(0.6931471803691238)};\nsub.rn.f64 %g0, %g0, %g3;\nmul.rn.f64 %g3, %g2, ${double(1.9082149292705877e-10)};\nsub.rn.f64 %g0, %g0, %g3;\n")
-    b.push("mov.f64 %g4, ${double(bllama.mathf.EXPM1[11])};\n")
-    for i in 1..12u64 { b.push("mul.rn.f64 %g4, %g4, %g0;\nadd.rn.f64 %g4, %g4, ${double(bllama.mathf.EXPM1[11 - i])};\n") }
+    b.push("mov.f64 %g4, ${double(llama.blood.mathf.EXPM1[11])};\n")
+    for i in 1..12u64 { b.push("mul.rn.f64 %g4, %g4, %g0;\nadd.rn.f64 %g4, %g4, ${double(llama.blood.mathf.EXPM1[11 - i])};\n") }
     b.push("mul.rn.f64 %g5, %g0, %g0;\nmul.rn.f64 %g4, %g5, %g4;\nadd.rn.f64 %g4, %g0, %g4;\n")
     b.push("mov.b64 %d21, %g1;\nadd.u64 %d21, %d21, 1023;\nshl.b64 %d21, %d21, 52;\nmov.b64 %g5, %d21;\n")
     b.push("mul.rn.f64 %g4, %g5, %g4;\nsub.rn.f64 %g5, %g5, ${double(1.0)};\nadd.rn.f64 %g4, %g4, %g5;\ncvt.rn.f32.f64 %f2, %g4;\n")
@@ -150,7 +150,7 @@ fn bend_along() -> str {
     kernel("bend_along", 6, "${b}setp.gt.f32 %p3, %f0, 0f00000000;\nselp.f32 %f0, %f15, %f2, %p3;\nst.global.f32 [%d20], %f0;\n")
 }
 
-/// `rotate(x, turns, vectors, pairs in each, pairs in a head, near, far, values in a head)`: see `bllama.backend.rotate`. `turns` has a head for
+/// `rotate(x, turns, vectors, pairs in each, pairs in a head, near, far, values in a head)`: see `llama.blood.backend.rotate`. `turns` has a head for
 /// each vector, with the cosine and the sine where the pair's two values are.
 fn rotate() -> str {
     let b = "${place("%r3", "%r2")}div.u32 %r25, %r20, %r4;\nrem.u32 %r26, %r20, %r4;\nmul.lo.u32 %r26, %r26, %r5;\nmov.u32 %r27, %r7;\n"
@@ -241,7 +241,7 @@ fn raise() -> str {
 }
 
 /// `mix(out, scores, totals, values, vectors, heads, heads that share values, values in a head, stride, cells)`: see
-/// `bllama.backend.mix`. The cells that a row of scores ends with, to make 32, have weights of 0 and change nothing.
+/// `llama.blood.backend.mix`. The cells that a row of scores ends with, to make 32, have weights of 0 and change nothing.
 fn mix() -> str {
     let b = "mul.lo.u32 %r30, %r5, %r7;\n${place("%r30", "%r4")}mad.lo.u32 %r25, %r21, %r30, %r20;\n${address("%d20", "%d0", "%r25", "4")}"
     b.push("div.u32 %r26, %r20, %r7;\nrem.u32 %r27, %r20, %r7;\nmad.lo.u32 %r28, %r21, %r5, %r26;\n${address("%d21", "%d2", "%r28", "4")}ld.global.f32 %f96, [%d21];\n")
@@ -264,7 +264,7 @@ fn through(name: str, body: str) -> str {
     kernel(name, 4, "$b${body}mul.rn.f32 %f0, %f0, %f2;\nst.global.f32 [%d20], %f0;\n")
 }
 
-/// `measure_level(x, by, vectors, values, ends, powers)`: what `bllama.backend.level` divides each vector by. `ends` is `level_ends`.
+/// `measure_level(x, by, vectors, values, ends, powers)`: what `llama.blood.backend.level` divides each vector by. `ends` is `level_ends`.
 fn measure_level() -> str {
     let body = load_floats(0, 32, "%d20", 0)
     for i in 0..32u64 { body.push("abs.f32 %f$i, %f$i;\nmax.f32 %f40, %f40, %f$i;\n") }
@@ -280,7 +280,7 @@ fn measure_level() -> str {
 /// The fourth number is how many values each vector has. The last few, if they don't make 8, take another `exp`.
 fn silu() -> str { "${silu_alone()}mul.rn.f32 %f0, %f0, %f1;\n" }
 
-/// See `bllama.backend.gate_limited`. The fifth number is the limit.
+/// See `llama.blood.backend.gate_limited`. The fifth number is the limit.
 fn limited() -> str {
     let b = "${silu_alone()}mov.b32 %f4, %r4;\nneg.f32 %f5, %f4;\nmin.f32 %f0, %f0, %f4;\nmax.f32 %f1, %f1, %f5;\nmin.f32 %f1, %f1, %f4;\n"
     "${b}mul.rn.f32 %f0, %f0, %f1;\n"
@@ -291,22 +291,22 @@ fn silu_alone() -> str {
     "sub.rn.f32 %f3, 0f00000000, %f0;\n$last${exp(2, 3)}bra known;\nlast:\n${libm_exp(2, 3)}known:\nadd.rn.f32 %f2, %f2, ${float(1.0)};\ndiv.rn.f32 %f0, %f0, %f2;\n"
 }
 
-/// See `bllama.backend.gate_capped`. The fourth number isn't used.
+/// See `llama.blood.backend.gate_capped`. The fourth number isn't used.
 fn capped() -> str {
     let b = "min.f32 %f0, %f0, ${float(7.0)};\nmax.f32 %f1, %f1, ${float(-7.0)};\nmin.f32 %f1, %f1, ${float(7.0)};\nneg.f32 %f3, %f0;\nmul.rn.f32 %f3, %f3, ${float(1.702)};\n"
     b.push("${libm_exp(2, 3)}add.rn.f32 %f2, %f2, ${float(1.0)};\ndiv.rn.f32 %f0, %f0, %f2;\nadd.rn.f32 %f1, %f1, ${float(1.0)};\nmul.rn.f32 %f0, %f0, %f1;\n")
     b
 }
 
-/// See `bllama.backend.gate_positive`.
+/// See `llama.blood.backend.gate_positive`.
 fn positive() -> str { "mul.rn.f32 %f1, %f0, %f1;\nsetp.gt.f32 %p3, %f0, 0f00000000;\nselp.f32 %f0, %f1, 0f00000000, %p3;\n" }
 
-/// See `bllama.backend.let_through`.
+/// See `llama.blood.backend.let_through`.
 fn opened() -> str {
     "sub.rn.f32 %f3, 0f00000000, %f1;\n${libm_exp(2, 3)}add.rn.f32 %f2, %f2, ${float(1.0)};\ndiv.rn.f32 %f2, 0f3F800000, %f2;\n"
 }
 
-/// `bllama.mathf.softplus`, whose `log1p` splits its numbers the same way.
+/// `llama.blood.mathf.softplus`, whose `log1p` splits its numbers the same way.
 fn softened() -> str {
     let one = double(1.0)
     let b = "${libm_exp(3, 1)}cvt.f64.f32 %g0, %f3;\nsetp.lt.f64 %p3, %g0, ${double(0.25)};\nadd.rn.f64 %g1, %g0, $one;\nmov.b64 %d22, %g1;\n"
@@ -315,17 +315,17 @@ fn softened() -> str {
     // Small numbers aren't split.
     b.push("sub.rn.f64 %g4, %g3, $one;\nadd.rn.f64 %g5, %g3, $one;\nadd.rn.f64 %g6, %g0, ${double(2.0)};\n")
     b.push("selp.f64 %g4, %g0, %g4, %p3;\nselp.f64 %g5, %g6, %g5, %p3;\nselp.f64 %g2, 0d0000000000000000, %g2, %p3;\n")
-    b.push("div.rn.f64 %g3, %g4, %g5;\nmul.rn.f64 %g4, %g3, %g3;\nmov.f64 %g5, ${double(bllama.mathf.ATANH[0])};\n")
-    for i in 1..11u64 { b.push("mul.rn.f64 %g5, %g5, %g4;\nadd.rn.f64 %g5, %g5, ${double(bllama.mathf.ATANH[i])};\n") }
+    b.push("div.rn.f64 %g3, %g4, %g5;\nmul.rn.f64 %g4, %g3, %g3;\nmov.f64 %g5, ${double(llama.blood.mathf.ATANH[0])};\n")
+    for i in 1..11u64 { b.push("mul.rn.f64 %g5, %g5, %g4;\nadd.rn.f64 %g5, %g5, ${double(llama.blood.mathf.ATANH[i])};\n") }
     b.push("add.rn.f64 %g6, %g3, %g3;\nmul.rn.f64 %g7, %g6, %g4;\nmul.rn.f64 %g7, %g7, %g5;\nadd.rn.f64 %g6, %g6, %g7;\n")
     b.push("mul.rn.f64 %g8, %g2, ${double(1.9082149292705877e-10)};\nadd.rn.f64 %g8, %g8, %g6;\nmul.rn.f64 %g7, %g2, ${double(0.6931471803691238)};\nadd.rn.f64 %g7, %g7, %g8;\n")
     b.push("cvt.rn.f32.f64 %f2, %g7;\nmov.b32 %r25, %f3;\nmov.b32 %r26, %f2;\n")
-    for (from, to) in bllama.mathf.LOG1P { b.push("setp.eq.u32 %p4, %r25, $from;\nselp.b32 %r26, $to, %r26, %p4;\n") }
+    for (from, to) in llama.blood.mathf.LOG1P { b.push("setp.eq.u32 %p4, %r25, $from;\nselp.b32 %r26, $to, %r26, %p4;\n") }
     b.push("mov.b32 %f2, %r26;\nsetp.gt.f32 %p3, %f1, ${float(20.0)};\nselp.f32 %f2, %f1, %f2, %p3;\n")
     b
 }
 
-/// The fourth number is the address of `bllama.backend.gelu_table`.
+/// The fourth number is the address of `llama.blood.backend.gelu_table`.
 fn gelu() -> str {
     let b = "cvt.rn.f16.f32 %h0, %f0;\ncvt.u32.u16 %r25, %h0;\n${address("%d22", "%d3", "%r25", "2")}ld.global.b16 %h1, [%d22];\ncvt.f32.f16 %f2, %h1;\n"
     b.push("setp.ge.f32 %p3, %f0, ${float(10.0)};\nselp.f32 %f2, %f0, %f2, %p3;\nmul.rn.f32 %f2, %f2, %f1;\nsetp.le.f32 %p3, %f0, ${float(-10.0)};\nselp.f32 %f0, 0f00000000, %f2, %p3;\n")

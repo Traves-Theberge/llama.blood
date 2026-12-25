@@ -10,7 +10,7 @@ NOTE = """\
 /// Lookup tables of the IQ formats, copied from ggml's `ggml-common.h` (MIT license, copyright 2023-2026
 /// The ggml authors; see `docs/licenses/ggml.txt`). Each entry holds the sizes of 8 neighbouring weights,
 /// or 4 for the IQ3 formats, one per byte from the lowest. `parity/gen_grids.py` writes this file.
-namespace bllama.grids
+namespace llama.blood.grids
 """
 TABLES = {"iq2xxs": 256, "iq2xs": 512, "iq2s": 1024, "iq3xxs": 256, "iq3s": 512, "iq1s": 2048}
 

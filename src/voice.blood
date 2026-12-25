@@ -2,7 +2,7 @@
 /// instead of attention, but for one layer, and reads all codes at once.
 ///
 /// Follows llama.cpp's `src/models/wavtokenizer-dec.cpp`, and `ggml_conv_1d`, `ggml_conv_1d_dw` and `ggml_compute_forward_group_norm_f32`.
-namespace bllama.model
+namespace llama.blood.model
 
 /// Codes that the first convolution and those of single channels read for each one.
 const VOICE_KERNEL: u64 = 7
@@ -25,9 +25,9 @@ struct Resnet { first: (Level, Reader), second: (Level, Reader) }
 struct Sweep {
     taps: Reader,
     norm: Norm,
-    up: bllama.weights.Matrix,
+    up: llama.blood.weights.Matrix,
     up_bias: gguf.Span,
-    down: bllama.weights.Matrix,
+    down: llama.blood.weights.Matrix,
     down_bias: gguf.Span,
     gamma: Vec<f32>,
 }
@@ -45,13 +45,13 @@ pub struct Voice {
     norm: Norm,
     sweeps: Vec<Sweep>,
     end_norm: Norm,
-    output: bllama.weights.Matrix,
+    output: llama.blood.weights.Matrix,
     output_bias: gguf.Span,
 }
 
 /// A row of `width` numbers whose tensor has a first dimension of 1.
 fn read_channels(file: [u8], info: gguf.Info, name: str, width: u64) -> Vec<f32> fails { ModelError } {
-    read_numbers(file, .Some(bllama.weights.norms(file, info, name, 1, width)?))
+    read_numbers(file, .Some(llama.blood.weights.norms(file, info, name, 1, width)?))
 }
 
 fn read_group_norm(file: [u8], info: gguf.Info, name: str, width: u64) -> Level fails { ModelError } {
@@ -61,10 +61,10 @@ fn read_group_norm(file: [u8], info: gguf.Info, name: str, width: u64) -> Level 
 fn read_reader(file: [u8], info: gguf.Info, name: str, kernel: u64, from: u64, to: u64) -> Reader fails { ModelError } {
     let .Some(t) = gguf.find_tensor(file, info, "$name.weight") else { fail .MissingTensor }
     if t.dims[0] != kernel || t.dims[1] != from || t.dims[2] != to || t.dims[3] != 1 { fail .BadShape }
-    if t.elem_type != bllama.quant.F32 && t.elem_type != bllama.quant.F16 { fail .Unsupported }
+    if t.elem_type != llama.blood.quant.F32 && t.elem_type != llama.blood.quant.F16 { fail .Unsupported }
     let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
     let weights = zeros(kernel * from * to)
-    bllama.quant.decode_row(t.elem_type, bllama.weights.bytes(file, span), mut weights)
+    llama.blood.quant.decode_row(t.elem_type, llama.blood.weights.bytes(file, span), mut weights)
     Reader { kernel, width: to, weights, bias: read_channels(file, info, "$name.bias", to)? }
 }
 
@@ -98,11 +98,11 @@ fn read_voice(file: [u8], info: gguf.Info, k: Keys, c: Config) -> Voice fails { 
         layers.push(Sweep {
             taps: read_reader(file, info, "$b.dw", VOICE_KERNEL, 1, width)?,
             norm: read_both(file, info, c, "$b.norm", width)?,
-            up: bllama.weights.matrix(file, info, "$b.pw1.weight", width, hidden)?,
-            up_bias: bllama.weights.norm(file, info, "$b.pw1.bias", hidden)?,
-            down: bllama.weights.matrix(file, info, "$b.pw2.weight", hidden, width)?,
-            down_bias: bllama.weights.norm(file, info, "$b.pw2.bias", width)?,
-            gamma: read_numbers(file, .Some(bllama.weights.norm(file, info, "$b.gamma.weight", width)?)),
+            up: llama.blood.weights.matrix(file, info, "$b.pw1.weight", width, hidden)?,
+            up_bias: llama.blood.weights.norm(file, info, "$b.pw1.bias", hidden)?,
+            down: llama.blood.weights.matrix(file, info, "$b.pw2.weight", hidden, width)?,
+            down_bias: llama.blood.weights.norm(file, info, "$b.pw2.bias", width)?,
+            gamma: read_numbers(file, .Some(llama.blood.weights.norm(file, info, "$b.gamma.weight", width)?)),
         })
     }
     Voice {
@@ -112,14 +112,14 @@ fn read_voice(file: [u8], info: gguf.Info, k: Keys, c: Config) -> Voice fails { 
         norm: read_both(file, info, c, "token_embd_norm", width)?,
         sweeps: layers,
         end_norm: read_both(file, info, c, "output_norm", width)?,
-        output: bllama.weights.matrix(file, info, "output.weight", width, c.out_dim)?,
-        output_bias: bllama.weights.norm(file, info, "output.bias", c.out_dim)?,
+        output: llama.blood.weights.matrix(file, info, "output.weight", width, c.out_dim)?,
+        output_bias: llama.blood.weights.norm(file, info, "output.bias", c.out_dim)?,
     }
 }
 
 /// A norm whose bias can't be left out.
 fn read_both(file: [u8], info: gguf.Info, c: Config, name: str, len: u64) -> Norm fails { ModelError } {
-    Norm { bias: .Some(bllama.weights.norm(file, info, "$name.bias", len)?), ..read_norm(file, info, c, name, len)? }
+    Norm { bias: .Some(llama.blood.weights.norm(file, info, "$name.bias", len)?), ..read_norm(file, info, c, name, len)? }
 }
 
 /// Runs the convolution over all `n` vectors of `x`.
@@ -146,7 +146,7 @@ fn Reader.read(r: Reader, x: [f32], n: u64) -> Vec<f32> {
         // Tokens are the rows of ggml's product, and it only takes its faster way for groups of 4.
         for w in 0..r.width {
             let row = r.weights[w * cols..(w + 1) * cols]
-            out[to + w] = (if n % 4 == 0 && r.width > 1 { bllama.vision.dot_single(row, near) } else { bllama.quant.dot_f16(halves, row) }) + r.bias[w]
+            out[to + w] = (if n % 4 == 0 && r.width > 1 { llama.blood.vision.dot_single(row, near) } else { llama.blood.quant.dot_f16(halves, row) }) + r.bias[w]
         }
     }
     out
@@ -185,7 +185,7 @@ fn Voice.level(v: Voice, l: Level, mut x: [f32], n: u64) {
 /// Runs a norm, SiLU and a convolution.
 fn Voice.step(v: Voice, l: Level, r: Reader, move x: Vec<f32>, n: u64) -> Vec<f32> {
     v.level(l, mut x, n)
-    for value in mut x { value = 1.0f32 / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - value)) * value }
+    for value in mut x { value = 1.0f32 / (1.0f32 + llama.blood.mathf.libm_exp(0.0f32 - value)) * value }
     r.read(x, n)
 }
 
@@ -205,12 +205,12 @@ fn Voice.look(v: Voice, l: Level, readers: [Reader], mut x: Vec<f32>, n: u64) {
         let query = q[i * wide..(i + 1) * wide]
         for j in 0..n {
             let key = k[j * wide..(j + 1) * wide]
-            scores[j] = (if single { bllama.vision.dot_single(key, query) } else { bllama.backend.dot(key, query) }) * by
+            scores[j] = (if single { llama.blood.vision.dot_single(key, query) } else { llama.blood.backend.dot(key, query) }) * by
         }
-        bllama.backend.softmax(mut scores, false)
+        llama.blood.backend.softmax(mut scores, false)
         for d in 0..wide {
             let row = values[d * n..(d + 1) * n]
-            found[i * wide + d] = if single && wide > 1 { bllama.vision.dot_single(scores, row) } else { bllama.backend.dot(scores, row) }
+            found[i * wide + d] = if single && wide > 1 { llama.blood.vision.dot_single(scores, row) } else { llama.blood.backend.dot(scores, row) }
         }
     }
     let said = readers[3].read(found, n)
@@ -218,7 +218,7 @@ fn Voice.look(v: Voice, l: Level, readers: [Reader], mut x: Vec<f32>, n: u64) {
 }
 
 /// Adds the results of one of the last layers.
-fn Sweep.run(s: Sweep, file: [u8], mut x: Vec<f32>, n: u64, c: Config) needs { bllama.backend.ComputeBackend } {
+fn Sweep.run(s: Sweep, file: [u8], mut x: Vec<f32>, n: u64, c: Config) needs { llama.blood.backend.ComputeBackend } {
     let (wide, side) = (x.len() / n, VOICE_KERNEL / 2)
     let mixed = zeros(n * wide)
     for i in 0..n {
@@ -236,7 +236,7 @@ fn Sweep.run(s: Sweep, file: [u8], mut x: Vec<f32>, n: u64, c: Config) needs { b
     let up = times(file, s.up, mixed, n, n > 1)
     let hidden = up.len() / n
     for i in 0..n { add_bias(mut up.slice_mut(i * hidden, (i + 1) * hidden), file, .Some(s.up_bias)) }
-    bllama.backend.gelu(mut up, c.gelu)
+    llama.blood.backend.gelu(mut up, c.gelu)
     let said = times(file, s.down, up, n, n > 1)
     for i in 0..n {
         add_bias(mut said.slice_mut(i * wide, (i + 1) * wide), file, .Some(s.down_bias))
@@ -245,7 +245,7 @@ fn Sweep.run(s: Sweep, file: [u8], mut x: Vec<f32>, n: u64, c: Config) needs { b
 }
 
 /// What the sound is made from, for each of the vectors of all codes.
-fn Voice.speak(v: Voice, file: [u8], codes: [f32], c: Config) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+fn Voice.speak(v: Voice, file: [u8], codes: [f32], c: Config) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
     let n = codes.len() / c.dim
     let x = v.first.read(codes, n)
     for p in 0..=v.resnets.len() {

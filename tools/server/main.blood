@@ -1,5 +1,5 @@
-/// The `bllama-server` program: Checklist Item #15.
-namespace bllama_server
+/// The `llama-blood-server` program: Checklist Item #15.
+namespace llama_blood_server
 
 /// Serves a GGUF model over an OpenAI-compatible HTTP API on 127.0.0.1.
 @derive(cli.Command)
@@ -71,20 +71,20 @@ const MAX_CACHE_BYTES: u64 = 8589934592
 struct Failure { message: str }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, std.Unsafe } { provide { bllama_cuda.Driver } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, std.Unsafe } { provide { llama_blood_cuda.Driver } {
         try {
             let a = cli.parse<Args>(std.os.args())?
             let engine = load(a)?
-            let crew = bllama.crew.Crew.new(bllama.crew.threads(a.threads, std.tasks.Tasks.width()))
+            let crew = llama.blood.crew.Crew.new(llama.blood.crew.threads(a.threads, std.tasks.Tasks.width()))
             defer crew.release()
             // Threads started before this, such as those of a GPU's driver, would still be killed by these signals.
             let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
             defer signals.close() ?? ()
             if a.gpu_layers == 0 {
-                provide { bllama.gpu.Absent } { run_on(crew, a, engine, signals)? }
+                provide { llama.blood.gpu.Absent } { run_on(crew, a, engine, signals)? }
             } else {
-                let cuda = bllama_cuda.Cuda.open(bllama.gpu.programs()) catch { e => fail Failure { message: "cannot use a GPU: ${e.why}" } }
-                provide { bllama_cuda.Nvidia(cuda) } { run_on(crew, a, engine, signals)? }
+                let cuda = llama_blood_cuda.Cuda.open(llama.blood.gpu.programs()) catch { e => fail Failure { message: "cannot use a GPU: ${e.why}" } }
+                provide { llama_blood_cuda.Nvidia(cuda) } { run_on(crew, a, engine, signals)? }
             }
             0
         } catch {
@@ -96,21 +96,21 @@ pub fn main() -> u8 {
 }
 
 /// `run_with` with a card, which holds what is in the GPU's memory.
-fn run_on(crew: bllama.crew.Crew, a: Args, engine: bllama.server.Engine, signals: std.sys.SignalWatcher) -> ()
+fn run_on(crew: llama.blood.crew.Crew, a: Args, engine: llama.blood.server.Engine, signals: std.sys.SignalWatcher) -> ()
 needs {
     std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs,
-    std.tasks.Tasks, http.SseHub, bllama.gpu.Accelerator,
+    std.tasks.Tasks, http.SseHub, llama.blood.gpu.Accelerator,
 } fails { std.sys.IoError, Failure } {
-    let card = bllama.gpu.Card.new(a.parallel, a.gpu_layers, if engine.senses is .Some(s) { s.file.len() } else { 0 })
+    let card = llama.blood.gpu.Card.new(a.parallel, a.gpu_layers, if engine.senses is .Some(s) { s.file.len() } else { 0 })
     defer card.release()
     run_with(crew, card, a, engine, signals)?
 }
 
 /// `run` with the crew's helpers working beside it.
-fn run_with(crew: bllama.crew.Crew, card: bllama.gpu.Card, a: Args, engine: bllama.server.Engine, signals: std.sys.SignalWatcher) -> ()
+fn run_with(crew: llama.blood.crew.Crew, card: llama.blood.gpu.Card, a: Args, engine: llama.blood.server.Engine, signals: std.sys.SignalWatcher) -> ()
 needs {
     std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs,
-    std.tasks.Tasks, http.SseHub, bllama.gpu.Accelerator,
+    std.tasks.Tasks, http.SseHub, llama.blood.gpu.Accelerator,
 } fails { std.sys.IoError, Failure } {
     scope {
         let helpers = fork { crew.help(engine.file) }
@@ -118,21 +118,21 @@ needs {
             crew.stop()
             move helpers.join_ok()
         }
-        provide { bllama.crew.Shared(crew) } { provide { bllama.gpu.GpuBackend(card) } { run(a, engine, signals)? } }
+        provide { llama.blood.crew.Shared(crew) } { provide { llama.blood.gpu.GpuBackend(card) } { run(a, engine, signals)? } }
     }
 }
 
 fn report(message: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bllama-server: $message")
+    std.sys.Stdio.eprintln("llama-blood-server: $message")
     1
 }
 
 /// How to use the chat template.
-fn chat_options(a: Args) -> bllama.server.ChatOptions needs { std.sys.Fs } fails { Failure } {
-    let o = bllama.server.ChatOptions.standard()
+fn chat_options(a: Args) -> llama.blood.server.ChatOptions needs { std.sys.Fs } fails { Failure } {
+    let o = llama.blood.server.ChatOptions.standard()
     o.jinja = !a.no_jinja
     o.template = if a.chat_template_file.is_empty() { a.chat_template.clone() } else { std.sys.Fs.read_text(a.chat_template_file) catch { _ => fail Failure { message: "cannot read the chat template" } } }
-    let .Some(format) = bllama.server.ReasoningFormat.named(a.reasoning_format) else {
+    let .Some(format) = llama.blood.server.ReasoningFormat.named(a.reasoning_format) else {
         fail Failure { message: "--reasoning-format must be none, auto, deepseek or deepseek-legacy" }
     }
     o.reasoning = format
@@ -148,7 +148,7 @@ fn chat_options(a: Args) -> bllama.server.ChatOptions needs { std.sys.Fs } fails
     o.prefill = !a.no_prefill_assistant
     o.replies = a.parallel
     if !a.chat_template_kwargs.is_empty() {
-        let given = bllama.json.Json.parse(a.chat_template_kwargs) catch { _ => fail Failure { message: "--chat-template-kwargs is not valid JSON" } }
+        let given = llama.blood.json.Json.parse(a.chat_template_kwargs) catch { _ => fail Failure { message: "--chat-template-kwargs is not valid JSON" } }
         let .Object(fields) = given else { fail Failure { message: "--chat-template-kwargs must be a JSON object" } }
         for f in fields { o.kwargs.set(f.key, f.value.clone()) }
     }
@@ -163,18 +163,18 @@ fn media_marker() -> str needs { std.sys.Env, std.sys.Random } fails { Failure }
     "<__media_${std.enc.hex_str(secret)}__>"
 }
 
-fn load(a: Args) -> bllama.server.Engine needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
+fn load(a: Args) -> llama.blood.server.Engine needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
     if a.parallel == 0 || a.parallel > 64 { fail Failure { message: "--parallel must be from 1 to 64" } }
     let name = if a.alias.is_empty() { file_name(a.model) } else { a.alias.clone() }
     let file = std.sys.Fs.read(a.model)?
     let options = chat_options(a)?
-    let engine = bllama.server.Engine.load(move file, name, a.ctx, a.context_shift, move options, bllama.strftime.Moment.now()) catch {
+    let engine = llama.blood.server.Engine.load(move file, name, a.ctx, a.context_shift, move options, llama.blood.strftime.Moment.now()) catch {
         why => fail Failure { message: "cannot load the model: $why" }
     }
     if !a.mmproj.is_empty() {
         let marker = media_marker()?
         let mmproj = std.sys.Fs.read(a.mmproj)?
-        engine.add_senses(move mmproj, marker, bllama.crew.threads(a.threads, std.tasks.Tasks.width())) catch {
+        engine.add_senses(move mmproj, marker, llama.blood.crew.threads(a.threads, std.tasks.Tasks.width())) catch {
             why => fail Failure { message: "cannot load the model in --mmproj: $why" }
         }
     }
@@ -182,7 +182,7 @@ fn load(a: Args) -> bllama.server.Engine needs { std.sys.Fs, std.sys.Clock, std.
     engine.embedder.normalize = a.embd_normalize
     if a.embd_normalize < -1 || a.embd_normalize > 2147483647 { fail Failure { message: "--embd-normalize must be from -1 to 2147483647" } }
     if !a.pooling.is_empty() {
-        let .Some(pooling) = bllama.server.Pooling.named(a.pooling) else { fail Failure { message: "--pooling must be none, mean, cls, last or rank" } }
+        let .Some(pooling) = llama.blood.server.Pooling.named(a.pooling) else { fail Failure { message: "--pooling must be none, mean, cls, last or rank" } }
         engine.embedder.pooling = pooling
         engine.embedder.ranks = pooling == .Rank
     }
@@ -196,16 +196,16 @@ fn load(a: Args) -> bllama.server.Engine needs { std.sys.Fs, std.sys.Clock, std.
     engine
 }
 
-fn run(a: Args, engine: bllama.server.Engine, signals: std.sys.SignalWatcher) -> ()
+fn run(a: Args, engine: llama.blood.server.Engine, signals: std.sys.SignalWatcher) -> ()
 needs {
     std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs,
-    std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
+    std.tasks.Tasks, http.SseHub, llama.blood.backend.ComputeBackend,
 } fails { std.sys.IoError, Failure } {
     if a.queue > 1024 { fail Failure { message: "--queue must be at most 1024" } }
     if a.timeout == 0 || a.timeout > 86400 { fail Failure { message: "--timeout must be from 1 to 86400" } }
     if a.cache_ram < -1 || a.cache_ram > 2147483647 { fail Failure { message: "--cache-ram must be from -1 to 2147483647" } }
     if !(a.slot_prompt_similarity >= 0.0 && a.slot_prompt_similarity <= 1.0) { fail Failure { message: "--slot-prompt-similarity must be from 0 to 1" } }
-    let room: bllama.server.Room = if a.cache_ram == 0 { .Nothing } else if a.cache_ram < 0 { .Tokens(engine.ctx) } else { .Bytes(a.cache_ram.to_u64() * 1048576) }
+    let room: llama.blood.server.Room = if a.cache_ram == 0 { .Nothing } else if a.cache_ram < 0 { .Tokens(engine.ctx) } else { .Bytes(a.cache_ram.to_u64() * 1048576) }
     let max_body = if a.max_body > 0 { a.max_body } else if a.mmproj.is_empty() { 1048576u64 } else { 67108864u64 }
     let options = Options {
         port: a.port, slots: a.parallel, queue: a.queue, timeout_ns: a.timeout * SECOND, max_body,
@@ -214,7 +214,7 @@ needs {
     if !a.slot_save_path.is_empty() { let _ = std.sys.Fs.list(a.slot_save_path) catch { _ => fail Failure { message: "--slot-save-path must be a directory that exists" } } }
     let (server, handle) = bind(options)?
     defer handle.release()
-    std.sys.Stdio.eprintln("bllama-server: ${engine.name} is ready on http://127.0.0.1:${handle.port()}")
+    std.sys.Stdio.eprintln("llama-blood-server: ${engine.name} is ready on http://127.0.0.1:${handle.port()}")
     serve(engine, options, move server, handle, signals) catch {
         std.sys.IoError { kind, .. } => fail Failure { message: "the server stopped: $kind" },
         _ => fail Failure { message: "the server could not start" },

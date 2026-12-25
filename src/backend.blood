@@ -1,35 +1,35 @@
 /// Math kernels behind a replaceable service: Checklist Items #6 and #7.
 ///
 /// Every kernel rounds exactly as ggml's CPU backend does on x86-64 with AVX2, one token at a time.
-namespace bllama.backend
+namespace llama.blood.backend
 
 pub shareable service ComputeBackend {
     /// Multiplies the matrix `m` in `file` with each of the `count` vectors in `x`, which follow each
     /// other, as do the results in `out`. `scratch` can be reused for any call.
-    fn matmul(mut out: [f32], mut scratch: Vec<bllama.quant.Activations>, file: [u8], m: bllama.weights.Matrix, x: [f32], count: u64) -> ()
+    fn matmul(mut out: [f32], mut scratch: Vec<llama.blood.quant.Activations>, file: [u8], m: llama.blood.weights.Matrix, x: [f32], count: u64) -> ()
     /// Rotates adjacent pairs in every `head_dim`-long run of `x` by `pos` positions.
-    fn rope(mut x: [f32], pos: i64, head_dim: u64, rope: bllama.backend.Rope) -> ()
+    fn rope(mut x: [f32], pos: i64, head_dim: u64, rope: llama.blood.backend.Rope) -> ()
     /// `Group.project` for each group of a batch, possibly at the same time.
     fn project(
-        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
-        rope: bllama.backend.Rope, start: u64,
+        mut groups: [llama.blood.model.Group], file: [u8], w: llama.blood.model.Layer, c: llama.blood.model.Config,
+        rope: llama.blood.backend.Rope, start: u64,
     ) -> ()
     /// `Group.attend` and `Group.finish` for each group of a batch, possibly at the same time. `cache` holds
     /// the layer's heads and stays as it is, but may be lent to other threads meanwhile.
     fn finish(
-        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
-        mut cache: [bllama.backend.HeadCache], reach: [bllama.backend.Reach],
+        mut groups: [llama.blood.model.Group], file: [u8], w: llama.blood.model.Layer, c: llama.blood.model.Config,
+        mut cache: [llama.blood.backend.HeadCache], reach: [llama.blood.backend.Reach],
     ) -> ()
     /// Runs a batch through as many of the first layers as this backend does all by itself, and returns how many that is. Their
     /// keys and values are in `cache` then, and the vectors in the groups' `x`. If `logits` has room, which needs a batch of one,
     /// this can also do the last matrix, and returns one more than there are layers. After 0, nothing has changed.
     fn layers(
-        m: bllama.model.Model, file: [u8], mut groups: [bllama.model.Group], mut cache: [bllama.backend.HeadCache],
-        rope: bllama.backend.Rope, batch: bllama.model.Batch, mut logits: [f32],
+        m: llama.blood.model.Model, file: [u8], mut groups: [llama.blood.model.Group], mut cache: [llama.blood.backend.HeadCache],
+        rope: llama.blood.backend.Rope, batch: llama.blood.model.Batch, mut logits: [f32],
     ) -> u64
     /// Runs all layers of a vision or audio model if this backend does that all by itself, and returns whether it did. If not,
     /// `x` hasn't changed.
-    fn tower(t: bllama.vision.Tower, file: [u8], mut x: [f32]) -> bool
+    fn tower(t: llama.blood.vision.Tower, file: [u8], mut x: [f32]) -> bool
 }
 
 /// How a vector is divided among attention heads.
@@ -42,11 +42,11 @@ pub struct Heads {
     pub value_dim: u64,
     /// What scores are multiplied by.
     pub scale: f32,
-    /// See `bllama.model.Config.score_cap`.
+    /// See `llama.blood.model.Config.score_cap`.
     pub cap: f32,
-    /// See `bllama.model.Config.score_squeeze`.
+    /// See `llama.blood.model.Config.score_squeeze`.
     pub squeeze: f32,
-    /// See `bllama.model.Config.tilt`.
+    /// See `llama.blood.model.Config.tilt`.
     pub tilt: f32,
 }
 
@@ -55,8 +55,8 @@ pub fn Heads.slope(heads: Heads, h: u64) -> f32 {
     if heads.tilt == 0.0 { return 0.0 }
     let whole: u64 = 1
     while whole * 2 <= heads.count { whole *= 2 }
-    if h < whole { return bllama.mathf.pow(bllama.mathf.pow(2.0, -heads.tilt / whole.to_f32()), (h + 1).to_f32()) }
-    bllama.mathf.pow(bllama.mathf.pow(2.0, -(heads.tilt / 2.0f32) / whole.to_f32()), (2 * (h - whole) + 1).to_f32())
+    if h < whole { return llama.blood.mathf.pow(llama.blood.mathf.pow(2.0, -heads.tilt / whole.to_f32()), (h + 1).to_f32()) }
+    llama.blood.mathf.pow(llama.blood.mathf.pow(2.0, -(heads.tilt / 2.0f32) / whole.to_f32()), (2 * (h - whole) + 1).to_f32())
 }
 
 /// How positions turn a head's values.
@@ -93,50 +93,50 @@ const ROWS_IN_CACHE: u64 = 12288
 
 /// `ComputeBackend.matmul` on the calling thread.
 pub fn multiply(
-    mut out: [f32], mut scratch: Vec<bllama.quant.Activations>, file: [u8], m: bllama.weights.Matrix, x: [f32], count: u64,
+    mut out: [f32], mut scratch: Vec<llama.blood.quant.Activations>, file: [u8], m: llama.blood.weights.Matrix, x: [f32], count: u64,
 ) {
     let rows = out.len() / count
     let cols = x.len() / count
-    if m.batched && bllama.vision.takes_batch(m.kind, rows) {
-        bllama.vision.multiply_batch(mut out, bllama.weights.bytes(file, m.span), m.kind, x, cols)
+    if m.batched && llama.blood.vision.takes_batch(m.kind, rows) {
+        llama.blood.vision.multiply_batch(mut out, llama.blood.weights.bytes(file, m.span), m.kind, x, cols)
         return
     }
-    let tiles = count / bllama.quant.TILE
+    let tiles = count / llama.blood.quant.TILE
     // Whatever doesn't fill a tile goes one vector at a time, after the tiles.
-    let alone = tiles * bllama.quant.TILE
-    while scratch.len() < tiles + count - alone { scratch.push(bllama.quant.Activations.new()) }
+    let alone = tiles * llama.blood.quant.TILE
+    while scratch.len() < tiles + count - alone { scratch.push(llama.blood.quant.Activations.new()) }
     for t in 0..tiles {
-        let from = t * bllama.quant.TILE * cols
-        scratch[t].set_many(m.kind, x[from..from + bllama.quant.TILE * cols], bllama.quant.TILE)
+        let from = t * llama.blood.quant.TILE * cols
+        scratch[t].set_many(m.kind, x[from..from + llama.blood.quant.TILE * cols], llama.blood.quant.TILE)
     }
     for k in alone..count { scratch[tiles + k - alone].set(m.kind, x[k * cols..(k + 1) * cols]) }
-    let w = bllama.weights.bytes(file, m.span)
+    let w = llama.blood.weights.bytes(file, m.span)
     let row_bytes = w.len() / rows
     let interleaved = m.interleaved
     // Taking a tile to a few rows before the next tile keeps both in the CPU's first cache. All tiles
     // together would fill it.
-    let unpack = tiles > 1 && bllama.quant.is_unpackable(m.kind, interleaved)
+    let unpack = tiles > 1 && llama.blood.quant.is_unpackable(m.kind, interleaved)
     let few = std.num.max(1u64, ROWS_IN_CACHE / (if unpack { cols * 2 } else { row_bytes }))
-    let unpacked = bllama.quant.Unpacked.new()
-    let threes = tiles > 0 && bllama.quant.takes_three(m.kind)
-    if threes { few = (few + bllama.quant.THREE - 1) / bllama.quant.THREE * bllama.quant.THREE }
+    let unpacked = llama.blood.quant.Unpacked.new()
+    let threes = tiles > 0 && llama.blood.quant.takes_three(m.kind)
+    if threes { few = (few + llama.blood.quant.THREE - 1) / llama.blood.quant.THREE * llama.blood.quant.THREE }
     let start: u64 = 0
     while start < rows {
         let end = std.num.min(rows, start + few)
         if unpack { unpacked.set(m.kind, w[start * row_bytes..end * row_bytes], row_bytes) }
         for t in 0..tiles {
             let next = start
-            while threes && next + bllama.quant.THREE <= end {
-                let twelve = scratch[t].dot_three(m.kind, w[next * row_bytes..(next + bllama.quant.THREE) * row_bytes])
-                for i in 0..bllama.quant.THREE * bllama.quant.TILE {
-                    out[(t * bllama.quant.TILE + i % bllama.quant.TILE) * rows + next + i / bllama.quant.TILE] = twelve[i]
+            while threes && next + llama.blood.quant.THREE <= end {
+                let twelve = scratch[t].dot_three(m.kind, w[next * row_bytes..(next + llama.blood.quant.THREE) * row_bytes])
+                for i in 0..llama.blood.quant.THREE * llama.blood.quant.TILE {
+                    out[(t * llama.blood.quant.TILE + i % llama.blood.quant.TILE) * rows + next + i / llama.blood.quant.TILE] = twelve[i]
                 }
-                next += bllama.quant.THREE
+                next += llama.blood.quant.THREE
             }
             for r in next..end {
                 let four = if unpack { scratch[t].dot_unpacked(m.kind, unpacked, r - start) }
                     else { scratch[t].dot_many(m.kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes]) }
-                for i in 0..bllama.quant.TILE { out[(t * bllama.quant.TILE + i) * rows + r] = four[i] }
+                for i in 0..llama.blood.quant.TILE { out[(t * llama.blood.quant.TILE + i) * rows + r] = four[i] }
             }
         }
         for k in alone..count {
@@ -149,7 +149,7 @@ pub fn multiply(
 }
 
 /// Scaled dot-product attention of one layer. `q` and `out` hold one vector per token, and `reach`
-/// says which cells of the cache each token looks at. `sinks` has a score for each head, or nothing: see `bllama.model.Layer.sinks`.
+/// says which cells of the cache each token looks at. `sinks` has a score for each head, or nothing: see `llama.blood.model.Layer.sinks`.
 pub fn attend(mut out: [f32], q: [f32], cache: [HeadCache], heads: Heads, sinks: [f32], reach: [Reach]) {
     let (dim, width) = (heads.count * heads.dim, heads.count * heads.value_dim)
     let shared = heads.count / heads.kv_count
@@ -184,12 +184,12 @@ pub fn attend_batch(mut out: [f32], q: [f32], cache: [HeadCache], heads: Heads, 
         for h in 0..heads.count {
             let held: view HeadCache = cache[h / shared]
             let some = q[i * dim + h * heads.dim..i * dim + (h + 1) * heads.dim]
-            if heads.count == 1 { for t in 0..r.cells { scores[t] = bllama.vision.dot_single(some, held.keys[t * heads.dim..(t + 1) * heads.dim]) } }
+            if heads.count == 1 { for t in 0..r.cells { scores[t] = llama.blood.vision.dot_single(some, held.keys[t * heads.dim..(t + 1) * heads.dim]) } }
             else { for t in 0..r.cells { scores[t] = dot(some, held.keys[t * heads.dim..(t + 1) * heads.dim]) } }
             weigh(mut scores, r, heads, heads.slope(h), if sinks.is_empty() { .None } else { .Some(sinks[h]) })
             let at = i * wide + h * heads.value_dim
             let values = held.values[0..r.cells * heads.value_dim]
-            if heads.value_dim % 4 == 0 { bllama.vision.mix_batch(mut out[at..at + heads.value_dim], scores, values) }
+            if heads.value_dim % 4 == 0 { llama.blood.vision.mix_batch(mut out[at..at + heads.value_dim], scores, values) }
             else { mix(mut out[at..at + heads.value_dim], scores, values) }
         }
     }
@@ -215,7 +215,7 @@ pub fn normalize(mut out: [f32], x: [f32], w: [u8], eps: f32) {
     for v in x { sum += (v * v).to_f64() }
     let mean = (sum / x.len().to_f64()).to_f32()
     let scale = 1.0f32 / std.f32.sqrt(mean + eps)
-    for i in 0..x.len() { out[i] = x[i] * scale * bllama.quant.f32_le(w, i * 4) }
+    for i in 0..x.len() { out[i] = x[i] * scale * llama.blood.quant.f32_le(w, i * 4) }
 }
 
 /// `normalize` for a vector that is replaced by its result.
@@ -224,7 +224,7 @@ pub fn normalize_in_place(mut x: [f32], w: [u8], eps: f32) {
     for v in x { sum += (v * v).to_f64() }
     let mean = (sum / x.len().to_f64()).to_f32()
     let scale = 1.0f32 / std.f32.sqrt(mean + eps)
-    for i in 0..x.len() { x[i] = x[i] * scale * bllama.quant.f32_le(w, i * 4) }
+    for i in 0..x.len() { x[i] = x[i] * scale * llama.blood.quant.f32_le(w, i * 4) }
 }
 
 /// Moves `x`'s mean to 0 and its variance to 1.
@@ -237,7 +237,7 @@ pub fn center(mut x: [f32], eps: f32) {
     while i + 8 <= x.len() {
         let v = std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, i), std.simd.f32x8.splat(mean))
         std.simd.f32x8.store_slice(v, mut x, i)
-        squares += bllama.mathf.sum8(std.simd.f32x8.mul(v, v).to_array()).to_f64()
+        squares += llama.blood.mathf.sum8(std.simd.f32x8.mul(v, v).to_array()).to_f64()
         i += 8
     }
     while i < x.len() {
@@ -251,12 +251,12 @@ pub fn center(mut x: [f32], eps: f32) {
 
 /// `ComputeBackend.rope` for any target.
 pub fn rotate(mut x: [f32], pos: i64, head_dim: u64, rope: Rope) {
-    let step = bllama.mathf.pow(rope.base, -2.0f32 / rope.dims.to_f32())
+    let step = llama.blood.mathf.pow(rope.base, -2.0f32 / rope.dims.to_f32())
     let (near, far) = if rope.split { (1u64, rope.dims / 2) } else { (2u64, 1u64) }
     let magnitude = rope.stretch()
     let angle = pos.to_f32()
     for pair in 0..rope.dims / 2 {
-        let (sin, cos) = bllama.mathf.sin_cos(rope.turned(angle, pair))
+        let (sin, cos) = llama.blood.mathf.sin_cos(rope.turned(angle, pair))
         if magnitude != 1.0 {
             sin *= magnitude
             cos *= magnitude
@@ -275,7 +275,7 @@ pub fn rotate(mut x: [f32], pos: i64, head_dim: u64, rope: Rope) {
 /// How much longer a rotation makes its vector.
 fn Rope.stretch(r: Rope) -> f32 {
     if r.yarn.is_none() { return r.magnitude }
-    r.magnitude * std.f32.fma(0.1, bllama.mathf.log(1.0f32 / r.scale), 1.0)
+    r.magnitude * std.f32.fma(0.1, llama.blood.mathf.log(1.0f32 / r.scale), 1.0)
 }
 
 pub fn Rope.stretches(r: Rope) -> bool { r.stretch() != 1.0 }
@@ -298,24 +298,24 @@ pub fn Rope.set_yarn(mut r: Rope, original: u64, fast: f32, slow: f32, evens: f3
     let high = std.f32.ceil(corrected(n, original.to_f32(), slow, r.base))
     r.yarn = .Some((std.f32.max(0.0, low), std.f32.min(n - 1.0, high)))
     let factor = 1.0f32 / r.scale
-    let grown = 0.1f32 * bllama.mathf.log(factor) + 1.0f32
+    let grown = 0.1f32 * llama.blood.mathf.log(factor) + 1.0f32
     let wanted = if factor <= 1.0 { 1.0f32 } else { grown }
-    if evens != 0.0 && factor > 1.0 { wanted /= 0.1f32 * evens * bllama.mathf.log(factor) + 1.0f32 }
+    if evens != 0.0 && factor > 1.0 { wanted /= 0.1f32 * evens * llama.blood.mathf.log(factor) + 1.0f32 }
     r.magnitude = wanted * (1.0f32 / grown) * r.magnitude
 }
 
 /// The pair that makes `turns` turns in `original` positions.
 fn corrected(n: f32, original: f32, turns: f32, base: f32) -> f32 {
-    n * bllama.mathf.log(original / (turns * 2.0f32 * 3.14159274f32)) / (2.0f32 * bllama.mathf.log(base))
+    n * llama.blood.mathf.log(original / (turns * 2.0f32 * 3.14159274f32)) / (2.0f32 * llama.blood.mathf.log(base))
 }
 
 /// Multiplies every value by `by` and keeps it between -1 and 1, then multiplies it by `cap`.
-pub fn soften(mut x: [f32], by: f32, cap: f32) { for v in mut x { v = bllama.mathf.tanh(v * by) * cap } }
+pub fn soften(mut x: [f32], by: f32, cap: f32) { for v in mut x { v = llama.blood.mathf.tanh(v * by) * cap } }
 
 /// What a gate for attention lets through, which `softens` as ggml's softplus does or is a sigmoid. Each of its numbers is for `each` values.
 pub fn let_through(mut x: [f32], gate: [f32], each: u64, softens: bool) {
     for i in 0..gate.len() {
-        let by = if softens { bllama.mathf.softplus(gate[i]) } else { 1.0f32 / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - gate[i])) }
+        let by = if softens { llama.blood.mathf.softplus(gate[i]) } else { 1.0f32 / (1.0f32 + llama.blood.mathf.libm_exp(0.0f32 - gate[i])) }
         for j in i * each..(i + 1) * each { x[j] *= by }
     }
 }
@@ -331,7 +331,7 @@ pub fn gate_limited(mut gate: [f32], up: [f32], limit: f32) {
 pub fn gate_limited_early(mut gate: [f32], up: [f32], limit: f32) {
     for i in 0..gate.len() {
         let g = std.f32.min(gate[i], limit)
-        gate[i] = g / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - g)) * std.f32.min(std.f32.max(up[i], -limit), limit)
+        gate[i] = g / (1.0f32 + llama.blood.mathf.libm_exp(0.0f32 - g)) * std.f32.min(std.f32.max(up[i], -limit), limit)
     }
 }
 
@@ -346,10 +346,10 @@ pub fn level(mut x: [f32]) -> f32 {
 }
 
 /// Which power of 2 `level` divides by if `most` is the largest number.
-fn level_step(most: f32) -> f32 { std.f32.min(std.f32.max(std.f32.ceil(bllama.mathf.log(most * 0.0009765625) * 1.4426950408889634), 0.0), 127.0) }
+fn level_step(most: f32) -> f32 { std.f32.min(std.f32.max(std.f32.ceil(llama.blood.mathf.log(most * 0.0009765625) * 1.4426950408889634), 0.0), 127.0) }
 
 /// That power, like llama.cpp rounds it.
-pub fn level_by(step: f32) -> f32 { bllama.mathf.libm_exp(step * 0.6931471805599453) }
+pub fn level_by(step: f32) -> f32 { llama.blood.mathf.libm_exp(step * 0.6931471805599453) }
 
 /// The largest number for each step up to 127 with which `level_step` goes no further.
 pub fn level_ends() -> Vec<f32> {
@@ -375,7 +375,7 @@ pub fn gelu_table() -> Vec<u16> {
     for bits in 0..65536u32 {
         let x = std.f16.from_bits(bits.to_u16()).to_f32()
         let inner = 0.797884583f32 * x * std.f32.fma(0.044715f32 * x, x, 1.0)
-        table.push((0.5f32 * x * (1.0f32 + bllama.mathf.tanh(inner))).to_f16().to_bits())
+        table.push((0.5f32 * x * (1.0f32 + llama.blood.mathf.tanh(inner))).to_f16().to_bits())
     }
     table
 }
@@ -402,7 +402,7 @@ pub fn gate_gelu(mut gate: [f32], up: [f32], table: [u16]) {
 pub fn gate_exact_gelu(mut gate: [f32], up: [f32]) { for i in 0..gate.len() { gate[i] = exact_gelu(gate[i]) * up[i] } }
 
 /// ggml's `ggml_vec_gelu_erf_f32` for one value.
-pub fn exact_gelu(x: f32) -> f32 { 0.5f32 * x * (1.0f32 + bllama.mathf.erf(x * 0.70710678118654752440)) }
+pub fn exact_gelu(x: f32) -> f32 { 0.5f32 * x * (1.0f32 + llama.blood.mathf.erf(x * 0.70710678118654752440)) }
 
 /// Squares what is positive and turns the rest into 0.
 pub fn square_positive(mut x: [f32]) {
@@ -416,11 +416,11 @@ pub fn gate_silu(mut gate: [f32], up: [f32]) {
     while i < whole {
         let g: [f32; 8] = [0.0; 8]
         for k in 0..8u64 { g[k] = 0.0f32 - gate[i + k] }
-        let e = bllama.mathf.exp8(g)
+        let e = llama.blood.mathf.exp8(g)
         for k in 0..8u64 { gate[i + k] = gate[i + k] / (1.0f32 + e[k]) * up[i + k] }
         i += 8
     }
-    for j in whole..gate.len() { gate[j] = gate[j] / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - gate[j])) * up[j] }
+    for j in whole..gate.len() { gate[j] = gate[j] / (1.0f32 + llama.blood.mathf.libm_exp(0.0f32 - gate[j])) * up[j] }
 }
 
 /// Attention for one head over `scores.len()` cache cells. `slope` is what a distance of 1 takes off its scores.
@@ -466,7 +466,7 @@ pub fn mix(mut out: [f32], scores: [f32], values: [f32]) {
             let score = std.simd.f32x8.splat(scores[t])
             let row = values[t * stride + start..t * stride + start + width * 8]
             let base = t % 32 * MIX_WIDTH
-            for k in 0..width { acc[base + k] = bllama.fma.x8(score, std.simd.f32x8.load_slice(row, k * 8), acc[base + k]) }
+            for k in 0..width { acc[base + k] = llama.blood.fma.x8(score, std.simd.f32x8.load_slice(row, k * 8), acc[base + k]) }
         }
         for k in 0..width {
             let totals: [simd<f32, 8>; 32] = [acc[k]; 32]
@@ -478,7 +478,7 @@ pub fn mix(mut out: [f32], scores: [f32], values: [f32]) {
     for d in whole..out.len() {
         let acc: [simd<f32, 8>; 32] = [std.simd.f32x8.splat(0.0); 32]
         for t in 0..scores.len() {
-            acc[t % 32] = bllama.fma.x8(
+            acc[t % 32] = llama.blood.fma.x8(
                 std.simd.f32x8.splat(scores[t]), std.simd.f32x8.splat(values[t * stride + d]), acc[t % 32])
         }
         out[d] = std.simd.f32x8.lane(sum_totals(acc), 0)
@@ -511,23 +511,23 @@ pub fn softmax_beside(mut x: [f32], padded: bool, sink: Option<f32>) {
         let group: [f32; 8] = [0.0; 8]
         if x.len() - start >= 8 {
             for k in 0..8u64 { group[k] = x[start + k] - max }
-            group = bllama.mathf.exp8(group)
+            group = llama.blood.mathf.exp8(group)
             for k in 0..8u64 { x[start + k] = group[k] }
         } else {
             for k in 0..x.len() - start {
                 let v = x[start + k] - max
-                group[k] = if padded { bllama.mathf.exp(v) } else { bllama.mathf.libm_exp(v) }
+                group[k] = if padded { llama.blood.mathf.exp(v) } else { llama.blood.mathf.libm_exp(v) }
                 x[start + k] = group[k]
             }
         }
         if x.len() - start >= 8 || padded {
-            sum += bllama.mathf.sum8(group).to_f64()
+            sum += llama.blood.mathf.sum8(group).to_f64()
         } else {
             for v in group { sum += v.to_f64() }
         }
         start += 8
     }
-    if sink is .Some(s) { sum += bllama.mathf.libm_exp(s - max).to_f64() }
+    if sink is .Some(s) { sum += llama.blood.mathf.libm_exp(s - max).to_f64() }
     let scale = (1.0f64 / sum).to_f32()
     for v in mut x { v *= scale }
 }
@@ -538,7 +538,7 @@ pub struct Curve { pub below: f32, pub above: f32, pub slope: f32, pub cap: f32 
 
 pub fn bend_along(mut x: [f32], c: Curve) {
     for v in mut x {
-        v = if v > 0.0 { std.f32.fma(c.above * v, v, c.slope * v) } else { std.f32.fma(bllama.mathf.expm1(std.f32.min(v, c.cap)) - v, c.below, c.slope * v) }
+        v = if v > 0.0 { std.f32.fma(c.above * v, v, c.slope * v) } else { std.f32.fma(llama.blood.mathf.expm1(std.f32.min(v, c.cap)) - v, c.below, c.slope * v) }
     }
 }
 
@@ -547,7 +547,7 @@ pub fn gate_capped(mut gate: [f32], up: [f32]) {
     for i in 0..gate.len() {
         let x = std.f32.min(gate[i], 7.0)
         let y = std.f32.min(std.f32.max(up[i], -7.0), 7.0)
-        gate[i] = x / (1.0f32 + bllama.mathf.libm_exp(1.702f32 * -x)) * (y + 1.0f32)
+        gate[i] = x / (1.0f32 + llama.blood.mathf.libm_exp(1.702f32 * -x)) * (y + 1.0f32)
     }
 }
 
@@ -559,11 +559,11 @@ pub fn dot(a: [f32], b: [f32]) -> f32 {
     while i < whole {
         for k in 0..4u64 {
             let at = i + k * 8
-            s[k] = bllama.fma.x8(std.simd.f32x8.load_slice(a, at), std.simd.f32x8.load_slice(b, at), s[k])
+            s[k] = llama.blood.fma.x8(std.simd.f32x8.load_slice(a, at), std.simd.f32x8.load_slice(b, at), s[k])
         }
         i += 32
     }
-    let total = bllama.quant.sum_vectors(s[0], s[1], s[2], s[3])
-    for j in whole..a.len() { total = bllama.quant.add_last(total, a[j], b[j], j < a.len() / 4 * 4) }
+    let total = llama.blood.quant.sum_vectors(s[0], s[1], s[2], s[3])
+    for j in whole..a.len() { total = llama.blood.quant.add_last(total, a[j], b[j], j < a.len() / 4 * 4) }
     total
 }

@@ -1,7 +1,7 @@
 /// The small endpoints: tokens and prompts without a reply, and what the server says about itself.
 ///
 /// Follows `server_routes::init_routes` in llama.cpp's `tools/server/server-context.cpp`.
-namespace bllama.server
+namespace llama.blood.server
 
 /// What C++ says about a token outside the vocabulary.
 fn out_of_range(id: i64, count: u64) -> ApiError {
@@ -29,7 +29,7 @@ pub fn Engine.tokenize(e: Engine, body: [u8]) -> str fails { ApiError } {
                 continue
             }
             let piece = e.piece_of(id)?
-            let shown = try { bllama.json.quoted(std.text.from_utf8_slice(piece)?) } catch { _ => {
+            let shown = try { llama.blood.json.quoted(std.text.from_utf8_slice(piece)?) } catch { _ => {
                 let bytes: Vec<str> = []
                 for b in piece { bytes.push("$b") }
                 list_of(bytes)
@@ -57,19 +57,19 @@ pub fn Engine.detokenize(e: Engine, body: [u8]) -> str fails { ApiError } {
 }
 
 /// The reply to `POST /apply-template`: the prompt that a chat request would run.
-pub fn Engine.prompt_json(e: Engine, body: [u8], now: bllama.strftime.Moment) -> str fails { ApiError } {
+pub fn Engine.prompt_json(e: Engine, body: [u8], now: llama.blood.strftime.Moment) -> str fails { ApiError } {
     let c = e.read_chat(read_body(body)?, now)?
-    "{\"prompt\":${quoted_bytes(bllama.template.whole(c.format.prompt))}}"
+    "{\"prompt\":${quoted_bytes(llama.blood.template.whole(c.format.prompt))}}"
 }
 
 /// The number of tokens in the prompt of a chat request.
-pub fn Engine.count_json(e: Engine, shape: Shape, body: [u8], now: bllama.strftime.Moment) -> str fails { ApiError } {
+pub fn Engine.count_json(e: Engine, shape: Shape, body: [u8], now: llama.blood.strftime.Moment) -> str fails { ApiError } {
     let c = e.read_chat(chat_body(shape, body)?, now)?
     let count = (e.tokens_of(c) catch { why => fail internal(why.message) }).tokens.len()
     "{\"input_tokens\":$count${if shape == .Messages { "" } else { ",\"object\":\"response.input_tokens\"" }}}"
 }
 
-/// The reply to `POST /lora-adapters`. bllama loads none, so like llama-server without any it ignores the scales.
+/// The reply to `POST /lora-adapters`. llama.blood loads none, so like llama-server without any it ignores the scales.
 pub fn set_adapters(body: [u8]) -> str fails { ApiError } {
     let values = read_body(body)?
     if !(values is .List(_)) { fail invalid("Request body must be an array") }
@@ -98,17 +98,17 @@ pub fn hurry(mut seats: Vec<Seat>, id: str) -> str {
 
 /// The reply to `GET /props`. `slots` is how many requests run at once, and `metrics` whether `/metrics` is on.
 pub fn Engine.props_json(e: Engine, slots: u64, metrics: bool) -> str {
-    let t: view bllama.template.Templates = e.templates
+    let t: view llama.blood.template.Templates = e.templates
     let caps = t.caps()
-    let name = bllama.json.quoted(e.name)
+    let name = llama.blood.json.quoted(e.name)
     let out = "{\"default_generation_settings\":{\"params\":${default_settings()},\"n_ctx\":${e.ctx}},\"total_slots\":$slots,"
-    out.push("\"model_alias\":$name,\"model_ftype\":${bllama.json.quoted(file_type_name(gguf.get_u32(e.file, "general.file_type")))},")
+    out.push("\"model_alias\":$name,\"model_ftype\":${llama.blood.json.quoted(file_type_name(gguf.get_u32(e.file, "general.file_type")))},")
     let allowed = e.allowed()
     let marker = if e.senses.is_some() { allowed.marker.clone() } else { "<__media__>" }
     // Not the whole path, which is nobody's business.
-    out.push("\"model_path\":$name,\"modalities\":{\"vision\":${allowed.images},\"video\":false,\"audio\":${allowed.sound}},\"media_marker\":${bllama.json.quoted(marker)},")
+    out.push("\"model_path\":$name,\"modalities\":{\"vision\":${allowed.images},\"video\":false,\"audio\":${allowed.sound}},\"media_marker\":${llama.blood.json.quoted(marker)},")
     out.push("\"endpoint_slots\":true,\"endpoint_props\":false,\"endpoint_metrics\":$metrics,\"ui\":false,\"ui_settings\":{},")
-    out.push("\"chat_template\":${bllama.json.quoted(bllama.jinja.tidy(t.source))},\"chat_template_caps\":{")
+    out.push("\"chat_template\":${llama.blood.json.quoted(llama.blood.jinja.tidy(t.source))},\"chat_template_caps\":{")
     let all = [
         ("object_arguments", caps.object_arguments), ("parallel_tool_calls", caps.parallel_tool_calls), ("preserve_reasoning", caps.preserve_reasoning),
         ("reasoning_effort", caps.reasoning_effort), ("string_content", caps.string_content), ("system_role", caps.system_role),
@@ -118,7 +118,7 @@ pub fn Engine.props_json(e: Engine, slots: u64, metrics: bool) -> str {
     out.push("\"reasoning_effort_levels\":${quoted_list(caps.levels)},\"reasoning_effort_rejected\":${quoted_list(caps.rejected)}},")
     out.push("\"bos_token\":${e.special_json(e.tokenizer.bos)},\"eos_token\":${e.special_json(e.tokenizer.eos)},")
     out.push("\"build_info\":\"$FINGERPRINT\",\"is_sleeping\":false,\"cors_proxy_enabled\":false")
-    if e.chat.jinja && !t.tool_source.is_empty() { out.push(",\"chat_template_tool_use\":${bllama.json.quoted(bllama.jinja.tidy(t.tool_source))}") }
+    if e.chat.jinja && !t.tool_source.is_empty() { out.push(",\"chat_template_tool_use\":${llama.blood.json.quoted(llama.blood.jinja.tidy(t.tool_source))}") }
     out.push("}")
     out
 }
@@ -197,12 +197,12 @@ pub fn Seat.json(s: Seat, ctx: u64) -> str {
 
 /// The settings of the reply at `index` of `job`, without what can be long.
 pub fn Engine.short_settings(e: Engine, job: Job, index: u64) -> str {
-    let f: view bllama.template.Format = job.turn.format
+    let f: view llama.blood.template.Format = job.turn.format
     let style = if e.chat.jinja && !job.shape.is_text() { f.style.name() } else { "Content-only" }
     job.request.settings_json(index, style, quoted_bytes(f.opening), .None)
 }
 
-/// The errors of what llama-server only does with other options or models, which bllama doesn't have.
+/// The errors of what llama-server only does with other options or models, which llama.blood doesn't have.
 pub fn unsupported_page(path: str) -> ApiError {
     unsupported(match path {
         "/metrics" => "This server does not support metrics endpoint. Start it with `--metrics`",

@@ -1,6 +1,6 @@
 /// Checklist Item #12: prompts run in batches, on any number of threads, give the same bits as one
 /// token at a time.
-namespace bllama.batch_tests
+namespace llama.blood.batch_tests
 
 /// How many tokens to run together. The next one runs alone, and its logits are compared.
 const PARTS: [u64; 8] = [1, 2, 31, 32, 33, 0, 64, 70]
@@ -8,10 +8,10 @@ const PARTS: [u64; 8] = [1, 2, 31, 32, 33, 0, 64, 70]
 /// Runs `parts` with a context shift, a truncation and a clear between them, so that batches also
 /// fill holes in the cache. Returns the bits of the logits after each part.
 fn play(file: [u8], ctx: u64, parts: [u64], together: bool) -> Vec<u32>
-needs { bllama.backend.ComputeBackend } fails { bllama.loader.LoadError, bllama.model.ModelError } {
-    let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
-    let s = bllama.model.Session.new(model.config, ctx)
-    let random = bllama.mt19937.Random.new(7)
+needs { llama.blood.backend.ComputeBackend } fails { llama.blood.loader.LoadError, llama.blood.model.ModelError } {
+    let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
+    let s = llama.blood.model.Session.new(model.config, ctx)
+    let random = llama.blood.mt19937.Random.new(7)
     let bits: Vec<u32> = []
     for i in 0..parts.len() {
         if i == 3 { s.shift(3, 20) }
@@ -27,26 +27,26 @@ needs { bllama.backend.ComputeBackend } fails { bllama.loader.LoadError, bllama.
     bits
 }
 
-fn play_shared(crew: bllama.crew.Crew, file: [u8], ctx: u64, parts: [u64]) -> Vec<u32>
-needs { std.tasks.Tasks } fails { bllama.loader.LoadError, bllama.model.ModelError } {
+fn play_shared(crew: llama.blood.crew.Crew, file: [u8], ctx: u64, parts: [u64]) -> Vec<u32>
+needs { std.tasks.Tasks } fails { llama.blood.loader.LoadError, llama.blood.model.ModelError } {
     scope {
         let helpers = fork { crew.help(file) }
         defer {
             crew.stop()
             move helpers.join_ok()
         }
-        provide { bllama.crew.Shared(crew) } { play(file, ctx, parts, true)? }
+        provide { llama.blood.crew.Shared(crew) } { play(file, ctx, parts, true)? }
     }
 }
 
 /// Compares batches on five threads, and on one if `alone` is set, with one token at a time.
 fn compare(name: str, ctx: u64, parts: [u64], alone: bool)
 needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.test.Asserts }
-fails { std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError } {
-    let file = bllama.testing_tests.model(name)?
-    let expected = provide { bllama.backend.SingleThread } { play(file, ctx, parts, false)? }
-    if alone { assert provide { bllama.backend.SingleThread } { play(file, ctx, parts, true)? } == expected }
-    let crew = bllama.crew.Crew.new(5)
+fails { std.sys.IoError, llama.blood.loader.LoadError, llama.blood.model.ModelError } {
+    let file = llama.blood.testing_tests.model(name)?
+    let expected = provide { llama.blood.backend.SingleThread } { play(file, ctx, parts, false)? }
+    if alone { assert provide { llama.blood.backend.SingleThread } { play(file, ctx, parts, true)? } == expected }
+    let crew = llama.blood.crew.Crew.new(5)
     defer crew.release()
     assert play_shared(crew, file, ctx, parts)? == expected
 }
@@ -89,14 +89,14 @@ test "batches of other architectures" {
 }
 
 test "a prompt longer than one batch" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { compare("stories15M-q8_0.gguf", 700, [bllama.model.BATCH + 5], false)? }
+    provide { std.sys.Host, std.tasks.PoolTasks } { compare("stories15M-q8_0.gguf", 700, [llama.blood.model.BATCH + 5], false)? }
 }
 
 test "a batch is refused as a whole" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
-        let file = bllama.testing_tests.model("stories15M-q8_0.gguf")?
-        let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
-        let s = bllama.model.Session.new(model.config, 4)
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
+        let file = llama.blood.testing_tests.model("stories15M-q8_0.gguf")?
+        let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
+        let s = llama.blood.model.Session.new(model.config, 4)
         let refused = try { model.feed(file, mut s, [1u32, 2, 3, 4, 5])?; false } catch { why => why == .ContextFull }
         assert refused && s.pos == 0
         let unknown = try { model.feed(file, mut s, [1u32, 32000])?; false } catch { why => why == .UnknownToken }

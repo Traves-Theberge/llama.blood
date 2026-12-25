@@ -4,10 +4,10 @@
 /// has left the window. That happens only after a context shift or a truncation, when the search for
 /// a cell starts again from the front. This follows its `find_slot` and `apply_ubatch` for one
 /// sequence fed one token at a time and a cache as large as the context (`swa_full`).
-namespace bllama.window
+namespace llama.blood.window
 
 pub struct Cells {
-    priv cells: Vec<bllama.kv.Cell>,
+    priv cells: Vec<llama.blood.kv.Cell>,
     /// How many positions a token sees, counting its own.
     priv window: u64,
     /// Whether it sees those since the last multiple of `window` instead.
@@ -20,8 +20,8 @@ pub struct Cells {
 }
 
 pub fn Cells.new(size: u64, window: u64) -> Cells {
-    let cells: Vec<bllama.kv.Cell> = Vec.with_capacity(size)
-    for _i in 0..size { cells.push(bllama.kv.EMPTY) }
+    let cells: Vec<llama.blood.kv.Cell> = Vec.with_capacity(size)
+    for _i in 0..size { cells.push(llama.blood.kv.EMPTY) }
     Cells { cells, window, chunks: false, head: 0, used: 0, moved: false }
 }
 
@@ -37,14 +37,14 @@ fn Cells.first_seen(c: Cells, pos: u64) -> u64 {
 }
 
 pub fn Cells.clear(mut c: Cells) {
-    for cell in mut c.cells { cell = bllama.kv.EMPTY }
+    for cell in mut c.cells { cell = llama.blood.kv.EMPTY }
     c.head = 0
     c.used = 0
     c.moved = false
 }
 
 /// Whether the first `n` positions are in the first cells, in order, with keys that owe no rotation.
-pub fn Cells.starts_with(c: Cells, n: u64) -> bool { bllama.kv.in_order(c.cells, n) }
+pub fn Cells.starts_with(c: Cells, n: u64) -> bool { llama.blood.kv.in_order(c.cells, n) }
 
 /// Forgets every position and takes the first `n`, whose keys and values are in the first cells.
 pub fn Cells.fill(mut c: Cells, n: u64) {
@@ -78,7 +78,7 @@ pub fn Cells.place(mut c: Cells, pos: u64) -> Option<u64> {
         if free {
             // The positions held must have no gap, so everything up to the lost one goes too.
             if old is .Some(p) { let _first = c.free(0, p + 1) }
-            c.cells[i] = bllama.kv.Cell { pos: .Some(pos), owed: 0 }
+            c.cells[i] = llama.blood.kv.Cell { pos: .Some(pos), owed: 0 }
             c.used += 1
             c.head = i + 1
             return .Some(i)
@@ -101,7 +101,7 @@ fn Cells.free(mut c: Cells, from: u64, to: u64) -> Option<u64> {
     for i in 0..c.cells.len() {
         let .Some(pos) = c.cells[i].pos else { continue }
         if pos < from || pos >= to { continue }
-        c.cells[i] = bllama.kv.EMPTY
+        c.cells[i] = llama.blood.kv.EMPTY
         c.used -= 1
         if first.is_none() { first = .Some(i) }
     }
@@ -122,7 +122,7 @@ pub fn Cells.shift(mut c: Cells, len: u64, keep: u64, discard: u64) {
     for cell in mut c.cells {
         let .Some(pos) = cell.pos else { continue }
         if pos < keep + by { continue }
-        cell = bllama.kv.Cell { pos: .Some(pos - by), owed: cell.owed + by }
+        cell = llama.blood.kv.Cell { pos: .Some(pos - by), owed: cell.owed + by }
         c.moved = true
     }
     c.head = 0
@@ -137,11 +137,11 @@ pub fn Cells.can_continue(c: Cells, len: u64) -> bool {
 }
 
 /// Runs of cells whose keys must now be rotated. With `still`, that includes those that did not move.
-pub fn Cells.settle(mut c: Cells, still: bool) -> Vec<bllama.kv.Turn> {
+pub fn Cells.settle(mut c: Cells, still: bool) -> Vec<llama.blood.kv.Turn> {
     if !c.moved { return [] }
     c.moved = false
     let end = c.end()
-    bllama.kv.turns(mut c.cells.slice_mut(0, end), still)
+    llama.blood.kv.turns(mut c.cells.slice_mut(0, end), still)
 }
 
 /// One past the last cell in use.

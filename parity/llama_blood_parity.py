@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-bllama_parity.py - Parity Verification & Reference Suite for bllama vs. llama.cpp
+llama_blood_parity.py - Parity Verification & Reference Suite for llama.blood vs. llama.cpp
 
 Zero external dependencies for core checks (Python 3.10+ stdlib only).
 Optional: `llama-cpp-python` is only imported when running `dump-ref`.
@@ -15,9 +15,9 @@ Subcommands:
   dump-ref         Capture golden prompt tokens, logits, and greedy outputs via llama-cpp-python
   dump-tokenizer   Capture llama.cpp token IDs and decoded bytes for tricky strings
   dump-kernels     Capture ggml's own row dot products for every supported tensor type
-  compare-logits   Compare bllama vs. reference logits (max diff, RMSE, cosine, KL, top-1)
-  compare-tokens   Compare bllama vs. reference token-ID sequences
-  parity-suite     Run many prompts through llama.cpp and bllama and compare every step
+  compare-logits   Compare llama.blood vs. reference logits (max diff, RMSE, cosine, KL, top-1)
+  compare-tokens   Compare llama.blood vs. reference token-ID sequences
+  parity-suite     Run many prompts through llama.cpp and llama.blood and compare every step
   text-suite       Compare JSON, schemas, grammars and chat templates with llama.cpp on random cases
   bench-suite      Compare speed with llama-bench, record it per commit and catch regressions
   verify-sse       Validate /v1/chat/completions SSE streaming schema on a running server
@@ -115,7 +115,7 @@ GGML_TYPES: dict[int, tuple[str, int, int]] = {
 }
 
 PARITY_TIERS: dict[str, dict[str, float]] = {
-    # Every logit has the same value. bllama reaches this for every supported tensor type.
+    # Every logit has the same value. llama.blood reaches this for every supported tensor type.
     "exact": {"max_abs_diff": 0.0, "kl_divergence": 1e-15, "top1_match_rate": 1.0, "cosine_sim": 1.0 - 1e-12},
     "f32": {
         "max_abs_diff": 1e-4,
@@ -527,7 +527,7 @@ def build_quant_vectors(seed: int = 20261223) -> dict[str, Any]:
         })
 
     return {
-        "schema": "bllama.quant_vectors.v1",
+        "schema": "llama.blood.quant_vectors.v1",
         "seed": seed,
         "reference": "ggml-org/ggml src/ggml-quants.c (Q4_0=18B, Q8_0=34B, Q4_K=144B, Q6_K=210B)",
         "fp16_to_f32": fp16_vectors,
@@ -981,9 +981,9 @@ def cmd_self_test(_args: argparse.Namespace) -> int:
 
     # 6. SSE validation
     sample_sse = [
-        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1766470000,"model":"bllama","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"}}]}',
+        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1766470000,"model":"llama.blood","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"}}]}',
         "",
-        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1766470000,"model":"bllama","choices":[{"index":0,"delta":{"content":"!"}}]}',
+        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1766470000,"model":"llama.blood","choices":[{"index":0,"delta":{"content":"!"}}]}',
         "",
         "data: [DONE]",
         "",
@@ -1097,7 +1097,7 @@ def cmd_dump_ref(args: argparse.Namespace) -> int:
         )
         return 2
 
-    # llama.cpp defaults to an F16 KV cache; bllama's is F32, so the reference must be too.
+    # llama.cpp defaults to an F16 KV cache; llama.blood's is F32, so the reference must be too.
     llm = Llama(
         model_path=args.model,
         n_ctx=args.n_ctx,
@@ -1108,7 +1108,7 @@ def cmd_dump_ref(args: argparse.Namespace) -> int:
     )
     prompt_tokens = llm.tokenize(args.prompt.encode("utf-8"), add_bos=True)
     llm.reset()
-    # One token per call, as bllama does; see cmd_parity_suite.
+    # One token per call, as llama.blood does; see cmd_parity_suite.
     for token in prompt_tokens:
         llm.eval([token])
     step0_logits = [float(v) for v in llm._scores[len(prompt_tokens) - 1]]
@@ -1619,7 +1619,7 @@ SAMPLER_SUITE: list[tuple[int, dict[str, Any]]] = [
 
 
 def cmd_sampler_suite(args: argparse.Namespace) -> int:
-    """Generate text with bllama-cli and with llama.cpp from the same seeds, and compare the tokens."""
+    """Generate text with llama-blood-cli and with llama.cpp from the same seeds, and compare the tokens."""
     import llama_cpp as lc  # type: ignore
     import numpy as np
 
@@ -1667,7 +1667,7 @@ def _user(text: str) -> dict[str, str]:
     return {"role": "user", "content": text}
 
 
-# Chat requests for bllama-server. `split_stop` asks for a stop string that spans two tokens of the reply.
+# Chat requests for llama-blood-server. `split_stop` asks for a stop string that spans two tokens of the reply.
 SERVER_CASES: list[dict[str, Any]] = [
     {"messages": [{"role": "system", "content": "You are a pirate."}, _user("Who are you?")], "temperature": 0, "max_tokens": 32},
     {"messages": [_user("What is the capital of France?")], "temperature": 0, "max_tokens": 64},
@@ -1685,7 +1685,7 @@ SERVER_CASES: list[dict[str, Any]] = [
 
 
 def cmd_dump_server(args: argparse.Namespace) -> int:
-    """Answer SERVER_CASES with llama.cpp, one token per call as bllama does."""
+    """Answer SERVER_CASES with llama.cpp, one token per call as llama.blood does."""
     import llama_cpp as lc  # type: ignore
     import numpy as np
     from llama_cpp.llama_chat_format import Jinja2ChatFormatter  # type: ignore
@@ -1745,7 +1745,7 @@ def cmd_dump_server(args: argparse.Namespace) -> int:
 
 
 def cmd_server_suite(args: argparse.Namespace) -> int:
-    """Send the requests of `dump-server` to a running bllama-server and compare its replies with llama.cpp's."""
+    """Send the requests of `dump-server` to a running llama-blood-server and compare its replies with llama.cpp's."""
     failed = 0
     for i, case in enumerate(json.loads(Path(args.ref).read_text(encoding="utf-8"))["cases"]):
         for stream in (False, True):
@@ -1792,7 +1792,7 @@ def vocabulary(path: str) -> list[str]:
 
 
 def cmd_text_suite(args: argparse.Namespace) -> int:
-    """Compare how bllama and llama.cpp print JSON, turn schemas into grammars, follow grammars and make tokens of texts."""
+    """Compare how llama.blood and llama.cpp print JSON, turn schemas into grammars, follow grammars and make tokens of texts."""
     import chat_cases
     import gen_splitters
     import jinja_cases
@@ -1875,9 +1875,9 @@ def cmd_text_suite(args: argparse.Namespace) -> int:
         if "caps" in only:
             results["caps"] = both("caps", jinja_cases.sources(args.seed, args.count, args.templates), folder)
     for mode, rows in results.items():
-        # llama.cpp does not finish some grammars and templates, which bllama refuses.
+        # llama.cpp does not finish some grammars and templates, which llama.blood refuses.
         endless = sum(want == "endless " for _, want, _ in rows)
-        # A character that is cut in two is not a text in bllama's messages.
+        # A character that is cut in two is not a text in llama.blood's messages.
         wrong = sorted((r for r in rows if r[1] != r[2] and r[1] != "endless " and (r[1].startswith("ok ") or plain(r[1]) != plain(r[2]))), key=lambda r: len(r[0]))
         failed += len(wrong)
         if args.failures and wrong:
@@ -2269,7 +2269,7 @@ def whole_text_jobs(llm: Any, max_tokens: int) -> tuple[list[dict[str, Any]], li
 
 
 def cmd_parity_suite(args: argparse.Namespace) -> int:
-    """Teacher-force llama.cpp's greedy tokens through bllama and compare logits at every step."""
+    """Teacher-force llama.cpp's greedy tokens through llama.blood and compare logits at every step."""
     import numpy as np  # type: ignore
 
     llm = open_whole(args.model, args.n_ctx)
@@ -2289,7 +2289,7 @@ def cmd_parity_suite(args: argparse.Namespace) -> int:
             # The first half gets the prompt, for later ones with random tokens after it.
             heard = tokens + [rng.randrange(llm.n_vocab()) for _ in range(index * 8 if index > 1 else 0)]
             tokens = [hear(llm, heard)]
-        # One token per call, as bllama does. llama.cpp uses other kernels for batches, and its own
+        # One token per call, as llama.blood does. llama.cpp uses other kernels for batches, and its own
         # results then change: by up to 0.49 in a Q4_K_M logit.
         for token in tokens:
             llm.eval([token])
@@ -2348,7 +2348,7 @@ BENCH_KEY = ("cpu", "model", "threads", "depth", "test")
 def find_regressions(history: list[dict[str, Any]], new: list[dict[str, Any]], tolerance: float) -> list[str]:
     """Compare each new record with the latest one for the same work on the same CPU.
 
-    The compared number is bllama's speed divided by llama-bench's, measured in turns, so that a hot or
+    The compared number is llama.blood's speed divided by llama-bench's, measured in turns, so that a hot or
     busy computer slows both down.
     """
     last = {tuple(r[k] for k in BENCH_KEY): r for r in history}
@@ -2399,7 +2399,7 @@ def cmd_bench_suite(args: argparse.Namespace) -> int:
             mine, reference = statistics.median(ours[test]), statistics.median(theirs[test])
             new.append({
                 "commit": args.commit, "date": date, "cpu": cpu, "model": Path(model).name, "threads": threads,
-                "depth": depth, "test": f"{test}{count}", "bllama": round(mine, 1), "llama_bench": round(reference, 1),
+                "depth": depth, "test": f"{test}{count}", "llama.blood": round(mine, 1), "llama_bench": round(reference, 1),
                 "ratio": round(mine / reference, 3),
             })
             print(json.dumps(new[-1]), flush=True)
@@ -2490,7 +2490,7 @@ def cmd_verify_sse(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="bllama vs. llama.cpp parity verification harness")
+    p = argparse.ArgumentParser(description="llama.blood vs. llama.cpp parity verification harness")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("self-test", help="Run built-in verification suite")
@@ -2545,9 +2545,9 @@ def main() -> int:
     sp.add_argument("-o", "--output", default=str(FIXTURES_DIR / "golden" / "ref_sampler.json"))
     sp.set_defaults(func=cmd_dump_sampler)
 
-    sp = sub.add_parser("sampler-suite", help="Compare seeded bllama-cli output with llama.cpp")
+    sp = sub.add_parser("sampler-suite", help="Compare seeded llama-blood-cli output with llama.cpp")
     sp.add_argument("-m", "--model", required=True)
-    sp.add_argument("--cli", required=True, help="Path to the built bllama-cli")
+    sp.add_argument("--cli", required=True, help="Path to the built llama-blood-cli")
     sp.add_argument("-p", "--prompt", default="Once upon a time, there was")
     sp.add_argument("-n", "--max-tokens", type=int, default=200)
     sp.set_defaults(func=cmd_sampler_suite)
@@ -2557,7 +2557,7 @@ def main() -> int:
     sp.add_argument("-o", "--output", default=str(FIXTURES_DIR / "golden" / "ref_server.json"))
     sp.set_defaults(func=cmd_dump_server)
 
-    sp = sub.add_parser("server-suite", help="Compare a running bllama-server with llama.cpp")
+    sp = sub.add_parser("server-suite", help="Compare a running llama-blood-server with llama.cpp")
     sp.add_argument("--url", default="http://127.0.0.1:8080/v1/chat/completions")
     sp.add_argument("--ref", default=str(FIXTURES_DIR / "golden" / "ref_server.json"))
     sp.add_argument("--timeout", type=float, default=60.0)
@@ -2593,9 +2593,9 @@ def main() -> int:
     sp.add_argument("-o", "--output", default=str(FIXTURES_DIR / "golden" / "ref_sincos_negative.json"))
     sp.set_defaults(func=cmd_dump_sincos)
 
-    sp = sub.add_parser("parity-suite", help="Compare bllama with llama.cpp on many prompts")
+    sp = sub.add_parser("parity-suite", help="Compare llama.blood with llama.cpp on many prompts")
     sp.add_argument("-m", "--model", required=True)
-    sp.add_argument("--tool", required=True, help="Built bllama.parity.main binary")
+    sp.add_argument("--tool", required=True, help="Built parity_tool.main binary")
     sp.add_argument("-n", "--max-tokens", type=int, default=48)
     sp.add_argument("--n-ctx", type=int, default=256)
     sp.add_argument("--tier", choices=sorted(PARITY_TIERS.keys()), default="f32")
@@ -2603,9 +2603,9 @@ def main() -> int:
 
     sp = sub.add_parser("bench-suite", help="Compare speed with llama-bench and with earlier commits (Linux)")
     sp.add_argument("-m", "--model", required=True, action="append", help="Repeat for more models")
-    sp.add_argument("--tool", required=True, help="Built bllama_bench.main binary")
+    sp.add_argument("--tool", required=True, help="Built llama_blood_bench.main binary")
     sp.add_argument("--llama-bench", required=True, help="llama.cpp's llama-bench, built for the CPU")
-    sp.add_argument("--commit", required=True, help="The bllama commit that --tool was built from")
+    sp.add_argument("--commit", required=True, help="The llama.blood commit that --tool was built from")
     sp.add_argument("-t", "--threads", type=int, action="append", help="Repeatable (default: 1 and 8)")
     sp.add_argument("-d", "--depth", type=int, action="append", help="Tokens already in the context; repeatable (default: 0 and 512)")
     sp.add_argument("-p", "--n-prompt", type=int, default=512)
@@ -2631,7 +2631,7 @@ def main() -> int:
 
     sp = sub.add_parser("verify-sse", help="Validate /v1/chat/completions SSE streaming response")
     sp.add_argument("--url", default="http://127.0.0.1:8080/v1/chat/completions")
-    sp.add_argument("--model", default="bllama")
+    sp.add_argument("--model", default="llama.blood")
     sp.add_argument("--prompt", default="Say hello in one sentence.")
     sp.add_argument("--max-tokens", type=int, default=32)
     sp.add_argument("--timeout", type=float, default=30.0)

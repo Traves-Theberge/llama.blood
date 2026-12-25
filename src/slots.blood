@@ -2,25 +2,25 @@
 ///
 /// Follows `server_slot_sched` and `server_prompt_cache` in llama.cpp's `tools/server/server-slot-sched.cpp`. None of this
 /// changes a reply, only how much of a prompt must run again.
-namespace bllama.server
+namespace llama.blood.server
 
 /// A session and the tokens at its start that a later prompt can share.
 pub struct Slot {
     pub id: u64,
-    pub session: bllama.model.Session,
+    pub session: llama.blood.model.Session,
     priv tokens: Vec<u32>,
     /// When it was last given back, counted in slots given back. 0 means never.
     priv used: u64,
 }
 
-pub fn Slot.new(e: Engine, id: u64) -> Slot { Slot { id, session: bllama.model.Session.new(e.model.config, e.ctx), tokens: [], used: 0 } }
+pub fn Slot.new(e: Engine, id: u64) -> Slot { Slot { id, session: llama.blood.model.Session.new(e.model.config, e.ctx), tokens: [], used: 0 } }
 
 /// Drops everything after the longest start shared with `prompt`, except that at least one token of
 /// `prompt` is left to run. Returns how many tokens stay.
 fn Slot.rewind(mut s: Slot, prompt: [u32], reuse: bool) -> u64 {
     let n = if reuse { std.num.min(shared(s.tokens, prompt), prompt.len() - 1) } else { 0 }
     // A picture is kept whole or not at all.
-    while n > 0 && bllama.vision.is_inside(prompt[n]) { n -= 1 }
+    while n > 0 && llama.blood.vision.is_inside(prompt[n]) { n -= 1 }
     if !s.session.can_continue(n) { n = 0 }
     s.tokens.truncate(n)
     s.session.truncate(n)
@@ -45,7 +45,7 @@ fn shared(a: [u32], b: [u32]) -> u64 {
 }
 
 /// A conversation without a slot.
-struct Kept { tokens: Vec<u32>, state: bllama.model.Saved }
+struct Kept { tokens: Vec<u32>, state: llama.blood.model.Saved }
 
 /// How much memory the conversations without a slot may take.
 @derive(Copy, Eq, Show)

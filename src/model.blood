@@ -1,5 +1,5 @@
 /// The Llama transformer and its KV cache: Checklist Items #8 and #9.
-namespace bllama.model
+namespace llama.blood.model
 
 @derive(Copy, Eq, Show)
 pub enum ModelError { MissingKey, Unsupported, BadShape, MissingTensor, ContextFull, UnknownToken, ReadsWhole, HeardNothing, BadParts }
@@ -33,16 +33,16 @@ pub struct Layer {
     source: Option<u64>,
     /// What the queries, keys and values are made from is normalized with this, unless the model doesn't.
     attn_norm: Option<Norm>,
-    q: bllama.weights.Matrix,
-    k: bllama.weights.Matrix,
-    v: bllama.weights.Matrix,
+    q: llama.blood.weights.Matrix,
+    k: llama.blood.weights.Matrix,
+    v: llama.blood.weights.Matrix,
     /// If this is there, `k` and `v` read what it makes. If that is what the cache has, `k` makes the queries shorter instead and `v`
     /// makes the results of attention longer, both with a matrix for each head. Otherwise they are the same matrix, whose results
     /// have the start of a key and a value for each head.
     packer: Option<Packer>,
-    attn_out: bllama.weights.Matrix,
+    attn_out: llama.blood.weights.Matrix,
     /// Decides how much of each value attention lets through, if the model has that.
-    attn_gate: Option<bllama.weights.Matrix>,
+    attn_gate: Option<llama.blood.weights.Matrix>,
     /// The network reads the layer's vectors, or if this is missing and they flow in parallel, what attention read.
     ffn_norm: Option<Norm>,
     /// The feed-forward network. In a mixture of experts, it is the one that every token goes through.
@@ -131,17 +131,17 @@ fn read_blend(file: [u8], info: gguf.Info, c: Config, at: u64, second: bool) -> 
         .Learned => {
             let name = "blk.$at.${if second { "ffn" } else { "attn" }}_resid"
             Balance {
-                keep: read_numbers(file, .Some(bllama.weights.norm(file, info, "${name}_alpha.weight", c.dim)?)),
-                add: read_numbers(file, .Some(bllama.weights.norm(file, info, "${name}_beta.weight", c.dim)?)),
+                keep: read_numbers(file, .Some(llama.blood.weights.norm(file, info, "${name}_alpha.weight", c.dim)?)),
+                add: read_numbers(file, .Some(llama.blood.weights.norm(file, info, "${name}_beta.weight", c.dim)?)),
                 shift: [],
             }
         },
         .Shifted => {
             let part = if second { "ffn" } else { "attn" }
             Balance {
-                keep: read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$at.${part}_resid_scale.weight", c.dim)?)),
-                add: read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$at.${part}_res_scale_hs.weight", c.dim)?)),
-                shift: read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$at.${part}_resid_scale.bias", c.dim)?)),
+                keep: read_numbers(file, .Some(llama.blood.weights.norm(file, info, "blk.$at.${part}_resid_scale.weight", c.dim)?)),
+                add: read_numbers(file, .Some(llama.blood.weights.norm(file, info, "blk.$at.${part}_res_scale_hs.weight", c.dim)?)),
+                shift: read_numbers(file, .Some(llama.blood.weights.norm(file, info, "blk.$at.${part}_resid_scale.bias", c.dim)?)),
             }
         },
     }
@@ -172,7 +172,7 @@ fn Layer.for_batch(w: Layer) -> Layer {
         let n = n.clone()
         n.up.batched = true
         n.down.batched = true
-        if n.gate is .Some(gate) { n.gate = .Some(bllama.weights.Matrix { batched: true, ..gate }) }
+        if n.gate is .Some(gate) { n.gate = .Some(llama.blood.weights.Matrix { batched: true, ..gate }) }
         w.network = .Some(n)
     }
     if w.experts is .Some(e) {
@@ -191,13 +191,13 @@ pub fn Layer.inner(w: Layer) -> u64 { w.heads * w.head_dim }
 /// How many heads get keys and values of their own.
 pub fn Layer.kept(w: Layer) -> u64 { if w.source.is_some() { 0 } else { w.kv_heads } }
 
-/// Makes the short vectors for `bllama.model.Squeeze`.
+/// Makes the short vectors for `llama.blood.model.Squeeze`.
 pub struct Packer {
     /// What `Layer.q` reads, if it doesn't read the layer's vectors, and the norm for that.
-    query: Option<bllama.weights.Matrix>,
+    query: Option<llama.blood.weights.Matrix>,
     query_norm: Option<Norm>,
     /// The short vector, which has a norm, and after it the end of the keys, which turns and is the same for every head.
-    both: bllama.weights.Matrix,
+    both: llama.blood.weights.Matrix,
     /// For that end.
     turned_norm: Option<Norm>,
     norm: Norm,
@@ -205,16 +205,16 @@ pub struct Packer {
 
 pub struct Network {
     hidden: u64,
-    gate: Option<bllama.weights.Matrix>,
-    up: bllama.weights.Matrix,
-    down: bllama.weights.Matrix,
+    gate: Option<llama.blood.weights.Matrix>,
+    up: llama.blood.weights.Matrix,
+    down: llama.blood.weights.Matrix,
     gate_bias: Option<gguf.Span>,
     up_bias: Option<gguf.Span>,
     down_bias: Option<gguf.Span>,
     /// Before the last matrix.
     late_norm: Option<Norm>,
     /// What it does to each value, if that is different for each layer.
-    curve: Option<bllama.backend.Curve>,
+    curve: Option<llama.blood.backend.Curve>,
     /// The most that gates let through, or 0.
     limit: f32,
     /// Whether most gates are closed.
@@ -224,16 +224,16 @@ pub struct Network {
 /// Networks that each token goes through a few of. The matrices hold every expert's rows in turn.
 pub struct Experts {
     /// Scores the experts for a token.
-    router: bllama.weights.Matrix,
+    router: llama.blood.weights.Matrix,
     /// Numbers inside each expert.
     hidden: u64,
-    gate: bllama.weights.Matrix,
-    up: bllama.weights.Matrix,
-    down: bllama.weights.Matrix,
+    gate: llama.blood.weights.Matrix,
+    up: llama.blood.weights.Matrix,
+    down: llama.blood.weights.Matrix,
     /// Whether `gate` and `up` are one matrix, with each expert's rows for `up` after those for `gate`.
     merged: bool,
     /// Decides how much of `Layer.network` to add.
-    shared_router: Option<bllama.weights.Matrix>,
+    shared_router: Option<llama.blood.weights.Matrix>,
     /// What is added to what the matrices give. Each expert has its own part.
     router_bias: Option<gguf.Span>,
     gate_bias: Option<gguf.Span>,
@@ -251,8 +251,8 @@ pub struct Experts {
     sum_norm: Option<Norm>,
     result_scales: Vec<f32>,
     /// Make the shorter vectors that the experts read, and the usual ones from what they add up to.
-    shrink: Option<bllama.weights.Matrix>,
-    grow: Option<bllama.weights.Matrix>,
+    shrink: Option<llama.blood.weights.Matrix>,
+    grow: Option<llama.blood.weights.Matrix>,
     /// The most that gates let through, or 0.
     limit: f32,
 }
@@ -266,9 +266,9 @@ pub struct Model {
     /// Different for every model that is loaded.
     id: u64,
     layers: Vec<Layer>,
-    priv embedding: bllama.weights.Matrix,
+    priv embedding: llama.blood.weights.Matrix,
     /// What a Limite may add to the values of each token, and what an HRM starts with instead of what its first stack said.
-    priv values: Option<bllama.weights.Matrix>,
+    priv values: Option<llama.blood.weights.Matrix>,
     priv first_low: Vec<f32>,
     /// Added to a token's vector for each stream. See `Config.passes`.
     priv offsets: Vec<f32>,
@@ -290,19 +290,19 @@ pub struct Model {
     /// What scores options, for those that do. See `Model.decide`.
     priv head: Option<Head>,
     /// A vector for each position, which is added to what the first layer reads, and a norm for the sum.
-    priv positions: Option<bllama.weights.Matrix>,
+    priv positions: Option<llama.blood.weights.Matrix>,
     priv embedding_norm: Option<Norm>,
     /// Added to every embedding. llama.cpp calls it the vector for tokens of the first kind.
     priv embedding_bias: Option<gguf.Span>,
     /// What the sums are multiplied by, for ZAYA1.
     priv embedding_scales: Option<gguf.Span>,
     output_norm: Option<Norm>,
-    output: bllama.weights.Matrix,
+    output: llama.blood.weights.Matrix,
     priv output_bias: Option<gguf.Span>,
     pub refiner: Refiner,
 }
 
-/// Reads the shape of a file already accepted by `bllama.loader.open`.
+/// Reads the shape of a file already accepted by `llama.blood.loader.open`.
 pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
     let config = read_config(file, info)?
     let dim = config.dim
@@ -310,11 +310,11 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
     for l in 0..(if config.distances != 0 || config.voices || config.inkling.is_some() || config.press.is_some() { 0 } else { config.layers }) { layers.push(read_layer(file, info, config, l)?) }
     // Inkling's files have more rows than there are tokens.
     let padded = if config.inkling.is_some() { (gguf.find_tensor(file, info, "token_embd.weight") ?? fail .MissingTensor).dims[1] } else { config.vocab }
-    let embedding = bllama.weights.matrix(file, info, embedding_name(file, info), dim, padded)?.rows(0, config.vocab)
+    let embedding = llama.blood.weights.matrix(file, info, embedding_name(file, info), dim, padded)?.rows(0, config.vocab)
     let arch = (gguf.get_str(file, "general.architecture") ?? "")
-    let positions: Option<bllama.weights.Matrix> = .None
+    let positions: Option<llama.blood.weights.Matrix> = .None
     if is_in(["gpt2", "starcoder", "bert"], arch) || arch == "mpt" && gguf.find_tensor(file, info, "position_embd.weight").is_some() {
-        positions = .Some(bllama.weights.matrix(file, info, "position_embd.weight", dim, config.train_ctx)?)
+        positions = .Some(llama.blood.weights.matrix(file, info, "position_embd.weight", dim, config.train_ctx)?)
     }
     let tied = gguf.find_tensor(file, info, "output.weight").is_none()
     if tied && (config.situ.is_some() || config.press.is_some() || arch == "hy_v4" || arch == "glm5-next") { fail .MissingTensor }
@@ -323,14 +323,14 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
         let .Some(count) = gguf.get_u32(file, "tokenizer.ggml.token_type_count") else { fail .MissingKey }
         if count == 0 || count.to_u64() > MAX_SIZE { fail .Unsupported }
         if gguf.find_tensor(file, info, "token_types.weight").is_some() {
-            let all = bllama.weights.norms(file, info, "token_types.weight", dim, count.to_u64())?
+            let all = llama.blood.weights.norms(file, info, "token_types.weight", dim, count.to_u64())?
             kinds = .Some(gguf.Span { offset: all.offset, len: dim * 4 })
         } else if arch == "jina-bert-v2" { fail .MissingTensor }
     }
     let scales: Option<gguf.Span> = .None
     if config.delays {
-        kinds = .Some(bllama.weights.norm(file, info, "res_scale_in.bias", dim)?)
-        scales = .Some(bllama.weights.norm(file, info, "res_scale_in.weight", dim)?)
+        kinds = .Some(llama.blood.weights.norm(file, info, "res_scale_in.bias", dim)?)
+        scales = .Some(llama.blood.weights.norm(file, info, "res_scale_in.weight", dim)?)
     }
     let strands: Option<Strands> = .None
     if config.braids { strands = .Some(read_strands(file, info, dim)?) }
@@ -344,14 +344,14 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
     let head: Option<Head> = .None
     if config.decides { head = .Some(read_head(file, info, config)?) }
     let front: Option<Front> = if arch == "kokoro" { .Some(read_front(file, info, config)?) } else { .None }
-    if front is .Some(f) { positions = .Some(bllama.weights.matrix(file, info, "position_embd.weight", f.short, config.train_ctx)?) }
-    let last_score: Option<gguf.Span> = if config.routes || config.banks != 0 { .Some(bllama.weights.norm(file, info, "output_res_score.weight", dim)?) } else { .None }
+    if front is .Some(f) { positions = .Some(llama.blood.weights.matrix(file, info, "position_embd.weight", f.short, config.train_ctx)?) }
+    let last_score: Option<gguf.Span> = if config.routes || config.banks != 0 { .Some(llama.blood.weights.norm(file, info, "output_res_score.weight", dim)?) } else { .None }
     // Moshi has no logits for its last tokens, which are only for reading, and Qwen3-VL none for its first.
     let known = config.vocab
     if is_in(["moshi", "qwen3vl", "qwen3tts"], arch) && gguf.find_tensor(file, info, "output.weight") is .Some(t) && t.dims[1] < known { known = t.dims[1] }
     // llama.cpp expects 3,072 rows then.
     if arch == "qwen3tts" && tied && known < 3072 { fail .BadShape }
-    let offsets = read_numbers(file, if config.passes is .Some(p) { .Some(bllama.weights.norms(file, info, "stream_embd.weight", p.streams, dim)?) } else { .None })
+    let offsets = read_numbers(file, if config.passes is .Some(p) { .Some(llama.blood.weights.norms(file, info, "stream_embd.weight", p.streams, dim)?) } else { .None })
     Model {
         head,
         talk,
@@ -362,8 +362,8 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
         id: std.sync.next_unique_id(),
         layers,
         embedding,
-        values: if config.links.is_some() { .Some(bllama.weights.matrix(file, info, "value_embd.weight", config.kv_heads * config.value_dim, config.vocab)?) } else { .None },
-        first_low: read_numbers(file, if config.stacks.is_some() { .Some(bllama.weights.norm(file, info, "hrm.z_l_init", dim)?) } else { .None }),
+        values: if config.links.is_some() { .Some(llama.blood.weights.matrix(file, info, "value_embd.weight", config.kv_heads * config.value_dim, config.vocab)?) } else { .None },
+        first_low: read_numbers(file, if config.stacks.is_some() { .Some(llama.blood.weights.norm(file, info, "hrm.z_l_init", dim)?) } else { .None }),
         offsets,
         front,
         last_score,
@@ -375,8 +375,8 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
         embedding_bias: kinds,
         embedding_scales: scales,
         output_norm: if config.voices || arch == "qwen4exp" || config.norms_sums || config.stacks.is_some() { .None } else { .Some(read_norm(file, info, config, if arch == "neo-bert" || arch == "t5encoder" { "enc.output_norm" } else if arch == "t5" { "dec.output_norm" } else if arch.starts_with("lfm2") { "token_embd_norm" } else { "output_norm" }, dim)?) },
-        output: if arch == "gemma-embedding2" { bllama.weights.matrix(file, info, "output.weight", dim, config.out_dim)? } else if !config.guesses { bllama.weights.NOTHING } else if tied { embedding } else if config.inkling.is_some() { bllama.weights.matrix(file, info, "output.weight", dim, padded)?.rows(0, known) } else { bllama.weights.matrix(file, info, "output.weight", dim, known)? },
-        output_bias: if config.adds_all { bllama.weights.optional(file, info, "output.bias", config.vocab)? } else { .None },
+        output: if arch == "gemma-embedding2" { llama.blood.weights.matrix(file, info, "output.weight", dim, config.out_dim)? } else if !config.guesses { llama.blood.weights.NOTHING } else if tied { embedding } else if config.inkling.is_some() { llama.blood.weights.matrix(file, info, "output.weight", dim, padded)?.rows(0, known) } else { llama.blood.weights.matrix(file, info, "output.weight", dim, known)? },
+        output_bias: if config.adds_all { llama.blood.weights.optional(file, info, "output.bias", config.vocab)? } else { .None },
         refiner: Refiner.load(file, info, config)?,
     }
 }
@@ -386,8 +386,8 @@ fn read_norm(file: [u8], info: gguf.Info, c: Config, name: str, len: u64) -> Nor
     // `ones` stands in for the weights, unless the mean is moved.
     if c.norms_plainly { return Norm { weights: .None, bias: .None, centers: c.centers, eps: c.eps } }
     Norm {
-        weights: .Some(bllama.weights.norm(file, info, "$name.weight", len)?),
-        bias: bllama.weights.optional(file, info, "$name.bias", len)?,
+        weights: .Some(llama.blood.weights.norm(file, info, "$name.weight", len)?),
+        bias: llama.blood.weights.optional(file, info, "$name.bias", len)?,
         centers: c.centers, eps: c.eps,
     }
 }
@@ -395,25 +395,25 @@ fn read_norm(file: [u8], info: gguf.Info, c: Config, name: str, len: u64) -> Nor
 /// The norm for the queries or keys of `heads` heads.
 fn read_heads_norm(file: [u8], info: gguf.Info, c: Config, name: str, heads: u64, head_dim: u64) -> Norm fails { ModelError } {
     if !c.norms_heads_apart { return read_norm(file, info, c, name, if c.norms_halves { head_dim } else { c.normed_together(heads * head_dim, head_dim) })? }
-    let weights: Option<gguf.Span> = .Some(bllama.weights.norms(file, info, "$name.weight", head_dim, heads)?)
+    let weights: Option<gguf.Span> = .Some(llama.blood.weights.norms(file, info, "$name.weight", head_dim, heads)?)
     if !c.centers_queries { return Norm { weights, bias: .None, centers: c.centers, eps: c.eps } }
     let biased = gguf.find_tensor(file, info, "$name.bias").is_some()
     // llama.cpp doesn't ask the file how much to add.
-    Norm { weights, bias: if biased { .Some(bllama.weights.norms(file, info, "$name.bias", head_dim, heads)?) } else { .None }, centers: true, eps: 0.00001 }
+    Norm { weights, bias: if biased { .Some(llama.blood.weights.norms(file, info, "$name.bias", head_dim, heads)?) } else { .None }, centers: true, eps: 0.00001 }
 }
 
 /// The numbers of a vector, or none if there is no vector.
 fn read_numbers(file: [u8], span: Option<gguf.Span>) -> Vec<f32> {
     let numbers: Vec<f32> = []
     let .Some(span) = span else { return numbers }
-    let bytes = bllama.weights.bytes(file, span)
-    for i in 0..bytes.len() / 4 { numbers.push(bllama.quant.f32_le(bytes, i * 4)) }
+    let bytes = llama.blood.weights.bytes(file, span)
+    for i in 0..bytes.len() / 4 { numbers.push(llama.blood.quant.f32_le(bytes, i * 4)) }
     numbers
 }
 
 /// A vector for each expert, which only gpt-oss has.
 fn read_stack(file: [u8], info: gguf.Info, c: Config, name: str, len: u64) -> Option<gguf.Span> fails { ModelError } {
-    if c.biases_experts { .Some(bllama.weights.norms(file, info, name, len, c.experts)?) } else { .None }
+    if c.biases_experts { .Some(llama.blood.weights.norms(file, info, name, len, c.experts)?) } else { .None }
 }
 
 /// The part of a stack of vectors that belongs to expert `x`.
@@ -425,26 +425,26 @@ pub fn part_of(all: Option<gguf.Span>, x: u64, len: u64) -> Option<gguf.Span> {
 /// The norm for the result of one of a layer's parts. PLaMo 3's files leave out the end of its name.
 fn read_result_norm(file: [u8], info: gguf.Info, c: Config, name: str) -> Norm fails { ModelError } {
     if gguf.find_tensor(file, info, name).is_none() { return read_norm(file, info, c, name, c.dim)? }
-    Norm { weights: .Some(bllama.weights.norm(file, info, name, c.dim)?), bias: .None, centers: c.centers, eps: c.eps }
+    Norm { weights: .Some(llama.blood.weights.norm(file, info, name, c.dim)?), bias: .None, centers: c.centers, eps: c.eps }
 }
 
 /// The queries' last matrix, the two that unpack and what makes the short vectors.
-fn read_packer(file: [u8], info: gguf.Info, c: Config, s: Squeeze, heads: u64, makes: bool, l: u64) -> (bllama.weights.Matrix, bllama.weights.Matrix, bllama.weights.Matrix, Packer)
+fn read_packer(file: [u8], info: gguf.Info, c: Config, s: Squeeze, heads: u64, makes: bool, l: u64) -> (llama.blood.weights.Matrix, llama.blood.weights.Matrix, llama.blood.weights.Matrix, Packer)
 fails { ModelError } {
     let turned = if s.still { 0 } else { c.rope.dims }
     let still = s.query_dim - turned
-    let (query, query_norm): (Option<bllama.weights.Matrix>, Option<Norm>) = if s.query_rank == 0 { (.None, .None) } else {
-        (.Some(bllama.weights.matrix(file, info, "blk.$l.attn_q_a.weight", c.dim, s.query_rank)?), .Some(read_norm(file, info, c, "blk.$l.attn_q_a_norm", s.query_rank)?))
+    let (query, query_norm): (Option<llama.blood.weights.Matrix>, Option<Norm>) = if s.query_rank == 0 { (.None, .None) } else {
+        (.Some(llama.blood.weights.matrix(file, info, "blk.$l.attn_q_a.weight", c.dim, s.query_rank)?), .Some(read_norm(file, info, c, "blk.$l.attn_q_a_norm", s.query_rank)?))
     }
-    let q = if s.query_rank == 0 { bllama.weights.matrix(file, info, "blk.$l.attn_q.weight", c.dim, heads * s.query_dim)? }
-        else { bllama.weights.matrix(file, info, "blk.$l.attn_q_b.weight", s.query_rank, heads * s.query_dim)? }
+    let q = if s.query_rank == 0 { llama.blood.weights.matrix(file, info, "blk.$l.attn_q.weight", c.dim, heads * s.query_dim)? }
+        else { llama.blood.weights.matrix(file, info, "blk.$l.attn_q_b.weight", s.query_rank, heads * s.query_dim)? }
     let (k, v) = if s.absorbed {
         (
-            bllama.weights.stack(file, info, "blk.$l.attn_k_b.weight", still, s.rank, heads)?,
-            bllama.weights.stack(file, info, "blk.$l.attn_v_b.weight", s.rank, s.value_dim, heads)?,
+            llama.blood.weights.stack(file, info, "blk.$l.attn_k_b.weight", still, s.rank, heads)?,
+            llama.blood.weights.stack(file, info, "blk.$l.attn_v_b.weight", s.rank, s.value_dim, heads)?,
         )
     } else {
-        let both = bllama.weights.matrix(file, info, "blk.$l.attn_kv_b.weight", s.rank, c.heads * (still + s.value_dim))?
+        let both = llama.blood.weights.matrix(file, info, "blk.$l.attn_kv_b.weight", s.rank, c.heads * (still + s.value_dim))?
         (both, both)
     }
     // ggml doesn't interleave stacks for this.
@@ -453,8 +453,8 @@ fails { ModelError } {
         v.interleaved = false
     }
     // Then it uses another layer's keys.
-    if !makes { return (q, k, v, Packer { query, query_norm, both: bllama.weights.NOTHING, norm: Norm { weights: .None, bias: .None, centers: false, eps: c.eps }, turned_norm: .None }) }
-    let both = bllama.weights.matrix(file, info, "blk.$l.attn_kv_a_mqa.weight", c.dim, s.rank + turned)?
+    if !makes { return (q, k, v, Packer { query, query_norm, both: llama.blood.weights.NOTHING, norm: Norm { weights: .None, bias: .None, centers: false, eps: c.eps }, turned_norm: .None }) }
+    let both = llama.blood.weights.matrix(file, info, "blk.$l.attn_kv_a_mqa.weight", c.dim, s.rank + turned)?
     (q, k, v, Packer { query, query_norm, both, norm: read_norm(file, info, c, "blk.$l.attn_kv_a_norm", s.rank)?,
         turned_norm: if c.window_squeeze.is_some() { .Some(read_norm(file, info, c, "blk.$l.attn_k_norm", turned)?) } else { .None },
     })
@@ -483,25 +483,25 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         packer = .Some(p)
         (q, k, v)
     } else if look != .Attends {
-        (bllama.weights.NOTHING, bllama.weights.NOTHING, bllama.weights.NOTHING)
+        (llama.blood.weights.NOTHING, llama.blood.weights.NOTHING, llama.blood.weights.NOTHING)
     } else if fused {
         let asked = if c.gates_queries { 2 * inner } else { inner }
-        let all = bllama.weights.matrix(file, info, "blk.$l.attn_qkv.weight", dim, asked + kv_dim + kv_values)?
+        let all = llama.blood.weights.matrix(file, info, "blk.$l.attn_qkv.weight", dim, asked + kv_dim + kv_values)?
         (all.rows(0, asked), all.rows(asked, kv_dim), all.rows(asked + kv_dim, kv_values))
     } else if size.source.is_some() {
-        (bllama.weights.matrix(file, info, "blk.$l.attn_q.weight", dim, inner)?, bllama.weights.NOTHING, bllama.weights.NOTHING)
+        (llama.blood.weights.matrix(file, info, "blk.$l.attn_q.weight", dim, inner)?, llama.blood.weights.NOTHING, llama.blood.weights.NOTHING)
     } else {
-        let k = bllama.weights.matrix(file, info, "blk.$l.attn_k.weight", dim, kv_dim)?
+        let k = llama.blood.weights.matrix(file, info, "blk.$l.attn_k.weight", dim, kv_dim)?
         (
-            bllama.weights.matrix(file, info, "blk.$l.attn_q.weight", dim, if c.gates_queries { 2 * inner } else { inner })?,
+            llama.blood.weights.matrix(file, info, "blk.$l.attn_q.weight", dim, if c.gates_queries { 2 * inner } else { inner })?,
             k,
             // Gemma 4's files may leave these out if they are the same.
-            if value_experts.is_some() { bllama.weights.NOTHING } else if c.scales_layers && c.guesses && gguf.find_tensor(file, info, "blk.$l.attn_v.weight").is_none() { k }
-                else { bllama.weights.matrix(file, info, "blk.$l.attn_v.weight", dim, kv_values)? },
+            if value_experts.is_some() { llama.blood.weights.NOTHING } else if c.scales_layers && c.guesses && gguf.find_tensor(file, info, "blk.$l.attn_v.weight").is_none() { k }
+                else { llama.blood.weights.matrix(file, info, "blk.$l.attn_v.weight", dim, kv_values)? },
         )
     }
     let (q_bias, k_bias, v_bias): (Option<gguf.Span>, Option<gguf.Span>, Option<gguf.Span>) = if packer.is_some() || look != .Attends || c.norms_values { (.None, .None, .None) } else if fused && gguf.find_tensor(file, info, "blk.$l.attn_qkv.bias").is_some() {
-        let all = bllama.weights.norm(file, info, "blk.$l.attn_qkv.bias", inner + kv_dim + kv_values)?
+        let all = llama.blood.weights.norm(file, info, "blk.$l.attn_qkv.bias", inner + kv_dim + kv_values)?
         (
             Option.Some(gguf.Span { offset: all.offset, len: inner * 4 }),
             Option.Some(gguf.Span { offset: all.offset + inner * 4, len: kv_dim * 4 }),
@@ -509,9 +509,9 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         )
     } else {
         (
-            bllama.weights.optional(file, info, "blk.$l.attn_q.bias", inner)?,
-            bllama.weights.optional(file, info, "blk.$l.attn_k.bias", kv_dim)?,
-            bllama.weights.optional(file, info, "blk.$l.attn_v.bias", kv_values)?,
+            llama.blood.weights.optional(file, info, "blk.$l.attn_q.bias", inner)?,
+            llama.blood.weights.optional(file, info, "blk.$l.attn_k.bias", kv_dim)?,
+            llama.blood.weights.optional(file, info, "blk.$l.attn_v.bias", kv_values)?,
         )
     }
     let network: Option<Network> = .None
@@ -521,35 +521,35 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
     if !has_experts && size.hidden != 0 || c.consults_early || c.keeps_network && gguf.find_tensor(file, info, "blk.$l.ffn_up.weight").is_some() { network = .Some(read_network(file, info, c, l, size.hidden)?) }
     if has_experts {
         // Hunyuan 3's files leave out the end of the name.
-        let span: Option<gguf.Span> = if c.delays { .None } else { bllama.weights.optional(file, info, "blk.$l.exp_probs_b.bias", c.experts)? }
-        if span.is_none() && !c.delays { span = bllama.weights.optional(file, info, "blk.$l.exp_probs_b", c.experts)? }
+        let span: Option<gguf.Span> = if c.delays { .None } else { llama.blood.weights.optional(file, info, "blk.$l.exp_probs_b.bias", c.experts)? }
+        if span.is_none() && !c.delays { span = llama.blood.weights.optional(file, info, "blk.$l.exp_probs_b", c.experts)? }
         let leaning = read_numbers(file, span)
         let wide = if c.narrow == 0 { dim } else { c.narrow }
         if (c.passes.is_some() || c.situ.is_some()) && leaning.is_empty() { fail .MissingTensor }
-        let (shrink, grow): (Option<bllama.weights.Matrix>, Option<bllama.weights.Matrix>) = if c.narrow == 0 { (.None, .None) } else {
+        let (shrink, grow): (Option<llama.blood.weights.Matrix>, Option<llama.blood.weights.Matrix>) = if c.narrow == 0 { (.None, .None) } else {
             (
-                .Some(bllama.weights.matrix(file, info, if c.situ.is_some() { "blk.$l.ffn_routed_down.weight" } else { "blk.$l.ffn_latent_down.weight" }, dim, c.narrow)?),
-                .Some(bllama.weights.matrix(file, info, if c.situ.is_some() { "blk.$l.ffn_routed_up.weight" } else { "blk.$l.ffn_latent_up.weight" }, c.narrow, dim)?),
+                .Some(llama.blood.weights.matrix(file, info, if c.situ.is_some() { "blk.$l.ffn_routed_down.weight" } else { "blk.$l.ffn_latent_down.weight" }, dim, c.narrow)?),
+                .Some(llama.blood.weights.matrix(file, info, if c.situ.is_some() { "blk.$l.ffn_routed_up.weight" } else { "blk.$l.ffn_latent_up.weight" }, c.narrow, dim)?),
             )
         }
         let merged = c.joins_experts && gguf.find_tensor(file, info, "blk.$l.ffn_gate_up_exps.weight").is_some()
         let (gate, up) = if merged {
-            let both = bllama.weights.stack(file, info, "blk.$l.ffn_gate_up_exps.weight", wide, expert_hidden * 2, c.experts)?
+            let both = llama.blood.weights.stack(file, info, "blk.$l.ffn_gate_up_exps.weight", wide, expert_hidden * 2, c.experts)?
             (both, both)
         } else {
             (
-                if c.gated { bllama.weights.stack(file, info, "blk.$l.ffn_gate_exps.weight", wide, expert_hidden, c.experts)? } else { bllama.weights.NOTHING },
-                bllama.weights.stack(file, info, "blk.$l.ffn_up_exps.weight", wide, expert_hidden, c.experts)?,
+                if c.gated { llama.blood.weights.stack(file, info, "blk.$l.ffn_gate_exps.weight", wide, expert_hidden, c.experts)? } else { llama.blood.weights.NOTHING },
+                llama.blood.weights.stack(file, info, "blk.$l.ffn_up_exps.weight", wide, expert_hidden, c.experts)?,
             )
         }
         experts = .Some(Experts {
-            router: if c.delays || c.passes.is_some() { bllama.weights.NOTHING } else { bllama.weights.matrix(file, info, "blk.$l.ffn_gate_inp.weight", dim, c.experts)? },
+            router: if c.delays || c.passes.is_some() { llama.blood.weights.NOTHING } else { llama.blood.weights.matrix(file, info, "blk.$l.ffn_gate_inp.weight", dim, c.experts)? },
             hidden: expert_hidden,
             gate, up, merged,
-            down: bllama.weights.stack(file, info, "blk.$l.ffn_down_exps.weight", expert_hidden, wide, c.experts)?,
-            shared_router: if c.has_shared_router { .Some(bllama.weights.matrix(file, info, "blk.$l.ffn_gate_inp_shexp.weight", dim, 1)?) }
+            down: llama.blood.weights.stack(file, info, "blk.$l.ffn_down_exps.weight", expert_hidden, wide, c.experts)?,
+            shared_router: if c.has_shared_router { .Some(llama.blood.weights.matrix(file, info, "blk.$l.ffn_gate_inp_shexp.weight", dim, 1)?) }
                 else { .None },
-            router_bias: if c.delays || c.passes.is_some() { .None } else { bllama.weights.optional(file, info, "blk.$l.ffn_gate_inp.bias", c.experts)? },
+            router_bias: if c.delays || c.passes.is_some() { .None } else { llama.blood.weights.optional(file, info, "blk.$l.ffn_gate_inp.bias", c.experts)? },
             gate_bias: read_stack(file, info, c, "blk.$l.ffn_gate_exps.bias", expert_hidden)?,
             up_bias: read_stack(file, info, c, "blk.$l.ffn_up_exps.bias", expert_hidden)?,
             down_bias: read_stack(file, info, c, "blk.$l.ffn_down_exps.bias", dim)?,
@@ -557,7 +557,7 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
             norm: if c.consults_early { .Some(read_norm(file, info, c, "blk.$l.ffn_norm_exps", dim)?) } else { .None },
             sum_norm: if c.situ.is_some() && c.narrow != 0 && gguf.find_tensor(file, info, "blk.$l.ffn_routed_norm.weight").is_some() { .Some(read_norm(file, info, c, "blk.$l.ffn_routed_norm", c.narrow)?) } else { .None },
             narrow_norm: if c.norms_found { .Some(read_norm(file, info, c, "blk.$l.ffn_pre_exp_norm", c.narrow)?) } else { .None },
-            result_scales: read_numbers(file, if c.norms_found { .Some(bllama.weights.norm(file, info, "blk.$l.ffn_post_exp_norm.weight", c.narrow)?) } else { .None }),
+            result_scales: read_numbers(file, if c.norms_found { .Some(llama.blood.weights.norm(file, info, "blk.$l.ffn_post_exp_norm.weight", c.narrow)?) } else { .None }),
             aside: if c.sets_experts_apart { .Some(read_aside(file, info, c, l)?) } else { .None },
             shrink, grow,
             limit: if c.limits.0.is_empty() { 0.0 } else { c.limits.0[l] },
@@ -565,11 +565,11 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         if c.helper_hidden != 0 {
             let count = c.experts / c.helped
             helpers = .Some(Experts {
-                router: bllama.weights.NOTHING,
+                router: llama.blood.weights.NOTHING,
                 hidden: c.helper_hidden,
-                gate: bllama.weights.stack(file, info, "blk.$l.ffn_gate_chexps.weight", dim, c.helper_hidden, count)?,
-                up: bllama.weights.stack(file, info, "blk.$l.ffn_up_chexps.weight", dim, c.helper_hidden, count)?,
-                down: bllama.weights.stack(file, info, "blk.$l.ffn_down_chexps.weight", c.helper_hidden, dim, count)?,
+                gate: llama.blood.weights.stack(file, info, "blk.$l.ffn_gate_chexps.weight", dim, c.helper_hidden, count)?,
+                up: llama.blood.weights.stack(file, info, "blk.$l.ffn_up_chexps.weight", dim, c.helper_hidden, count)?,
+                down: llama.blood.weights.stack(file, info, "blk.$l.ffn_down_chexps.weight", c.helper_hidden, dim, count)?,
                 merged: false, shared_router: .None, router_bias: .None, gate_bias: .None, up_bias: .None, down_bias: .None, leaning: [],
                 norm: .None, aside: .None, narrow_norm: .None, sum_norm: .None, result_scales: [], shrink: .None, grow: .None, limit: 0.0,
             })
@@ -580,21 +580,21 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         let dim = if c.passes.is_some() { c.narrow } else { dim }
         if shared_hidden != 0 {
             // Granite's newer files have the gate and what it lets through in one matrix.
-            let (gate, up): (Option<bllama.weights.Matrix>, bllama.weights.Matrix) = if !c.gated {
-                (.None, bllama.weights.matrix(file, info, "blk.$l.ffn_up_shexp.weight", dim, shared_hidden)?)
+            let (gate, up): (Option<llama.blood.weights.Matrix>, llama.blood.weights.Matrix) = if !c.gated {
+                (.None, llama.blood.weights.matrix(file, info, "blk.$l.ffn_up_shexp.weight", dim, shared_hidden)?)
             } else if gguf.find_tensor(file, info, "blk.$l.ffn_gate_shexp.weight").is_none() && c.biases_experts != c.has_sinks && c.hyper.is_none() {
-                let both = bllama.weights.matrix(file, info, "blk.$l.ffn_up_shexp.weight", dim, shared_hidden * 2)?
+                let both = llama.blood.weights.matrix(file, info, "blk.$l.ffn_up_shexp.weight", dim, shared_hidden * 2)?
                 (.Some(both.rows(0, shared_hidden)), both.rows(shared_hidden, shared_hidden))
             } else {
                 (
-                    .Some(bllama.weights.matrix(file, info, "blk.$l.ffn_gate_shexp.weight", dim, shared_hidden)?),
-                    bllama.weights.matrix(file, info, "blk.$l.ffn_up_shexp.weight", dim, shared_hidden)?,
+                    .Some(llama.blood.weights.matrix(file, info, "blk.$l.ffn_gate_shexp.weight", dim, shared_hidden)?),
+                    llama.blood.weights.matrix(file, info, "blk.$l.ffn_up_shexp.weight", dim, shared_hidden)?,
                 )
             }
             network = .Some(Network {
                 hidden: shared_hidden,
                 gate, up,
-                down: bllama.weights.matrix(file, info, "blk.$l.ffn_down_shexp.weight", shared_hidden, dim)?,
+                down: llama.blood.weights.matrix(file, info, "blk.$l.ffn_down_shexp.weight", shared_hidden, dim)?,
                 gate_bias: .None, up_bias: .None, down_bias: .None, late_norm: .None, curve: .None, limit: 0.0, thins: false,
             })
         }
@@ -604,8 +604,8 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         attn_norm: .None, ffn_norm: .None,
         q, k, v, packer,
         heads: size.heads, kv_heads: size.kv_heads, look, head_dim: size.head_dim, value_dim: size.value_dim, source: size.source,
-        attn_out: if look == .Skips { bllama.weights.NOTHING } else {
-            bllama.weights.matrix(file, info, "blk.$l.attn_output.weight", if squeeze is .Some(s) { size.heads * s.value_dim } else if look == .Multiplies { dim } else { size.heads * size.value_dim }, dim)?
+        attn_out: if look == .Skips { llama.blood.weights.NOTHING } else {
+            llama.blood.weights.matrix(file, info, "blk.$l.attn_output.weight", if squeeze is .Some(s) { size.heads * s.value_dim } else if look == .Multiplies { dim } else { size.heads * size.value_dim }, dim)?
         },
         attn_gate: if c.gates_attention && look == .Attends && !((c.links.is_some() || c.situ.is_some()) && gguf.find_tensor(file, info, "blk.$l.attn_gate.weight").is_none()) { .Some(read_gate(file, info, c, l, size.heads, if (c.situ.is_some() || c.hyper.is_some()) && squeeze is .Some(s) { size.heads * s.value_dim } else { inner })?) } else { .None },
         network, experts, helpers,
@@ -627,15 +627,15 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         sum_norm: .None, again_norm: .None,
         q_bias, k_bias, v_bias,
         // llama.cpp doesn't add this in layers that only multiply.
-        attn_out_bias: if look == .Attends && c.adds_all && !(size.scans && size.heads != 0) { bllama.weights.optional(file, info, "blk.$l.attn_output.bias", dim)? } else { .None },
+        attn_out_bias: if look == .Attends && c.adds_all && !(size.scans && size.heads != 0) { llama.blood.weights.optional(file, info, "blk.$l.attn_output.bias", dim)? } else { .None },
         sinks: read_numbers(file, if c.has_sinks && !(c.may_lack_sinks && gguf.find_tensor(file, info, "blk.$l.attn_sinks.weight").is_none()) {
-            .Some(bllama.weights.norm(file, info, "blk.$l.attn_sinks.weight", size.heads)?)
+            .Some(llama.blood.weights.norm(file, info, "blk.$l.attn_sinks.weight", size.heads)?)
         } else { .None }),
         windowed: c.windowed[at],
         // Delays come first.
         rotated: c.rotated[at] && !c.delays,
-        query_scales: read_numbers(file, if c.remembers_start { .Some(bllama.weights.norms(file, info, "blk.$l.attn_q_norm.weight", 1, size.heads)?) } else { .None }),
-        start_scale: if c.remembers_start { read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$l.layer_output_scale.weight", 1)?))[0] } else { 0.0 },
+        query_scales: read_numbers(file, if c.remembers_start { .Some(llama.blood.weights.norms(file, info, "blk.$l.attn_q_norm.weight", 1, size.heads)?) } else { .None }),
+        start_scale: if c.remembers_start { read_numbers(file, .Some(llama.blood.weights.norm(file, info, "blk.$l.layer_output_scale.weight", 1)?))[0] } else { 0.0 },
         round_norm: .None,
         halves: if c.echo is .Some(e) && size.part == .Channels && e.halves != 0 { (l + 1) % e.halves == 0 } else { false },
         linked: if c.links is .Some(links) { .Some(read_linked(file, info, c, links, l)?) } else { .None },
@@ -643,11 +643,11 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         braid: if c.braids { .Some(read_braid(file, info, c, l)?) } else { .None },
         blends: [read_blend(file, info, c, at, false)?, read_blend(file, info, c, at, true)?],
         found_norm: if c.norms_found { .Some(Norm { weights: .None, bias: .None, centers: false, eps: c.eps }) } else { .None },
-        gate_bias: read_numbers(file, if c.warms_smoothly { .Some(bllama.weights.norm(file, info, "blk.$l.attn_gate.bias", size.heads)?) } else { .None }),
-        network_scales: read_numbers(file, if c.norms_found { .Some(bllama.weights.norm(file, info, "blk.$l.post_ffw_norm.weight", dim)?) } else { .None }),
-        start_share: if c.mixes_start { .Some(open_by(read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$l.attn_vres_lambda.weight", 1)?))[0])) } else { .None },
+        gate_bias: read_numbers(file, if c.warms_smoothly { .Some(llama.blood.weights.norm(file, info, "blk.$l.attn_gate.bias", size.heads)?) } else { .None }),
+        network_scales: read_numbers(file, if c.norms_found { .Some(llama.blood.weights.norm(file, info, "blk.$l.post_ffw_norm.weight", dim)?) } else { .None }),
+        start_share: if c.mixes_start { .Some(open_by(read_numbers(file, .Some(llama.blood.weights.norm(file, info, "blk.$l.attn_vres_lambda.weight", 1)?))[0])) } else { .None },
         out_scale: if c.scales_layers && (!c.guesses || gguf.find_tensor(file, info, "blk.$l.layer_output_scale.weight").is_some()) {
-            read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$l.layer_output_scale.weight", 1)?))[0]
+            read_numbers(file, .Some(llama.blood.weights.norm(file, info, "blk.$l.layer_output_scale.weight", 1)?))[0]
         } else { 1.0 },
     }
     if c.norms_inputs {
@@ -657,7 +657,7 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         if size.hidden == 0 { return layer }
         // Falcon-H1's files leave out the end of the name.
         if size.scans && gguf.find_tensor(file, info, "blk.$l.ffn_norm").is_some() {
-            layer.ffn_norm = .Some(Norm { weights: .Some(bllama.weights.norm(file, info, "blk.$l.ffn_norm", dim)?), bias: .None, centers: false, eps: c.eps })
+            layer.ffn_norm = .Some(Norm { weights: .Some(llama.blood.weights.norm(file, info, "blk.$l.ffn_norm", dim)?), bias: .None, centers: false, eps: c.eps })
         } else if c.flow == .InTurn || gguf.find_tensor(file, info, "blk.$l.${c.ffn_norm_name}.weight").is_some() {
             layer.ffn_norm = .Some(read_norm(file, info, c, "blk.$l.${c.ffn_norm_name}", dim)?)
         }
@@ -678,7 +678,7 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
     }
     if c.routes && look == .Attends {
         // llama.cpp doesn't ask the file how much to add.
-        layer.q_norm = .Some(Norm { weights: .Some(bllama.weights.norms(file, info, "blk.$l.attn_q_norm.weight", size.head_dim, size.heads)?), bias: .None, centers: false, eps: 0.000001 })
+        layer.q_norm = .Some(Norm { weights: .Some(llama.blood.weights.norms(file, info, "blk.$l.attn_q_norm.weight", size.head_dim, size.heads)?), bias: .None, centers: false, eps: 0.000001 })
         layer.k_norm = .Some(Norm { weights: .None, bias: .None, centers: false, eps: 0.000001 })
     }
     if c.turns_apart {
@@ -712,36 +712,36 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
 }
 
 /// The gate for what attention finds, with a row for each value or for each head.
-fn read_gate(file: [u8], info: gguf.Info, c: Config, l: u64, heads: u64, inner: u64) -> bllama.weights.Matrix fails { ModelError } {
+fn read_gate(file: [u8], info: gguf.Info, c: Config, l: u64, heads: u64, inner: u64) -> llama.blood.weights.Matrix fails { ModelError } {
     let name = "blk.$l.attn_gate.weight"
     let .Some(t) = gguf.find_tensor(file, info, name) else { fail .MissingTensor }
     // Only Laguna's files may have either.
     let apart = t.dims[1] == heads && c.gates_heads
     if !apart && c.gates_heads && !c.softens_gate { fail .BadShape }
-    bllama.weights.matrix(file, info, name, c.dim, if apart { heads } else { inner })?
+    llama.blood.weights.matrix(file, info, name, c.dim, if apart { heads } else { inner })?
 }
 
 /// The only feed-forward network of the file's layer `l`.
 fn read_network(file: [u8], info: gguf.Info, c: Config, l: u64, hidden: u64) -> Network fails { ModelError } {
     let dim = c.dim
     // Phi-3 stores the gate and up matrices as one.
-    let (gate, up): (Option<bllama.weights.Matrix>, bllama.weights.Matrix) = if !c.gated {
-        (.None, bllama.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, hidden)?)
+    let (gate, up): (Option<llama.blood.weights.Matrix>, llama.blood.weights.Matrix) = if !c.gated {
+        (.None, llama.blood.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, hidden)?)
     } else if gguf.find_tensor(file, info, "blk.$l.ffn_gate.weight").is_none() {
-        let both = bllama.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, hidden * 2)?
+        let both = llama.blood.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, hidden * 2)?
         (.Some(both.rows(0, hidden)), both.rows(hidden, hidden))
     } else {
         (
-            .Some(bllama.weights.matrix(file, info, "blk.$l.ffn_gate.weight", dim, hidden)?),
-            bllama.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, hidden)?,
+            .Some(llama.blood.weights.matrix(file, info, "blk.$l.ffn_gate.weight", dim, hidden)?),
+            llama.blood.weights.matrix(file, info, "blk.$l.ffn_up.weight", dim, hidden)?,
         )
     }
     let up_bias: Option<gguf.Span> = .None
     let gate_bias: Option<gguf.Span> = .None
     if c.adds_to_networks {
-        gate_bias = bllama.weights.optional(file, info, "blk.$l.ffn_gate.bias", hidden)?
+        gate_bias = llama.blood.weights.optional(file, info, "blk.$l.ffn_gate.bias", hidden)?
         let .Some(t) = gguf.find_tensor(file, info, "blk.$l.ffn_up.weight") else { fail .MissingTensor }
-        up_bias = bllama.weights.optional(file, info, "blk.$l.ffn_up.bias", t.dims[1])?
+        up_bias = llama.blood.weights.optional(file, info, "blk.$l.ffn_up.bias", t.dims[1])?
         // It has two parts too if the matrix does.
         if t.dims[1] != hidden && up_bias is .Some(both) {
             gate_bias = .Some(gguf.Span { offset: both.offset, len: hidden * 4 })
@@ -751,8 +751,8 @@ fn read_network(file: [u8], info: gguf.Info, c: Config, l: u64, hidden: u64) -> 
     Network {
         hidden,
         gate, up, gate_bias, up_bias,
-        down: bllama.weights.matrix(file, info, "blk.$l.ffn_down.weight", hidden, dim)?,
-        down_bias: if c.adds_to_networks { bllama.weights.optional(file, info, "blk.$l.ffn_down.bias", dim)? } else { .None },
+        down: llama.blood.weights.matrix(file, info, "blk.$l.ffn_down.weight", hidden, dim)?,
+        down_bias: if c.adds_to_networks { llama.blood.weights.optional(file, info, "blk.$l.ffn_down.bias", dim)? } else { .None },
         late_norm: if c.norms_late { .Some(read_norm(file, info, c, "blk.$l.ffn_sub_norm", hidden)?) } else { .None },
         curve: .None,
         limit: 0.0,
@@ -770,17 +770,17 @@ pub struct Session {
     pub logits: Vec<f32>,
     /// See `Model.hear`.
     priv heard: Option<Heard>,
-    priv cells: bllama.kv.Cells,
+    priv cells: llama.blood.kv.Cells,
     /// For layers with a sliding window, if there are any.
-    priv window_cells: bllama.window.Cells,
+    priv window_cells: llama.blood.window.Cells,
     /// By layer, then head. Layers with fewer heads than others have empty ones at the end. After those come the keys of each layer's
     /// index, if the model has that.
-    priv cache: Vec<bllama.backend.HeadCache>,
+    priv cache: Vec<llama.blood.backend.HeadCache>,
     /// By layer, for those that keep a state. Others have nothing in it.
     priv carried: Vec<Carried>,
     priv groups: Vec<Group>,
     /// The rotation of ordinary layers, which can depend on `ctx`.
-    priv rope: bllama.backend.Rope,
+    priv rope: llama.blood.backend.Rope,
     /// Different for every session.
     priv id: u64,
     /// How often the cache was changed by anything but `ComputeBackend.layers`.
@@ -800,7 +800,7 @@ pub struct Batch {
 }
 
 /// The cell for each token of a batch, and what it sees.
-struct Sight { places: Vec<u64>, reach: Vec<bllama.backend.Reach> }
+struct Sight { places: Vec<u64>, reach: Vec<llama.blood.backend.Reach> }
 
 /// Tokens of a batch that go through a layer together. Each field holds one vector per token.
 pub struct Group {
@@ -832,7 +832,7 @@ pub struct Group {
     aside: Vec<f32>,
     gate: Vec<f32>,
     up: Vec<f32>,
-    scratch: Vec<bllama.quant.Activations>,
+    scratch: Vec<llama.blood.quant.Activations>,
     /// What the router of the layer below made of each token, for those that remember it.
     thoughts: Vec<f32>,
     asked: Asked,
@@ -862,21 +862,21 @@ struct Mixture {
 }
 
 pub fn Session.new(c: Config, ctx: u64) -> Session {
-    let cache: Vec<bllama.backend.HeadCache> = []
+    let cache: Vec<llama.blood.backend.HeadCache> = []
     for s in c.sizes {
         for h in 0..c.kv_heads {
             let cells = if h < s.kept() { ctx } else { 0 }
-            cache.push(bllama.backend.HeadCache { keys: zeros(cells * s.head_dim), values: zeros(cells * s.value_dim) })
+            cache.push(llama.blood.backend.HeadCache { keys: zeros(cells * s.head_dim), values: zeros(cells * s.value_dim) })
         }
     }
-    if c.index is .Some(x) { for l in 0..c.layers { cache.push(bllama.backend.HeadCache { keys: zeros(ctx * x.kept(l)), values: [] }) } }
+    if c.index is .Some(x) { for l in 0..c.layers { cache.push(llama.blood.backend.HeadCache { keys: zeros(ctx * x.kept(l)), values: [] }) } }
     if c.press is .Some(p) {
         for z in c.sizes {
             let (keys, finds) = p.kept(z.block, z.head_dim)
-            cache.push(bllama.backend.HeadCache { keys: zeros(ctx * keys), values: zeros(ctx * finds) })
+            cache.push(llama.blood.backend.HeadCache { keys: zeros(ctx * keys), values: zeros(ctx * finds) })
         }
     }
-    if c.switches.is_some() { cache.push(bllama.backend.HeadCache { keys: zeros(ctx), values: zeros(ctx) }) }
+    if c.switches.is_some() { cache.push(llama.blood.backend.HeadCache { keys: zeros(ctx), values: zeros(ctx) }) }
     let carried: Vec<Carried> = []
     if c.carries() {
         for s in c.sizes {
@@ -888,8 +888,8 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
         pos: 0,
         ctx,
         logits: zeros(c.vocab),
-        cells: bllama.kv.Cells.new(ctx),
-        window_cells: if c.chunks { bllama.window.Cells.in_chunks(ctx, c.window) } else { bllama.window.Cells.new(if c.window == 0 { 0 } else { ctx }, c.window) },
+        cells: llama.blood.kv.Cells.new(ctx),
+        window_cells: if c.chunks { llama.blood.window.Cells.in_chunks(ctx, c.window) } else { llama.blood.window.Cells.new(if c.window == 0 { 0 } else { ctx }, c.window) },
         cache,
         carried,
         heard: .None,
@@ -922,7 +922,7 @@ pub fn Session.truncate(mut s: Session, len: u64) {
 }
 
 /// Drops the `discard` tokens after the first `keep` and moves the rest down, making room without
-/// running them again. `bllama.kv` has llama.cpp's rules for choosing both numbers.
+/// running them again. `llama.blood.kv` has llama.cpp's rules for choosing both numbers.
 pub fn Session.shift(mut s: Session, keep: u64, discard: u64) {
     if !s.carried.is_empty() {
         s.clear()
@@ -934,7 +934,7 @@ pub fn Session.shift(mut s: Session, keep: u64, discard: u64) {
 }
 
 /// The first tokens of a session, without the room for more.
-pub struct Saved { priv tokens: u64, priv cache: Vec<bllama.backend.HeadCache>, priv carried: Vec<Carried> }
+pub struct Saved { priv tokens: u64, priv cache: Vec<llama.blood.backend.HeadCache>, priv carried: Vec<Carried> }
 
 pub fn Saved.bytes(s: Saved) -> u64 {
     let all: u64 = 0
@@ -956,10 +956,10 @@ pub fn Session.saved_bytes(s: Session, tokens: u64) -> u64 {
 pub fn Session.save(s: Session, tokens: u64) -> Option<Saved> {
     if !s.carried.is_empty() && tokens != s.pos { return .None }
     if !s.cells.starts_with(tokens) || !s.window_cells.is_unused() && !s.window_cells.starts_with(tokens) { return .None }
-    let cache: Vec<bllama.backend.HeadCache> = Vec.with_capacity(s.cache.len())
+    let cache: Vec<llama.blood.backend.HeadCache> = Vec.with_capacity(s.cache.len())
     for h in s.cache {
         let (keys, values) = (h.keys.len() / s.ctx * tokens, h.values.len() / s.ctx * tokens)
-        cache.push(bllama.backend.HeadCache { keys: h.keys[0..keys].to_vec(), values: h.values[0..values].to_vec() })
+        cache.push(llama.blood.backend.HeadCache { keys: h.keys[0..keys].to_vec(), values: h.values[0..values].to_vec() })
     }
     .Some(Saved { tokens, cache, carried: s.carried.clone() })
 }
@@ -969,7 +969,7 @@ pub fn Session.restore(mut s: Session, saved: Saved) {
     s.cells.fill(saved.tokens)
     if !s.window_cells.is_unused() { s.window_cells.fill(saved.tokens) }
     for i in 0..s.cache.len() {
-        let from: view bllama.backend.HeadCache = saved.cache[i]
+        let from: view llama.blood.backend.HeadCache = saved.cache[i]
         for j in 0..from.keys.len() { s.cache[i].keys[j] = from.keys[j] }
         for j in 0..from.values.len() { s.cache[i].values[j] = from.values[j] }
     }
@@ -1024,7 +1024,7 @@ fn Session.divide(mut s: Session, c: Config, n: u64) {
 
 /// Runs one token through the model and updates `s.logits`.
 pub fn Model.forward(m: Model, file: [u8], mut s: Session, token: u32) -> ()
-needs { bllama.backend.ComputeBackend } fails { ModelError } {
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     if m.config.sees_all { fail .ReadsWhole }
     m.check(s, [token])?
     if !m.run(file, mut s, [token], [], true)? { m.judge(file, mut s) }
@@ -1033,7 +1033,7 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
 
 /// Like `forward`, but with a vector instead of a token.
 pub fn Model.forward_vector(m: Model, file: [u8], mut s: Session, vector: [f32]) -> ()
-needs { bllama.backend.ComputeBackend } fails { ModelError } {
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     if m.config.sees_all { fail .ReadsWhole }
     if vector.len() != m.config.dim { fail .BadShape }
     if m.room(s) == 0 { fail .ContextFull }
@@ -1042,10 +1042,10 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
 }
 
 /// Multiplies the last matrix after a batch of one.
-fn Model.judge(m: Model, file: [u8], mut s: Session) needs { bllama.backend.ComputeBackend } {
+fn Model.judge(m: Model, file: [u8], mut s: Session) needs { llama.blood.backend.ComputeBackend } {
     s.groups[0].norm(file, m.output_norm, m.config)
     scale(mut s.groups[0].normed, m.config.state_scale)
-    bllama.backend.ComputeBackend.matmul(mut s.logits.slice_mut(m.mute, m.mute + m.known()), mut s.groups[0].scratch, file, m.output, s.groups[0].normed, 1)
+    llama.blood.backend.ComputeBackend.matmul(mut s.logits.slice_mut(m.mute, m.mute + m.known()), mut s.groups[0].scratch, file, m.output, s.groups[0].normed, 1)
 }
 
 /// How many tokens have logits.
@@ -1058,7 +1058,7 @@ fn Model.finish(m: Model, file: [u8], mut logits: [f32]) {
     add_bias(mut logits, file, m.output_bias)
     scale(mut logits, m.config.logit_scale)
     if m.config.logit_curve is .Some(cap) { cap_logits(mut logits, cap) }
-    if m.config.logit_cap != 0.0 { bllama.backend.soften(mut logits, 1.0f32 / m.config.logit_cap, m.config.logit_cap) }
+    if m.config.logit_cap != 0.0 { llama.blood.backend.soften(mut logits, 1.0f32 / m.config.logit_cap, m.config.logit_cap) }
     if m.config.hides_pictures { for id in PICTURES.0..PICTURES.1 { logits[id] = -std.f32.MAX } }
 }
 
@@ -1066,7 +1066,7 @@ fn Model.finish(m: Model, file: [u8], mut logits: [f32]) {
 /// a prompt needs. `s.logits` stays as it was. Fails before running anything if a token is unknown
 /// or if they don't all fit.
 pub fn Model.feed(m: Model, file: [u8], mut s: Session, tokens: [u32]) -> ()
-needs { bllama.backend.ComputeBackend } fails { ModelError } {
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     if m.config.sees_all { fail .ReadsWhole }
     m.check(s, tokens)?
     let start: u64 = 0
@@ -1080,7 +1080,7 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
 
 /// Like `feed`, but with vectors instead of tokens, such as those of an image. Each has `config.dim` numbers.
 pub fn Model.feed_vectors(m: Model, file: [u8], mut s: Session, vectors: [f32]) -> ()
-needs { bllama.backend.ComputeBackend } fails { ModelError } {
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     let dim = m.config.dim
     if m.config.sees_all { fail .ReadsWhole }
     if vectors.len() % dim != 0 { fail .BadShape }
@@ -1110,7 +1110,7 @@ fn Model.room(m: Model, s: Session) -> u64 {
 /// groups' `x`. Each token gets the same bits as it would alone. The batch is either tokens or vectors. Returns whether it did
 /// the work of `judge` too, which it only may if it `judges`.
 fn Model.run(m: Model, file: [u8], mut s: Session, tokens: [u32], vectors: [f32], judges: bool) -> bool
-needs { bllama.backend.ComputeBackend } fails { ModelError } {
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     let c: view Config = m.config
     let count = tokens.len() + vectors.len() / c.dim
     // Only tokens have values of their own.
@@ -1123,12 +1123,12 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         let windowed = c.windowed[h / c.kv_heads]
         let w: view Layer = m.layers[h / c.kv_heads]
         if !w.rotated || h % c.kv_heads >= w.kept() { continue }
-        let rope: view bllama.backend.Rope = if windowed { c.window_rope } else { s.rope }
+        let rope: view llama.blood.backend.Rope = if windowed { c.window_rope } else { s.rope }
         for turn in if windowed { window_turns } else { turns } {
             let (from, to) = (turn.from * w.head_dim, turn.to * w.head_dim)
             // Keys that were normalized after they were rotated: their lengths don't matter but the weights do.
             if c.unweighs_keys { weigh_all(mut s.cache[h].keys.slice_mut(from, to), file, w.k_norm, w.head_dim, true) }
-            bllama.backend.ComputeBackend.rope(mut s.cache[h].keys.slice_mut(from, to), -turn.by.to_i64(), w.head_dim, rope)
+            llama.blood.backend.ComputeBackend.rope(mut s.cache[h].keys.slice_mut(from, to), -turn.by.to_i64(), w.head_dim, rope)
             if c.unweighs_keys { weigh_all(mut s.cache[h].keys.slice_mut(from, to), file, w.k_norm, w.head_dim, false) }
         }
     }
@@ -1138,18 +1138,18 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     let start = s.cells.len()
     let places: Vec<u64> = []
     // What each token sees is noted before the next one takes its cell.
-    let reach: Vec<bllama.backend.Reach> = []
+    let reach: Vec<llama.blood.backend.Reach> = []
     let window_places: Vec<u64> = []
-    let window_reach: Vec<bllama.backend.Reach> = []
+    let window_reach: Vec<llama.blood.backend.Reach> = []
     for _i in 0..count {
         let .Some(cell) = s.cells.place() else { fail .ContextFull }
         places.push(cell)
-        reach.push(bllama.backend.Reach { cells: s.cells.end(), holes: s.cells.holes(), gaps: if c.tilt == 0.0 && c.distances == 0 || c.sees_all { [] } else { s.cells.gaps() }, spot: .None })
+        reach.push(llama.blood.backend.Reach { cells: s.cells.end(), holes: s.cells.holes(), gaps: if c.tilt == 0.0 && c.distances == 0 || c.sees_all { [] } else { s.cells.gaps() }, spot: .None })
         if c.window != 0 {
             let pos = s.cells.len() - 1
             let .Some(cell) = s.window_cells.place(pos) else { fail .ContextFull }
             window_places.push(cell)
-            window_reach.push(bllama.backend.Reach { cells: s.window_cells.end(), holes: s.window_cells.hidden(pos), gaps: [], spot: .None })
+            window_reach.push(llama.blood.backend.Reach { cells: s.window_cells.end(), holes: s.window_cells.hidden(pos), gaps: [], spot: .None })
         }
     }
     if c.sees_all && !c.decides {
@@ -1157,10 +1157,10 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         for i in 0..reach.len() {
             if c.tilt != 0.0 {
                 reach[i].gaps = []
-                reach[i].spot = .Some(bllama.backend.Spot { at: i, near: std.u64.MAX })
+                reach[i].spot = .Some(llama.blood.backend.Spot { at: i, near: std.u64.MAX })
             }
             if c.has_near() {
-                window_reach.push(bllama.backend.Reach { cells: reach[i].cells, holes: [], gaps: [], spot: .Some(bllama.backend.Spot { at: i, near: c.near }) })
+                window_reach.push(llama.blood.backend.Reach { cells: reach[i].cells, holes: [], gaps: [], spot: .Some(llama.blood.backend.Spot { at: i, near: c.near }) })
                 window_places.push(places[i])
             }
         }
@@ -1176,7 +1176,7 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
             for i in 0..g.count {
                 let token = if c.switches is .Some(w) { w.stand_in(tokens[g.first + i]) } else { tokens[g.first + i] }
                 let row = m.embedding.span.offset + token.to_u64() * row_bytes
-                bllama.quant.decode_row(m.embedding.kind, file[row..row + row_bytes], mut g.x.slice_mut(i * c.dim, (i + 1) * c.dim))
+                llama.blood.quant.decode_row(m.embedding.kind, file[row..row + row_bytes], mut g.x.slice_mut(i * c.dim, (i + 1) * c.dim))
             }
             scale(mut g.x, c.embedding_scale)
         }
@@ -1186,7 +1186,7 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
             let place: Vec<f32> = Vec.filled(size, 0.0f32)
             for i in 0..g.count {
                 let row = table.span.offset + (start + g.first + i) * table.stride
-                bllama.quant.decode_row(table.kind, file[row..row + table.stride], mut place)
+                llama.blood.quant.decode_row(table.kind, file[row..row + table.stride], mut place)
                 for d in 0..size { g.x[i * c.dim + d] += place[d] }
             }
         }
@@ -1194,8 +1194,8 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         if m.extras is .Some(e) { g.read_extras(file, e, c, tokens, c.sees_all && count > 1) }
         if m.strands is .Some(t) { g.split(file, t, c) }
         if m.embedding_scales is .Some(span) {
-            let w = bllama.weights.bytes(file, span)
-            for i in 0..g.count * c.dim { g.x[i] *= bllama.quant.f32_le(w, i % c.dim * 4) }
+            let w = llama.blood.weights.bytes(file, span)
+            for i in 0..g.count * c.dim { g.x[i] *= llama.blood.quant.f32_le(w, i % c.dim * 4) }
         }
         // Inkling's vectors of pictures stay as they are.
         if m.ink.is_none() || !tokens.is_empty() { normalize_all(mut g.x, file, m.embedding_norm, c, c.dim) }
@@ -1249,14 +1249,14 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         w.choose(mut s.groups, mut s.cache[last], tokens, batch.sights[0])
     }
     let room = if judges { s.logits.len() } else { 0 }
-    let done = bllama.backend.ComputeBackend.layers(m, file, mut s.groups, mut s.cache, s.rope, batch, mut s.logits.slice_mut(0, room))
+    let done = llama.blood.backend.ComputeBackend.layers(m, file, mut s.groups, mut s.cache, s.rope, batch, mut s.logits.slice_mut(0, room))
     if done == 0 { s.edits += 1 }
     let batched: Vec<Layer> = []
     if c.sees_all && count > 1 { for w in m.layers { batched.push(w.for_batch()) } }
     // What the first layer of an RWKV says to the others.
     let first: Vec<f32> = []
     // What each token looks at, if an index finds that.
-    let found: Vec<bllama.backend.Reach> = []
+    let found: Vec<llama.blood.backend.Reach> = []
     for l in done..c.layers {
         let w: view Layer = if batched.is_empty() { m.layers[l] } else { batched[l] }
         let kind: u64 = if w.windowed { 1 } else { 0 }
@@ -1264,14 +1264,14 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         if c.stacks is .Some(t) && l % t.size == 0 { for g in mut s.groups { g.next_run(t, l / t.size, m.first_low) } }
         if c.links is .Some(links) && w.linked is .Some(linked) { for g in mut s.groups { g.link(file, linked, links, c, l) } }
         if w.recaller is .Some(recaller) && c.recalls is .Some(r) && c.hyper is .Some(h) { recall_batch(mut s.groups, mut s.carried[l], file, recaller, r, tokens, h.count, c) }
-        bllama.backend.ComputeBackend.project(mut s.groups, file, w, c, if w.windowed { c.window_rope } else { s.rope }, start)
+        llama.blood.backend.ComputeBackend.project(mut s.groups, file, w, c, if w.windowed { c.window_rope } else { s.rope }, start)
         if w.linked is .Some(linked) && m.values is .Some(table) {
             for g in mut s.groups {
                 let values = zeros(g.count * c.kv_heads * c.value_dim)
                 let each = values.len() / g.count
                 for i in 0..g.count {
                     let row = table.span.offset + tokens[g.first + i].to_u64() * table.stride
-                    bllama.quant.decode_row(table.kind, file[row..row + table.stride], mut values.slice_mut(i * each, (i + 1) * each))
+                    llama.blood.quant.decode_row(table.kind, file[row..row + table.stride], mut values.slice_mut(i * each, (i + 1) * each))
                 }
                 g.add_values(file, linked, c, values)
             }
@@ -1306,8 +1306,8 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
             for g in s.groups { for i in 0..g.count { found.push(if x.pool != 0 { x.find_blocks(g.asked, i, s.cache[at].keys, sight.reach[g.first + i], s.cells.len()) } else { x.find(g.asked, i, s.cache[at].keys, sight.reach[g.first + i]) }) } }
         }
         let from = (w.source ?? l) * c.kv_heads
-        if found.is_empty() || w.windowed { bllama.backend.ComputeBackend.finish(mut s.groups, file, w, c, mut s.cache.slice_mut(from, from + w.kv_heads), sight.reach) }
-        else { bllama.backend.ComputeBackend.finish(mut s.groups, file, w, c, mut s.cache.slice_mut(from, from + w.kv_heads), found) }
+        if found.is_empty() || w.windowed { llama.blood.backend.ComputeBackend.finish(mut s.groups, file, w, c, mut s.cache.slice_mut(from, from + w.kv_heads), sight.reach) }
+        else { llama.blood.backend.ComputeBackend.finish(mut s.groups, file, w, c, mut s.cache.slice_mut(from, from + w.kv_heads), found) }
         if w.taps is .Some(t) { tap_batch(mut s.groups, file, w, t, c) }
     }
     if m.last_score is .Some(span) { for g in mut s.groups { if c.banks != 0 { g.mix_bank(file, span, c) } else { g.gather(file, span, c) } } }
@@ -1331,9 +1331,9 @@ fn Group.norm(mut g: Group, file: [u8], norm: Option<Norm>, c: Config) {
         normalize_all(mut g.normed, file, norm, c, c.dim / c.norm_groups)
         return
     }
-    let weights = bllama.weights.bytes(file, span)
+    let weights = llama.blood.weights.bytes(file, span)
     for i in 0..g.count {
-        bllama.backend.normalize(
+        llama.blood.backend.normalize(
             mut g.normed.slice_mut(i * c.dim, (i + 1) * c.dim), g.x[i * c.dim..(i + 1) * c.dim], weights, eps)
         if norm is .Some(n) { add_bias(mut g.normed.slice_mut(i * c.dim, (i + 1) * c.dim), file, n.bias) }
     }
@@ -1341,8 +1341,8 @@ fn Group.norm(mut g: Group, file: [u8], norm: Option<Norm>, c: Config) {
 
 /// The first part of a layer: queries, keys and values. `start` is the position of the batch.
 pub fn Group.project(
-    mut g: Group, file: [u8], w: Layer, c: Config, rope: bllama.backend.Rope, start: u64,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    mut g: Group, file: [u8], w: Layer, c: Config, rope: llama.blood.backend.Rope, start: u64,
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) {
     let n = g.count
     let (kv_dim, kv_values) = (w.kept() * w.head_dim, w.kept() * w.value_dim)
@@ -1409,8 +1409,8 @@ pub fn Group.project(
     if w.rotated {
         for i in 0..n {
             let pos = (start + g.first + i).to_i64()
-            bllama.backend.rotate(mut g.q.slice_mut(i * inner, (i + 1) * inner), pos, w.head_dim, rope)
-            bllama.backend.rotate(mut g.k.slice_mut(i * kv_dim, (i + 1) * kv_dim), pos, w.head_dim, rope)
+            llama.blood.backend.rotate(mut g.q.slice_mut(i * inner, (i + 1) * inner), pos, w.head_dim, rope)
+            llama.blood.backend.rotate(mut g.k.slice_mut(i * kv_dim, (i + 1) * kv_dim), pos, w.head_dim, rope)
         }
     }
     if c.norms_turned { g.norm_queries(file, w, c) }
@@ -1423,8 +1423,8 @@ pub fn Group.project(
 
 /// Makes queries, keys and values from `normed`, for models that keep the last two in a shorter vector.
 fn Group.unpack(
-    mut g: Group, file: [u8], w: Layer, p: Packer, s: Squeeze, c: Config, rope: bllama.backend.Rope, start: u64,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    mut g: Group, file: [u8], w: Layer, p: Packer, s: Squeeze, c: Config, rope: llama.blood.backend.Rope, start: u64,
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) {
     let n = g.count
     // How many numbers of each key are for the part that turns, and how many are used.
@@ -1491,7 +1491,7 @@ fn Group.unpack(
 /// Puts what attention found, once it is as long as the model's last matrix expects, into `gate`.
 fn Group.lengthen(
     mut g: Group, w: Layer, s: Squeeze, c: Config,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) {
     let n = g.count
     resize(mut g.gate, n * w.heads * s.value_dim)
@@ -1523,9 +1523,9 @@ fn scale(mut x: [f32], by: f32) {
 fn weigh_all(mut x: [f32], file: [u8], norm: Option<Norm>, len: u64, divides: bool) {
     let .Some(norm) = norm else { return }
     let .Some(span) = norm.weights else { return }
-    let w = bllama.weights.bytes(file, span)
+    let w = llama.blood.weights.bytes(file, span)
     for i in 0..x.len() {
-        let by = bllama.quant.f32_le(w, i % len * 4)
+        let by = llama.blood.quant.f32_le(w, i % len * 4)
         x[i] = if divides { x[i] / by } else { x[i] * by }
     }
 }
@@ -1533,30 +1533,30 @@ fn weigh_all(mut x: [f32], file: [u8], norm: Option<Norm>, len: u64, divides: bo
 /// Adds a vector from the file, if the model has it.
 fn add_bias(mut x: [f32], file: [u8], bias: Option<gguf.Span>) {
     let .Some(span) = bias else { return }
-    let w = bllama.weights.bytes(file, span)
-    for i in 0..x.len() { x[i] += bllama.quant.f32_le(w, i * 4) }
+    let w = llama.blood.weights.bytes(file, span)
+    for i in 0..x.len() { x[i] += llama.blood.quant.f32_le(w, i * 4) }
 }
 
 /// Normalizes every `len` values of `x` in place, if the model does.
 fn normalize_all(mut x: [f32], file: [u8], norm: Option<Norm>, c: Config, len: u64) {
     let .Some(norm) = norm else { return }
     if norm.centers {
-        for i in 0..x.len() / len { bllama.backend.center(mut x[i * len..(i + 1) * len], norm.eps) }
+        for i in 0..x.len() / len { llama.blood.backend.center(mut x[i * len..(i + 1) * len], norm.eps) }
         if norm.weights is .Some(span) {
-            let w = bllama.weights.bytes(file, span)
+            let w = llama.blood.weights.bytes(file, span)
             // There may be different weights for each head.
             let count = w.len() / 4
-            for i in 0..x.len() { x[i] *= bllama.quant.f32_le(w, i % count * 4) }
+            for i in 0..x.len() { x[i] *= llama.blood.quant.f32_le(w, i % count * 4) }
         }
     } else if norm.weights is .Some(span) {
-        let w = bllama.weights.bytes(file, span)
+        let w = llama.blood.weights.bytes(file, span)
         // There may be different weights for each head here too.
         for i in 0..x.len() / len {
             let from = i * len * 4 % w.len()
-            bllama.backend.normalize_in_place(mut x[i * len..(i + 1) * len], w[from..from + len * 4], norm.eps)
+            llama.blood.backend.normalize_in_place(mut x[i * len..(i + 1) * len], w[from..from + len * 4], norm.eps)
         }
     } else if !c.ones.is_empty() {
-        for i in 0..x.len() / len { bllama.backend.normalize_in_place(mut x[i * len..(i + 1) * len], c.ones, norm.eps) }
+        for i in 0..x.len() / len { llama.blood.backend.normalize_in_place(mut x[i * len..(i + 1) * len], c.ones, norm.eps) }
     }
     if norm.bias is .Some(span) {
         // There may be a different one for each head too.
@@ -1566,16 +1566,16 @@ fn normalize_all(mut x: [f32], file: [u8], norm: Option<Norm>, c: Config, len: u
 }
 
 /// Attention, once the cache holds the whole batch.
-pub fn Group.attend(mut g: Group, w: Layer, c: Config, cache: [bllama.backend.HeadCache], reach: [bllama.backend.Reach]) {
+pub fn Group.attend(mut g: Group, w: Layer, c: Config, cache: [llama.blood.backend.HeadCache], reach: [llama.blood.backend.Reach]) {
     if w.look != .Attends { return }
     let (shape, some) = (c.shape(w), reach[g.first..g.first + g.count])
-    if w.batched { bllama.backend.attend_batch(mut g.attn, g.q, cache, shape, w.sinks, some) } else { bllama.backend.attend(mut g.attn, g.q, cache, shape, w.sinks, some) }
+    if w.batched { llama.blood.backend.attend_batch(mut g.attn, g.q, cache, shape, w.sinks, some) } else { llama.blood.backend.attend(mut g.attn, g.q, cache, shape, w.sinks, some) }
 }
 
 /// The rest of a layer after `attend`: its last matrix and the feed-forward network.
 pub fn Group.finish(
     mut g: Group, file: [u8], w: Layer, c: Config,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) {
     let n = g.count
     if w.experts is .Some(experts) && c.routes_early {
@@ -1591,9 +1591,9 @@ pub fn Group.finish(
         resize(mut g.gate, n * rows)
         multiply(mut g.gate, mut g.scratch, gate, g.normed, n)
         if !w.gate_bias.is_empty() { for i in 0..n * rows { g.gate[i] += w.gate_bias[i / w.head_dim % w.heads] } }
-        if c.opens_doubly { open_doubly(mut g.attn, g.gate) } else { bllama.backend.let_through(mut g.attn, g.gate, w.inner() / rows, c.softens_gate) }
+        if c.opens_doubly { open_doubly(mut g.attn, g.gate) } else { llama.blood.backend.let_through(mut g.attn, g.gate, w.inner() / rows, c.softens_gate) }
     }
-    if c.gates_queries && w.look == .Attends { bllama.backend.let_through(mut g.attn, g.gate, 1, false) }
+    if c.gates_queries && w.look == .Attends { llama.blood.backend.let_through(mut g.attn, g.gate, 1, false) }
     normalize_all(mut g.attn, file, w.attn_late_norm, c, w.inner())
     if absorbed && w.squeeze is .Some(s) {
         g.lengthen(w, s, c, multiply)
@@ -1601,7 +1601,7 @@ pub fn Group.finish(
             let rows = gate.span.len / gate.stride
             let opens = zeros(n * rows)
             multiply(mut opens, mut g.scratch, gate, g.normed, n)
-            bllama.backend.let_through(mut g.gate, opens, w.heads * s.value_dim / rows, false)
+            llama.blood.backend.let_through(mut g.gate, opens, w.heads * s.value_dim / rows, false)
         }
         multiply(mut g.projected, mut g.scratch, w.attn_out, g.gate, n)
     } else if w.look == .Attends {
@@ -1748,7 +1748,7 @@ pub fn Group.finish(
 /// Runs `normed` through a feed-forward network into `projected`.
 fn Group.feed(
     mut g: Group, file: [u8], w: Network, c: Config,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) {
     let n = g.count
     resize(mut g.gate, n * w.hidden)
@@ -1765,8 +1765,8 @@ fn Group.feed(
     } else {
         multiply(mut g.gate, mut g.scratch, w.up, g.normed, n)
         for i in 0..n { add_bias(mut g.gate.slice_mut(i * w.hidden, (i + 1) * w.hidden), file, w.up_bias) }
-        if w.curve is .Some(curve) { bllama.backend.bend_along(mut g.gate, curve) }
-        else if c.gelu.is_empty() { bllama.backend.square_positive(mut g.gate) } else { bllama.backend.gelu(mut g.gate, c.gelu) }
+        if w.curve is .Some(curve) { llama.blood.backend.bend_along(mut g.gate, curve) }
+        else if c.gelu.is_empty() { llama.blood.backend.square_positive(mut g.gate) } else { llama.blood.backend.gelu(mut g.gate, c.gelu) }
     }
     normalize_all(mut g.gate, file, w.late_norm, c, w.hidden)
     multiply(mut g.projected, mut g.scratch, w.down, g.gate, n)
@@ -1779,14 +1779,14 @@ fn Group.open_gates(mut g: Group, n: u64, hidden: u64, c: Config, limit: f32) {
         let from = i * hidden
         // One vector at a time, because the last few values of each are rounded differently.
         if c.situ is .Some(s) { s.open(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden]) }
-        else if limit != 0.0 && c.limits_early { bllama.backend.gate_limited_early(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden], limit) }
+        else if limit != 0.0 && c.limits_early { llama.blood.backend.gate_limited_early(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden], limit) }
         else if limit != 0.0 {
-            bllama.backend.gate_limited(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden], limit)
-        } else if c.exact_gelu { bllama.backend.gate_exact_gelu(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden]) }
-        else if c.caps_gates { bllama.backend.gate_capped(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden]) }
-        else if c.opens_linearly { bllama.backend.gate_positive(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden]) }
-        else if c.gelu.is_empty() { bllama.backend.gate_silu(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden]) }
-        else { bllama.backend.gate_gelu(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden], c.gelu) }
+            llama.blood.backend.gate_limited(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden], limit)
+        } else if c.exact_gelu { llama.blood.backend.gate_exact_gelu(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden]) }
+        else if c.caps_gates { llama.blood.backend.gate_capped(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden]) }
+        else if c.opens_linearly { llama.blood.backend.gate_positive(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden]) }
+        else if c.gelu.is_empty() { llama.blood.backend.gate_silu(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden]) }
+        else { llama.blood.backend.gate_gelu(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden], c.gelu) }
     }
 }
 
@@ -1794,7 +1794,7 @@ fn Group.open_gates(mut g: Group, n: u64, hidden: u64, c: Config, limit: f32) {
 /// weighted, in `projected`.
 fn Group.consult(
     mut g: Group, file: [u8], w: Experts, c: Config,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) {
     let n = g.count
     if !c.routes_early && w.aside.is_none() {
@@ -1809,7 +1809,7 @@ fn Group.consult(
 /// Runs each vector of `normed` through those of `experts` networks that `mixture` has picked for it.
 fn Group.mix(
     mut g: Group, file: [u8], w: Experts, c: Config, experts: u64, hidden: u64,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) {
     let n = g.count
     let used = g.mixture.picks.len() / n
@@ -1848,10 +1848,10 @@ fn Group.mix(
         if c.gated { g.open_gates(count, hidden, c, w.limit) }
         else {
             for i in 0..count * hidden { g.gate[i] = g.up[i] }
-            if c.gelu.is_empty() { bllama.backend.square_positive(mut g.gate) } else { bllama.backend.gelu(mut g.gate, c.gelu) }
+            if c.gelu.is_empty() { llama.blood.backend.square_positive(mut g.gate) } else { llama.blood.backend.gelu(mut g.gate, c.gelu) }
         }
         let scales: Vec<f32> = []
-        if c.levels_experts { for k in 0..count { scales.push(bllama.backend.level(mut g.gate.slice_mut(k * hidden, (k + 1) * hidden))) } }
+        if c.levels_experts { for k in 0..count { scales.push(llama.blood.backend.level(mut g.gate.slice_mut(k * hidden, (k + 1) * hidden))) } }
         multiply(mut g.mixture.outputs, mut g.scratch, w.down.rows(x * wide, wide), g.gate, count)
         scale(mut g.mixture.outputs, factors[2])
         for k in 0..scales.len() { scale(mut g.mixture.outputs.slice_mut(k * wide, (k + 1) * wide), scales[k]) }
@@ -1878,10 +1878,10 @@ fn Group.mix(
 }
 
 /// The sigmoid of a number.
-fn open_by(score: f32) -> f32 { 1.0f32 / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - score)) }
+fn open_by(score: f32) -> f32 { 1.0f32 / (1.0f32 + llama.blood.mathf.libm_exp(0.0f32 - score)) }
 
 /// How much to add of the network that every token goes through, by what its router says. llama.cpp computes the sigmoid as SiLU(x) / x.
-pub fn share_of(score: f32) -> f32 { score / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - score)) / score }
+pub fn share_of(score: f32) -> f32 { score / (1.0f32 + llama.blood.mathf.libm_exp(0.0f32 - score)) / score }
 
 /// Turns the routers' scores for some tokens into odds, and finds each token's experts, best first, and their weights.
 pub fn choose_experts(c: Config, leaning: [f32], mut odds: [f32], mut picks: Vec<u64>, mut weights: Vec<f32>) {
@@ -1893,9 +1893,9 @@ pub fn choose_experts(c: Config, leaning: [f32], mut odds: [f32], mut picks: Vec
         let scores: Vec<f32> = if c.chooses_by == .Odds { [] } else { odds[from..from + c.experts].to_vec() }
         if c.chooses_by == .Sigmoids { judge_alone(mut scores) }
         if c.judges_experts_alone { judge_alone(mut odds[from..from + c.experts]) }
-        else if !c.judges_experts_last { bllama.backend.softmax(mut odds[from..from + c.experts], false) }
+        else if !c.judges_experts_last { llama.blood.backend.softmax(mut odds[from..from + c.experts], false) }
         choose(odds[from..from + c.experts], scores, leaning, used, mut picks, mut weights)
-        if c.judges_experts_last { bllama.backend.softmax(mut weights.slice_mut(i * used, (i + 1) * used), false) }
+        if c.judges_experts_last { llama.blood.backend.softmax(mut weights.slice_mut(i * used, (i + 1) * used), false) }
         if c.evens_experts { even_out(mut weights.slice_mut(i * used, (i + 1) * used)) }
         scale(mut weights.slice_mut(i * used, (i + 1) * used), c.expert_scale)
     }
@@ -1919,7 +1919,7 @@ pub fn helpers_for(c: Config, odds: [f32], picks: [u64]) -> (Vec<u64>, Vec<f32>)
 }
 
 /// Turns each score into its sigmoid.
-fn judge_alone(mut scores: [f32]) { for v in mut scores { v = 1.0f32 / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - v)) } }
+fn judge_alone(mut scores: [f32]) { for v in mut scores { v = 1.0f32 / (1.0f32 + llama.blood.mathf.libm_exp(0.0f32 - v)) } }
 
 /// Appends the `used` experts with the best scores, or odds if there are no scores, best first, and their odds. Those with a larger
 /// `leaning` are chosen more often.

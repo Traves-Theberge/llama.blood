@@ -1,9 +1,9 @@
 /// The GPU has to give the same bits as the CPU. Without a GPU, there is nothing to test.
-namespace bllama_cuda
+namespace llama_blood_cuda
 
 /// The GPU, if there is one.
 fn open() -> Option<Cuda> needs { Driver, std.test.Asserts } {
-    match try { Cuda.open(bllama.gpu.programs())? } {
+    match try { Cuda.open(llama.blood.gpu.programs())? } {
         .Ok(c) => .Some(c),
         .Err(e) => {
             expect(e.why == NO_DRIVER, e.why)
@@ -15,16 +15,16 @@ fn open() -> Option<Cuda> needs { Driver, std.test.Asserts } {
 fn expect(ok: bool, otherwise: str) needs { std.test.Asserts } { if !ok { std.test.fail_msg(otherwise) } }
 
 /// The bits of a random F16 value from 2^-11 to 2^-7, of either sign.
-fn half(mut random: bllama.mt19937.Random) -> u32 { (random.next() & 0x8FFF) + 0x1000 }
+fn half(mut random: llama.blood.mt19937.Random) -> u32 { (random.next() & 0x8FFF) + 0x1000 }
 
-/// Gives a block of `bllama.blocks` scales that aren't too large. The rest of it can be anything.
-fn set_scales(kind: u32, mut block: Vec<u8>, mut random: bllama.mt19937.Random) {
+/// Gives a block of `llama.blood.blocks` scales that aren't too large. The rest of it can be anything.
+fn set_scales(kind: u32, mut block: Vec<u8>, mut random: llama.blood.mt19937.Random) {
     let h = half(mut random)
-    if kind == bllama.blocks.MXFP4 {
+    if kind == llama.blood.blocks.MXFP4 {
         block[0] = (120 + random.next() % 8).to_u8()
         return
     }
-    if kind == bllama.blocks.IQ1_M {
+    if kind == llama.blood.blocks.IQ1_M {
         // Four bits in each of four words.
         for i in 0..4u64 { block[49 + i * 2] = (block[49 + i * 2] & 15) | ((h >> (i * 4).to_u32() & 15) << 4).to_u8() }
         return
@@ -45,17 +45,17 @@ fn set_scales(kind: u32, mut block: Vec<u8>, mut random: bllama.mt19937.Random) 
 }
 
 /// Random rows as in a file.
-fn rows_of(kind: u32, cols: u64, rows: u64, mut random: bllama.mt19937.Random) -> Vec<u8> {
+fn rows_of(kind: u32, cols: u64, rows: u64, mut random: llama.blood.mt19937.Random) -> Vec<u8> {
     let out: Vec<u8> = []
-    if kind == bllama.quant.F32 {
+    if kind == llama.blood.quant.F32 {
         for x in values(rows * cols, mut random) { out.push_u32_le(x.to_bits()) }
         return out
     }
-    if kind == bllama.quant.BF16 {
+    if kind == llama.blood.quant.BF16 {
         for x in values(rows * cols, mut random) { out.push_u16_le((x.to_bits() >> 16).to_u16()) }
         return out
     }
-    if bllama.blocks.layout(kind) is .Some((size, bytes)) {
+    if llama.blood.blocks.layout(kind) is .Some((size, bytes)) {
         for _ in 0..rows * cols / size {
             let block: Vec<u8> = []
             for _ in 0..bytes { block.push((random.next() & 255).to_u8()) }
@@ -65,8 +65,8 @@ fn rows_of(kind: u32, cols: u64, rows: u64, mut random: bllama.mt19937.Random) -
         return out
     }
     // The values in a block, its bytes, and where its scales are.
-    let (size, bytes, first, second): (u64, u64, u64, u64) = if kind == bllama.quant.F16 { (1, 2, 0, 0) } else if kind == bllama.quant.Q8_0 { (32, 34, 0, 0) }
-        else if kind == bllama.quant.Q4_0 { (32, 18, 0, 0) } else if kind == bllama.quant.Q5_0 { (32, 22, 0, 0) } else if kind == bllama.quant.Q4_K { (256, 144, 0, 2) } else { (256, 210, 208, 208) }
+    let (size, bytes, first, second): (u64, u64, u64, u64) = if kind == llama.blood.quant.F16 { (1, 2, 0, 0) } else if kind == llama.blood.quant.Q8_0 { (32, 34, 0, 0) }
+        else if kind == llama.blood.quant.Q4_0 { (32, 18, 0, 0) } else if kind == llama.blood.quant.Q5_0 { (32, 22, 0, 0) } else if kind == llama.blood.quant.Q4_K { (256, 144, 0, 2) } else { (256, 210, 208, 208) }
     for _ in 0..rows * cols / size {
         let block: Vec<u8> = []
         for _ in 0..bytes { block.push((random.next() & 255).to_u8()) }
@@ -81,7 +81,7 @@ fn rows_of(kind: u32, cols: u64, rows: u64, mut random: bllama.mt19937.Random) -
 }
 
 /// Random values from -4 to 4.
-fn values(count: u64, mut random: bllama.mt19937.Random) -> Vec<f32> {
+fn values(count: u64, mut random: llama.blood.mt19937.Random) -> Vec<f32> {
     let out: Vec<f32> = []
     for _ in 0..count { out.push(random.next_f32() * 8.0 - 4.0) }
     out
@@ -94,25 +94,25 @@ test "a GPU multiplies like the CPU" {
     } }
 }
 
-fn compare_products() needs { bllama.gpu.Accelerator, std.test.Asserts } {
-    let random = bllama.mt19937.Random.new(20261224)
-    for kind in [bllama.quant.F32, bllama.quant.F16, bllama.quant.Q8_0, bllama.quant.Q5_0, bllama.quant.Q4_0, bllama.quant.Q4_K, bllama.quant.Q6_K, bllama.quant.BF16, 3, 7, 10, 11, 13, 16, 17, 18, 19, 20, 21, 22, 23, 29, 34, 35, 39] {
+fn compare_products() needs { llama.blood.gpu.Accelerator, std.test.Asserts } {
+    let random = llama.blood.mt19937.Random.new(20261224)
+    for kind in [llama.blood.quant.F32, llama.blood.quant.F16, llama.blood.quant.Q8_0, llama.blood.quant.Q5_0, llama.blood.quant.Q4_0, llama.blood.quant.Q4_K, llama.blood.quant.Q6_K, llama.blood.quant.BF16, 3, 7, 10, 11, 13, 16, 17, 18, 19, 20, 21, 22, 23, 29, 34, 35, 39] {
         for (cols, rows) in [(256u64, 8u64), (768, 131), (2048, 40), (4096, 72), (120, 9), (288, 9), (77, 9), (70, 3)] {
-            let whole = kind == bllama.quant.F32 || kind == bllama.quant.F16 || kind == bllama.quant.BF16
+            let whole = kind == llama.blood.quant.F32 || kind == llama.blood.quant.F16 || kind == llama.blood.quant.BF16
             // Only these three have rows that aren't made of blocks. 288 values are an odd number of small ones.
             if cols % 32 != 0 && !whole { continue }
-            if cols % 256 != 0 && !whole && bllama.ptx.block_size(kind) == .Some(256) { continue }
+            if cols % 256 != 0 && !whole && llama.blood.ptx.block_size(kind) == .Some(256) { continue }
             let file = rows_of(kind, cols, rows, mut random)
-            let m = bllama.weights.Matrix { span: gguf.Span { offset: 0, len: file.len() }, kind, interleaved: bllama.quant.is_interleaved(kind, rows), batched: false, stride: file.len() / rows }
-            let card = bllama.gpu.Card.new(1, 0, 0)
+            let m = llama.blood.weights.Matrix { span: gguf.Span { offset: 0, len: file.len() }, kind, interleaved: llama.blood.quant.is_interleaved(kind, rows), batched: false, stride: file.len() / rows }
+            let card = llama.blood.gpu.Card.new(1, 0, 0)
             for count in [1u64, 2, 37] {
                 let x = values(cols * count, mut random)
                 // A vector of zeros has no scale.
                 if count == 2 { for i in 0..cols { x[i] = 0.0 } }
                 let want: Vec<f32> = Vec.filled(rows * count, 0.0f32)
                 let got: Vec<f32> = Vec.filled(rows * count, 0.0f32)
-                let scratch: Vec<bllama.quant.Activations> = []
-                bllama.backend.multiply(mut want, mut scratch, file, m, x, count)
+                let scratch: Vec<llama.blood.quant.Activations> = []
+                llama.blood.backend.multiply(mut want, mut scratch, file, m, x, count)
                 expect(card.matmul(mut got, file, m, x, count), "the GPU can't multiply format $kind")
                 let wrong: u64 = 0
                 for i in 0..want.len() { if want[i].to_bits() != got[i].to_bits() { wrong += 1 } }
@@ -133,9 +133,9 @@ test "a GPU limits scores like the CPU" {
     } }
 }
 
-fn compare_limits() needs { bllama.gpu.Accelerator, std.test.Asserts } fails { bllama.gpu.GpuError } {
+fn compare_limits() needs { llama.blood.gpu.Accelerator, std.test.Asserts } fails { llama.blood.gpu.GpuError } {
     let most: u64 = 1048576
-    let at = bllama.gpu.Accelerator.reserve(most * 4)?
+    let at = llama.blood.gpu.Accelerator.reserve(most * 4)?
     // From 2^-31 to 22.
     let next: u32 = 0x30000000
     while next < 0x41B00000 {
@@ -144,18 +144,18 @@ fn compare_limits() needs { bllama.gpu.Accelerator, std.test.Asserts } fails { b
             x.push(std.f32.from_bits(if x.len() % 2 == 0 { next } else { next | 0x80000000 }))
             next += SPACING
         }
-        bllama.gpu.Accelerator.write_floats(at, x)?
+        llama.blood.gpu.Accelerator.write_floats(at, x)?
         let one = (1.0f32).to_bits().to_u64()
-        bllama.gpu.Accelerator.start("soften", ((x.len() + 127) / 128, 1), (128, 1), [at, x.len(), one, one])?
+        llama.blood.gpu.Accelerator.start("soften", ((x.len() + 127) / 128, 1), (128, 1), [at, x.len(), one, one])?
         let got: Vec<f32> = Vec.filled(x.len(), 0.0f32)
-        bllama.gpu.Accelerator.read_floats(mut got, at)?
+        llama.blood.gpu.Accelerator.read_floats(mut got, at)?
         for i in 0..x.len() {
-            let want = bllama.mathf.tanh(x[i])
+            let want = llama.blood.mathf.tanh(x[i])
             if want.to_bits() != got[i].to_bits() { std.test.fail_msg("tanh of ${x[i]} is $want, not ${got[i]}") }
         }
     }
     // Every kind of number that Apertus may bend, from -infinity to infinity.
-    let curve = bllama.backend.Curve { below: 1.25, above: 0.75, slope: 0.5, cap: 0.0001 }
+    let curve = llama.blood.backend.Curve { below: 1.25, above: 0.75, slope: 0.5, cap: 0.0001 }
     let from: u32 = 0
     while from < 0x7F800000 {
         let x: Vec<f32> = Vec.with_capacity(most)
@@ -163,13 +163,13 @@ fn compare_limits() needs { bllama.gpu.Accelerator, std.test.Asserts } fails { b
             x.push(std.f32.from_bits(if x.len() % 8 == 0 { from } else { from | 0x80000000 }))
             from += SPACING
         }
-        bllama.gpu.Accelerator.write_floats(at, x)?
+        llama.blood.gpu.Accelerator.write_floats(at, x)?
         let args = [at, x.len(), curve.below.to_bits().to_u64(), curve.above.to_bits().to_u64(), curve.slope.to_bits().to_u64(), curve.cap.to_bits().to_u64()]
-        bllama.gpu.Accelerator.start("bend_along", ((x.len() + 127) / 128, 1), (128, 1), args)?
+        llama.blood.gpu.Accelerator.start("bend_along", ((x.len() + 127) / 128, 1), (128, 1), args)?
         let got: Vec<f32> = Vec.filled(x.len(), 0.0f32)
-        bllama.gpu.Accelerator.read_floats(mut got, at)?
+        llama.blood.gpu.Accelerator.read_floats(mut got, at)?
         let want = x.clone()
-        bllama.backend.bend_along(mut want, curve)
+        llama.blood.backend.bend_along(mut want, curve)
         for i in 0..x.len() {
             if want[i].to_bits() != got[i].to_bits() && !(want[i].is_nan() && got[i].is_nan()) { std.test.fail_msg("${x[i]} bends to ${want[i]}, not ${got[i]}") }
         }
@@ -178,28 +178,28 @@ fn compare_limits() needs { bllama.gpu.Accelerator, std.test.Asserts } fails { b
     let gate: Vec<f32> = []
     for i in 0..16384 * 7u64 { gate.push((i.to_f32() - 57344.0) / 500.0) }
     let up: Vec<f32> = Vec.filled(gate.len(), 1.5f32)
-    bllama.gpu.Accelerator.write_floats(at, gate)?
-    bllama.gpu.Accelerator.write_floats(at + gate.len() * 4, up)?
-    bllama.gpu.Accelerator.start("gate_silu", (gate.len() / 128, 1), (128, 1), [at, at + gate.len() * 4, gate.len(), 7])?
+    llama.blood.gpu.Accelerator.write_floats(at, gate)?
+    llama.blood.gpu.Accelerator.write_floats(at + gate.len() * 4, up)?
+    llama.blood.gpu.Accelerator.start("gate_silu", (gate.len() / 128, 1), (128, 1), [at, at + gate.len() * 4, gate.len(), 7])?
     let got: Vec<f32> = Vec.filled(gate.len(), 0.0f32)
-    bllama.gpu.Accelerator.read_floats(mut got, at)?
-    for i in 0..gate.len() / 7 { bllama.backend.gate_silu(mut gate.slice_mut(i * 7, i * 7 + 7), up[..7]) }
+    llama.blood.gpu.Accelerator.read_floats(mut got, at)?
+    for i in 0..gate.len() / 7 { llama.blood.backend.gate_silu(mut gate.slice_mut(i * 7, i * 7 + 7), up[..7]) }
     let wrong: u64 = 0
     for i in 0..gate.len() { if gate[i].to_bits() != got[i].to_bits() { wrong += 1 } }
     expect(wrong == 0, "$wrong gates differ")
-    bllama.gpu.Accelerator.release(at)
+    llama.blood.gpu.Accelerator.release(at)
 }
 
 test "a GPU sees and hears like the CPU" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
         let .Some(cuda) = open() else { return }
         provide { Nvidia(cuda) } {
-            let card = bllama.gpu.Card.new(1, 1, 0)
+            let card = llama.blood.gpu.Card.new(1, 1, 0)
             defer card.release()
             compare_sight(card)?
         }
         provide { Nvidia(cuda) } {
-            let card = bllama.gpu.Card.new(1, 1, 0)
+            let card = llama.blood.gpu.Card.new(1, 1, 0)
             defer card.release()
             compare_hearing(card)?
         }
@@ -213,81 +213,81 @@ fn compare_vectors(want: [f32], got: [f32]) needs { std.test.Asserts } {
     expect(wrong == 0 && want.len() == got.len(), "$wrong of ${want.len()} numbers differ, first ${want[0]} and ${got[0]}")
 }
 
-fn compare_sight(card: bllama.gpu.Card) needs { bllama.gpu.Accelerator, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.test.Asserts }
-fails { std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError } {
-    let file = bllama.testing_tests.model("arch/vision.gguf")?
-    let e = bllama.vision.Encoder.load(file, bllama.loader.open_vision(file)?, 4)?
-    let random = bllama.mt19937.Random.new(5)
+fn compare_sight(card: llama.blood.gpu.Card) needs { llama.blood.gpu.Accelerator, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.test.Asserts }
+fails { std.sys.IoError, llama.blood.loader.LoadError, llama.blood.model.ModelError } {
+    let file = llama.blood.testing_tests.model("arch/vision.gguf")?
+    let e = llama.blood.vision.Encoder.load(file, llama.blood.loader.open_vision(file)?, 4)?
+    let random = llama.blood.mt19937.Random.new(5)
     let rgb: Vec<u8> = []
     for _ in 0..e.side * e.side * 3 { rgb.push((random.next() & 255).to_u8()) }
-    let tile = bllama.image.Picture { width: e.side, height: e.side, rgb }
-    provide { bllama.backend.SingleThread } {
+    let tile = llama.blood.image.Picture { width: e.side, height: e.side, rgb }
+    provide { llama.blood.backend.SingleThread } {
         let want = e.encode(file, tile)
-        provide { bllama.gpu.GpuBackend(card) } { compare_vectors(want, e.encode(file, tile)) }
+        provide { llama.blood.gpu.GpuBackend(card) } { compare_vectors(want, e.encode(file, tile)) }
     }
     expect(card.has_tower(), "the GPU doesn't run the vision model")
 }
 
-fn compare_hearing(card: bllama.gpu.Card) needs { bllama.gpu.Accelerator, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.test.Asserts }
-fails { std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError } {
-    let file = bllama.testing_tests.model("arch/hearing.gguf")?
-    let l = bllama.vision.Listener.load(file, bllama.loader.open_vision(file)?, 4)?
-    let random = bllama.mt19937.Random.new(6)
+fn compare_hearing(card: llama.blood.gpu.Card) needs { llama.blood.gpu.Accelerator, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.test.Asserts }
+fails { std.sys.IoError, llama.blood.loader.LoadError, llama.blood.model.ModelError } {
+    let file = llama.blood.testing_tests.model("arch/hearing.gguf")?
+    let l = llama.blood.vision.Listener.load(file, llama.blood.loader.open_vision(file)?, 4)?
+    let random = llama.blood.mt19937.Random.new(6)
     let sound: Vec<f32> = []
     for _ in 0..90000u64 { sound.push(random.next_f32() - 0.5) }
-    provide { bllama.backend.SingleThread } {
+    provide { llama.blood.backend.SingleThread } {
         for piece in l.pieces(sound) {
             let want = l.encode(file, piece)
-            provide { bllama.gpu.GpuBackend(card) } { compare_vectors(want, l.encode(file, piece)) }
+            provide { llama.blood.gpu.GpuBackend(card) } { compare_vectors(want, l.encode(file, piece)) }
         }
     }
     expect(card.has_tower(), "the GPU doesn't run the audio model")
 }
 
 /// Tries GELU with numbers of every size.
-fn compare_bends() needs { bllama.gpu.Accelerator, std.test.Asserts } fails { bllama.gpu.GpuError } {
+fn compare_bends() needs { llama.blood.gpu.Accelerator, std.test.Asserts } fails { llama.blood.gpu.GpuError } {
     let x: Vec<f32> = []
     let next: u32 = 0
     while next < 0x41800000 {
         x.push(std.f32.from_bits(if x.len() % 2 == 0 { next } else { next | 0x80000000 }))
         next += 1021
     }
-    let at = bllama.gpu.Accelerator.reserve(x.len() * 4)?
-    bllama.gpu.Accelerator.write_floats(at, x)?
-    bllama.gpu.Accelerator.start("bend_exact", ((x.len() + 127) / 128, 1), (128, 1), [at, x.len()])?
+    let at = llama.blood.gpu.Accelerator.reserve(x.len() * 4)?
+    llama.blood.gpu.Accelerator.write_floats(at, x)?
+    llama.blood.gpu.Accelerator.start("bend_exact", ((x.len() + 127) / 128, 1), (128, 1), [at, x.len()])?
     let got: Vec<f32> = Vec.filled(x.len(), 0.0f32)
-    bllama.gpu.Accelerator.read_floats(mut got, at)?
-    for v in mut x { v = 0.5 * v * (1.0 + bllama.mathf.erf(v * 0.70710678118654752440)) }
+    llama.blood.gpu.Accelerator.read_floats(mut got, at)?
+    for v in mut x { v = 0.5 * v * (1.0 + llama.blood.mathf.erf(v * 0.70710678118654752440)) }
     compare_vectors(x, got)
-    bllama.gpu.Accelerator.release(at)
+    llama.blood.gpu.Accelerator.release(at)
 }
 
 /// Checks that two sessions are the same after the same tokens.
-fn check_same(what: str, a: bllama.model.Session, b: bllama.model.Session) needs { std.test.Asserts } {
+fn check_same(what: str, a: llama.blood.model.Session, b: llama.blood.model.Session) needs { std.test.Asserts } {
     let wrong: u64 = 0
     for i in 0..a.logits.len() { if a.logits[i].to_bits() != b.logits[i].to_bits() { wrong += 1 } }
     expect(wrong == 0, "$what: $wrong of ${a.logits.len()} logits differ, first ${a.logits[0]} and ${b.logits[0]}")
 }
 
 /// Runs a prompt of `most` tokens, single tokens and a context shift with and without the GPU.
-fn compare_model(name: str, most: u64, card: bllama.gpu.Card, crew: bllama.crew.Crew, file: [u8]) needs { bllama.gpu.Accelerator, std.tasks.Tasks, std.test.Asserts } {
-    let loaded: Option<bllama.model.Model> = try { bllama.model.Model.load(file, bllama.loader.open(file)?)? }
+fn compare_model(name: str, most: u64, card: llama.blood.gpu.Card, crew: llama.blood.crew.Crew, file: [u8]) needs { llama.blood.gpu.Accelerator, std.tasks.Tasks, std.test.Asserts } {
+    let loaded: Option<llama.blood.model.Model> = try { llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)? }
     let .Some(m) = loaded else {
         expect(false, "$name can't be loaded")
         return
     }
     let layers = m.config.layers
-    let a = bllama.model.Session.new(m.config, 768)
-    let b = bllama.model.Session.new(m.config, 768)
+    let a = llama.blood.model.Session.new(m.config, 768)
+    let b = llama.blood.model.Session.new(m.config, 768)
     let tokens: Vec<u32> = []
     for i in 0..(most.to_u32() + 80) { tokens.push(i * 7919 % (m.config.vocab.to_u32() - 5) + 5) }
-    provide { bllama.crew.Shared(crew) } {
+    provide { llama.blood.crew.Shared(crew) } {
         let done = try {
             m.feed(file, mut a, tokens[..most])?
             for t in tokens[most..most + 7] { m.forward(file, mut a, t)? }
         }
         expect(done is .Ok(_), "$name fails on the CPU")
-        provide { bllama.gpu.GpuBackend(card) } {
+        provide { llama.blood.gpu.GpuBackend(card) } {
             let done = try {
                 m.feed(file, mut b, tokens[..most])?
                 for t in tokens[most..most + 7] { m.forward(file, mut b, t)? }
@@ -304,7 +304,7 @@ fn compare_model(name: str, most: u64, card: bllama.gpu.Card, crew: bllama.crew.
             m.forward(file, mut a, 7)?
         }
         expect(done is .Ok(_), "$name fails on the CPU after a shift")
-        provide { bllama.gpu.GpuBackend(card) } {
+        provide { llama.blood.gpu.GpuBackend(card) } {
             let done = try {
                 m.feed(file, mut b, tokens[most..most + 80])?
                 m.forward(file, mut b, 7)?
@@ -317,11 +317,11 @@ fn compare_model(name: str, most: u64, card: bllama.gpu.Card, crew: bllama.crew.
 }
 
 /// Compares a model's results on the first GPU.
-fn compare_file(name: str, most: u64) needs { bllama.gpu.Accelerator, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
-    let file = bllama.testing_tests.model(name)?
-    let crew = bllama.crew.Crew.new(4)
+fn compare_file(name: str, most: u64) needs { llama.blood.gpu.Accelerator, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let file = llama.blood.testing_tests.model(name)?
+    let crew = llama.blood.crew.Crew.new(4)
     defer crew.release()
-    let card = bllama.gpu.Card.new(1, 1000, 0)
+    let card = llama.blood.gpu.Card.new(1, 1000, 0)
     scope {
         let helpers = fork { crew.help(file) }
         defer {

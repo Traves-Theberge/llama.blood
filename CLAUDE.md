@@ -1,7 +1,7 @@
-# AGENTS.md — Coding Agent Instructions for `bllama`
+# AGENTS.md — Coding Agent Instructions for `llama.blood`
 
 ## 1. Mission & Scope
-Build **`bllama`**, a memory-safe `llama.cpp`-compatible LLM inference engine written in **Blood** (`anomalyco/blood`). The first milestone was:
+Build **`llama.blood`**, a memory-safe `llama.cpp`-compatible LLM inference engine written in **Blood** (`anomalyco/blood`). The first milestone was:
 1. A bounds-checked GGUF v3 loader (`src/gguf.blood`, built on Blood's first-party `gguf` package in strict mode) + borrowed weight slices (`src/weights.blood`).
 2. A single tiny unquantized `F32` Llama-architecture model (e.g., `stories15M-f32.gguf` or `SmolLM-135M-F32.gguf`).
 3. CPU-only execution and greedy decoding (`temp = 0.0`) matching `llama.cpp` **token-for-token** and logits within `1e-4`.
@@ -9,6 +9,14 @@ Build **`bllama`**, a memory-safe `llama.cpp`-compatible LLM inference engine wr
 That passed on 2026-12-23, and the later gates build on it. Every change must keep the logits **bit-identical** to `llama.cpp`: run `./blood.sh test`, and `parity-suite --tier exact` after touching `src/backend.blood`, `src/crew.blood`, `src/quant.blood`, `src/mathf.blood`, `src/kv.blood` or `src/model.blood`.
 
 After a commit that touches those files, also run `bench-suite --record` for it and commit the lines it adds to `parity/bench_history.jsonl`. It fails if a speed, relative to llama.cpp's `llama-bench`, fell by more than 15% since the last record on the same CPU.
+
+Keep the documentation true, in the same commit as the code:
+
+- **`README.md`:** what the project does, its commands, counts, benchmarks and limits.
+- **`CHANGELOG.md`:** a line under the current date for everything a user or developer would notice.
+- **`docs/` and `tools/*/README.md`:** `docs/MODELS.md` for architectures, formats and limits, `docs/DEVELOPMENT.md` for commands, `docs/PERFORMANCE.md` for speed, and each tool's page for its options.
+- **Run what you document:** try a new or changed command before writing it down, and copy numbers from recorded results.
+- **`AGENTS.md` and `CLAUDE.md`** stay identical.
 
 ## 2. Mandatory Preflight (Run Before Writing Any `.blood` Code)
 Blood is early pre-alpha and changes often. Verify syntax and stdlib signatures against the installed `blood` binary first:
@@ -27,7 +35,7 @@ blood guide ffi
 blood guide traps
 ```
 
-On this Windows setup, Blood runs inside WSL Ubuntu. From the project folder there, use `./blood.sh check`, `./blood.sh test` and `./blood.sh lint` instead of calling `blood` directly. The `dump-*` commands need `llama-cpp-python`, installed in `~/.local/share/bllama-ref/venv`.
+On this Windows setup, Blood runs inside WSL Ubuntu. From the project folder there, use `./blood.sh check`, `./blood.sh test` and `./blood.sh lint` instead of calling `blood` directly. The `dump-*` commands need `llama-cpp-python`, installed in `~/.local/share/llama-blood-ref/venv`.
 
 Also inspect `examples.blood` in the Blood repo (CI-compiled) rather than relying on blog snippets or outdated markdown. Check workspace/package behavior directly if hitting issues like `anomalyco/blood` #952.
 
@@ -70,20 +78,20 @@ Work sequentially through `parity/checklist.json` (Items 1–18; #18 belongs to 
 | **G2 — Tokenizer & Ops** | 5–7 | `compare-tokens --field prompt` matches `ref_golden.json`, decode round-trips; F32 ops unit-tested |
 | **G3 — Golden F32 Parity** | 8–10 | `compare-logits --tier f32` (`max_abs_diff <= 1e-4`, `kl <= 1e-7`, `top1 == 1.0`, `cos >= 0.999999`) AND `compare-tokens` exact match across 32 tokens |
 | **G4 — Quants & Perf** | 11–12 | Passes `quant_vectors.json` (FP16, `Q4_0`, `Q8_0`, `Q4_K`, `Q6_K`) + `parity-suite --tier exact` on every quantized model + `blood bench` logged + `bench-suite` exits `0` against `llama-bench` |
-| **G5 — CLI & Server** | 13–15, 18 | Sampler and chat template output matches the llama.cpp references; `bllama-cli` streams clean UTF-8; `verify-sse` exits `0` against `bllama-server` loopback |
+| **G5 — CLI & Server** | 13–15, 18 | Sampler and chat template output matches the llama.cpp references; `llama-blood-cli` streams clean UTF-8; `verify-sse` exits `0` against `llama-blood-server` loopback |
 | **G6 — Verify & Targets** | 16–17 | `std.Tape` parser fuzz tests + `verify.spec` KV invariants proved + optional Wasm/GPU backend |
 
 ## 5. Parity Commands Reference
 On Windows, use `python` if `python3` is the Microsoft Store stub.
 ```sh
-python3 parity/bllama_parity.py self-test
-python3 parity/bllama_parity.py inspect-gguf /path/to/model.gguf
-python3 parity/bllama_parity.py dump-ref -m models/stories15M.gguf -p "Once upon a time" -n 32 --n-ctx 128 -o parity/fixtures/golden
-python3 parity/bllama_parity.py dump-tokenizer -m models/stories15M.gguf
-python3 parity/bllama_parity.py compare-logits --ref parity/fixtures/golden/ref_step0_logits.f32 --cand out/bllama_step0.f32 --tier f32
-python3 parity/bllama_parity.py compare-tokens --ref parity/fixtures/golden/ref_golden.json --cand out/bllama_tokens.json
-python3 parity/bllama_parity.py compare-tokens --field prompt --ref parity/fixtures/golden/ref_golden.json --cand out/bllama_tokens.json
-python3 parity/bllama_parity.py bench-suite -m models/stories15M.gguf --tool ~/bllama-bench --llama-bench /path/to/llama-bench --commit $(git rev-parse --short HEAD) --record
-python3 parity/bllama_parity.py verify-sse --url http://127.0.0.1:8080/v1/chat/completions --model bllama
+python3 parity/llama_blood_parity.py self-test
+python3 parity/llama_blood_parity.py inspect-gguf /path/to/model.gguf
+python3 parity/llama_blood_parity.py dump-ref -m models/stories15M.gguf -p "Once upon a time" -n 32 --n-ctx 128 -o parity/fixtures/golden
+python3 parity/llama_blood_parity.py dump-tokenizer -m models/stories15M.gguf
+python3 parity/llama_blood_parity.py compare-logits --ref parity/fixtures/golden/ref_step0_logits.f32 --cand out/llama_blood_step0.f32 --tier f32
+python3 parity/llama_blood_parity.py compare-tokens --ref parity/fixtures/golden/ref_golden.json --cand out/llama_blood_tokens.json
+python3 parity/llama_blood_parity.py compare-tokens --field prompt --ref parity/fixtures/golden/ref_golden.json --cand out/llama_blood_tokens.json
+python3 parity/llama_blood_parity.py bench-suite -m models/stories15M.gguf --tool ~/llama-blood-bench --llama-bench /path/to/llama-bench --commit $(git rev-parse --short HEAD) --record
+python3 parity/llama_blood_parity.py verify-sse --url http://127.0.0.1:8080/v1/chat/completions --model llama.blood
 ```
 Update `parity/checklist.json` (`"checked": true`) and `docs/CHECKLIST.md` only as each gate passes with recorded command output.

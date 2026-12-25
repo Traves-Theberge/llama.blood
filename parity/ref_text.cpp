@@ -1,4 +1,4 @@
-// Prints what llama.cpp makes of schemas and numbers, for `bllama_parity.py text-suite` to compare with
+// Prints what llama.cpp makes of schemas and numbers, for `llama_blood_parity.py text-suite` to compare with
 // tools/text. Reads one case per line, and writes one line for each: a word and the result in hexadecimal.
 //
 //   ref_text schema < schemas.jsonl     the grammar for a JSON schema, or the error

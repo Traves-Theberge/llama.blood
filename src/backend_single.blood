@@ -1,49 +1,49 @@
 /// Math kernels on the calling thread. WebAssembly uses these: Checklist Item #17.
-namespace bllama.backend
+namespace llama.blood.backend
 
 pub layer SingleThread: ComputeBackend {
     fn matmul(
-        mut out: [f32], mut scratch: Vec<bllama.quant.Activations>, file: [u8], m: bllama.weights.Matrix, x: [f32], count: u64,
+        mut out: [f32], mut scratch: Vec<llama.blood.quant.Activations>, file: [u8], m: llama.blood.weights.Matrix, x: [f32], count: u64,
     ) -> () {
         multiply(mut out, mut scratch, file, m, x, count)
     }
-    fn rope(mut x: [f32], pos: i64, head_dim: u64, rope: bllama.backend.Rope) -> () { rotate(mut x, pos, head_dim, rope) }
+    fn rope(mut x: [f32], pos: i64, head_dim: u64, rope: llama.blood.backend.Rope) -> () { rotate(mut x, pos, head_dim, rope) }
     fn project(
-        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
-        rope: bllama.backend.Rope, start: u64,
+        mut groups: [llama.blood.model.Group], file: [u8], w: llama.blood.model.Layer, c: llama.blood.model.Config,
+        rope: llama.blood.backend.Rope, start: u64,
     ) -> () {
         project_in_turn(mut groups, file, w, c, rope, start)
     }
     fn finish(
-        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
-        mut cache: [bllama.backend.HeadCache], reach: [bllama.backend.Reach],
+        mut groups: [llama.blood.model.Group], file: [u8], w: llama.blood.model.Layer, c: llama.blood.model.Config,
+        mut cache: [llama.blood.backend.HeadCache], reach: [llama.blood.backend.Reach],
     ) -> () {
         finish_in_turn(mut groups, file, w, c, cache, reach)
     }
     fn layers(
-        _m: bllama.model.Model, _file: [u8], mut _groups: [bllama.model.Group], mut _cache: [bllama.backend.HeadCache],
-        _rope: bllama.backend.Rope, _batch: bllama.model.Batch, mut _logits: [f32],
+        _m: llama.blood.model.Model, _file: [u8], mut _groups: [llama.blood.model.Group], mut _cache: [llama.blood.backend.HeadCache],
+        _rope: llama.blood.backend.Rope, _batch: llama.blood.model.Batch, mut _logits: [f32],
     ) -> u64 { 0 }
-    fn tower(_t: bllama.vision.Tower, _file: [u8], mut _x: [f32]) -> bool { false }
+    fn tower(_t: llama.blood.vision.Tower, _file: [u8], mut _x: [f32]) -> bool { false }
 }
 
 /// `ComputeBackend.project` on the calling thread.
 pub fn project_in_turn(
-    mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
-    rope: bllama.backend.Rope, start: u64,
+    mut groups: [llama.blood.model.Group], file: [u8], w: llama.blood.model.Layer, c: llama.blood.model.Config,
+    rope: llama.blood.backend.Rope, start: u64,
 ) {
     for g in mut groups {
-        g.project(file, w, c, rope, start) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+        g.project(file, w, c, rope, start) { mut out, mut scratch, m, x, n => llama.blood.backend.multiply(mut out, mut scratch, file, m, x, n) }
     }
 }
 
 /// `ComputeBackend.finish` on the calling thread.
 pub fn finish_in_turn(
-    mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
-    cache: [bllama.backend.HeadCache], reach: [bllama.backend.Reach],
+    mut groups: [llama.blood.model.Group], file: [u8], w: llama.blood.model.Layer, c: llama.blood.model.Config,
+    cache: [llama.blood.backend.HeadCache], reach: [llama.blood.backend.Reach],
 ) {
     for g in mut groups {
         g.attend(w, c, cache, reach)
-        g.finish(file, w, c) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+        g.finish(file, w, c) { mut out, mut scratch, m, x, n => llama.blood.backend.multiply(mut out, mut scratch, file, m, x, n) }
     }
 }

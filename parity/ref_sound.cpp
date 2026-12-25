@@ -1,4 +1,4 @@
-// The samples that llama.cpp reads from sound files, for `sound_suite.py` to compare with bllama's.
+// The samples that llama.cpp reads from sound files, for `sound_suite.py` to compare with llama.blood's.
 //
 // g++ -O2 -I/path/to/llama.cpp/vendor/miniaudio parity/ref_sound.cpp -o ref_sound
 // ./ref_sound list-of-paths.txt out.bin
@@ -40,7 +40,7 @@ static bool decode(const std::vector<char> & file, std::vector<float> & out) {
     }
     ma_uint64 count = 0, read = 0;
     bool good = ma_decoder_get_length_in_pcm_frames(&decoder, &count) == MA_SUCCESS;
-    // More than bllama takes. llama.cpp would try to get the memory.
+    // More than llama.blood takes. llama.cpp would try to get the memory.
     good = good && count <= 345600000;
     if (good) {
         out.resize(count);

@@ -2,7 +2,7 @@
 ///
 /// Follows `common_chat_session` and `common_chat_msg_diff` in llama.cpp's `common/chat.cpp`, and `task_result_state`
 /// in its server.
-namespace bllama.turn
+namespace llama.blood.turn
 
 /// What a token added to the reply.
 @derive(Eq, Show)
@@ -21,12 +21,12 @@ pub fn Written.new() -> Written { Written { text: [], tokens: [] } }
 pub fn Written.push(mut w: Written, piece: [u8], id: u32) {
     for i in 0..piece.len() {
         w.text.push(piece[i])
-        w.tokens.push(if i == 0 { id } else { bllama.peg.NONE })
+        w.tokens.push(if i == 0 { id } else { llama.blood.peg.NONE })
     }
 }
 
 /// `text` cut into tokens. If their pieces don't give the same text again, there are no tokens.
-pub fn Written.of(t: bllama.tokenizer.Tokenizer, text: [u8]) -> Written {
+pub fn Written.of(t: llama.blood.tokenizer.Tokenizer, text: [u8]) -> Written {
     let out = Written.new()
     for id in tokens_of(t, text) {
         let piece = std.bytes.Bytes.new()
@@ -35,12 +35,12 @@ pub fn Written.of(t: bllama.tokenizer.Tokenizer, text: [u8]) -> Written {
     }
     if out.text[..] == text { return out }
     let none: Vec<u32> = []
-    for _b in text { none.push(bllama.peg.NONE) }
+    for _b in text { none.push(llama.blood.peg.NONE) }
     Written { text: text.to_vec(), tokens: none }
 }
 
 /// The tokens of `text`, without the space that some vocabularies put before it.
-pub fn tokens_of(t: bllama.tokenizer.Tokenizer, text: [u8]) -> Vec<u32> {
+pub fn tokens_of(t: llama.blood.tokenizer.Tokenizer, text: [u8]) -> Vec<u32> {
     if text.is_empty() { return [] }
     let ids = t.encode_part(std.text.from_utf8_lossy(text), true)
     if ids.is_empty() { return ids }
@@ -63,11 +63,11 @@ pub struct Told {
 pub fn Told.new() -> Told { Told { started: false, thoughts: false, text: false, call: [] } }
 
 pub struct Turn {
-    pub format: bllama.template.Format,
+    pub format: llama.blood.template.Format,
     /// Starts with what the template already wrote.
     written: Written,
     /// The reply so far. Its calls have IDs, also if the model gave them none.
-    pub reply: bllama.reply.Reply,
+    pub reply: llama.blood.reply.Reply,
     ids: Vec<Vec<u8>>,
     /// What the IDs are made from.
     key: Vec<u8>,
@@ -75,9 +75,9 @@ pub struct Turn {
 }
 
 /// Starts a turn. With `started`, what the prompt already has of the reply is not new.
-pub fn Turn.new(move format: bllama.template.Format, t: bllama.tokenizer.Tokenizer, started: bool, key: [u8]) -> Turn fails { bllama.template.ChatError } {
+pub fn Turn.new(move format: llama.blood.template.Format, t: llama.blood.tokenizer.Tokenizer, started: bool, key: [u8]) -> Turn fails { llama.blood.template.ChatError } {
     let written = Written.of(t, format.opening)
-    let turn = Turn { format, written, reply: bllama.reply.Reply.new(), ids: [], key: key.to_vec(), told: Told.new() }
+    let turn = Turn { format, written, reply: llama.blood.reply.Reply.new(), ids: [], key: key.to_vec(), told: Told.new() }
     if started { turn.reply = turn.format.read(turn.written.text, turn.written.tokens, true)? }
     turn
 }
@@ -86,7 +86,7 @@ pub fn Turn.new(move format: bllama.template.Format, t: bllama.tokenizer.Tokeniz
 pub fn Turn.vary(mut t: Turn, i: u64) { t.key.push_str("$i,") }
 
 /// Adds to the reply. `last` means that no more follows.
-pub fn Turn.add(mut t: Turn, more: Written, last: bool) -> Vec<Change> fails { bllama.template.ChatError } {
+pub fn Turn.add(mut t: Turn, more: Written, last: bool) -> Vec<Change> fails { llama.blood.template.ChatError } {
     t.written.text.push_bytes(more.text)
     for id in more.tokens { t.written.tokens.push(id) }
     let new = t.format.read(t.written.text, t.written.tokens, !last)?
@@ -119,25 +119,25 @@ fn Turn.random_id(t: Turn, i: u64) -> Vec<u8> {
     std.bytes.of_str(letters(key))
 }
 
-fn wrong(why: str) -> bllama.template.ChatError { bllama.template.ChatError { why: why.clone(), invalid: false } }
+fn wrong(why: str) -> llama.blood.template.ChatError { llama.blood.template.ChatError { why: why.clone(), invalid: false } }
 
 fn shown(text: [u8]) -> str { std.text.from_utf8_lossy(text) }
 
 /// What `new` has after `old`.
-fn added(old: [u8], new: [u8]) -> Vec<u8> fails { bllama.template.ChatError } {
+fn added(old: [u8], new: [u8]) -> Vec<u8> fails { llama.blood.template.ChatError } {
     if std.bytes.starts_with(new, old) { return new[old.len()..].to_vec() }
     // A stop string that ended the reply can take away what it started.
     if std.bytes.starts_with(old, new) { return [] }
     fail wrong("Invalid diff: '${shown(old)}' not found at start of '${shown(new)}'")
 }
 
-fn listed(r: bllama.reply.Reply) -> str {
+fn listed(r: llama.blood.reply.Reply) -> str {
     let out = "(${r.calls.len()}):\n"
     for c in r.calls { out.push("    - name: '${shown(c.name)}', args: '${shown(c.args)}'\n") }
     out
 }
 
-fn changes(old: bllama.reply.Reply, new: bllama.reply.Reply) -> Vec<Change> fails { bllama.template.ChatError } {
+fn changes(old: llama.blood.reply.Reply, new: llama.blood.reply.Reply) -> Vec<Change> fails { llama.blood.template.ChatError } {
     let out: Vec<Change> = []
     if old.reasoning != new.reasoning { out.push(.Reasoning(added(old.reasoning, new.reasoning)?)) }
     if old.content != new.content { out.push(.Content(added(old.content, new.content)?)) }
@@ -183,7 +183,7 @@ pub fn Change.json(c: Change) -> str {
     }
 }
 
-fn quoted(text: [u8]) -> str { bllama.json.quoted(shown(text)) }
+fn quoted(text: [u8]) -> str { llama.blood.json.quoted(shown(text)) }
 
 /// The whole reply as a message. If nothing was made of it, `text` is its content.
 pub fn Turn.message(t: Turn, text: [u8]) -> str {

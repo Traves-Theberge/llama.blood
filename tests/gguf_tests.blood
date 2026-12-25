@@ -1,22 +1,22 @@
 /// Gate G1: the loader accepts the valid fixture and rejects every malformed one.
-namespace bllama.gguf_tests
+namespace llama.blood.gguf_tests
 
 test "valid fixture loads and its weights read back" {
     provide { std.sys.Host } {
         let file = std.sys.Fs.read("parity/fixtures/synthetic_valid.gguf")?
-        let info = bllama.loader.open(file)?
+        let info = llama.blood.loader.open(file)?
         assert info.tensor_count == 2
         assert info.alignment == 32
         assert (gguf.get_u32(file, "llama.block_count") ?? 0) == 1
 
-        let embd = bllama.weights.bytes(file, bllama.weights.matrix(file, info, "token_embd.weight", 32, 1)?.span)
+        let embd = llama.blood.weights.bytes(file, llama.blood.weights.matrix(file, info, "token_embd.weight", 32, 1)?.span)
         assert embd.len() == 128
         let r = std.bytes.Reader.new(embd)
         for i in 0..32u64 {
             let bits = r.u32_le() ?? 0
             assert std.f32.from_bits(bits) == i.to_f32() * 0.25
         }
-        assert bllama.weights.matrix(file, info, "blk.0.attn_q.weight", 32, 1)?.span.len == 34
+        assert llama.blood.weights.matrix(file, info, "blk.0.attn_q.weight", 32, 1)?.span.len == 34
     }
 }
 
@@ -26,8 +26,8 @@ test "every malformed fixture is rejected" {
         let rejected: u64 = 0
         for entry in std.sys.Fs.list(dir)? {
             let file = std.sys.Fs.read("$dir/${entry.name}")?
-            let bad = try { let _info = bllama.loader.open(file)?; false } catch {
-                bllama.loader.LoadError.Invalid { .. } => true,
+            let bad = try { let _info = llama.blood.loader.open(file)?; false } catch {
+                llama.blood.loader.LoadError.Invalid { .. } => true,
                 _ => ?,
             }
             std.test.assert_eq(entry.name, bad, true)
@@ -40,14 +40,14 @@ test "every malformed fixture is rejected" {
 test "missing and misshapen tensors fail" {
     provide { std.sys.Host } {
         let file = std.sys.Fs.read("parity/fixtures/synthetic_valid.gguf")?
-        let info = bllama.loader.open(file)?
-        let missing = try { let _m = bllama.weights.matrix(file, info, "nope", 32, 1)?; false } catch {
-            bllama.model.ModelError.MissingTensor => true,
+        let info = llama.blood.loader.open(file)?
+        let missing = try { let _m = llama.blood.weights.matrix(file, info, "nope", 32, 1)?; false } catch {
+            llama.blood.model.ModelError.MissingTensor => true,
             _ => ?,
         }
         assert missing
-        let swapped = try { let _m = bllama.weights.matrix(file, info, "token_embd.weight", 1, 32)?; false } catch {
-            bllama.model.ModelError.BadShape => true,
+        let swapped = try { let _m = llama.blood.weights.matrix(file, info, "token_embd.weight", 1, 32)?; false } catch {
+            llama.blood.model.ModelError.BadShape => true,
             _ => ?,
         }
         assert swapped
@@ -56,10 +56,10 @@ test "missing and misshapen tensors fail" {
 
 test "out-of-range slices fail" {
     let file: [u8; 4] = [1, 2, 3, 4]
-    assert bllama.weights.slice(file, 1, 3)?.len() == 3
+    assert llama.blood.weights.slice(file, 1, 3)?.len() == 3
     for offset in [4u64, std.u64.MAX] {
-        let bad = try { let _s = bllama.weights.slice(file, offset, 1)?; false } catch {
-            bllama.loader.LoadError.OutOfBounds => true,
+        let bad = try { let _s = llama.blood.weights.slice(file, offset, 1)?; false } catch {
+            llama.blood.loader.LoadError.OutOfBounds => true,
             _ => ?,
         }
         assert bad

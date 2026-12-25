@@ -12,8 +12,8 @@ const breathe = () => new Promise(resolve => {
 })
 
 async function load({ file, ctx }) {
-  const response = await fetch('bllama.wasm')
-  if (!response.ok) throw new Error(`Cannot fetch bllama.wasm (${response.status})`)
+  const response = await fetch('llama.blood.wasm')
+  if (!response.ok) throw new Error(`Cannot fetch llama.blood.wasm (${response.status})`)
   engine = await Engine.create(await response.arrayBuffer())
   engine.reserve(file.size)
   let read = 0

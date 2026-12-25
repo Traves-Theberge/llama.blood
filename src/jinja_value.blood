@@ -3,7 +3,7 @@
 /// A template can hold the same list in two places and change it through one of them, so values live in a
 /// `Heap` and are known by their number there. Nothing is freed until the template is done; a limit on the
 /// work bounds how much that can be.
-namespace bllama.jinja
+namespace llama.blood.jinja
 
 /// Nested deeper than this, a value can't be read or written, as in llama.cpp.
 pub const MAX_LEVELS: u64 = 128
@@ -812,9 +812,9 @@ pub fn holds(order: Ordering, op: str) -> bool {
 }
 
 /// The value for `json`. `input` marks its texts as the user's.
-pub fn Heap.of_json(mut h: Heap, json: bllama.json.Json, input: bool) -> u32 fails { Stop } { h.convert(json, input, 0)? }
+pub fn Heap.of_json(mut h: Heap, json: llama.blood.json.Json, input: bool) -> u32 fails { Stop } { h.convert(json, input, 0)? }
 
-fn Heap.convert(mut h: Heap, json: bllama.json.Json, input: bool, depth: u64) -> u32 fails { Stop } {
+fn Heap.convert(mut h: Heap, json: llama.blood.json.Json, input: bool, depth: u64) -> u32 fails { Stop } {
     match json {
         .Null => h.add(.None)?,
         .Bool { on } => h.add(.Bool(on))?,

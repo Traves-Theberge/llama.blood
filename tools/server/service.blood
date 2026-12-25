@@ -4,7 +4,7 @@
 /// and compute replies that do not stream. Streams are computed by a decoder task that appends events
 /// to the call's buffer and wakes the socket task to send them. A call lives until its connection is
 /// done with it, so a client that leaves ends the computation before its next token.
-namespace bllama_server
+namespace llama_blood_server
 
 const SECOND: u64 = 1000000000
 const JSON: str = "application/json; charset=utf-8"
@@ -50,8 +50,8 @@ const MAX_SEND: u64 = 65536
 
 struct Options {
     port: u16, slots: u64, queue: u64, timeout_ns: u64, max_body: u64,
-    /// See `bllama.server.Rack`.
-    room: bllama.server.Room, likeness: f32,
+    /// See `llama.blood.server.Rack`.
+    room: llama.blood.server.Room, likeness: f32,
     /// Whether `/metrics` answers.
     metrics: bool,
     /// The directory for saved conversations, or empty.
@@ -69,31 +69,31 @@ struct Calls {
 }
 
 /// A stream waiting for a decoder.
-struct Job { id: u64, work: bllama.server.Work, reply: bllama.server.Reply, deadline: u64 }
+struct Job { id: u64, work: llama.blood.server.Work, reply: llama.blood.server.Reply, deadline: u64 }
 
 /// What the tasks share.
 struct Desk {
     calls: std.sync.Mutex<Calls>,
     jobs: std.sync.Channel<Job>,
     /// The slots that no request uses.
-    rack: std.sync.Mutex<bllama.server.Rack>,
+    rack: std.sync.Mutex<llama.blood.server.Rack>,
     /// Gets an item when slots are given back, for a request that waits for some.
     room: std.sync.Channel<bool>,
     /// What each slot does, for `/slots`.
-    seats: std.sync.Mutex<Vec<bllama.server.Seat>>,
-    metrics: std.sync.Mutex<bllama.server.Metrics>,
+    seats: std.sync.Mutex<Vec<llama.blood.server.Seat>>,
+    metrics: std.sync.Mutex<llama.blood.server.Metrics>,
     slot_files: str,
     slots: u64,
 }
 
-fn Desk.new(e: bllama.server.Engine, o: Options) -> Desk needs { std.sys.Clock } {
-    let rack = std.sync.Mutex.new(bllama.server.Rack.new(e, o.slots, o.room, o.likeness))
+fn Desk.new(e: llama.blood.server.Engine, o: Options) -> Desk needs { std.sys.Clock } {
+    let rack = std.sync.Mutex.new(llama.blood.server.Rack.new(e, o.slots, o.room, o.likeness))
     let calls = std.sync.Mutex.new(Calls { open: [], gone: [], stopping: false })
-    let seats: Vec<bllama.server.Seat> = []
-    for i in 0..o.slots { seats.push(bllama.server.Seat.new(i)) }
+    let seats: Vec<llama.blood.server.Seat> = []
+    for i in 0..o.slots { seats.push(llama.blood.server.Seat.new(i)) }
     Desk {
         calls, jobs: std.sync.Channel.new(std.num.max(o.queue, 1)), rack, room: std.sync.Channel.new(1), seats: std.sync.Mutex.new(seats),
-        metrics: std.sync.Mutex.new(bllama.server.Metrics.new(std.sys.Clock.now())), slot_files: o.slot_files.clone(), slots: o.slots,
+        metrics: std.sync.Mutex.new(llama.blood.server.Metrics.new(std.sys.Clock.now())), slot_files: o.slot_files.clone(), slots: o.slots,
     }
 }
 
@@ -150,7 +150,7 @@ fn Desk.show_slots(d: Desk, ctx: u64, needs_room: bool) -> http.Response {
         }
         (idle, "[${std.text.join(all, ",")}]")
     })
-    if needs_room && !idle { refuse(bllama.server.unavailable("no slot available")) } else { json(200, text) }
+    if needs_room && !idle { refuse(llama.blood.server.unavailable("no slot available")) } else { json(200, text) }
 }
 
 /// The reply to `GET /metrics`.
@@ -210,17 +210,17 @@ struct Caller {
     /// The ID that the client knows the reply by.
     reply_id: str,
     /// Set for a stream, whose text is sent at once.
-    stream: std.Option<bllama.server.Reply>,
+    stream: std.Option<llama.blood.server.Reply>,
     include_usage: bool,
     /// One for each reply.
-    turns: Vec<bllama.turn.Turn>,
+    turns: Vec<llama.blood.turn.Turn>,
     odds: Vec<Vec<str>>,
 }
 
 fn Caller.new(
-    d: Desk, handle: http.ServerHandle, id: u64, deadline: u64, work: bllama.server.Work, reply: bllama.server.Reply, stream: bool,
+    d: Desk, handle: http.ServerHandle, id: u64, deadline: u64, work: llama.blood.server.Work, reply: llama.blood.server.Reply, stream: bool,
 ) -> Caller from { d, handle } {
-    let turns: Vec<bllama.turn.Turn> = []
+    let turns: Vec<llama.blood.turn.Turn> = []
     let odds: Vec<Vec<str>> = []
     for job in work.jobs {
         for i in 0..job.request.replies {
@@ -236,19 +236,19 @@ fn Caller.new(
     }
 }
 
-impl bllama.server.Listener for Caller {
-    fn halt(c: Caller, now: u64) -> std.Option<bllama.server.Halt> {
+impl llama.blood.server.Listener for Caller {
+    fn halt(c: Caller, now: u64) -> std.Option<llama.blood.server.Halt> {
         if !c.desk.wanted(c.id) { return .Some(.Cancelled) }
         if now >= c.deadline { .Some(.TimedOut) } else { .None }
     }
     fn hurry(mut c: Caller, slot: u64) -> bool { c.desk.seats.with({ mut seats => seats[slot].must_hurry() }) }
-    fn progress(mut c: Caller, index: u64, p: bllama.server.Progress, so_far: std.Option<bllama.server.Ending>) {
+    fn progress(mut c: Caller, index: u64, p: llama.blood.server.Progress, so_far: std.Option<llama.blood.server.Ending>) {
         if c.stream.clone() is .Some(reply) {
             let event = reply.progress_event(index, p, so_far, mut c.turns[index])
             if !event.is_empty() { c.desk.append(c.handle, c.id, event, false) }
         }
     }
-    fn text(mut c: Caller, index: u64, piece: bllama.server.Piece) fails { bllama.server.ApiError } {
+    fn text(mut c: Caller, index: u64, piece: llama.blood.server.Piece) fails { llama.blood.server.ApiError } {
         c.desk.seats.with({ mut seats => seats[piece.so_far.slot].follow(piece.so_far) })
         if c.stream.clone() is .Some(reply) {
             let events = reply.events(index, piece, mut c.turns[index])?
@@ -257,7 +257,7 @@ impl bllama.server.Listener for Caller {
             c.odds[index].push(piece.odds.clone())
         }
     }
-    fn done(mut c: Caller, index: u64, e: bllama.server.Ending, verbose: str) fails { bllama.server.ApiError } {
+    fn done(mut c: Caller, index: u64, e: llama.blood.server.Ending, verbose: str) fails { llama.blood.server.ApiError } {
         c.desk.seats.with({ mut seats => seats[e.slot].follow(e) })
         if c.stream.clone() is .Some(reply) {
             c.desk.append(c.handle, c.id, reply.last_events(index, e, mut c.turns[index], c.include_usage, verbose)?, false)
@@ -266,8 +266,8 @@ impl bllama.server.Listener for Caller {
 }
 
 /// Waits for a free slot for each reply and generates with them.
-fn compute(e: bllama.server.Engine, work: bllama.server.Job, mut c: Caller) -> Vec<bllama.server.Finished>
-needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { bllama.server.GenerateError } {
+fn compute(e: llama.blood.server.Engine, work: llama.blood.server.Job, mut c: Caller) -> Vec<llama.blood.server.Finished>
+needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fails { llama.blood.server.GenerateError } {
     let slots = take_slots(c, work)?
     defer {
         let busy = c.desk.busy()
@@ -290,10 +290,10 @@ needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { 
     e.generate(mut slots, work, mut c)?
 }
 
-fn check(c: Caller) needs { std.sys.Clock } fails { bllama.server.GenerateError } { if c.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } } }
+fn check(c: Caller) needs { std.sys.Clock } fails { llama.blood.server.GenerateError } { if c.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } } }
 
 /// A request gets all of its slots at once. Two that each had some would wait forever.
-fn take_slots(c: Caller, work: bllama.server.Job) -> Vec<bllama.server.Slot> needs { std.sys.Clock } fails { bllama.server.GenerateError } {
+fn take_slots(c: Caller, work: llama.blood.server.Job) -> Vec<llama.blood.server.Slot> needs { std.sys.Clock } fails { llama.blood.server.GenerateError } {
     let waits = false
     defer { if waits { c.desk.wait(false) } }
     loop {
@@ -308,8 +308,8 @@ fn take_slots(c: Caller, work: bllama.server.Job) -> Vec<bllama.server.Slot> nee
     }
 }
 
-fn run_decoders(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle, count: u64)
-needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } {
+fn run_decoders(e: llama.blood.server.Engine, d: Desk, handle: http.ServerHandle, count: u64)
+needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } {
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _i in 0..count { tasks.push_linear(fork { decode(e, d, handle) }) }
@@ -318,13 +318,13 @@ needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } {
 }
 
 /// Computes streams until the desk closes.
-fn decode(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle)
-needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } {
+fn decode(e: llama.blood.server.Engine, d: Desk, handle: http.ServerHandle)
+needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } {
     while (try d.jobs.recv()).ok() is .Some(job) {
         d.wait(false)
         let caller = Caller.new(d, handle, job.id, job.deadline, job.work, job.reply, true)
         let last = try {
-            let jobs: view Vec<bllama.server.Job> = job.work.jobs
+            let jobs: view Vec<llama.blood.server.Job> = job.work.jobs
             for i in 0..jobs.len() {
                 // llama-server says this when it starts on another prompt.
                 if i > 0 && !jobs[i].prompt.is_empty() && !jobs[i].request.progress { d.append(handle, job.id, "data: null\n\n", false) }
@@ -336,33 +336,33 @@ needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } {
     }
 }
 
-fn failure(e: bllama.server.GenerateError) -> bllama.server.ApiError {
+fn failure(e: llama.blood.server.GenerateError) -> llama.blood.server.ApiError {
     match e {
         .Failed { why } => why.clone(),
-        .Halted { why: .TimedOut } => bllama.server.timed_out(),
-        .Halted { why: .Cancelled } => bllama.server.unavailable("The request was cancelled"),
+        .Halted { why: .TimedOut } => llama.blood.server.timed_out(),
+        .Halted { why: .Cancelled } => llama.blood.server.unavailable("The request was cancelled"),
     }
 }
 
-fn refuse(e: bllama.server.ApiError) -> http.Response { json(e.status, e.json()) }
+fn refuse(e: llama.blood.server.ApiError) -> http.Response { json(e.status, e.json()) }
 
 fn json(status: u16, text: str) -> http.Response { http.Response.text(status, text.clone()).with_content_type(JSON) }
 
 /// Answers requests with a body on the worker tasks.
-layer ApiWorker(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle, timeout_ns: u64): http.WorkerHandler
-needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, bllama.backend.ComputeBackend } {
+layer ApiWorker(e: llama.blood.server.Engine, d: Desk, handle: http.ServerHandle, timeout_ns: u64): http.WorkerHandler
+needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, llama.blood.backend.ComputeBackend } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if !d.begin(meta.request_id) { return .Abort }
         try {
             let page = meta.route_id / 100 * 100
             // Like llama-server, takes forms on every page, though only one has a use for files.
             let kind = req.header("content-type") ?? ""
-            let form = if bllama.forms.is_form(kind) {
-                bllama.forms.read(kind, req.body_bytes()) catch {
-                    bllama.forms.BadForm {} => return .Reply(http.Response.text(400, "")),
-                    bllama.forms.BadText { why } => return .Reply(http.Response.text(500, why.clone())),
+            let form = if llama.blood.forms.is_form(kind) {
+                llama.blood.forms.read(kind, req.body_bytes()) catch {
+                    llama.blood.forms.BadForm {} => return .Reply(http.Response.text(400, "")),
+                    llama.blood.forms.BadText { why } => return .Reply(http.Response.text(500, why.clone())),
                 }
-            } else { bllama.forms.Form { body: [], files: [] } }
+            } else { llama.blood.forms.Form { body: [], files: [] } }
             let body: [u8] = if form.body.is_empty() { req.body_bytes() } else { form.body }
             match page {
                 CHAT | COMPLETION | TEXT | INFILL | MESSAGE | RESPONSE | HEAR => generate(e, d, handle, page, meta.request_id, meta.start_ns + timeout_ns, body, form.files)?,
@@ -378,16 +378,16 @@ needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, bllama.backe
 }
 
 /// Saves a slot's conversation to a file, reads one, or forgets it. Waits until no request uses the slot.
-fn move_slot(e: bllama.server.Engine, d: Desk, call: u64, deadline: u64, req: http.Request, body: [u8]) -> str
-needs { std.sys.Fs, std.sys.Clock } fails { bllama.server.ApiError } {
-    if d.slot_files.is_empty() { fail bllama.server.unsupported_page("/slots") }
-    let number = bllama.server.slot_number(decoded(req.param(0) ?? ""))?
-    let action = bllama.server.slot_action(query_value(req.query(), "action"))?
-    let name = if action == .Erase { "" } else { bllama.server.slot_file_name(body)? }
-    let place = bllama.server.slot_place(number, d.slots)
+fn move_slot(e: llama.blood.server.Engine, d: Desk, call: u64, deadline: u64, req: http.Request, body: [u8]) -> str
+needs { std.sys.Fs, std.sys.Clock } fails { llama.blood.server.ApiError } {
+    if d.slot_files.is_empty() { fail llama.blood.server.unsupported_page("/slots") }
+    let number = llama.blood.server.slot_number(decoded(req.param(0) ?? ""))?
+    let action = llama.blood.server.slot_action(query_value(req.query(), "action"))?
+    let name = if action == .Erase { "" } else { llama.blood.server.slot_file_name(body)? }
+    let place = llama.blood.server.slot_place(number, d.slots)
     let slot = loop {
-        if !d.wanted(call) { fail bllama.server.unavailable("The request was cancelled") }
-        if std.sys.Clock.now() >= deadline { fail bllama.server.timed_out() }
+        if !d.wanted(call) { fail llama.blood.server.unavailable("The request was cancelled") }
+        if std.sys.Clock.now() >= deadline { fail llama.blood.server.timed_out() }
         if d.rack.with({ mut rack => rack.take_out(place) }) is .Some(slot) { break slot }
         let _ = d.room.recv_timeout(SECOND / 50)
     }
@@ -396,18 +396,18 @@ needs { std.sys.Fs, std.sys.Clock } fails { bllama.server.ApiError } {
         let path = "${d.slot_files}/$name"
         match action {
             .Save => {
-                let .Some(bytes) = slot.to_file(e.mark()) else { fail bllama.server.internal("Unable to save slot") }
-                std.sys.Fs.write_atomic(path, bytes) catch { _ => fail bllama.server.internal("Unable to save slot") }
-                bllama.server.moved_json(action, number, name, slot.length(), bytes.len(), std.sys.Clock.now() - start)
+                let .Some(bytes) = slot.to_file(e.mark()) else { fail llama.blood.server.internal("Unable to save slot") }
+                std.sys.Fs.write_atomic(path, bytes) catch { _ => fail llama.blood.server.internal("Unable to save slot") }
+                llama.blood.server.moved_json(action, number, name, slot.length(), bytes.len(), std.sys.Clock.now() - start)
             },
             .Restore => {
                 let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
                 if !slot.from_file(e, e.mark(), bytes) {
-                    fail bllama.server.invalid("Unable to restore slot: No available space in KV cache or invalid slot save file")
+                    fail llama.blood.server.invalid("Unable to restore slot: No available space in KV cache or invalid slot save file")
                 }
-                bllama.server.moved_json(action, number, name, slot.length(), bytes.len(), std.sys.Clock.now() - start)
+                llama.blood.server.moved_json(action, number, name, slot.length(), bytes.len(), std.sys.Clock.now() - start)
             },
-            .Erase => bllama.server.erased_json(number, slot.erase()),
+            .Erase => llama.blood.server.erased_json(number, slot.erase()),
         }
     }
     let held = slot.length()
@@ -420,21 +420,21 @@ needs { std.sys.Fs, std.sys.Clock } fails { bllama.server.ApiError } {
 /// The connection behind a request without a reply text.
 struct Waiter { desk: view Desk, call: u64, deadline: u64 }
 
-impl bllama.server.Patience for Waiter {
-    fn halt(w: Waiter, now: u64) -> std.Option<bllama.server.Halt> {
+impl llama.blood.server.Patience for Waiter {
+    fn halt(w: Waiter, now: u64) -> std.Option<llama.blood.server.Halt> {
         if !w.desk.wanted(w.call) { return .Some(.Cancelled) }
         if now >= w.deadline { .Some(.TimedOut) } else { .None }
     }
 }
 
 /// Makes embeddings or ranks documents in the next free slot.
-fn embed(e: bllama.server.Engine, d: Desk, r: bllama.server.Reading, call: u64, deadline: u64) -> str
-needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { bllama.server.ApiError } {
+fn embed(e: llama.blood.server.Engine, d: Desk, r: llama.blood.server.Reading, call: u64, deadline: u64) -> str
+needs { std.sys.Clock, llama.blood.backend.ComputeBackend } fails { llama.blood.server.ApiError } {
     let waiter = Waiter { desk: d, call, deadline }
     d.wait(true)
     let slots = try {
         loop {
-            if waiter.halt(std.sys.Clock.now()) is .Some(why) { fail bllama.server.GenerateError.Halted { why } }
+            if waiter.halt(std.sys.Clock.now()) is .Some(why) { fail llama.blood.server.GenerateError.Halted { why } }
             if d.rack.with({ mut rack => rack.take(r.prompts[0], 1, .None) }) is .Some(slots) { break slots }
             let _ = d.room.recv_timeout(SECOND / 50)
         }
@@ -469,53 +469,53 @@ fn decoded(text: str) -> str {
 }
 
 /// The reply to a request that generates nothing.
-fn answer(e: bllama.server.Engine, d: Desk, page: u32, body: [u8]) -> str needs { std.sys.Clock } fails { bllama.server.ApiError } {
+fn answer(e: llama.blood.server.Engine, d: Desk, page: u32, body: [u8]) -> str needs { std.sys.Clock } fails { llama.blood.server.ApiError } {
     match page {
         TOKENIZE => e.tokenize(body)?,
         DETOKENIZE => e.detokenize(body)?,
-        TEMPLATE => e.prompt_json(body, bllama.strftime.Moment.now())?,
-        COUNT => e.count_json(.Chat, body, bllama.strftime.Moment.now())?,
-        COUNT_MESSAGE => e.count_json(.Messages, body, bllama.strftime.Moment.now())?,
-        COUNT_RESPONSE => e.count_json(.Responses, body, bllama.strftime.Moment.now())?,
-        SET_ADAPTERS => bllama.server.set_adapters(body)?,
+        TEMPLATE => e.prompt_json(body, llama.blood.strftime.Moment.now())?,
+        COUNT => e.count_json(.Chat, body, llama.blood.strftime.Moment.now())?,
+        COUNT_MESSAGE => e.count_json(.Messages, body, llama.blood.strftime.Moment.now())?,
+        COUNT_RESPONSE => e.count_json(.Responses, body, llama.blood.strftime.Moment.now())?,
+        SET_ADAPTERS => llama.blood.server.set_adapters(body)?,
         CONTROL => {
-            let id = bllama.server.to_hurry(body)?
-            d.seats.with({ mut seats => bllama.server.hurry(mut seats, id) })
+            let id = llama.blood.server.to_hurry(body)?
+            d.seats.with({ mut seats => llama.blood.server.hurry(mut seats, id) })
         },
         // Streams aren't kept for clients that come back.
         NO_STREAMS => "[]",
-        NO_PROPS => fail bllama.server.unsupported_page("/props"),
-        NO_VOICE => fail bllama.server.unsupported_page("/audio/speech"),
-        NO_DECISIONS => fail bllama.server.unsupported_page("/v1/systemone"),
-        _ => fail bllama.server.not_found(),
+        NO_PROPS => fail llama.blood.server.unsupported_page("/props"),
+        NO_VOICE => fail llama.blood.server.unsupported_page("/audio/speech"),
+        NO_DECISIONS => fail llama.blood.server.unsupported_page("/v1/systemone"),
+        _ => fail llama.blood.server.not_found(),
     }
 }
 
-fn generate(e: bllama.server.Engine, d: Desk, handle: http.ServerHandle, page: u32, id: u64, deadline: u64, body: [u8], files: [bllama.forms.Upload]) -> http.Outcome
-needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { bllama.server.ApiError } {
-    let random = std.sys.Random.bytes(68) catch { _ => fail bllama.server.internal("No random numbers") }
+fn generate(e: llama.blood.server.Engine, d: Desk, handle: http.ServerHandle, page: u32, id: u64, deadline: u64, body: [u8], files: [llama.blood.forms.Upload]) -> http.Outcome
+needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fails { llama.blood.server.ApiError } {
+    let random = std.sys.Random.bytes(68) catch { _ => fail llama.blood.server.internal("No random numbers") }
     let bits = std.bytes.Reader.new(random[32..36])
     let seed = bits.u32_le() ?? 0
     let work = match page {
         COMPLETION => e.read_text(body, .Raw, seed, random[36..68])?,
         TEXT => e.read_text(body, .Text, seed, random[36..68])?,
         INFILL => e.read_infill(body, seed, random[36..68])?,
-        HEAR => bllama.server.Work { jobs: [e.read_recording(body, files, seed, random[36..68], bllama.strftime.Moment.now())?], error: .None },
-        _ => bllama.server.Work { jobs: [e.read_as(if page == MESSAGE { .Messages } else if page == RESPONSE { .Responses } else { .Chat }, body, seed, random[36..68], bllama.strftime.Moment.now())?], error: .None },
+        HEAR => llama.blood.server.Work { jobs: [e.read_recording(body, files, seed, random[36..68], llama.blood.strftime.Moment.now())?], error: .None },
+        _ => llama.blood.server.Work { jobs: [e.read_as(if page == MESSAGE { .Messages } else if page == RESPONSE { .Responses } else { .Chat }, body, seed, random[36..68], llama.blood.strftime.Moment.now())?], error: .None },
     }
     let (stream, verbose, shape) = (work.jobs[0].request.stream, work.jobs[0].request.verbose, work.jobs[0].shape)
-    let reply = bllama.server.Reply.new(e.name, now(), random[0..32], work.jobs[0])
+    let reply = llama.blood.server.Reply.new(e.name, now(), random[0..32], work.jobs[0])
     if stream {
         let job = Job { id, work, reply, deadline }
         d.wait(true)
         if d.jobs.try_send(move job) is .Err(_) {
             d.wait(false)
-            fail bllama.server.unavailable("Too many requests are waiting")
+            fail llama.blood.server.unavailable("Too many requests are waiting")
         }
         return .Pull { head: http.ResponseHead.sse() }
     }
     let caller = Caller.new(d, handle, id, deadline, work, reply, false)
-    let all: Vec<Vec<bllama.server.Finished>> = []
+    let all: Vec<Vec<llama.blood.server.Finished>> = []
     for job in work.jobs { all.push(compute(e, job, mut caller) catch { why => fail failure(why) }) }
     // llama-server also notices this only after the prompts before it.
     if work.error is .Some(why) { fail why.clone() }
@@ -529,7 +529,7 @@ needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks, bllama.backend.ComputeBa
 fn now() -> u64 needs { std.sys.Clock } { std.time.wall_ns().to_u64() / SECOND }
 
 /// Routes requests, answers the cheap ones, and sends the streams.
-layer Site(e: bllama.server.Engine, d: Desk, slots: u64, max_body: u64, metrics: bool): http.Exchange needs { std.sys.Clock } {
+layer Site(e: llama.blood.server.Engine, d: Desk, slots: u64, max_body: u64, metrics: bool): http.Exchange needs { std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let plain = http.RoutePolicy { body_plan: .Discard }
         b.add(.Get, "/health", HEALTH, plain)?
@@ -563,9 +563,9 @@ layer Site(e: bllama.server.Engine, d: Desk, slots: u64, max_body: u64, metrics:
             PROPS => json(200, e.props_json(slots, metrics)),
             SLOTS => d.show_slots(e.ctx, !query_value(req.query(), "fail_on_no_slot").is_empty()),
             ADAPTERS => json(200, "[]"),
-            NO_STREAM => refuse(bllama.server.invalid("Missing conversation id in path")),
-            METRICS => if metrics { d.show_metrics() } else { refuse(bllama.server.unsupported_page("/metrics")) },
-            _ => refuse(if meta.route_id == NOT_ALLOWED || meta.route_id == NOT_ALLOWED + 1 { bllama.server.disabled() } else { bllama.server.not_found() }),
+            NO_STREAM => refuse(llama.blood.server.invalid("Missing conversation id in path")),
+            METRICS => if metrics { d.show_metrics() } else { refuse(llama.blood.server.unsupported_page("/metrics")) },
+            _ => refuse(if meta.route_id == NOT_ALLOWED || meta.route_id == NOT_ALLOWED + 1 { llama.blood.server.disabled() } else { llama.blood.server.not_found() }),
         })
     }
     fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
@@ -585,10 +585,10 @@ fn bind(o: Options) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net
 
 /// Serves until a signal arrives or `handle` is shut down. Ends every computation before it returns.
 fn serve(
-    e: bllama.server.Engine, o: Options, move server: http.BoundServer, handle: http.ServerHandle, signals: std.sys.SignalWatcher,
+    e: llama.blood.server.Engine, o: Options, move server: http.BoundServer, handle: http.ServerHandle, signals: std.sys.SignalWatcher,
 ) needs {
     std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
-    std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
+    std.tasks.Tasks, http.SseHub, llama.blood.backend.ComputeBackend,
 } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     let most = o.slots + o.queue
     let pool = http.WorkerPool.new(http.WorkerConfig {
@@ -605,11 +605,11 @@ fn serve(
 }
 
 fn run_tasks(
-    e: bllama.server.Engine, o: Options, move server: http.BoundServer, handle: http.ServerHandle, signals: std.sys.SignalWatcher,
+    e: llama.blood.server.Engine, o: Options, move server: http.BoundServer, handle: http.ServerHandle, signals: std.sys.SignalWatcher,
     desk: Desk, pool: http.WorkerPool,
 ) needs {
     std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
-    std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
+    std.tasks.Tasks, http.SseHub, llama.blood.backend.ComputeBackend,
 } fails { std.sys.IoError, http.RouteConflict } {
     scope {
         let workers = fork { provide { ApiWorker(e, desk, handle, o.timeout_ns) } { pool.run() } }

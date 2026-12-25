@@ -1,16 +1,16 @@
 /// Tests of the running server over loopback sockets.
-namespace bllama_server.service_tests
+namespace llama_blood_server.service_tests
 
 /// Counts the layers run, 6 for each token of the small model's reply, and slows them down so that a
 /// reply takes seconds. A count that stands still shows that nothing is being computed.
-layer Slow(count: std.sync.Atomic<u64>): bllama.backend.ComputeBackend needs { bllama.backend.ComputeBackend } {
+layer Slow(count: std.sync.Atomic<u64>): llama.blood.backend.ComputeBackend needs { llama.blood.backend.ComputeBackend } {
     fn project(
-        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
-        rope: bllama.backend.Rope, start: u64,
+        mut groups: [llama.blood.model.Group], file: [u8], w: llama.blood.model.Layer, c: llama.blood.model.Config,
+        rope: llama.blood.backend.Rope, start: u64,
     ) -> () {
         count.fetch_add(1, .Relaxed)
         pause(2)
-        bllama.backend.ComputeBackend.project(mut groups, file, w, c, rope, start)
+        llama.blood.backend.ComputeBackend.project(mut groups, file, w, c, rope, start)
     }
     ..
 }
@@ -26,8 +26,8 @@ const SHORT: str = r#"{"messages":[{"role":"user","content":"hi"}],"temperature"
 @derive(Copy)
 enum Script { Golden, Answers, Texts, Limits, Leaving, Slowness, Queue, Several, Files, Counts, Vectors, Ranks }
 
-fn options() -> bllama_server.Options {
-    bllama_server.Options { port: 0, slots: 1, queue: 4, timeout_ns: 60 * bllama_server.SECOND, max_body: 100000, room: .Bytes(1048576), likeness: 0.1, metrics: true, slot_files: "" }
+fn options() -> llama_blood_server.Options {
+    llama_blood_server.Options { port: 0, slots: 1, queue: 4, timeout_ns: 60 * llama_blood_server.SECOND, max_body: 100000, room: .Bytes(1048576), likeness: 0.1, metrics: true, slot_files: "" }
 }
 
 fn pause(ms: u64) {
@@ -36,9 +36,9 @@ fn pause(ms: u64) {
     f.close()
 }
 
-fn engine(name: str, ctx: u64) -> bllama.server.Engine
-needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bllama.server.EngineError } {
-    bllama.server.Engine.load(bllama.testing_tests.model(name)?, name, ctx, false, bllama.server.ChatOptions.standard(), bllama.strftime.Moment.now())?
+fn engine(name: str, ctx: u64) -> llama.blood.server.Engine
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, llama.blood.server.EngineError } {
+    llama.blood.server.Engine.load(llama.blood.testing_tests.model(name)?, name, ctx, false, llama.blood.server.ChatOptions.standard(), llama.blood.strftime.Moment.now())?
 }
 
 fn connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
@@ -88,7 +88,7 @@ fn streamed(reply: str) -> str fails { std.json.Bad } {
     out
 }
 
-/// Replies equal llama.cpp's. These two are short; `server-suite` in `parity/bllama_parity.py` sends all.
+/// Replies equal llama.cpp's. These two are short; `server-suite` in `parity/llama_blood_parity.py` sends all.
 fn golden(port: u16) needs { std.sys.Net, std.sys.Fs }
 fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let golden = std.json.decode<Cases>(std.sys.Fs.read_text("parity/fixtures/golden/ref_server.json")?)?
@@ -165,7 +165,7 @@ fn limits(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
 
 /// Waits until computing has gone on for a few tokens, or has stopped.
 fn settle(count: std.sync.Atomic<u64>, running: bool) -> bool needs { std.sys.Clock } {
-    let end = std.sys.Clock.now() + 5 * bllama_server.SECOND
+    let end = std.sys.Clock.now() + 5 * llama_blood_server.SECOND
     let last = count.load(.Relaxed)
     while std.sys.Clock.now() < end {
         pause(300)
@@ -316,14 +316,14 @@ needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
 }
 
 /// Runs a server and a client script side by side, then shuts the server down.
-fn play(e: bllama.server.Engine, o: bllama_server.Options, script: Script, count: std.sync.Atomic<u64>) -> bool
+fn play(e: llama.blood.server.Engine, o: llama_blood_server.Options, script: Script, count: std.sync.Atomic<u64>) -> bool
 needs {
     std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs,
-    std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
+    std.tasks.Tasks, http.SseHub, llama.blood.backend.ComputeBackend,
 } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     let signals = std.sys.Signals.open([std.sys.Signal.Usr1])?
     defer signals.close() ?? ()
-    let (server, handle) = bllama_server.bind(o)?
+    let (server, handle) = llama_blood_server.bind(o)?
     defer handle.release()
     let port = handle.port()
     scope {
@@ -332,7 +332,7 @@ needs {
             handle.shutdown()
             ok
         }
-        bllama_server.serve(e, o, move server, handle, signals) catch { why => {
+        llama_blood_server.serve(e, o, move server, handle, signals) catch { why => {
             let _ = t.join_ok()
             fail why
         } }
@@ -360,32 +360,32 @@ fn rankings(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
 }
 
 test "replies equal llama.cpp's" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread, http.SseHub.None } {
         assert play(engine(SMOL, 256)?, options(), .Golden, std.sync.Atomic.new(0))?
     }
 }
 
 test "every path answers like llama-server" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread, http.SseHub.None } {
         assert play(engine(SMALL, 0)?, options(), .Answers, std.sync.Atomic.new(0))?
     }
 }
 
 test "texts are completed over HTTP" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread, http.SseHub.None } {
         assert play(engine(SMALL, 0)?, options(), .Texts, std.sync.Atomic.new(0))?
     }
 }
 
 test "oversized and broken requests are refused" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread, http.SseHub.None } {
         assert play(engine(SMALL, 0)?, options(), .Limits, std.sync.Atomic.new(0))?
     }
 }
 
 test "conversations go to files and come back" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
-        let dir = std.r#test.TempDir.with_prefix("bllama_slots")?
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread, http.SseHub.None } {
+        let dir = std.r#test.TempDir.with_prefix("llama_blood_slots")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let o = options()
         o.slot_files = std.r#test.TempDir.path(dir)
@@ -394,14 +394,14 @@ test "conversations go to files and come back" {
 }
 
 test "metrics add up what requests did" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread, http.SseHub.None } {
         assert play(engine(SMALL, 0)?, options(), .Counts, std.sync.Atomic.new(0))?
     }
 }
 
 /// An engine that makes embeddings.
-fn embedder(pooling: bllama.server.Pooling) -> bllama.server.Engine
-needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bllama.server.EngineError } {
+fn embedder(pooling: llama.blood.server.Pooling) -> llama.blood.server.Engine
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, llama.blood.server.EngineError } {
     let e = engine(SMALL, 0)?
     e.embedder.on = true
     e.embedder.pooling = pooling
@@ -410,14 +410,14 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bllama
 }
 
 test "embeddings and rankings are served" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread, http.SseHub.None } {
         assert play(embedder(.Last)?, options(), .Vectors, std.sync.Atomic.new(0))?
         assert play(embedder(.Rank)?, options(), .Ranks, std.sync.Atomic.new(0))?
     }
 }
 
 test "requests for several replies share the slots" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread, http.SseHub.None } {
         let o = options()
         o.slots = 3
         let e = engine(SMALL, 0)?
@@ -427,40 +427,40 @@ test "requests for several replies share the slots" {
 }
 
 /// Runs a script against the slowed-down model.
-fn play_slowly(o: bllama_server.Options, script: Script) -> bool
+fn play_slowly(o: llama_blood_server.Options, script: Script) -> bool
 needs {
     std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Env,
-    std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
-} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, bllama.server.EngineError } {
+    std.tasks.Tasks, http.SseHub, llama.blood.backend.ComputeBackend,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, llama.blood.server.EngineError } {
     let e = engine(SMALL, 0)?
     let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     slowed(e, o, script, count)?
 }
 
-fn slowed(e: bllama.server.Engine, o: bllama_server.Options, script: Script, count: std.sync.Atomic<u64>) -> bool
+fn slowed(e: llama.blood.server.Engine, o: llama_blood_server.Options, script: Script, count: std.sync.Atomic<u64>) -> bool
 needs {
     std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs,
-    std.tasks.Tasks, http.SseHub, bllama.backend.ComputeBackend,
+    std.tasks.Tasks, http.SseHub, llama.blood.backend.ComputeBackend,
 } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     provide { Slow(count) } { play(e, o, script, count)? }
 }
 
 test "a client that leaves ends its computation" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread, http.SseHub.None } {
         assert play_slowly(options(), .Leaving)?
     }
 }
 
 test "a request that takes too long is ended" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread, http.SseHub.None } {
         let o = options()
-        o.timeout_ns = bllama_server.SECOND
+        o.timeout_ns = llama_blood_server.SECOND
         assert play_slowly(o, .Slowness)?
     }
 }
 
 test "a full queue refuses requests but not health checks" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread, http.SseHub.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread, http.SseHub.None } {
         let o = options()
         o.queue = 1
         assert play_slowly(o, .Queue)?

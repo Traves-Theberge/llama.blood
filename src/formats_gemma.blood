@@ -1,5 +1,5 @@
 /// Gemma 4, whose calls have a notation of their own: `<|tool_call>call:name{key:<|"|>text<|"|>}<tool_call|>`.
-namespace bllama.template
+namespace llama.blood.template
 
 /// How deep a schema can be.
 const MAX_SCHEMA: u64 = 128
@@ -8,7 +8,7 @@ const QUOTE: str = "<|\"|>"
 
 fn ends_turn(f: Format) -> bool { std.bytes.ends_with(whole(f.prompt), std.bytes.of_str("<turn|>\n")) }
 
-fn gemma4(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+fn gemma4(t: Template, j: Job) -> Format fails { llama.blood.peg.PegError } {
     let f = Format.of(t, j)?
     f.style = .Gemma4
     // After content and a call, the template doesn't start a turn.
@@ -18,14 +18,14 @@ fn gemma4(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
     f.thinking("<|channel>thought", ["<channel|>", "<|tool_call>"])
     f.preserve(["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|turn>"])
     f.go_on(j, "${if ends_turn(f) { "<|turn>model\n" } else { "" }}<|channel>thought\n", "<channel|>")?
-    let p = bllama.peg.Parser.new(j.specials)
+    let p = llama.blood.peg.Parser.new(j.specials)
     let root = gemma4_reply(mut p, j)?
     f.read_with(p, root)?
     if j.has_schema() || j.may_call() { f.constrain(!(j.has_schema() || j.has_tools() && j.choice == .Required))? }
     f
 }
 
-fn gemma4_reply(mut p: bllama.peg.Parser, j: Job) -> u32 fails { bllama.peg.PegError } {
+fn gemma4_reply(mut p: llama.blood.peg.Parser, j: Job) -> u32 fails { llama.blood.peg.PegError } {
     let start = p.rule("start", p.maybe(p.seq([p.token("<|turn>"), p.lit("model\n")])))
     let channel_start = p.token("<|channel>")
     let channel_end = p.token("<channel|>")
@@ -52,10 +52,10 @@ fn gemma4_reply(mut p: bllama.peg.Parser, j: Job) -> u32 fails { bllama.peg.PegE
     }
     gemma4_values(mut p)
     let ways: Vec<u32> = []
-    for f in bllama.peg.functions(j.tools)? {
+    for f in llama.blood.peg.functions(j.tools)? {
         let args = p.ref("gemma4-dict")
         // A schema that can't be followed is no error here.
-        let doc = bllama.schema.Document.read(f.parameters) catch { _ => bllama.schema.Document.read(.Object([])) catch { e => fail bllama.peg.PegError { why: e.why.clone() } } }
+        let doc = llama.blood.schema.Document.read(f.parameters) catch { _ => llama.blood.schema.Document.read(.Object([])) catch { e => fail llama.blood.peg.PegError { why: e.why.clone() } } }
         let root = doc.root
         let id = p.document(doc)
         if p.docs[id].shape(root) is .Object(_) {
@@ -77,7 +77,7 @@ fn gemma4_reply(mut p: bllama.peg.Parser, j: Job) -> u32 fails { bllama.peg.PegE
 }
 
 /// Rules for values of any kind.
-fn gemma4_values(mut p: bllama.peg.Parser) {
+fn gemma4_values(mut p: llama.blood.peg.Parser) {
     let quote = p.token(QUOTE)
     let inside = p.tag("gemma4-string-content", p.until_part(quote))
     let _string = p.rule("gemma4-string", p.tag("gemma4-string", p.seq([quote, inside, quote])))
@@ -87,9 +87,9 @@ fn gemma4_values(mut p: bllama.peg.Parser) {
     // Keys should be bare, but the model sometimes quotes them.
     let ways: Vec<u32> = [p.seq([quote, p.tag("gemma4-dict-key-name", p.until_part(quote)), quote])]
     for (mark, class) in [("\"", "[^\"]"), ("'", "[^']")] {
-        ways.push(p.seq([p.lit(mark), p.tag("gemma4-dict-key-name", p.chars(class, 1, bllama.peg.MANY)), p.lit(mark)]))
+        ways.push(p.seq([p.lit(mark), p.tag("gemma4-dict-key-name", p.chars(class, 1, llama.blood.peg.MANY)), p.lit(mark)]))
     }
-    ways.push(p.tag("gemma4-dict-key-name", p.chars("[^:}]", 1, bllama.peg.MANY)))
+    ways.push(p.tag("gemma4-dict-key-name", p.chars("[^:}]", 1, llama.blood.peg.MANY)))
     let _key = p.rule("gemma4-dict-key", p.tag("gemma4-dict-key", p.seq([p.choice(ways), p.lit(":")])))
     let _pair = p.rule("gemma4-dict-kv", p.tag("gemma4-dict-kv", p.seq([p.ref("gemma4-dict-key"), p.space(), p.ref("gemma4-value")])))
     let pair = p.ref("gemma4-dict-kv")
@@ -118,7 +118,7 @@ fn lower(name: str) -> Vec<u8> {
 }
 
 /// Whether a node says more than that there is a value.
-fn shaped(d: bllama.schema.Document, node: u64) -> bool {
+fn shaped(d: llama.blood.schema.Document, node: u64) -> bool {
     match d.shape(node) {
         .Ref(target) => target.is_some(),
         .AnyOf(children) => {
@@ -131,9 +131,9 @@ fn shaped(d: bllama.schema.Document, node: u64) -> bool {
     }
 }
 
-fn Gemma.visit(mut g: Gemma, mut p: bllama.peg.Parser, node: u64, name: str) -> u32 fails { bllama.peg.PegError } {
+fn Gemma.visit(mut g: Gemma, mut p: llama.blood.peg.Parser, node: u64, name: str) -> u32 fails { llama.blood.peg.PegError } {
     g.depth += 1
-    if g.depth > MAX_SCHEMA { fail bllama.peg.PegError { why: "JSON schema is nested more than $MAX_SCHEMA levels deep" } }
+    if g.depth > MAX_SCHEMA { fail llama.blood.peg.PegError { why: "JSON schema is nested more than $MAX_SCHEMA levels deep" } }
     let out = match p.docs[g.doc].shape(node) {
         .Ref(target) => g.reference(mut p, target)?,
         .AnyOf(children) => g.any_of(mut p, children, name)?,
@@ -162,7 +162,7 @@ fn Gemma.visit(mut g: Gemma, mut p: bllama.peg.Parser, node: u64, name: str) -> 
     out
 }
 
-fn Gemma.reference(mut g: Gemma, mut p: bllama.peg.Parser, target: std.Option<u64>) -> u32 fails { bllama.peg.PegError } {
+fn Gemma.reference(mut g: Gemma, mut p: llama.blood.peg.Parser, target: std.Option<u64>) -> u32 fails { llama.blood.peg.PegError } {
     let .Some(target) = target else { return p.ref("gemma4-value") }
     if g.refs.lookup(target) is .Some(rule) { return p.ref(rule) }
     let rule = "${g.root}-ref-${g.refs.len()}"
@@ -172,7 +172,7 @@ fn Gemma.reference(mut g: Gemma, mut p: bllama.peg.Parser, target: std.Option<u6
     p.rule(rule, body)
 }
 
-fn Gemma.any_of(mut g: Gemma, mut p: bllama.peg.Parser, children: [u64], name: str) -> u32 fails { bllama.peg.PegError } {
+fn Gemma.any_of(mut g: Gemma, mut p: llama.blood.peg.Parser, children: [u64], name: str) -> u32 fails { llama.blood.peg.PegError } {
     let some = false
     for c in children { if shaped(p.docs[g.doc], c) { some = true } }
     if !some { return p.ref("gemma4-value") }
@@ -186,7 +186,7 @@ fn Gemma.any_of(mut g: Gemma, mut p: bllama.peg.Parser, children: [u64], name: s
     p.rule(name, p.choice(ways))
 }
 
-fn Gemma.object(mut g: Gemma, mut p: bllama.peg.Parser, node: u64, open: bool, name: str) -> u32 fails { bllama.peg.PegError } {
+fn Gemma.object(mut g: Gemma, mut p: llama.blood.peg.Parser, node: u64, open: bool, name: str) -> u32 fails { llama.blood.peg.PegError } {
     let properties = p.docs[g.doc].properties(node)
     let ws = p.space()
     if properties.is_empty() {
@@ -224,7 +224,7 @@ fn Gemma.object(mut g: Gemma, mut p: bllama.peg.Parser, node: u64, open: bool, n
 }
 
 /// A key as the model may write it: bare if it is a word, otherwise mostly in quotes.
-fn gemma4_key(mut p: bllama.peg.Parser, key: str) -> u32 {
+fn gemma4_key(mut p: llama.blood.peg.Parser, key: str) -> u32 {
     let bytes = std.bytes.of_str(key)
     let word = !bytes.is_empty() && !(bytes[0] >= '0' && bytes[0] <= '9')
     let (single, double, special) = (false, false, false)

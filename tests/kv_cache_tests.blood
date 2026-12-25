@@ -1,5 +1,5 @@
 /// Context shifts, truncation and clearing leave exactly the logits llama.cpp computes.
-namespace bllama.kv_cache_tests
+namespace llama.blood.kv_cache_tests
 
 @derive(std.Json)
 struct Step { op: str, a: u64, b: u64, tokens: Vec<u32>, logits_sha256: str, marks: Option<Vec<u8>> }
@@ -11,133 +11,133 @@ struct Run { model: str, ctx: u64, steps: Vec<Step> }
 struct Golden { runs: Vec<Run> }
 
 test "stories15M F32 after cache edits" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { replay("ref_cache.json", "stories15M.gguf")? }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { replay("ref_cache.json", "stories15M.gguf")? }
 }
 
 test "stories15M Q8_0 after cache edits" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { replay("ref_cache.json", "stories15M-q8_0.gguf")? }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { replay("ref_cache.json", "stories15M-q8_0.gguf")? }
 }
 
 test "stories15M Q4_0 after cache edits" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { replay("ref_cache.json", "stories15M-q4_0.gguf")? }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { replay("ref_cache.json", "stories15M-q4_0.gguf")? }
 }
 
 test "SmolLM2 Q4_K_M after cache edits" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { replay("ref_cache.json", "SmolLM2-135M-Instruct-Q4_K_M.gguf")? }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { replay("ref_cache.json", "SmolLM2-135M-Instruct-Q4_K_M.gguf")? }
 }
 
 test "stories110M F16 after cache edits" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { replay("ref_cache.json", "llama2.c-stories110M.f16.gguf")? }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { replay("ref_cache.json", "llama2.c-stories110M.f16.gguf")? }
 }
 
 // Tiny random models written by `parity/make_models.py`: one or more for each architecture.
 
-test "Gemma 3 with a sliding window" { provide { std.sys.Host, bllama.backend.SingleThread } { arch("gemma3")? } }
+test "Gemma 3 with a sliding window" { provide { std.sys.Host, llama.blood.backend.SingleThread } { arch("gemma3")? } }
 
 test "Gemma" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["gemma", "gemma2", "gemma3-plain"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["gemma", "gemma2", "gemma3-plain"] { arch(name)? } }
 }
 
 test "Llama with biases, head sizes and rope scaling" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["llama-bias", "llama-headdim", "llama-freqs", "llama-linear", "llama-yarn"] { arch(name)? }
     }
 }
 
 test "Qwen" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["qwen2", "qwen2-yarn", "qwen3"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["qwen2", "qwen2-yarn", "qwen3"] { arch(name)? } }
 }
 
 test "mixtures of experts" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["llama-moe", "qwen2moe", "qwen3moe"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["llama-moe", "qwen2moe", "qwen3moe"] { arch(name)? } }
 }
 
 test "Phi-3" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["phi3", "phi3-short", "phi3-long"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["phi3", "phi3-short", "phi3-long"] { arch(name)? } }
 }
 
 test "OLMo, EXAONE and others that normalize results" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["olmo2", "olmo2-window", "olmoe", "exaone4", "exaone4-window", "seed-oss"] { arch(name)? }
     }
 }
 
 test "models that normalize keys after rotating them" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["maincoder", "hunyuan-dense", "hunyuan-moe"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["maincoder", "hunyuan-dense", "hunyuan-moe"] { arch(name)? } }
 }
 
 test "models that scale what they add" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["granite", "granite-still", "granitemoe", "minicpm", "mistral3"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["granite", "granite-still", "granitemoe", "minicpm", "mistral3"] { arch(name)? } }
 }
 
 test "models that rotate only some layers, and other relatives of Llama" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["smollm3", "arcee", "baichuan", "qwen", "pangu"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["smollm3", "arcee", "baichuan", "qwen", "pangu"] { arch(name)? } }
 }
 
 test "models that rotate a part of each head" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["stablelm", "nemotron", "phi2", "gptneox", "chatglm", "glm4"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["stablelm", "nemotron", "phi2", "gptneox", "chatglm", "glm4"] { arch(name)? } }
 }
 
 test "models that center what they normalize" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["starcoder2", "stablelm-parallel", "olmo", "falcon", "command-r-large", "cohere2", "dbrx"] { arch(name)? }
     }
 }
 
 test "models with vectors for positions" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["gpt2", "starcoder", "mpt-positions"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["gpt2", "starcoder", "mpt-positions"] { arch(name)? } }
 }
 
 test "models whose scores depend on the distance" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["bloom", "mpt", "refact", "jais", "baichuan-tilted", "baichuan-still"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["bloom", "mpt", "refact", "jais", "baichuan-tilted", "baichuan-still"] { arch(name)? } }
 }
 
 test "models with experts in some of their layers" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["deepseek", "dots1", "glm4moe", "glm4moe-plain", "bailingmoe", "bailingmoe2", "ernie4_5-moe", "exaone-moe", "minimax-m2", "hy_v3", "hy_v3-joined"] { arch(name)? }
     }
 }
 
 test "models with experts that decide in other ways" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["afmoe", "afmoe-plain", "grok", "grok-2", "cohere2moe", "cohere2moe-joined", "smallthinker", "smallthinker-plain"] { arch(name)? }
     }
 }
 
 test "models that keep keys and values in a shorter vector" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["plm", "minicpm3", "deepseek2-old", "deepseek2", "deepseek2-joined"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["plm", "minicpm3", "deepseek2-old", "deepseek2", "deepseek2-joined"] { arch(name)? } }
 }
 
 test "models whose layers differ in size, or bend values along a curve of their own" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["openelm", "deci", "deci-tied", "apertus"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["openelm", "deci", "deci-tied", "apertus"] { arch(name)? } }
 }
 
 test "models that run their layers again, or remember what the first one read" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["nanbeige", "nanbeige-skips", "nanbeige-once", "talkie"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["nanbeige", "nanbeige-skips", "nanbeige-once", "talkie"] { arch(name)? } }
 }
 
 test "models with a gate for each head, or windows in listed layers" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["laguna", "laguna-values", "spark2_5", "step35", "step35-plain", "granite-swa", "granite-swa-joined", "granite-swa-plain"] { arch(name)? }
     }
 }
 
 test "models with experts that read shorter vectors, or bring forth large numbers" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["maion-coder", "mistral4", "mellum", "mellum-plain", "flint"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["maion-coder", "mistral4", "mellum", "mellum-plain", "flint"] { arch(name)? } }
 }
 
 test "models with experts beside a network, LongRoPE or windows" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["arctic", "phimoe", "gpt-oss", "jais2", "plamo3", "plamo3-plain"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["arctic", "phimoe", "gpt-oss", "jais2", "plamo3", "plamo3-plain"] { arch(name)? } }
 }
 
 test "models that read a whole text at once" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["dream", "dream-odd", "dream-one", "dream-f16", "dream-bf16", "dream-q8", "llada", "llada-moe", "rnd1"] { arch(name)? }
     }
 }
 
 test "BERT and other models that only make vectors" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in [
             "bert", "bert-rank", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v2-joined", "jina-bert-v2-plain", "jina-bert-v3",
             "neo-bert", "modern-bert", "modern-bert-f16", "modern-bert-rank", "eurobert", "gemma-embedding",
@@ -146,13 +146,13 @@ test "BERT and other models that only make vectors" {
 }
 
 test "language models of Qwen-VL and others, which have positions with several parts" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["qwen2vl", "qwen2vl-still", "qwen3vl", "qwen3vl-yarn", "qwen3vlmoe", "paddleocr", "hunyuan-vl", "hunyuan-vl-plain", "glm4-vision"] { arch(name)? }
     }
 }
 
 test "Llama 4, Chameleon, MiMo 2 and others" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in [
             "cogvlm", "deepseek2-ocr", "llama-embed", "llama4", "llama4-large", "chameleon", "chameleon-swin", "grovemoe", "mimo2", "mimo2-plain", "kolibri1",
         ] { arch(name)? }
@@ -161,7 +161,7 @@ test "Llama 4, Chameleon, MiMo 2 and others" {
 
 // These can't take tokens out of their states, so the references forget them all instead.
 test "Mamba, Mamba 2 and models that have such layers beside attention" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in [
             "mamba", "mamba-levels", "mamba-q8", "mamba2", "mamba2-groups", "jamba", "jamba-moe", "falcon-h1", "falcon-h1-norm", "granite-hybrid", "granite-hybrid-plain",
         ] { arch(name)? }
@@ -169,53 +169,53 @@ test "Mamba, Mamba 2 and models that have such layers beside attention" {
 }
 
 test "Nemotron-H, PLaMo 2 and LFM2" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["nemotron-h", "nemotron-h-moe", "nemotron-h-narrow", "plamo2", "plamo2-wide", "lfm2", "lfm2-window", "lfm2moe"] { arch(name)? }
     }
 }
 
 test "RWKV 6 and 7" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["rwkv6", "rwkv6-halves", "rwkv6-q8", "rwkv6qwen2", "rwkv6qwen2-plain", "rwkv7", "rwkv7-wide", "arwkv7", "arwkv7-open"] { arch(name)? }
     }
 }
 
 test "layers that keep a matrix for each head" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["qwen3next", "qwen3next-older", "qwen35", "qwen35-listed", "qwen35moe", "clover", "clover-alone", "qwen35-q8", "kimi-linear", "kimi-linear-fused", "bailingmoe3", "bailingmoe3-parts"] { arch(name)? }
     }
 }
 
 test "Maple, SenseNova U1 and LFM3" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["maple", "sensenova-u1", "lfm3", "lfm3-post"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["maple", "sensenova-u1", "lfm3", "lfm3-post"] { arch(name)? } }
 }
 
 test "layers that read more than the last one's result" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["hrm-text", "hrm-text-wide", "limite", "limite-three", "limite-plain"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["hrm-text", "hrm-text-wide", "limite", "limite-three", "limite-plain"] { arch(name)? } }
 }
 
 fn arch(name: str) -> ()
-needs { std.sys.Env, std.sys.Fs, std.test.Asserts, bllama.backend.ComputeBackend }
-fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, bllama.model.ModelError } {
+needs { std.sys.Env, std.sys.Fs, std.test.Asserts, llama.blood.backend.ComputeBackend }
+fails { std.sys.IoError, std.Malformed, std.json.Bad, llama.blood.loader.LoadError, llama.blood.model.ModelError } {
     replay("ref_arch.json", "arch/$name.gguf")?
 }
 
 /// Repeats every step recorded for one model and compares a hash of all logits after each.
 fn replay(reference: str, name: str) -> ()
-needs { std.sys.Env, std.sys.Fs, std.test.Asserts, bllama.backend.ComputeBackend }
-fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, bllama.model.ModelError } {
+needs { std.sys.Env, std.sys.Fs, std.test.Asserts, llama.blood.backend.ComputeBackend }
+fails { std.sys.IoError, std.Malformed, std.json.Bad, llama.blood.loader.LoadError, llama.blood.model.ModelError } {
     let golden = std.json.decode<Golden>(std.sys.Fs.read_text("parity/fixtures/golden/$reference")?)?
     let evals: u64 = 0
     for run in golden.runs {
         if run.model != name { continue }
-        let file = bllama.testing_tests.model(run.model)?
-        let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
+        let file = llama.blood.testing_tests.model(run.model)?
+        let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
         // llama.cpp refuses to shift only these and those that keep a state.
         let parts = ["arch/qwen2vl", "arch/qwen3vl", "arch/qwen3tts", "arch/paddleocr", "arch/hunyuan-vl", "arch/glm4-vision"]
         let still = name.starts_with("arch/step35") || name.starts_with("arch/sensenova") || model.config.sees_all || model.config.carries()
         for part in parts { if name.starts_with(part) && name != "arch/hunyuan-vl-plain.gguf" { still = true } }
         assert model.config.shifts != still
-        let s = bllama.model.Session.new(model.config, run.ctx)
+        let s = llama.blood.model.Session.new(model.config, run.ctx)
         for i in 0..run.steps.len() {
             let step: view Step = run.steps[i]
             match step.op {
@@ -263,7 +263,7 @@ fn hex(bytes: [u8]) -> str {
 }
 
 test "the layout and rotations after a shift" {
-    let c = bllama.kv.Cells.new(6)
+    let c = llama.blood.kv.Cells.new(6)
     for i in 0..6u64 { assert c.place() == .Some(i) }
     assert c.place().is_none()
 
@@ -274,7 +274,7 @@ test "the layout and rotations after a shift" {
     assert c.get(3).pos == .Some(1u64)
     c.shift(2, 1)
     // The two shifts are applied as one rotation.
-    assert c.settle(false) == [bllama.kv.Turn { from: 3, to: 4, by: 2 }, bllama.kv.Turn { from: 5, to: 6, by: 3 }]
+    assert c.settle(false) == [llama.blood.kv.Turn { from: 3, to: 4, by: 2 }, llama.blood.kv.Turn { from: 5, to: 6, by: 3 }]
     assert c.settle(false).is_empty()
 
     // New tokens fill the holes from the start.
@@ -288,64 +288,64 @@ test "the layout and rotations after a shift" {
     assert c.len() == 0 && c.place() == .Some(0u64)
 }
 
-fn shift(keep: u64, discard: u64) -> Option<bllama.kv.Shift> { .Some(bllama.kv.Shift { keep, discard }) }
+fn shift(keep: u64, discard: u64) -> Option<llama.blood.kv.Shift> { .Some(llama.blood.kv.Shift { keep, discard }) }
 
 test "shift sizes follow llama-server and llama-completion" {
     // Nothing to do while another token still fits with one cell to spare.
-    assert bllama.kv.server_shift(254, 256, 10, 0, 0, true).is_none()
-    assert bllama.kv.server_shift(255, 256, 10, 0, 0, true) == shift(1, 127)
-    assert bllama.kv.server_shift(255, 256, 10, 0, 0, false) == shift(0, 127)
-    assert bllama.kv.server_shift(255, 256, 10, -1, 0, true) == shift(11, 122)
-    assert bllama.kv.server_shift(255, 256, 10, 999, 0, true) == shift(252, 1)
-    assert bllama.kv.server_shift(255, 256, 10, 5, 9, true) == shift(6, 9)
-    assert bllama.kv.server_shift(255, 256, 10, 5, 999, true) == shift(6, 248)
+    assert llama.blood.kv.server_shift(254, 256, 10, 0, 0, true).is_none()
+    assert llama.blood.kv.server_shift(255, 256, 10, 0, 0, true) == shift(1, 127)
+    assert llama.blood.kv.server_shift(255, 256, 10, 0, 0, false) == shift(0, 127)
+    assert llama.blood.kv.server_shift(255, 256, 10, -1, 0, true) == shift(11, 122)
+    assert llama.blood.kv.server_shift(255, 256, 10, 999, 0, true) == shift(252, 1)
+    assert llama.blood.kv.server_shift(255, 256, 10, 5, 9, true) == shift(6, 9)
+    assert llama.blood.kv.server_shift(255, 256, 10, 5, 999, true) == shift(6, 248)
 
-    assert bllama.kv.completion_shift(254, 256, 1, 10, 0, true).is_none()
-    assert bllama.kv.completion_shift(255, 256, 1, 10, 0, true) == shift(1, 127)
+    assert llama.blood.kv.completion_shift(254, 256, 1, 10, 0, true).is_none()
+    assert llama.blood.kv.completion_shift(255, 256, 1, 10, 0, true) == shift(1, 127)
     // Unlike the server, keeping the whole prompt adds nothing for BOS, which the prompt includes.
-    assert bllama.kv.completion_shift(255, 256, 1, 10, -1, true) == shift(10, 122)
-    assert bllama.kv.completion_shift(255, 256, 1, 10, 11, true) == shift(10, 122)
-    assert bllama.kv.completion_shift(255, 256, 1, 10, 5, false) == shift(5, 125)
+    assert llama.blood.kv.completion_shift(255, 256, 1, 10, -1, true) == shift(10, 122)
+    assert llama.blood.kv.completion_shift(255, 256, 1, 10, 11, true) == shift(10, 122)
+    assert llama.blood.kv.completion_shift(255, 256, 1, 10, 5, false) == shift(5, 125)
 }
 
 test "Gemma 4 and Gemma 3n" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["gemma4", "gemma4-plain", "gemma4-varied", "gemma4-moe", "gemma4-joined", "gemma3n", "gemma3n-short"] { arch(name)? }
     }
 }
 
 test "Muse, Ricursive, Beam and Domyn Edge" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["muse-glimmer", "muse-spark", "ricursive", "ricursive-plain", "beam", "domynedge"] { arch(name)? }
     }
 }
 
 test "models that look only at the tokens an index finds" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["deepseek32", "deepseek32-one", "glm-dsa", "glm-dsa-older", "dots3note", "mistral-large4", "mistral-large4-plain"] { arch(name)? }
     }
 }
 
 test "Metis goes through its layers several times" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["metis16", "metis16-varied", "metis16-q8"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["metis16", "metis16-varied", "metis16-q8"] { arch(name)? } }
 }
 
 test "Granite with adapters that tokens choose" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["graniteswitch", "graniteswitch-many", "graniteswitch-q8"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["graniteswitch", "graniteswitch-many", "graniteswitch-q8"] { arch(name)? } }
 }
 
 test "Kimi K3 and K3.1, whose layers read what earlier ones did" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["kimi-k3", "kimi-k3-plain", "kimi-k3-q8", "kimi-k31", "kimi-k31-listed"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["kimi-k3", "kimi-k3-plain", "kimi-k3-q8", "kimi-k31", "kimi-k31-listed"] { arch(name)? } }
 }
 
 test "Inkling 2, whose scores depend on distances, and which may go through some layers several times" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["inkling2", "inkling2-few", "inkling2-q8", "inkling2-loop", "inkling2-loop-long", "inkling2-loop-once"] { arch(name)? }
     }
 }
 
 test "models that keep several streams for each token" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["hy_v4", "hy_v4-plain", "hy_v4-one", "hy_v4-q8", "xing4_0", "xing4_0-yarn", "xing4_0-q8", "glm5-next", "glm5-next-plain", "glm5-next-q8"] { arch(name)? }
         for name in ["deepseek4", "deepseek4-yarn", "deepseek4-plain", "deepseek4-q8", "deepseek41", "deepseek41-alike", "deepseek41-one", "deepseek41-q8"] { arch(name)? }
         for name in ["qwen4exp", "qwen4exp-plain", "qwen4exp-joint", "qwen4exp-q8"] { arch(name)? }
@@ -353,30 +353,30 @@ test "models that keep several streams for each token" {
 }
 
 test "MiniMax-01 with a matrix for each head" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["minimax-01", "minimax-01-six", "minimax-01-q8"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["minimax-01", "minimax-01-six", "minimax-01-q8"] { arch(name)? } }
 }
 
 test "models that speak, and those that read phonemes for them" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         for name in ["qwen3tts", "qwen3vl-few", "moshi", "moshi-plain", "pockettts", "pockettts-q8", "kokoro", "kokoro-q8", "tiny-voca", "tiny-voca-short", "wavtokenizer-dec", "wavtokenizer-dec-few", "wavtokenizer-dec-q8", "zonos3", "zonos3-listed", "clover-eps"] { arch(name)? }
     }
 }
 
 test "MiniMax M3, ZAYA and K2 Horizon" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["minimax-m3", "zaya1", "zaya1-wide", "zaya1-q8", "k2-horizon", "k2-horizon-plain"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["minimax-m3", "zaya1", "zaya1-wide", "zaya1-q8", "k2-horizon", "k2-horizon-plain"] { arch(name)? } }
 }
 
 test "T5 reads a text, then writes about it" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["t5", "t5-relu", "t5-q8"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["t5", "t5-relu", "t5-q8"] { arch(name)? } }
 }
 
 test "models that score options" {
-    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["decision2", "decision2-odd", "clef", "clef-odd", "clef-heads"] { arch(name)? } }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["decision2", "decision2-odd", "clef", "clef-odd", "clef-heads"] { arch(name)? } }
 }
 
 /// Why `model` can't score the options in a text of as many tokens as `marks` has.
-fn why_not(model: bllama.model.Model, file: [u8], marks: [u8]) -> str needs { bllama.backend.ComputeBackend } {
-    let s = bllama.model.Session.new(model.config, 16)
+fn why_not(model: llama.blood.model.Model, file: [u8], marks: [u8]) -> str needs { llama.blood.backend.ComputeBackend } {
+    let s = llama.blood.model.Session.new(model.config, 16)
     let tokens: Vec<u32> = Vec.filled(marks.len(), 5u32)
     try {
         model.decide(file, mut s, tokens, marks)?
@@ -385,16 +385,16 @@ fn why_not(model: bllama.model.Model, file: [u8], marks: [u8]) -> str needs { bl
 }
 
 test "a text to decide on needs options for every question" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
-        let file = bllama.testing_tests.model("arch/clef.gguf")?
-        let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
+        let file = llama.blood.testing_tests.model("arch/clef.gguf")?
+        let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
         assert why_not(model, file, [1u8, 4]) == "ok"
         assert why_not(model, file, [0u8, 1, 4, 0, 4, 2, 4]) == "ok"
         for marks in [[0u8, 0, 0], [1u8, 0, 0], [4u8, 0, 1], [1u8, 2, 4], [4u8, 1, 4], [1u8, 4, 2], [1u8, 5, 4]] {
             assert why_not(model, file, marks) == "ModelError.BadParts"
         }
-        let file = bllama.testing_tests.model("arch/decision2.gguf")?
-        let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
+        let file = llama.blood.testing_tests.model("arch/decision2.gguf")?
+        let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
         // It answers one question at a time.
         assert why_not(model, file, [1u8, 4, 2, 4]) == "ModelError.BadParts"
         assert why_not(model, file, [1u8, 4, 0, 4]) == "ok"
@@ -402,17 +402,17 @@ test "a text to decide on needs options for every question" {
 }
 
 test "T5 can't write before it has read anything" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
-        let file = bllama.testing_tests.model("arch/t5.gguf")?
-        let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
-        let s = bllama.model.Session.new(model.config, 8)
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
+        let file = llama.blood.testing_tests.model("arch/t5.gguf")?
+        let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
+        let s = llama.blood.model.Session.new(model.config, 8)
         let why = try { model.forward(file, mut s, 1)?; "ok" } catch { e => "$e" }
         assert why == "ModelError.HeardNothing"
         // A second text replaces the first one.
         model.hear(file, mut s, [5u32, 6, 7])?
         model.hear(file, mut s, [8u32, 9])?
         model.forward(file, mut s, 1)?
-        let other = bllama.model.Session.new(model.config, 8)
+        let other = llama.blood.model.Session.new(model.config, 8)
         model.hear(file, mut other, [8u32, 9])?
         model.forward(file, mut other, 1)?
         assert s.logits == other.logits

@@ -1,13 +1,13 @@
 /// The OpenAI-compatible chat API, without the HTTP around it: Checklist Item #15.
 ///
 /// Field names, limits, error texts and JSON shapes follow llama.cpp's `llama-server`. One rule is
-/// stricter: a field that asks for something llama-server can do and bllama can't is an error.
-namespace bllama.server
+/// stricter: a field that asks for something llama-server can do and llama.blood can't is an error.
+namespace llama.blood.server
 
 /// Largest accepted context, in tokens.
 pub const MAX_CTX: u64 = 1048576
 
-const FINGERPRINT: str = "bllama"
+const FINGERPRINT: str = "llama.blood"
 
 /// A request that cannot be served, in llama-server's terms.
 @derive(Show)
@@ -48,7 +48,7 @@ pub fn internal(message: str) -> ApiError {
     ApiError { status: 500, kind: "server_error", message: message.clone(), sizes: .None }
 }
 
-fn unusable(why: bllama.sampler.SettingsError) -> ApiError {
+fn unusable(why: llama.blood.sampler.SettingsError) -> ApiError {
     invalid(match why {
         .NotFinite => "Sampling settings must be finite 32-bit numbers",
         .BadRepeatPenalty => "Failed to initialize samplers: penalty_repeat must be finite and greater than 0",
@@ -67,20 +67,20 @@ pub fn ApiError.json(e: ApiError) -> str {
     // llama-server writes these two in another order.
     if e.status == 403 || e.status == 404 {
         let code = if e.status == 404 { ",\"code\":404" } else { "" }
-        return "{\"error\":{\"message\":${bllama.json.quoted(e.message)},\"type\":${bllama.json.quoted(e.kind)}$code}}"
+        return "{\"error\":{\"message\":${llama.blood.json.quoted(e.message)},\"type\":${llama.blood.json.quoted(e.kind)}$code}}"
     }
     let sizes = if e.sizes is .Some((prompt, ctx)) { ",\"n_prompt_tokens\":$prompt,\"n_ctx\":$ctx" } else { "" }
-    "{\"error\":{\"code\":${e.status},\"message\":${bllama.json.quoted(e.message)},\"type\":${bllama.json.quoted(e.kind)}$sizes}}"
+    "{\"error\":{\"code\":${e.status},\"message\":${llama.blood.json.quoted(e.message)},\"type\":${llama.blood.json.quoted(e.kind)}$sizes}}"
 }
 
 /// A loaded model and what the API says about it.
 pub struct Engine {
     pub file: Vec<u8>,
-    pub tokenizer: bllama.tokenizer.Tokenizer,
-    pub model: bllama.model.Model,
-    pub templates: bllama.template.Templates,
+    pub tokenizer: llama.blood.tokenizer.Tokenizer,
+    pub model: llama.blood.model.Model,
+    pub templates: llama.blood.template.Templates,
     /// The format to use without the templates.
-    pub built_in: std.Option<bllama.chat.Template>,
+    pub built_in: std.Option<llama.blood.chat.Template>,
     pub chat: ChatOptions,
     /// Whether the model thinks unless a request says otherwise.
     pub thinks: bool,
@@ -97,29 +97,29 @@ pub struct Engine {
 
 @derive(Show)
 pub enum EngineError {
-    File { why: bllama.loader.LoadError },
-    Vocabulary { why: bllama.tokenizer.TokenizerError },
-    Weights { why: bllama.model.ModelError },
+    File { why: llama.blood.loader.LoadError },
+    Vocabulary { why: llama.blood.tokenizer.TokenizerError },
+    Weights { why: llama.blood.model.ModelError },
     ChatTemplate { why: str },
-    Sense { why: bllama.vision.SenseError },
+    Sense { why: llama.blood.vision.SenseError },
     Context,
 }
 
 /// Loads a GGUF file. `ctx` is rounded up to a multiple of 256, as in llama.cpp; 0 uses the model's own.
-pub fn Engine.load(move file: Vec<u8>, name: str, ctx: u64, shift: bool, move chat: ChatOptions, now: bllama.strftime.Moment) -> Engine fails { EngineError } {
-    let info = bllama.loader.open(file) catch { why => fail .File { why } }
-    let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch { why => fail .Vocabulary { why } }
-    let model = bllama.model.Model.load(file, info) catch { why => fail .Weights { why } }
+pub fn Engine.load(move file: Vec<u8>, name: str, ctx: u64, shift: bool, move chat: ChatOptions, now: llama.blood.strftime.Moment) -> Engine fails { EngineError } {
+    let info = llama.blood.loader.open(file) catch { why => fail .File { why } }
+    let tokenizer = llama.blood.tokenizer.Tokenizer.load(file) catch { why => fail .Vocabulary { why } }
+    let model = llama.blood.model.Model.load(file, info) catch { why => fail .Weights { why } }
     // `llama-server` crashes on the first of these, because nothing makes them read a text first. The others have a page of their own
     // there, `/v1/systemone`.
     if model.config.listens != 0 || model.config.decides { fail .Weights { why: .Unsupported } }
     let embedder = Embedder.load(file, info, model.config) catch { why => fail .Weights { why } }
-    let sources: std.Option<(str, str)> = if chat.template.is_empty() { bllama.chat.sources(file) } else { .Some((chat.template.clone(), "")) }
+    let sources: std.Option<(str, str)> = if chat.template.is_empty() { llama.blood.chat.sources(file) } else { .Some((chat.template.clone(), "")) }
     let .Some((usual, tools)) = sources else {
         fail .ChatTemplate { why: "not valid UTF-8" }
     }
-    let templates = bllama.template.Templates.read(usual, tools, tokenizer, now) catch { e => fail .ChatTemplate { why: e.why } }
-    let built_in = bllama.chat.from_sources(usual, tools)
+    let templates = llama.blood.template.Templates.read(usual, tools, tokenizer, now) catch { e => fail .ChatTemplate { why: e.why } }
+    let built_in = llama.blood.chat.from_sources(usual, tools)
     if !chat.jinja && built_in.is_none() { fail .ChatTemplate { why: "this custom template is not supported, try using --jinja" } }
     let thinks = chat.jinja && !(chat.thinking == .Some(false)) && (templates.can_think(now) catch { e => fail .ChatTemplate { why: e.why } })
     let params: u64 = 0
@@ -137,10 +137,10 @@ pub fn Engine.load(move file: Vec<u8>, name: str, ctx: u64, shift: bool, move ch
 
 /// The reply to `GET /v1/models`.
 pub fn Engine.models_json(e: Engine, created: u64) -> str {
-    let name = bllama.json.quoted(e.name)
-    let c: view bllama.model.Config = e.model.config
+    let name = llama.blood.json.quoted(e.name)
+    let c: view llama.blood.model.Config = e.model.config
     let vocab_type: u64 = if (gguf.get_str(e.file, "tokenizer.ggml.model") ?? "") == "llama" { 1 } else { 2 }
-    let ftype = bllama.json.quoted(file_type_name(gguf.get_u32(e.file, "general.file_type")))
+    let ftype = llama.blood.json.quoted(file_type_name(gguf.get_u32(e.file, "general.file_type")))
     let allowed = e.allowed()
     let input = if allowed.images { ",\"image\"" } else if allowed.sound { ",\"audio\"" } else { "" }
     let out = "{\"models\":[{\"name\":$name,\"model\":$name,\"modified_at\":\"\",\"size\":\"\",\"digest\":\"\",\"type\":\"model\","
@@ -155,7 +155,7 @@ pub fn Engine.models_json(e: Engine, created: u64) -> str {
     out
 }
 
-/// llama.cpp's names for `general.file_type`, for the types bllama can run.
+/// llama.cpp's names for `general.file_type`, for the types llama.blood can run.
 fn file_type_name(id: std.Option<u32>) -> str {
     match id ?? std.u32.MAX {
         0 => "all F32",
@@ -196,17 +196,17 @@ fn file_type_name(id: std.Option<u32>) -> str {
 }
 
 /// What llama-server reports about one token, whose text is `text`.
-fn Engine.odds_json(e: Engine, id: u32, text: [u8], odds: bllama.sampler.Odds, after: bool) -> str {
+fn Engine.odds_json(e: Engine, id: u32, text: [u8], odds: llama.blood.sampler.Odds, after: bool) -> str {
     let top = ""
     let piece = std.bytes.Bytes.new()
     for (other, p) in odds.top {
         piece.clear()
         let _ = try { e.tokenizer.push_piece(other, mut piece)? }
         if !top.is_empty() { top.push(",") }
-        top.push("{${token_json(other, bllama.tokenizer.finished_text(piece), piece, p, after)}}")
+        top.push("{${token_json(other, llama.blood.tokenizer.finished_text(piece), piece, p, after)}}")
     }
     let name = if after { "top_probs" } else { "top_logprobs" }
-    "{${token_json(id, bllama.tokenizer.finished_text(text), text, odds.p, after)},\"$name\":[$top]}"
+    "{${token_json(id, llama.blood.tokenizer.finished_text(text), text, odds.p, after)},\"$name\":[$top]}"
 }
 
 fn token_json(id: u32, text: str, bytes: [u8], p: f32, after: bool) -> str {
@@ -216,14 +216,14 @@ fn token_json(id: u32, text: str, bytes: [u8], p: f32, after: bool) -> str {
         list.push("$b")
     }
     // JSON has no infinity.
-    let value = if after { p } else if p == 0.0 { -std.f32.MAX } else { bllama.mathf.log(p) }
-    "\"id\":$id,\"token\":${bllama.json.quoted(text)},\"bytes\":[$list],\"${if after { "prob" } else { "logprob" }}\":${bllama.json.number(value.to_f64())}"
+    let value = if after { p } else if p == 0.0 { -std.f32.MAX } else { llama.blood.mathf.log(p) }
+    "\"id\":$id,\"token\":${llama.blood.json.quoted(text)},\"bytes\":[$list],\"${if after { "prob" } else { "logprob" }}\":${llama.blood.json.number(value.to_f64())}"
 }
 
 /// The text of a reply, of which each part is passed on once it can't be the start of a stop string.
 pub struct Output {
     stops: Vec<Vec<u8>>,
-    pub all: bllama.turn.Written,
+    pub all: llama.blood.turn.Written,
     /// How much was passed on.
     sent: u64,
     /// The stop string that ended the reply.
@@ -232,11 +232,11 @@ pub struct Output {
     line: u64,
 }
 
-pub fn Output.new(stops: [Vec<u8>]) -> Output { Output { stops: stops.to_vec(), all: bllama.turn.Written.new(), sent: 0, found: .None, line: 0 } }
+pub fn Output.new(stops: [Vec<u8>]) -> Output { Output { stops: stops.to_vec(), all: llama.blood.turn.Written.new(), sent: 0, found: .None, line: 0 } }
 
 /// Adds the text of a token and returns what can be passed on, or nothing while a character isn't finished.
 /// `last` means that no more text follows.
-pub fn Output.push(mut o: Output, piece: [u8], id: u32, last: bool) -> std.Option<bllama.turn.Written> {
+pub fn Output.push(mut o: Output, piece: [u8], id: u32, last: bool) -> std.Option<llama.blood.turn.Written> {
     o.all.push(piece, id)
     if is_cut(o.all.text) { return .None }
     let held = o.all.text[o.sent..].to_vec()
@@ -255,9 +255,9 @@ pub fn Output.push(mut o: Output, piece: [u8], id: u32, last: bool) -> std.Optio
         o.all.tokens.truncate(o.sent + at)
     } else if !last {
         // Holds back everything rather than just the possible stop string.
-        for s in o.stops { if overlap(held, s) > 0 { return .Some(bllama.turn.Written.new()) } }
+        for s in o.stops { if overlap(held, s) > 0 { return .Some(llama.blood.turn.Written.new()) } }
     }
-    let ready = bllama.turn.Written { text: o.all.text[o.sent..].to_vec(), tokens: o.all.tokens[o.sent..].to_vec() }
+    let ready = llama.blood.turn.Written { text: o.all.text[o.sent..].to_vec(), tokens: o.all.tokens[o.sent..].to_vec() }
     o.sent = o.all.text.len()
     .Some(ready)
 }
@@ -303,7 +303,7 @@ pub enum Halt { Cancelled, TimedOut }
 
 /// What one token adds to a reply.
 pub struct Piece {
-    pub written: bllama.turn.Written,
+    pub written: llama.blood.turn.Written,
     /// The token's odds as JSON, if the request asked for them.
     pub odds: str,
     /// The token itself. The text can have others before it, which were half a character.
@@ -325,7 +325,7 @@ pub struct Progress {
 }
 
 /// A complete reply, with all of its text.
-pub struct Finished { pub ending: Ending, pub written: bllama.turn.Written, pub tokens: Vec<u32> }
+pub struct Finished { pub ending: Ending, pub written: llama.blood.turn.Written, pub tokens: Vec<u32> }
 
 /// What ended a reply.
 @derive(Copy, Eq, Show)
@@ -383,7 +383,7 @@ pub enum GenerateError { Halted { why: Halt }, Failed { why: ApiError } }
 
 /// A reply in the making.
 struct Voice {
-    sampler: bllama.sampler.Sampler,
+    sampler: llama.blood.sampler.Sampler,
     out: Output,
     end: Ending,
     /// Every token, also those that add no text.
@@ -399,7 +399,7 @@ const PROGRESS_STEP: u64 = 2048
 /// Runs the prompt of `job` and generates its replies, each of which has at least one token. Needs one slot for each
 /// reply; only the first one keeps its tokens for later prompts. What the slots hold never changes a reply.
 pub fn Engine.generate<L: Listener>(e: Engine, mut slots: Vec<Slot>, job: Job, mut listener: L) -> Vec<Finished>
-needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { GenerateError } {
+needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fails { GenerateError } {
     let r: view Request = job.request
     if job.prompt.is_empty() { return e.answer_nothing(slots[0], job, mut listener)? }
     let start = std.sys.Clock.now()
@@ -407,7 +407,7 @@ needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { 
     let prompt_end = std.sys.Clock.now()
 
     let sampler = job.sampler.clone()
-    for id in job.prompt { if !bllama.vision.is_place(id) { sampler.accept(id) } }
+    for id in job.prompt { if !llama.blood.vision.is_place(id) { sampler.accept(id) } }
     let end = Ending { prompt_tokens: job.prompt.len(), prompt_time: prompt_end - start, ..Ending.start(cached) }
     let voices: Vec<Voice> = []
     for i in 0..r.replies {
@@ -448,7 +448,7 @@ needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { 
 /// What the end of a stream tells about how the reply at `index` was made, if anything.
 fn Engine.last_report(e: Engine, job: Job, index: u64, end: Ending) -> str {
     if !job.request.stream || !(job.request.verbose || job.shape == .Raw) { return "" }
-    e.verbose_json(job, index, Finished { ending: end, written: bllama.turn.Written.new(), tokens: [] }, [])
+    e.verbose_json(job, index, Finished { ending: end, written: llama.blood.turn.Written.new(), tokens: [] }, [])
 }
 
 /// Like llama-server, an empty prompt gets empty replies.
@@ -457,14 +457,14 @@ fn Engine.answer_nothing<L: Listener>(e: Engine, s: Slot, job: Job, mut listener
     let end = Ending { stop: .Nothing, slot: s.id, held: s.session.pos, ..Ending.start(0) }
     for i in 0..job.request.replies {
         listener.done(job.first + i, end, e.last_report(job, i, end)) catch { why => fail .Failed { why } }
-        out.push(Finished { ending: end, written: bllama.turn.Written.new(), tokens: [] })
+        out.push(Finished { ending: end, written: llama.blood.turn.Written.new(), tokens: [] })
     }
     out
 }
 
 /// Runs the prompt, in batches, to notice between them that the client has left. Returns how many tokens were cached.
 fn Engine.run_prompt<L: Listener>(e: Engine, mut s: Slot, job: Job, start: u64, mut listener: L) -> u64
-needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { GenerateError } {
+needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fails { GenerateError } {
     let prompt: [u32] = job.prompt
     let r: view Request = job.request
     let cached = s.rewind(prompt, r.reuse)
@@ -476,14 +476,14 @@ needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { 
             listener.progress(job.first, Progress { total: prompt.len(), cached, processed: at, time }, if r.timings { .Some(so_far) } else { .None })
         }
         if at == prompt.len() { return cached }
-        if at + 1 == prompt.len() && !bllama.vision.is_place(prompt[at]) { break }
+        if at + 1 == prompt.len() && !llama.blood.vision.is_place(prompt[at]) { break }
         if listener.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
-        if bllama.vision.is_place(prompt[at]) {
+        if llama.blood.vision.is_place(prompt[at]) {
             at = e.look(mut s, job, at)?
             continue
         }
         let end = at + 1
-        while end < std.num.min(at + bllama.model.BATCH, prompt.len() - 1) && !bllama.vision.is_place(prompt[end]) { end += 1 }
+        while end < std.num.min(at + llama.blood.model.BATCH, prompt.len() - 1) && !llama.blood.vision.is_place(prompt[end]) { end += 1 }
         e.model.feed(e.file, mut s.session, prompt[at..end]) catch { why => fail unrunnable(why) }
         for id in prompt[at..end] { s.tokens.push(id) }
         at = end
@@ -494,7 +494,7 @@ needs { std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend } fails { 
 
 /// Adds one token to a reply, and runs it unless it's the last.
 fn Engine.speak<L: Listener>(e: Engine, mut s: Slot, job: Job, reply: u64, mut v: Voice, prompt_end: u64, mut listener: L)
-needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
+needs { std.sys.Clock, llama.blood.backend.ComputeBackend } fails { GenerateError } {
     let r: view Request = job.request
     if r.control && listener.hurry(s.id) {
         if std.mem.replace(mut v.sampler.budget, .None) is .Some(b) {
@@ -518,7 +518,7 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
         for b in written.text { if b == 10 { breaks_line = true } }
         let odds = ""
         if r.odds > 0 {
-            let all = if r.odds_after { v.sampler.odds(id, r.odds) } else { bllama.sampler.plain_odds(s.session.logits, id, r.odds) }
+            let all = if r.odds_after { v.sampler.odds(id, r.odds) } else { llama.blood.sampler.plain_odds(s.session.logits, id, r.odds) }
             odds = e.odds_json(id, written.text, all, r.odds_after)
         }
         if v.out.found is .Some(stop) {
@@ -551,7 +551,7 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
         v.end.stop = .Model
     }
     if !v.open { return }
-    if bllama.kv.server_shift(s.session.pos, e.ctx, job.prompt.len(), r.keep, r.discard, e.tokenizer.add_bos) is .Some(shift) {
+    if llama.blood.kv.server_shift(s.session.pos, e.ctx, job.prompt.len(), r.keep, r.discard, e.tokenizer.add_bos) is .Some(shift) {
         s.session.shift(shift.keep, shift.discard)
         s.tokens.truncate(shift.keep)
         v.shifted = true
@@ -562,7 +562,7 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
 }
 
 /// What llama-server says when a token doesn't fit the grammar.
-fn broken(why: bllama.grammar.GrammarError) -> ApiError {
+fn broken(why: llama.blood.grammar.GrammarError) -> ApiError {
     internal(match why {
         .Mismatch { piece, id } => "got exception: Unexpected empty grammar stack after accepting piece: $piece ($id)",
         .BadCharacter { piece, id } => "got exception: Invalid UTF-8 continuation in piece: $piece ($id)",
@@ -571,7 +571,7 @@ fn broken(why: bllama.grammar.GrammarError) -> ApiError {
 }
 
 fn Engine.step<L: Listener>(e: Engine, mut s: Slot, id: u32, listener: L)
-needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
+needs { std.sys.Clock, llama.blood.backend.ComputeBackend } fails { GenerateError } {
     if listener.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
     e.model.forward(e.file, mut s.session, id) catch { why => fail unrunnable(why) }
     s.tokens.push(id)
@@ -585,7 +585,7 @@ fn Ending.start(cached: u64) -> Ending {
     }
 }
 
-fn unrunnable(why: bllama.model.ModelError) -> GenerateError { .Failed { why: internal("Cannot run the model: $why") } }
+fn unrunnable(why: llama.blood.model.ModelError) -> GenerateError { .Failed { why: internal("Cannot run the model: $why") } }
 
 /// What every part of one reply repeats.
 pub struct Reply {
@@ -602,12 +602,12 @@ pub struct Reply {
 pub fn Reply.new(model: str, created: u64, random: [u8], job: Job) -> Reply {
     let r: view Request = job.request
     Reply {
-        id: "chatcmpl-${bllama.turn.letters(random)}", created, model: model.clone(), shape: job.shape, verbose: r.verbose,
+        id: "chatcmpl-${llama.blood.turn.letters(random)}", created, model: model.clone(), shape: job.shape, verbose: r.verbose,
         stops: r.stops.clone(),
     }
 }
 
-fn finish_reason(e: Ending, t: bllama.turn.Turn) -> str { if e.ran_out() { "length" } else if t.reply.calls.is_empty() { "stop" } else { "tool_calls" } }
+fn finish_reason(e: Ending, t: llama.blood.turn.Turn) -> str { if e.ran_out() { "length" } else if t.reply.calls.is_empty() { "stop" } else { "tool_calls" } }
 
 /// Whether the reply ended for another reason than its text.
 fn Ending.ran_out(e: Ending) -> bool { e.stop == .Limit || e.stop == .Nothing }
@@ -627,7 +627,7 @@ fn pace(name: str, count: u64, free: u64, time: u64) -> str {
     let n = steps.to_f64()
     let per_token = if steps == 0 { 0.0 } else { ms / n }
     let per_second = if time == 0 { 0.0 } else { n * 1000.0 / ms }
-    "\"${name}_n\":$count,\"${name}_ms\":${bllama.json.number(ms)},\"${name}_per_token_ms\":${bllama.json.number(per_token)},\"${name}_per_second\":${bllama.json.number(per_second)}"
+    "\"${name}_n\":$count,\"${name}_ms\":${llama.blood.json.number(ms)},\"${name}_per_token_ms\":${llama.blood.json.number(per_token)},\"${name}_per_second\":${llama.blood.json.number(per_second)}"
 }
 
 /// The odds without those of the stop string that ended the reply.
@@ -637,7 +637,7 @@ fn verbose_field(value: str) -> str { if value.is_empty() { "" } else { ",\"__ve
 
 /// The answer to a request that does not stream. `turns` are as new, and `odds` has one entry for each token of a reply, if
 /// any. `verbose` is the value of `__verbose`, or nothing.
-pub fn Reply.completion_json(r: Reply, mut turns: Vec<bllama.turn.Turn>, all: [Finished], odds: [Vec<str>], verbose: str) -> str fails { ApiError } {
+pub fn Reply.completion_json(r: Reply, mut turns: Vec<llama.blood.turn.Turn>, all: [Finished], odds: [Vec<str>], verbose: str) -> str fails { ApiError } {
     let choices = ""
     let end = all[0].ending
     end.generated = 0
@@ -653,20 +653,20 @@ pub fn Reply.completion_json(r: Reply, mut turns: Vec<bllama.turn.Turn>, all: [F
         end.generated += e.generated
     }
     let out = "{\"choices\":[$choices],\"created\":${r.created},"
-    out.push("\"model\":${bllama.json.quoted(r.model)},\"system_fingerprint\":\"$FINGERPRINT\",\"object\":\"chat.completion\",")
+    out.push("\"model\":${llama.blood.json.quoted(r.model)},\"system_fingerprint\":\"$FINGERPRINT\",\"object\":\"chat.completion\",")
     out.push("\"usage\":${usage(end)},\"id\":\"${r.id}\"${verbose_field(verbose)},\"timings\":${timings(all[0].ending)}}")
     out
 }
 
 /// One server-sent event. `extra` holds further fields, each with a comma before it.
 fn Reply.chunk(r: Reply, choices: str, extra: str) -> str {
-    let out = "data: {\"choices\":[$choices],\"created\":${r.created},\"id\":\"${r.id}\",\"model\":${bllama.json.quoted(r.model)},"
+    let out = "data: {\"choices\":[$choices],\"created\":${r.created},\"id\":\"${r.id}\",\"model\":${llama.blood.json.quoted(r.model)},"
     out.push("\"system_fingerprint\":\"$FINGERPRINT\",\"object\":\"chat.completion.chunk\"$extra}\n\n")
     out
 }
 
 /// The event that tells how far the prompt is.
-pub fn Reply.progress_event(r: Reply, index: u64, p: Progress, so_far: std.Option<Ending>, mut turn: bllama.turn.Turn) -> str {
+pub fn Reply.progress_event(r: Reply, index: u64, p: Progress, so_far: std.Option<Ending>, mut turn: llama.blood.turn.Turn) -> str {
     let times = if so_far is .Some(e) { ",\"timings\":${timings(e)}" } else { "" }
     match r.shape {
         .Raw | .Text => return r.part(index, "", 0, p.total, 0, times, "", p.json()),
@@ -682,7 +682,7 @@ fn Progress.json(p: Progress) -> str {
 }
 
 /// The events for one token of the reply at `index`, whose text is added to `turn`. The first one also names the role. There may be none.
-pub fn Reply.events(r: Reply, index: u64, p: Piece, mut turn: bllama.turn.Turn) -> str fails { ApiError } {
+pub fn Reply.events(r: Reply, index: u64, p: Piece, mut turn: llama.blood.turn.Turn) -> str fails { ApiError } {
     let times = if p.timed { ",\"timings\":${timings(p.so_far)}" } else { "" }
     match r.shape {
         .Raw | .Text => {
@@ -707,16 +707,16 @@ pub fn Reply.events(r: Reply, index: u64, p: Piece, mut turn: bllama.turn.Turn) 
 }
 
 /// Everything after the last token of the reply at `index`. For chats, the first event has `verbose` as its `__verbose`, if there is any.
-pub fn Reply.last_events(r: Reply, index: u64, e: Ending, mut t: bllama.turn.Turn, include_usage: bool, verbose: str) -> str fails { ApiError } {
+pub fn Reply.last_events(r: Reply, index: u64, e: Ending, mut t: llama.blood.turn.Turn, include_usage: bool, verbose: str) -> str fails { ApiError } {
     match r.shape {
         .Raw => return "data: $verbose\n\n",
         .Text => return "data: ${r.text_json(text_choice(index, "", "", e), e, e, verbose)}\n\n",
         .Messages => return r.last_message_events(e, mut t)?,
         .Responses => return r.last_response_events(index, e, mut t)?,
-        .Transcript => return "data: ${transcript_json(bllama.turn.Written.new(), e, mut t)?}\n\n",
+        .Transcript => return "data: ${transcript_json(llama.blood.turn.Written.new(), e, mut t)?}\n\n",
         .Chat => {},
     }
-    let changes = t.add(bllama.turn.Written.new(), true) catch { why => fail told(why) }
+    let changes = t.add(llama.blood.turn.Written.new(), true) catch { why => fail told(why) }
     let done = "{\"finish_reason\":\"${finish_reason(e, t)}\",\"index\":$index,\"delta\":{}}"
     let times = ",\"timings\":${timings(e)}"
     let out = ""

@@ -3,7 +3,7 @@
 /// Follows `build_rwkv6_time_mix`, `build_rwkv7_time_mix` and the two channel mixes in llama.cpp's `src/models/rwkv6-base.cpp` and
 /// `rwkv7-base.cpp`, and `ggml_compute_forward_rwkv_wkv6_f32`, `ggml_compute_forward_rwkv_wkv7_f32` and
 /// `ggml_compute_forward_gla_f32` in its `ops.cpp`.
-namespace bllama.model
+namespace llama.blood.model
 
 /// Which RWKV it is.
 @derive(Copy, Eq, Show)
@@ -48,16 +48,16 @@ struct Times {
     lerps: Vec<f32>,
     /// What the sixth's short vector for that is made from, and the two matrices.
     lerp: Vec<f32>,
-    narrow: Option<bllama.weights.Matrix>,
-    widen: Vec<bllama.weights.Matrix>,
-    receptance: bllama.weights.Matrix,
-    key: bllama.weights.Matrix,
-    value: bllama.weights.Matrix,
+    narrow: Option<llama.blood.weights.Matrix>,
+    widen: Vec<llama.blood.weights.Matrix>,
+    receptance: llama.blood.weights.Matrix,
+    key: llama.blood.weights.Matrix,
+    value: llama.blood.weights.Matrix,
     receptance_bias: Vec<f32>,
     key_bias: Vec<f32>,
     value_bias: Vec<f32>,
     /// The sixth's gate.
-    gate: Option<bllama.weights.Matrix>,
+    gate: Option<llama.blood.weights.Matrix>,
     /// How fast states fade.
     fade: Short,
     /// The seventh's others: how fast states learn, how much of the first layer's values to add, and what to let through.
@@ -72,24 +72,24 @@ struct Times {
     /// For the result of each head.
     norm: Vec<f32>,
     norm_bias: Vec<f32>,
-    output: bllama.weights.Matrix,
+    output: llama.blood.weights.Matrix,
 }
 
 /// Two matrices with a short vector between them, and what is added at the end.
 struct Short {
-    down: bllama.weights.Matrix,
-    up: bllama.weights.Matrix,
+    down: llama.blood.weights.Matrix,
+    up: llama.blood.weights.Matrix,
     base: Vec<f32>,
 }
 
 /// The weights of the network that reads a token and the one before it.
 struct Channels {
     key_lerp: Vec<f32>,
-    key: bllama.weights.Matrix,
-    value: bllama.weights.Matrix,
+    key: llama.blood.weights.Matrix,
+    value: llama.blood.weights.Matrix,
     /// The sixth's gate.
     receptance_lerp: Vec<f32>,
-    receptance: Option<bllama.weights.Matrix>,
+    receptance: Option<llama.blood.weights.Matrix>,
 }
 
 /// The weights of one such layer.
@@ -149,8 +149,8 @@ fn read_echo(file: [u8], k: Keys, arch: str, dim: u64) -> Option<Echo> fails { M
 
 /// The vector with the name `name`, or none if `may_lack` and there is none.
 fn read_vector(file: [u8], info: gguf.Info, name: str, len: u64, may_lack: bool) -> Vec<f32> fails { ModelError } {
-    if may_lack { return read_numbers(file, bllama.weights.optional(file, info, name, len)?) }
-    read_numbers(file, .Some(bllama.weights.norm(file, info, name, len)?))
+    if may_lack { return read_numbers(file, llama.blood.weights.optional(file, info, name, len)?) }
+    read_numbers(file, .Some(llama.blood.weights.norm(file, info, name, len)?))
 }
 
 /// The weights of a layer that is part `part` of the file's block `l`.
@@ -160,50 +160,50 @@ fn read_echoing(file: [u8], info: gguf.Info, c: Config, e: Echo, part: Part, l: 
         let b = "blk.$l.channel_mix"
         return .Channels(Channels {
             key_lerp: read_vector(file, info, "${b}_lerp_k.weight", dim, false)?,
-            key: bllama.weights.matrix(file, info, "${b}_key.weight", dim, e.hidden)?,
-            value: bllama.weights.matrix(file, info, "${b}_value.weight", e.hidden, dim)?,
+            key: llama.blood.weights.matrix(file, info, "${b}_key.weight", dim, e.hidden)?,
+            value: llama.blood.weights.matrix(file, info, "${b}_value.weight", e.hidden, dim)?,
             receptance_lerp: if e.sixth() { read_vector(file, info, "${b}_lerp_r.weight", dim, false)? } else { [] },
-            receptance: if e.sixth() { .Some(bllama.weights.matrix(file, info, "${b}_receptance.weight", dim, dim)?) } else { .None },
+            receptance: if e.sixth() { .Some(llama.blood.weights.matrix(file, info, "${b}_receptance.weight", dim, dim)?) } else { .None },
         })
     }
     let b = "blk.$l.time_mix"
     let kv_dim = e.kv_heads * e.size
-    let output = bllama.weights.matrix(file, info, "${b}_output.weight", dim, dim)?
-    let receptance = bllama.weights.matrix(file, info, "${b}_receptance.weight", dim, dim)?
-    let key = bllama.weights.matrix(file, info, "${b}_key.weight", dim, kv_dim)?
-    let value = bllama.weights.matrix(file, info, "${b}_value.weight", dim, kv_dim)?
+    let output = llama.blood.weights.matrix(file, info, "${b}_output.weight", dim, dim)?
+    let receptance = llama.blood.weights.matrix(file, info, "${b}_receptance.weight", dim, dim)?
+    let key = llama.blood.weights.matrix(file, info, "${b}_key.weight", dim, kv_dim)?
+    let value = llama.blood.weights.matrix(file, info, "${b}_value.weight", dim, kv_dim)?
     if e.sixth() {
         let qwen = e.edition == .SixthQwen
         // llama.cpp would run it like the plain sixth, and crash.
         if qwen && gguf.find_tensor(file, info, "${b}_first.weight").is_some() { fail .Unsupported }
         let lerps: Vec<f32> = if qwen || gguf.find_tensor(file, info, "${b}_lerp_fused.weight").is_some() {
-            read_numbers(file, .Some(bllama.weights.fused(file, info, "${b}_lerp_fused.weight", dim, 5)?))
+            read_numbers(file, .Some(llama.blood.weights.fused(file, info, "${b}_lerp_fused.weight", dim, 5)?))
         } else {
             let all: Vec<f32> = []
             for name in ["w", "k", "v", "r", "g"] { for v in read_vector(file, info, "${b}_lerp_$name.weight", dim, false)? { all.push(v) } }
             all
         }
-        let stack = bllama.weights.stack(file, info, "${b}_w2.weight", e.ranks[0], dim, 5)?
+        let stack = llama.blood.weights.stack(file, info, "${b}_w2.weight", e.ranks[0], dim, 5)?
         // ggml doesn't interleave stacks for this.
         stack.interleaved = false
-        let widen: Vec<bllama.weights.Matrix> = []
+        let widen: Vec<llama.blood.weights.Matrix> = []
         for i in 0..5u64 { widen.push(stack.rows(i * dim, dim)) }
         return .Times(Times {
             lerps, widen,
             lerp: read_vector(file, info, "${b}_lerp_x.weight", dim, false)?,
-            narrow: .Some(bllama.weights.matrix(file, info, "${b}_w1.weight", dim, e.ranks[0] * 5)?),
+            narrow: .Some(llama.blood.weights.matrix(file, info, "${b}_w1.weight", dim, e.ranks[0] * 5)?),
             receptance, key, value,
             receptance_bias: if qwen { read_vector(file, info, "${b}_receptance.bias", dim, true)? } else { [] },
             key_bias: if qwen { read_vector(file, info, "${b}_key.bias", kv_dim, true)? } else { [] },
             value_bias: if qwen { read_vector(file, info, "${b}_value.bias", kv_dim, true)? } else { [] },
-            gate: .Some(bllama.weights.matrix(file, info, "${b}_gate.weight", dim, dim)?),
+            gate: .Some(llama.blood.weights.matrix(file, info, "${b}_gate.weight", dim, dim)?),
             fade: Short {
-                down: bllama.weights.matrix(file, info, "${b}_decay_w1.weight", dim, e.ranks[1])?,
-                up: bllama.weights.matrix(file, info, "${b}_decay_w2.weight", e.ranks[1], dim)?,
+                down: llama.blood.weights.matrix(file, info, "${b}_decay_w1.weight", dim, e.ranks[1])?,
+                up: llama.blood.weights.matrix(file, info, "${b}_decay_w2.weight", e.ranks[1], dim)?,
                 base: read_vector(file, info, "${b}_decay.weight", dim, false)?,
             },
             learn: .None, first: .None, open: .None,
-            now: if qwen { [] } else { read_numbers(file, .Some(bllama.weights.norms(file, info, "${b}_first.weight", e.size, e.heads)?)) },
+            now: if qwen { [] } else { read_numbers(file, .Some(llama.blood.weights.norms(file, info, "${b}_first.weight", e.size, e.heads)?)) },
             key_ways: [], key_learns: [], receptance_ways: [],
             norm: if qwen { [] } else { read_vector(file, info, "${b}_ln.weight", dim, false)? },
             norm_bias: if qwen { [] } else { read_vector(file, info, "${b}_ln.bias", dim, false)? },
@@ -211,7 +211,7 @@ fn read_echoing(file: [u8], info: gguf.Info, c: Config, e: Echo, part: Part, l: 
         })
     }
     let opens = gguf.find_tensor(file, info, "${b}_g1.weight").is_some() && gguf.find_tensor(file, info, "${b}_g2.weight").is_some()
-    let fused = if e.edition == .Seventh { 6 } else { bllama.weights.fused_count(info, file, "${b}_lerp_fused.weight") }
+    let fused = if e.edition == .Seventh { 6 } else { llama.blood.weights.fused_count(info, file, "${b}_lerp_fused.weight") }
     // llama.cpp would read past the end of the others, or need gates that aren't there.
     if fused != 6 && (fused != 5 || opens) || e.edition == .Seventh && !opens || opens && e.ranks[3] == 0 { fail .Unsupported }
     let norm = read_vector(file, info, "${b}_ln.weight", dim, e.edition != .Seventh)?
@@ -222,7 +222,7 @@ fn read_echoing(file: [u8], info: gguf.Info, c: Config, e: Echo, part: Part, l: 
         norm_bias = []
     }
     .Times(Times {
-        lerps: read_numbers(file, .Some(bllama.weights.fused(file, info, "${b}_lerp_fused.weight", dim, fused)?)),
+        lerps: read_numbers(file, .Some(llama.blood.weights.fused(file, info, "${b}_lerp_fused.weight", dim, fused)?)),
         lerp: [], narrow: .None, widen: [],
         receptance, key, value, receptance_bias: [], key_bias: [], value_bias: [], gate: .None,
         fade: read_short(file, info, "${b}_w", dim, e.ranks[0], true)?,
@@ -240,24 +240,24 @@ fn read_echoing(file: [u8], info: gguf.Info, c: Config, e: Echo, part: Part, l: 
 
 fn read_short(file: [u8], info: gguf.Info, name: str, dim: u64, rank: u64, based: bool) -> Short fails { ModelError } {
     Short {
-        down: bllama.weights.matrix(file, info, "${name}1.weight", dim, rank)?,
-        up: bllama.weights.matrix(file, info, "${name}2.weight", rank, dim)?,
+        down: llama.blood.weights.matrix(file, info, "${name}1.weight", dim, rank)?,
+        up: llama.blood.weights.matrix(file, info, "${name}2.weight", rank, dim)?,
         base: if based { read_vector(file, info, "${name}0.weight", dim, false)? } else { [] },
     }
 }
 
 /// `x` through a matrix with `rows` rows, for `n` tokens.
-fn through(file: [u8], m: bllama.weights.Matrix, x: [f32], n: u64, rows: u64) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+fn through(file: [u8], m: llama.blood.weights.Matrix, x: [f32], n: u64, rows: u64) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
     let out = zeros(n * rows)
-    let scratch: Vec<bllama.quant.Activations> = []
-    bllama.backend.ComputeBackend.matmul(mut out, mut scratch, file, m, x, n)
+    let scratch: Vec<llama.blood.quant.Activations> = []
+    llama.blood.backend.ComputeBackend.matmul(mut out, mut scratch, file, m, x, n)
     out
 }
 
 /// Adds `by` to each token's vector.
 fn add_each(mut x: [f32], by: [f32]) { if !by.is_empty() { for i in 0..x.len() { x[i] += by[i % by.len()] } } }
 
-fn tanh_all(mut x: [f32]) { for v in mut x { v = bllama.mathf.tanh(v) } }
+fn tanh_all(mut x: [f32]) { for v in mut x { v = llama.blood.mathf.tanh(v) } }
 
 /// Mixes each value with the one of the token before, whose difference is in `gaps`: `by` says how much of that one there is.
 fn lerped(x: [f32], gaps: [f32], by: [f32]) -> Vec<f32> {
@@ -268,7 +268,7 @@ fn lerped(x: [f32], gaps: [f32], by: [f32]) -> Vec<f32> {
 
 /// Runs a batch through such a layer: from each group's `normed` to its `mixed`. `first` has the values of the first layer, which it sets.
 fn echo_batch(mut groups: [Group], mut carried: Carried, mut first: Vec<f32>, file: [u8], w: Echoing, e: Echo, dim: u64)
-needs { bllama.backend.ComputeBackend } {
+needs { llama.blood.backend.ComputeBackend } {
     let x: Vec<f32> = []
     for g in groups { for v in g.normed[0..g.count * dim] { x.push(v) } }
     let n = x.len() / dim
@@ -286,9 +286,9 @@ needs { bllama.backend.ComputeBackend } {
     }
 }
 
-fn Channels.mix(w: Channels, file: [u8], e: Echo, x: [f32], gaps: [f32], n: u64, dim: u64) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+fn Channels.mix(w: Channels, file: [u8], e: Echo, x: [f32], gaps: [f32], n: u64, dim: u64) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
     let k = through(file, w.key, lerped(x, gaps, w.key_lerp), n, e.hidden)
-    bllama.backend.square_positive(mut k)
+    llama.blood.backend.square_positive(mut k)
     let out = through(file, w.value, k, n, dim)
     if w.receptance is .Some(m) {
         let r = through(file, m, lerped(x, gaps, w.receptance_lerp), n, dim)
@@ -309,13 +309,13 @@ fn spread(x: Vec<f32>, size: u64, kv_heads: u64, heads: u64) -> Vec<f32> {
 /// Normalizes the result of each head, if there are weights for that.
 fn Times.level(w: Times, mut x: [f32], size: u64) {
     if w.norm.is_empty() { return }
-    for i in 0..x.len() / size { bllama.backend.center(mut x[i * size..(i + 1) * size], 0.00064) }
+    for i in 0..x.len() / size { llama.blood.backend.center(mut x[i * size..(i + 1) * size], 0.00064) }
     let dim = w.norm.len()
     for i in 0..x.len() { x[i] = x[i] * w.norm[i % dim] + w.norm_bias[i % dim] }
 }
 
 fn Times.mix_sixth(w: Times, mut state: Vec<f32>, file: [u8], e: Echo, x: [f32], gaps: [f32], n: u64, dim: u64) -> Vec<f32>
-needs { bllama.backend.ComputeBackend } {
+needs { llama.blood.backend.ComputeBackend } {
     let qwen = e.edition == .SixthQwen
     let rank = e.ranks[0]
     let short = if w.narrow is .Some(m) { through(file, m, lerped(x, gaps, w.lerp), n, rank * 5) } else { [] }
@@ -342,7 +342,7 @@ needs { bllama.backend.ComputeBackend } {
     tanh_all(mut slow)
     let fade = through(file, w.fade.up, slow, n, dim)
     add_each(mut fade, w.fade.base)
-    for f in mut fade { f = bllama.mathf.libm_exp(0.0f32 - bllama.mathf.libm_exp(f)) }
+    for f in mut fade { f = llama.blood.mathf.libm_exp(0.0f32 - llama.blood.mathf.libm_exp(f)) }
     if qwen { for i in 0..k.len() { k[i] = k[i] - k[i] * fade[i] } }
 
     let out = zeros(n * dim)
@@ -364,7 +364,7 @@ needs { bllama.backend.ComputeBackend } {
         for i in 0..out.len() { out[i] = out[i] * gate[i] }
     } else {
         w.level(mut out, e.size)
-        for i in 0..n { bllama.backend.gate_silu(mut gate.slice_mut(i * dim, (i + 1) * dim), out[i * dim..(i + 1) * dim]) }
+        for i in 0..n { llama.blood.backend.gate_silu(mut gate.slice_mut(i * dim, (i + 1) * dim), out[i * dim..(i + 1) * dim]) }
         out = gate
     }
     through(file, w.output, out, n, dim)
@@ -377,9 +377,9 @@ fn learn_sixth(mut state: [f32], mut out: [f32], values: [f32], key: f32, recept
     while i < state.len() {
         let before = std.simd.f32x8.load_slice(state, i)
         let new = std.simd.f32x8.mul(std.simd.f32x8.load_slice(values, i), keys)
-        let said = bllama.fma.x8(new, nows, before)
-        std.simd.f32x8.store_slice(bllama.fma.x8(said, asks, std.simd.f32x8.load_slice(out, i)), mut out, i)
-        std.simd.f32x8.store_slice(bllama.fma.x8(before, fades, new), mut state, i)
+        let said = llama.blood.fma.x8(new, nows, before)
+        std.simd.f32x8.store_slice(llama.blood.fma.x8(said, asks, std.simd.f32x8.load_slice(out, i)), mut out, i)
+        std.simd.f32x8.store_slice(llama.blood.fma.x8(before, fades, new), mut state, i)
         i += 8
     }
 }
@@ -390,8 +390,8 @@ fn learn_gated(mut state: [f32], mut out: [f32], values: [f32], key: f32, recept
     let i: u64 = 0
     while i < state.len() {
         let new = std.simd.f32x8.mul(std.simd.f32x8.load_slice(values, i), keys)
-        let next = bllama.fma.x8(std.simd.f32x8.load_slice(state, i), fades, new)
-        std.simd.f32x8.store_slice(bllama.fma.x8(next, asks, std.simd.f32x8.load_slice(out, i)), mut out, i)
+        let next = llama.blood.fma.x8(std.simd.f32x8.load_slice(state, i), fades, new)
+        std.simd.f32x8.store_slice(llama.blood.fma.x8(next, asks, std.simd.f32x8.load_slice(out, i)), mut out, i)
         std.simd.f32x8.store_slice(next, mut state, i)
         i += 8
     }
@@ -399,7 +399,7 @@ fn learn_gated(mut state: [f32], mut out: [f32], values: [f32], key: f32, recept
 
 fn Times.mix_seventh(
     w: Times, mut state: Vec<f32>, mut first: Vec<f32>, file: [u8], e: Echo, x: [f32], gaps: [f32], n: u64, dim: u64,
-) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
     let inputs: Vec<Vec<f32>> = []
     for p in 0..w.lerps.len() / dim { inputs.push(lerped(x, gaps, w.lerps[p * dim..(p + 1) * dim])) }
     let r = through(file, w.receptance, inputs[0], n, dim)
@@ -408,7 +408,7 @@ fn Times.mix_seventh(
     let fade = through(file, w.fade.up, slow, n, dim)
     add_each(mut fade, w.fade.base)
     judge_alone(mut fade)
-    for f in mut fade { f = bllama.mathf.libm_exp(f * -0.606531f32) }
+    for f in mut fade { f = llama.blood.mathf.libm_exp(f * -0.606531f32) }
     let k = through(file, w.key, inputs[2], n, dim)
     let v = through(file, w.value, inputs[3], n, dim)
     if w.first is .Some(s) {
@@ -476,10 +476,10 @@ fn learn_seventh(mut state: [f32], receptance: [f32], fade: [f32], key: [f32], v
     let sums: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
     let i: u64 = 0
     while i < state.len() {
-        for q in 0..4u64 { sums[q] = bllama.fma.x8(std.simd.f32x8.load_slice(old, i + q * 8), std.simd.f32x8.load_slice(state, i + q * 8), sums[q]) }
+        for q in 0..4u64 { sums[q] = llama.blood.fma.x8(std.simd.f32x8.load_slice(old, i + q * 8), std.simd.f32x8.load_slice(state, i + q * 8), sums[q]) }
         i += 32
     }
-    let known = std.simd.f32x8.splat(bllama.quant.sum_vectors(sums[0], sums[1], sums[2], sums[3]))
+    let known = std.simd.f32x8.splat(llama.blood.quant.sum_vectors(sums[0], sums[1], sums[2], sums[3]))
     let values = std.simd.f32x8.splat(value)
     let said: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
     i = 0
@@ -487,12 +487,12 @@ fn learn_seventh(mut state: [f32], receptance: [f32], fade: [f32], key: [f32], v
         for q in 0..4u64 {
             let at = i + q * 8
             let made = std.simd.f32x8.mul(values, std.simd.f32x8.load_slice(key, at))
-            let kept = bllama.fma.x8(std.simd.f32x8.load_slice(state, at), std.simd.f32x8.load_slice(fade, at), made)
-            let next = bllama.fma.x8(known, std.simd.f32x8.load_slice(new, at), kept)
+            let kept = llama.blood.fma.x8(std.simd.f32x8.load_slice(state, at), std.simd.f32x8.load_slice(fade, at), made)
+            let next = llama.blood.fma.x8(known, std.simd.f32x8.load_slice(new, at), kept)
             std.simd.f32x8.store_slice(next, mut state, at)
-            said[q] = bllama.fma.x8(next, std.simd.f32x8.load_slice(receptance, at), said[q])
+            said[q] = llama.blood.fma.x8(next, std.simd.f32x8.load_slice(receptance, at), said[q])
         }
         i += 32
     }
-    bllama.quant.sum_vectors(said[0], said[1], said[2], said[3])
+    llama.blood.quant.sum_vectors(said[0], said[1], said[2], said[3])
 }

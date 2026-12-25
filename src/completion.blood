@@ -2,7 +2,7 @@
 ///
 /// Follows `tokenize_input_prompts` and `format_prompt_infill` in llama.cpp's `tools/server/server-common.cpp`, and the
 /// two reply formats in `server-task.cpp`.
-namespace bllama.server
+namespace llama.blood.server
 
 /// The API that a reply is for: chats, llama.cpp's own text API, OpenAI's older one, Anthropic's chats, OpenAI's newer ones, or
 /// OpenAI's for writing down what is said.
@@ -20,10 +20,10 @@ const INFILL_BATCH: u64 = 2048
 
 const PROMPT_KINDS: str = "\"prompt\" elements must be a string, a list of tokens, a JSON object containing a prompt string, or a list of mixed strings & tokens."
 
-fn is_integer(v: bllama.json.Json) -> bool { v is .Int(_) || v is .Big(_) }
+fn is_integer(v: llama.blood.json.Json) -> bool { v is .Int(_) || v is .Big(_) }
 
 /// Tokens given as a text, or as a list of texts and token IDs. IDs keep their sign, and are not checked.
-fn Engine.mixed(e: Engine, v: bllama.json.Json, add_special: bool, parse_special: bool) -> Vec<i64> fails { ApiError } {
+fn Engine.mixed(e: Engine, v: llama.blood.json.Json, add_special: bool, parse_special: bool) -> Vec<i64> fails { ApiError } {
     let out: Vec<i64> = []
     match v {
         .Text(s) => {
@@ -46,7 +46,7 @@ fn Engine.mixed(e: Engine, v: bllama.json.Json, add_special: bool, parse_special
 }
 
 /// One prompt. A negative ID becomes a large one, which no vocabulary has.
-fn Engine.prompt_of(e: Engine, v: bllama.json.Json) -> bllama.vision.Prompt fails { ApiError } {
+fn Engine.prompt_of(e: Engine, v: llama.blood.json.Json) -> llama.blood.vision.Prompt fails { ApiError } {
     let given = v.clone()
     match v {
         .Text(_) => {},
@@ -76,11 +76,11 @@ fn Engine.prompt_of(e: Engine, v: bllama.json.Json) -> bllama.vision.Prompt fail
     }
     let out: Vec<u32> = []
     for n in e.mixed(given, true, true)? { out.push((n & 0xffffffff).to_u32()) }
-    bllama.vision.Prompt { tokens: out, media: [] }
+    llama.blood.vision.Prompt { tokens: out, media: [] }
 }
 
-fn Engine.prompts_of(e: Engine, body: bllama.json.Json, shape: Shape) -> Vec<bllama.vision.Prompt> fails { ApiError } {
-    if !body.is_object() { fail invalid("[json.exception.type_error.304] cannot use at() with ${bllama.template.kind_of(body)}") }
+fn Engine.prompts_of(e: Engine, body: llama.blood.json.Json, shape: Shape) -> Vec<llama.blood.vision.Prompt> fails { ApiError } {
+    if !body.is_object() { fail invalid("[json.exception.type_error.304] cannot use at() with ${llama.blood.template.kind_of(body)}") }
     let .Some(prompt) = body.get("prompt") else { fail invalid(missing("prompt")) }
     if shape == .Text && e.senses.is_some() {
         // With a vision or audio model, llama-server takes only this here, and no files.
@@ -92,7 +92,7 @@ fn Engine.prompts_of(e: Engine, body: bllama.json.Json, shape: Shape) -> Vec<bll
         for item in items { if is_integer(item) { numbers = true } }
         if !numbers {
             if items.is_empty() { fail invalid("\"prompt\" must not be empty") }
-            let out: Vec<bllama.vision.Prompt> = []
+            let out: Vec<llama.blood.vision.Prompt> = []
             for item in items { out.push(e.prompt_of(item)?) }
             return out
         }
@@ -110,7 +110,7 @@ pub fn Engine.read_text(e: Engine, body: [u8], shape: Shape, seed: u32, key: [u8
     e.plan(values, move prompts, shape, seed, key)?
 }
 
-fn Engine.plan(e: Engine, values: bllama.json.Json, move prompts: Vec<bllama.vision.Prompt>, shape: Shape, seed: u32, key: [u8]) -> Work fails { ApiError } {
+fn Engine.plan(e: Engine, values: llama.blood.json.Json, move prompts: Vec<llama.blood.vision.Prompt>, shape: Shape, seed: u32, key: [u8]) -> Work fails { ApiError } {
     let c = e.bare(values) catch { why => fail refused(why) }
     let s = e.settle(c, seed) catch { why => fail refused(why) }
     let jobs: Vec<Job> = []
@@ -133,8 +133,8 @@ fn Engine.plan(e: Engine, values: bllama.json.Json, move prompts: Vec<bllama.vis
 fn refused(e: ApiError) -> ApiError { invalid(e.message) }
 
 /// The parameters without a chat. What a chat template would have set can be given too.
-fn Engine.bare(e: Engine, values: bllama.json.Json) -> Chat fails { ApiError } {
-    let format = bllama.template.Format.plain("", [])
+fn Engine.bare(e: Engine, values: llama.blood.json.Json) -> Chat fails { ApiError } {
+    let format = llama.blood.template.Format.plain("", [])
     let reasoning = e.chat.reasoning
     if value_of(values, "reasoning_format") is .Some(given) {
         let .Text(name) = given else { fail bad_field("reasoning_format", mistyped("string", given)) }
@@ -153,14 +153,14 @@ fn Engine.bare(e: Engine, values: bllama.json.Json) -> Chat fails { ApiError } {
     Chat { values: values.clone(), format, started: false, reasoning, files: [] }
 }
 
-fn trigger_of(v: bllama.json.Json) -> bllama.template.Trigger fails { ApiError } {
+fn trigger_of(v: llama.blood.json.Json) -> llama.blood.template.Trigger fails { ApiError } {
     let .Some(kind) = v.get("type") else { fail bad_field("grammar_triggers", missing("type")) }
     let .Some(value) = v.get("value") else { fail bad_field("grammar_triggers", missing("value")) }
     let .Text(text) = value else { fail bad_field("grammar_triggers", mistyped("string", value)) }
     match whole_part(kind) ?? -1 {
         0 | 1 => .Word(std.bytes.of_str(text)),
         2 => .Pattern(text.clone()),
-        _ => fail bad_field("grammar_triggers", "bllama can't wait for a trigger of this type"),
+        _ => fail bad_field("grammar_triggers", "llama.blood can't wait for a trigger of this type"),
     }
 }
 
@@ -174,7 +174,7 @@ pub fn Engine.read_infill(e: Engine, body: [u8], seed: u32, key: [u8]) -> Work f
     if !lost.is_empty() { fail unsupported("Infill is not supported by this model: $lost") }
 
     let values = read_body(body)?
-    let extra: Vec<bllama.json.Json> = []
+    let extra: Vec<llama.blood.json.Json> = []
     if values.get("input_extra") is .Some(given) {
         let .List(items) = given else { fail invalid("\"input_extra\" must be an array of {\"filename\": string, \"text\": string}") }
         for item in items {
@@ -187,12 +187,12 @@ pub fn Engine.read_infill(e: Engine, body: [u8], seed: u32, key: [u8]) -> Work f
     let .Some(before) = values.get("input_prefix") else { fail invalid(missing("input_prefix")) }
     let .Some(after) = values.get("input_suffix") else { fail invalid(missing("input_suffix")) }
     let tokens = e.infill_prompt(e.mixed(before, false, false)?, e.mixed(after, false, false)?, extra, prompt)
-    e.plan(values, [bllama.vision.Prompt { tokens, media: [] }], .Raw, seed, key)?
+    e.plan(values, [llama.blood.vision.Prompt { tokens, media: [] }], .Raw, seed, key)?
 }
 
 /// The prompt that asks for the middle: other files, the end of `before`, `prompt`, and the start of `after`.
-fn Engine.infill_prompt(e: Engine, before: [i64], after: [i64], extra: [bllama.json.Json], prompt: [u32]) -> Vec<u32> {
-    let t: view bllama.tokenizer.Tokenizer = e.tokenizer
+fn Engine.infill_prompt(e: Engine, before: [i64], after: [i64], extra: [llama.blood.json.Json], prompt: [u32]) -> Vec<u32> {
+    let t: view llama.blood.tokenizer.Tokenizer = e.tokenizer
     let fim = t.fim
     let files: Vec<u32> = []
     if fim.repo is .Some(id) {
@@ -234,18 +234,18 @@ fn Engine.infill_prompt(e: Engine, before: [i64], after: [i64], extra: [bllama.j
 /// The event for a part of a text reply: one token, or how far the prompt is. `times` has a comma before it.
 fn Reply.part(r: Reply, index: u64, text: str, done: u64, prompt: u64, id: u32, times: str, odds: str, progress: str) -> str {
     let progress = if progress.is_empty() { "" } else { ",\"prompt_progress\":$progress" }
-    let raw = "{\"index\":$index,\"content\":${bllama.json.quoted(text)},\"tokens\":[$id],\"stop\":false,\"id_slot\":-1,"
+    let raw = "{\"index\":$index,\"content\":${llama.blood.json.quoted(text)},\"tokens\":[$id],\"stop\":false,\"id_slot\":-1,"
     raw.push("\"tokens_predicted\":$done,\"tokens_evaluated\":$prompt$times$progress")
     if !odds.is_empty() { raw.push(",\"completion_probabilities\":[$odds]") }
     raw.push("}")
     if r.shape == .Raw { return "data: $raw\n\n" }
     let logprobs = if odds.is_empty() { "null" } else { "{\"content\":[$odds]}" }
-    let choice = "{\"text\":${bllama.json.quoted(text)},\"index\":$index,\"logprobs\":$logprobs,\"finish_reason\":null}"
+    let choice = "{\"text\":${llama.blood.json.quoted(text)},\"index\":$index,\"logprobs\":$logprobs,\"finish_reason\":null}"
     "data: ${r.text_head(choice)},\"id\":\"${r.id}\"${verbose_field(if r.verbose { raw } else { "" })}$times$progress}\n\n"
 }
 
 fn Reply.text_head(r: Reply, choices: str) -> str {
-    let out = "{\"choices\":[$choices],\"created\":${r.created},\"model\":${bllama.json.quoted(r.model)},"
+    let out = "{\"choices\":[$choices],\"created\":${r.created},\"model\":${llama.blood.json.quoted(r.model)},"
     out.push("\"system_fingerprint\":\"$FINGERPRINT\",\"object\":\"text_completion\"")
     out
 }
@@ -253,7 +253,7 @@ fn Reply.text_head(r: Reply, choices: str) -> str {
 /// One choice of a complete reply. `odds` is a list of them, if any.
 fn text_choice(index: u64, text: str, odds: str, e: Ending) -> str {
     let logprobs = if odds.is_empty() { "null" } else { "{\"content\":$odds}" }
-    "{\"text\":${bllama.json.quoted(text)},\"index\":$index,\"logprobs\":$logprobs,\"finish_reason\":\"${if e.ran_out() { "length" } else { "stop" }}\"}"
+    "{\"text\":${llama.blood.json.quoted(text)},\"index\":$index,\"logprobs\":$logprobs,\"finish_reason\":\"${if e.ran_out() { "length" } else { "stop" }}\"}"
 }
 
 fn Reply.text_json(r: Reply, choices: str, used: Ending, timed: Ending, verbose: str) -> str {

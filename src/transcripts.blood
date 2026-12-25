@@ -2,7 +2,7 @@
 ///
 /// Follows `convert_transcriptions_to_chatcmpl` in llama.cpp's `tools/server/server-chat.cpp`, and the replies in
 /// `server-task.cpp`.
-namespace bllama.server
+namespace llama.blood.server
 
 const NO_FLOAT: str = "stof"
 const NO_WHOLE: str = "stoul"
@@ -26,7 +26,7 @@ pub fn leading_whole(text: str) -> u64 fails { ApiError } {
     if minus { 0 - n } else { n }
 }
 
-/// The number that a text starts with, like C++'s `stof`, except that bllama doesn't read hexadecimal ones, `inf` or `nan`.
+/// The number that a text starts with, like C++'s `stof`, except that llama.blood doesn't read hexadecimal ones, `inf` or `nan`.
 pub fn leading_number(text: str) -> f32 fails { ApiError } {
     let d = std.bytes.of_str(text)
     let i: u64 = 0
@@ -70,7 +70,7 @@ pub fn leading_number(text: str) -> f32 fails { ApiError } {
 }
 
 /// The text of a field that has to be one.
-fn text_field(values: bllama.json.Json, key: str) -> std.Option<str> fails { ApiError } {
+fn text_field(values: llama.blood.json.Json, key: str) -> std.Option<str> fails { ApiError } {
     match values.get(key) {
         .None => .None,
         .Some(.Text(s)) => .Some(s.clone()),
@@ -79,7 +79,7 @@ fn text_field(values: bllama.json.Json, key: str) -> std.Option<str> fails { Api
 }
 
 /// The chat that asks for the text of a recording, which `marker` stands for. In forms, every value is a text.
-pub fn from_form(form: bllama.json.Json, marker: str) -> bllama.json.Json fails { ApiError } {
+pub fn from_form(form: llama.blood.json.Json, marker: str) -> llama.blood.json.Json fails { ApiError } {
     if text_or(form, "response_format", "json") != "json" { fail invalid("Only 'json' response_format is supported for transcription") }
     let prompt = text_or(form, "prompt", "")
     if prompt.is_empty() { prompt = "Transcribe audio to text" }
@@ -98,7 +98,7 @@ pub fn from_form(form: bllama.json.Json, marker: str) -> bllama.json.Json fails 
 }
 
 /// Reads a request for the text of a recording.
-pub fn Engine.read_recording(e: Engine, body: [u8], files: [bllama.forms.Upload], seed: u32, key: [u8], now: bllama.strftime.Moment) -> Job fails { ApiError } {
+pub fn Engine.read_recording(e: Engine, body: [u8], files: [llama.blood.forms.Upload], seed: u32, key: [u8], now: llama.blood.strftime.Moment) -> Job fails { ApiError } {
     if !e.allowed().sound { fail unsupported("The current model does not support audio input.") }
     let form = read_body(body)?
     let recordings: Vec<Vec<u8>> = []
@@ -112,7 +112,7 @@ pub fn Engine.read_recording(e: Engine, body: [u8], files: [bllama.forms.Upload]
 }
 
 /// The events for a new part of the text.
-fn transcript_events(p: Piece, mut t: bllama.turn.Turn) -> str fails { ApiError } {
+fn transcript_events(p: Piece, mut t: llama.blood.turn.Turn) -> str fails { ApiError } {
     let out = ""
     for c in t.add(p.written, false) catch { why => fail told(why) } {
         if c is .Content { text } { out.push("data: {\"type\":\"transcript.text.delta\",\"delta\":${quoted_bytes(text)}}\n\n") }
@@ -121,7 +121,7 @@ fn transcript_events(p: Piece, mut t: bllama.turn.Turn) -> str fails { ApiError 
 }
 
 /// The whole text, once `last` is added to it.
-fn transcript_json(last: bllama.turn.Written, e: Ending, mut t: bllama.turn.Turn) -> str fails { ApiError } {
+fn transcript_json(last: llama.blood.turn.Written, e: Ending, mut t: llama.blood.turn.Turn) -> str fails { ApiError } {
     let _ = t.add(last, true) catch { why => fail told(why) }
     // The same counts as for OpenAI's newer chats, after the kind of usage.
     "{\"type\":\"transcript.text.done\",\"text\":${quoted_bytes(t.reply.content)},\"usage\":{\"type\":\"tokens\",${response_usage(e)[1..]}}"

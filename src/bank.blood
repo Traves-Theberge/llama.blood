@@ -4,7 +4,7 @@
 /// bank and the current sum, weighed by how well they fit a vector of that part.
 ///
 /// Follows `res_mix`, `res_push` and `kimi_k3_situ` in llama.cpp's `src/models/kimi-k3.cpp`.
-namespace bllama.model
+namespace llama.blood.model
 
 /// What the bank and the sum are compared with for a layer's first and second part.
 pub struct Recall {
@@ -29,8 +29,8 @@ fn read_situ(file: [u8], k: Keys) -> Situ fails { ModelError } {
 
 fn read_recall(file: [u8], info: gguf.Info, c: Config, l: u64) -> Recall fails { ModelError } {
     Recall {
-        first: bllama.weights.norm(file, info, "blk.$l.attn_res_score.weight", c.dim)?,
-        second: bllama.weights.norm(file, info, "blk.$l.ffn_res_score.weight", c.dim)?,
+        first: llama.blood.weights.norm(file, info, "blk.$l.attn_res_score.weight", c.dim)?,
+        second: llama.blood.weights.norm(file, info, "blk.$l.ffn_res_score.weight", c.dim)?,
         banks: l % c.banks == 0,
     }
 }
@@ -39,15 +39,15 @@ fn read_recall(file: [u8], info: gguf.Info, c: Config, l: u64) -> Recall fails {
 fn Situ.open(s: Situ, mut gate: [f32], up: [f32]) {
     let (outer, inner) = (1.0f32 / s.outer, 1.0f32 / s.inner)
     for i in 0..gate.len() {
-        let open = bllama.mathf.tanh(gate[i] * outer) * s.outer * (1.0f32 / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - gate[i])))
-        gate[i] = open * (if s.inner > 0.0 { bllama.mathf.tanh(up[i] * inner) * s.inner } else { up[i] })
+        let open = llama.blood.mathf.tanh(gate[i] * outer) * s.outer * (1.0f32 / (1.0f32 + llama.blood.mathf.libm_exp(0.0f32 - gate[i])))
+        gate[i] = open * (if s.inner > 0.0 { llama.blood.mathf.tanh(up[i] * inner) * s.inner } else { up[i] })
     }
 }
 
 /// How well a vector fits `wanted`.
 fn fit(x: [f32], wanted: [u8], eps: f32) -> f32 {
     let row = x.to_vec()
-    bllama.backend.normalize_in_place(mut row, wanted, eps)
+    llama.blood.backend.normalize_in_place(mut row, wanted, eps)
     let sum: f64 = 0.0
     for v in row { sum += v.to_f64() }
     sum.to_f32()
@@ -57,13 +57,13 @@ fn fit(x: [f32], wanted: [u8], eps: f32) -> f32 {
 fn Group.mix_bank(mut g: Group, file: [u8], score: gguf.Span, c: Config) {
     let (dim, count) = (c.dim, g.past.len())
     if count == 0 { return }
-    let wanted = bllama.weights.bytes(file, score)
+    let wanted = llama.blood.weights.bytes(file, score)
     for i in 0..g.count {
         let (from, to) = (i * dim, (i + 1) * dim)
         let odds: Vec<f32> = Vec.with_capacity(count + 1)
         for s in 0..count { odds.push(fit(g.past[s][from..to], wanted, c.eps)) }
         odds.push(fit(g.x[from..to], wanted, c.eps))
-        bllama.backend.softmax(mut odds, false)
+        llama.blood.backend.softmax(mut odds, false)
         for d in from..to {
             let sum: f32 = 0.0
             for s in 0..count { sum = std.f32.fma(g.past[s][d], odds[s], sum) }

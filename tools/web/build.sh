@@ -7,6 +7,6 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 project="$(cd "$here/../.." && pwd)"
 out="$project/out/web"
 mkdir -p "$out"
-BLOOD_WASM_LD="$here/wasm-ld.sh" bash "$project/blood.sh" build bllama_web --release \
-    --target wasm32-unknown-unknown --emit cdylib -o "$out/bllama.wasm"
+BLOOD_WASM_LD="$here/wasm-ld.sh" bash "$project/blood.sh" build llama_blood_web --release \
+    --target wasm32-unknown-unknown --emit cdylib -o "$out/llama.blood.wasm"
 cp "$here"/{index.html,page.js,worker.js,engine.js} "$out/"

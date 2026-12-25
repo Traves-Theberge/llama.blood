@@ -1,10 +1,10 @@
 /// Conversations in files: `POST /slots/{id}?action=save`, `restore` and `erase`.
 ///
-/// Answers like llama-server, but the files are bllama's own: llama-server's hold llama.cpp's internal state.
+/// Answers like llama-server, but the files are llama.blood's own: llama-server's hold llama.cpp's internal state.
 /// A file is not trusted. Nothing is read from it before its length fits its number of tokens.
-namespace bllama.server
+namespace llama.blood.server
 
-/// The start of every file: "bllama slot 1" and a line feed, a mark of the model, and the number of tokens.
+/// The start of every file: "llama.blood slot 1" and a line feed, a mark of the model, and the number of tokens.
 const MAGIC_BYTES: [u8; 14] = [0x62, 0x6C, 0x6C, 0x61, 0x6D, 0x61, 0x20, 0x73, 0x6C, 0x6F, 0x74, 0x20, 0x31, 0x0A]
 const HEAD: u64 = 50
 
@@ -41,7 +41,7 @@ pub fn slot_number(text: str) -> i64 fails { ApiError } {
 /// The name of the file that a request asks for. It never leads out of the directory for them.
 pub fn slot_file_name(body: [u8]) -> str fails { ApiError } {
     let values = read_body(body)?
-    if !values.is_object() { fail invalid("[json.exception.type_error.304] cannot use at() with ${bllama.template.kind_of(values)}") }
+    if !values.is_object() { fail invalid("[json.exception.type_error.304] cannot use at() with ${llama.blood.template.kind_of(values)}") }
     let .Some(given) = values.get("filename") else { fail invalid(missing("filename")) }
     let .Text(name) = given else { fail invalid(mistyped("string", given)) }
     if !is_file_name(name) { fail invalid("Invalid filename") }
@@ -97,7 +97,7 @@ pub fn Slot.from_file(mut s: Slot, e: Engine, mark: [u8; 32], bytes: [u8]) -> bo
         if id.to_u64() >= e.tokenizer.count() { return false }
         tokens.push(id)
     }
-    let .Some(state) = bllama.model.Saved.read(e.model.config, n, bytes[HEAD + n * 4..]) else { return false }
+    let .Some(state) = llama.blood.model.Saved.read(e.model.config, n, bytes[HEAD + n * 4..]) else { return false }
     s.session.restore(state)
     s.tokens = tokens
     true
@@ -145,7 +145,7 @@ pub fn slot_place(id: i64, slots: u64) -> u64 {
 /// The answer to `save` or `restore`, with the ID that was asked for. `ns` is how long it took.
 pub fn moved_json(action: SlotAction, id: i64, name: str, tokens: u64, bytes: u64, ns: u64) -> str {
     let (count, size, time) = if action == .Save { ("n_saved", "n_written", "save_ms") } else { ("n_restored", "n_read", "restore_ms") }
-    "{\"id_slot\":$id,\"filename\":${bllama.json.quoted(name)},\"$count\":$tokens,\"$size\":$bytes,\"timings\":{\"$time\":${(ns / 1000).to_f64() / 1000.0}}}"
+    "{\"id_slot\":$id,\"filename\":${llama.blood.json.quoted(name)},\"$count\":$tokens,\"$size\":$bytes,\"timings\":{\"$time\":${(ns / 1000).to_f64() / 1000.0}}}"
 }
 
 pub fn erased_json(id: i64, tokens: u64) -> str { "{\"id_slot\":$id,\"n_erased\":$tokens}" }

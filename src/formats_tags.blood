@@ -1,11 +1,11 @@
 /// Formats whose calls have each argument between tags.
-namespace bllama.template
+namespace llama.blood.template
 
 fn section(name: str) -> str { "<|open|>$name<|sep|>" }
 
 fn section_end(name: str) -> str { "<|close|>$name<|sep|>" }
 
-fn kimi_k3(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+fn kimi_k3(t: Template, j: Job) -> Format fails { llama.blood.peg.PegError } {
     let f = Format.of(t, j)?
     f.preserve(["<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"])
     f.thinking(section("think"), [section_end("think")])
@@ -16,7 +16,7 @@ fn kimi_k3(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
     let message = "<|open|>message role=\"assistant\"<|sep|>"
     f.go_on(j, "$message${section("think")}", "${section_end("think")}${section("response")}")?
 
-    let p = bllama.peg.Parser.new(Map.new())
+    let p = llama.blood.peg.Parser.new(Map.new())
     let end = p.end()
     let start = p.one(message)
     // The prompt has already opened this section, so it is always there.
@@ -33,7 +33,7 @@ fn kimi_k3(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
     }
     let arg_end = section_end("argument")
     let ways: Vec<u32> = []
-    for f in bllama.peg.functions(j.tools)? {
+    for f in llama.blood.peg.functions(j.tools)? {
         let kinds: Vec<u32> = []
         if f.parameters.get("properties") is .Some(properties) {
             if properties is .Object(fields) {
@@ -67,7 +67,7 @@ fn kimi_k3(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
     f
 }
 
-fn k2_horizon(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+fn k2_horizon(t: Template, j: Job) -> Format fails { llama.blood.peg.PegError } {
     // The template wants reasoning in every message of the assistant.
     let items = items_of(j)
     for i in 0..items.len() {
@@ -97,7 +97,7 @@ fn k2_horizon(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
     f.mark(.Tool, "<|ifm|im_start|>tool")
     f.mark(.System, "<|ifm|im_start|>system")
     f.go_on(j, "<|ifm|im_start|>assistant\n<$think>\n", "</$think>")?
-    let p = bllama.peg.Parser.new(Map.new())
+    let p = llama.blood.peg.Parser.new(Map.new())
     let root = k2_horizon_reply(mut p, j, think, ends, call_format)?
     f.read_with(p, root)?
     if j.has_full_schema() || j.may_call() {
@@ -108,7 +108,7 @@ fn k2_horizon(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
     f
 }
 
-fn k2_horizon_reply(mut p: bllama.peg.Parser, j: Job, think: str, ends: [str], call_format: str) -> u32 fails { bllama.peg.PegError } {
+fn k2_horizon_reply(mut p: llama.blood.peg.Parser, j: Job, think: str, ends: [str], call_format: str) -> u32 fails { llama.blood.peg.PegError } {
     let start = p.lit("<|ifm|im_start|>assistant\n")
     let think_end = p.one_of(ends)
     let thoughts = p.until_texts(ends)
@@ -119,7 +119,7 @@ fn k2_horizon_reply(mut p: bllama.peg.Parser, j: Job, think: str, ends: [str], c
     if !j.may_call() { return p.seq([start, p.spaced([reasoning, p.content(p.rest())])]) }
     let required = j.choice == .Required
     let one = if call_format == "json" {
-        p.json_calls(j.tools, bllama.peg.JsonCalls.new(std.bytes.of_str("<ifm|tool_call>"), std.bytes.of_str("</ifm|tool_call>"), false, true))?
+        p.json_calls(j.tools, llama.blood.peg.JsonCalls.new(std.bytes.of_str("<ifm|tool_call>"), std.bytes.of_str("</ifm|tool_call>"), false, true))?
     } else {
         k2_horizon_calls(mut p, j, call_format == "xml_typed")?
     }
@@ -131,13 +131,13 @@ fn k2_horizon_reply(mut p: bllama.peg.Parser, j: Job, think: str, ends: [str], c
     p.seq([start, p.spaced([reasoning, content, calls])])
 }
 
-fn k2_horizon_calls(mut p: bllama.peg.Parser, j: Job, typed: bool) -> u32 fails { bllama.peg.PegError } {
+fn k2_horizon_calls(mut p: llama.blood.peg.Parser, j: Job, typed: bool) -> u32 fails { llama.blood.peg.PegError } {
     let close = p.tool_arg_close(p.lit("</ifm|arg_value>"))
     let any_text = p.rule("xml-arg-string", p.through(p.tool_arg_text(p.until_str("</ifm|arg_value>")), close))
     let kind = p.eps()
     if typed { kind = p.maybe(p.seq([p.lit("<ifm|arg_type>"), p.until_str("</ifm|arg_type>"), p.lit("</ifm|arg_type>"), p.space()])) }
     let ways: Vec<u32> = []
-    for f in bllama.peg.functions(j.tools)? {
+    for f in llama.blood.peg.functions(j.tools)? {
         let (required, others): (Vec<u32>, Vec<u32>) = ([], [])
         for a in p.arguments(f)? {
             let name = "tool-${f.index}-arg-${a.index}"
@@ -156,7 +156,7 @@ fn k2_horizon_calls(mut p: bllama.peg.Parser, j: Job, typed: bool) -> u32 fails 
 
 fn last_place(text: [u8], what: str) -> i64 { if std.bytes.rfind(text, std.bytes.of_str(what)) is .Some(at) { at.to_i64() } else { -1 } }
 
-fn ling(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+fn ling(t: Template, j: Job) -> Format fails { llama.blood.peg.PegError } {
     let f = Format.of(t, j)?
     f.preserve([
         "<think>", "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>", "<|role_end|>",
@@ -170,7 +170,7 @@ fn ling(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
     f.stops.push(std.bytes.of_str("<|role_end|>"))
     f.go_on(j, "<role>ASSISTANT</role>\n<think>", "</think>")?
     let open = if j.continues() { j.continuation != .Content } else { last_place(f.opening, "<think>") > last_place(f.opening, "</think>") }
-    let p = bllama.peg.Parser.new(Map.new())
+    let p = llama.blood.peg.Parser.new(Map.new())
     let root = ling_reply(mut p, j, open)?
     f.read_with(p, root)?
     if j.has_full_schema() || j.may_call() {
@@ -181,7 +181,7 @@ fn ling(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
     f
 }
 
-fn ling_reply(mut p: bllama.peg.Parser, j: Job, open: bool) -> u32 fails { bllama.peg.PegError } {
+fn ling_reply(mut p: llama.blood.peg.Parser, j: Job, open: bool) -> u32 fails { llama.blood.peg.PegError } {
     let end = p.end()
     let opener = p.maybe(p.seq([p.lit("<role>ASSISTANT</role>"), p.maybe(p.space())]))
     let thoughts = if open { p.until_texts(["</think>", "<tool_call>"]) } else { p.until_texts(["</think>"]) }
@@ -198,14 +198,14 @@ fn ling_reply(mut p: bllama.peg.Parser, j: Job, open: bool) -> u32 fails { bllam
     let close = p.tool_arg_close(p.lit("</arg_value>"))
     let any_text = p.rule("ling3-arg-string", p.seq([p.tool_arg_text(p.until_str("</arg_value>")), close]))
     let ways: Vec<u32> = []
-    for f in bllama.peg.functions(j.tools)? {
+    for f in llama.blood.peg.functions(j.tools)? {
         let (required, others): (Vec<u32>, Vec<u32>) = ([], [])
         for a in p.arguments(f)? {
             let name = "ling3-arg-${f.index}-${a.index}"
             let value = any_text
-            if a.types != bllama.schema.TEXT {
+            if a.types != llama.blood.schema.TEXT {
                 value = p.seq([p.json_arg("$name-schema", a), close])
-                if a.types & bllama.schema.TEXT != 0 { value = p.gbnf(p.choice([p.atomic(value), any_text]), "ling3-arg-string") }
+                if a.types & llama.blood.schema.TEXT != 0 { value = p.gbnf(p.choice([p.atomic(value), any_text]), "ling3-arg-string") }
             }
             let open = p.tool_arg_open(p.seq([p.lit("<arg_key>"), p.named_arg(a.name), p.lit("</arg_key>")]))
             let arg = p.tool_arg(p.seq([open, p.maybe(p.space()), p.lit("<arg_value>"), value]))
@@ -224,7 +224,7 @@ fn ling_reply(mut p: bllama.peg.Parser, j: Job, open: bool) -> u32 fails { bllam
     p.seq([opener, reasoning, content, section, tail, end])
 }
 
-fn minicpm(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+fn minicpm(t: Template, j: Job) -> Format fails { llama.blood.peg.PegError } {
     let f = Format.of(t, j)?
     f.preserve(["<function", "<param", "</function>", "</param>", "<think>", "</think>"])
     f.thinking("<think>", ["</think>"])
@@ -233,7 +233,7 @@ fn minicpm(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
     f.mark(.User, "<|im_start|>user")
     f.mark(.System, "<|im_start|>system")
     f.go_on(j, "<|im_start|>assistant\n<think>\n", "\n</think>\n\n")?
-    let p = bllama.peg.Parser.new(Map.new())
+    let p = llama.blood.peg.Parser.new(Map.new())
     let start = p.lit("<|im_start|>assistant\n")
     let reasoning = p.eps()
     if j.reasoning { reasoning = p.seq([p.spaced([p.lit("<think>"), p.reasoning(p.until_str("</think>")), p.lit("</think>")]), p.space()]) }
@@ -246,7 +246,7 @@ fn minicpm(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
         let plain = p.seq([p.not(p.lit("<![CDATA[")), p.through(p.tool_arg_text(p.until_str("</param>")), close)])
         let any_text = p.choice([data, plain])
         let ways: Vec<u32> = []
-        for f in bllama.peg.functions(j.tools)? {
+        for f in llama.blood.peg.functions(j.tools)? {
             let args = named_tags(mut p, f, "<param name=\"", "</param>", any_text)?
             let open = p.tool_open(p.seq([p.lit("<function name=\""), p.named_tool(f.name), p.lit("\">")]))
             ways.push(p.rule("tool-${f.index}", p.tool(p.spaced([open, p.tool_args(args), p.tool_close(p.lit("</function>"))]))))
@@ -265,7 +265,7 @@ fn minicpm(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
     f
 }
 
-fn qwen3_coder(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+fn qwen3_coder(t: Template, j: Job) -> Format fails { llama.blood.peg.PegError } {
     let f = Format.of(t, j)?
     let reasons = t.program.source.contains("<think>")
     f.preserve(["<tool_call>", "</tool_call>"])
@@ -287,14 +287,14 @@ fn qwen3_coder(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
         if j.continuation == .Content { start.push(j.last.text()?) }
         f.start_with(std.bytes.of_str(start))
     }
-    let p = bllama.peg.Parser.new(j.specials)
+    let p = llama.blood.peg.Parser.new(j.specials)
     let root = qwen3_coder_reply(mut p, j, reasons)?
     f.read_with(p, root)?
     if j.has_full_schema() || j.may_call() { f.constrain(!j.has_full_schema() && j.choice == .Auto)? }
     f
 }
 
-fn qwen3_coder_reply(mut p: bllama.peg.Parser, j: Job, reasons: bool) -> u32 fails { bllama.peg.PegError } {
+fn qwen3_coder_reply(mut p: llama.blood.peg.Parser, j: Job, reasons: bool) -> u32 fails { llama.blood.peg.PegError } {
     let start = p.lit("<|im_start|>assistant\n")
     let think_end = p.choice([p.seq([p.lit("\n"), p.token("</think>")]), p.token("</think>")])
     let thoughts = p.until_part(p.choice([think_end, p.token("<tool_call>")]))
@@ -311,7 +311,7 @@ fn qwen3_coder_reply(mut p: bllama.peg.Parser, j: Job, reasons: bool) -> u32 fai
     let more = if j.parallel { p.many(p.ref("tool-call")) } else { p.eps() }
     let starts: Vec<u32> = [p.token("<tool_call>")]
     let (ways, calls): (Vec<u32>, Vec<u32>) = ([], [])
-    for f in bllama.peg.functions(j.tools)? {
+    for f in llama.blood.peg.functions(j.tools)? {
         let (required, others): (Vec<u32>, Vec<u32>) = ([], [])
         for a in p.arguments(f)? {
             let name = "tool-${f.index}-arg-${a.index}"
@@ -342,7 +342,7 @@ fn qwen3_coder_reply(mut p: bllama.peg.Parser, j: Job, reasons: bool) -> u32 fai
 }
 
 /// The required parts in their order, then any of the others, with optional space between.
-fn in_order(mut p: bllama.peg.Parser, required: [u32], others: [u32]) -> u32 {
+fn in_order(mut p: llama.blood.peg.Parser, required: [u32], others: [u32]) -> u32 {
     let all: Vec<u32> = [p.eps()]
     for i in 0..required.len() {
         if i > 0 { all.push(p.space()) }
@@ -353,7 +353,7 @@ fn in_order(mut p: bllama.peg.Parser, required: [u32], others: [u32]) -> u32 {
 }
 
 /// Calls between `start` and `end`.
-fn call_section(mut p: bllama.peg.Parser, j: Job, start: str, call: u32, end: str) -> u32 {
+fn call_section(mut p: llama.blood.peg.Parser, j: Job, start: str, call: u32, end: str) -> u32 {
     let all: Vec<u32> = [p.lit(start), p.space(), call]
     if j.parallel { all.push(p.many(p.seq([p.space(), call]))) }
     all.push(p.space())
@@ -362,7 +362,7 @@ fn call_section(mut p: bllama.peg.Parser, j: Job, start: str, call: u32, end: st
 }
 
 /// An answer for a schema with a fence around it.
-fn fenced(mut p: bllama.peg.Parser, j: Job) -> u32 fails { bllama.peg.PegError } {
+fn fenced(mut p: llama.blood.peg.Parser, j: Job) -> u32 fails { llama.blood.peg.PegError } {
     p.rule(
         "response-format",
         p.seq([p.lit("```json"), p.space(), schema_content(mut p, j, "response-format-schema")?, p.space(), p.lit("```")]),
@@ -371,7 +371,7 @@ fn fenced(mut p: bllama.peg.Parser, j: Job) -> u32 fails { bllama.peg.PegError }
 
 const NS: str = "]<]minimax[>["
 
-fn minimax_m3(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+fn minimax_m3(t: Template, j: Job) -> Format fails { llama.blood.peg.PegError } {
     let f = Format.of(t, j)?
     f.style = .MinimaxM3
     f.thinking("<mm:think>", ["</mm:think>"])
@@ -388,7 +388,7 @@ fn minimax_m3(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
         if j.continuation == .Content { start.push_str("</mm:think>${j.last.text()?}") }
         f.start_with(start)
     }
-    let p = bllama.peg.Parser.new(Map.new())
+    let p = llama.blood.peg.Parser.new(Map.new())
     let root = minimax_m3_reply(mut p, j, opening)?
     f.read_with(p, root)?
     if j.has_schema() || j.may_call() {
@@ -399,7 +399,7 @@ fn minimax_m3(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
     f
 }
 
-fn minimax_m3_reply(mut p: bllama.peg.Parser, j: Job, opening: [u8]) -> u32 fails { bllama.peg.PegError } {
+fn minimax_m3_reply(mut p: llama.blood.peg.Parser, j: Job, opening: [u8]) -> u32 fails { llama.blood.peg.PegError } {
     let start = p.prefix(opening, std.bytes.of_str("<mm:think>"))
     let end = p.end()
     let reasoning = p.eps()
@@ -416,8 +416,8 @@ fn minimax_m3_reply(mut p: bllama.peg.Parser, j: Job, opening: [u8]) -> u32 fail
     if j.has_schema() { return p.seq([start, reasoning, fenced(mut p, j)?, end]) }
     if !j.may_call() { return p.seq([start, reasoning, p.content(p.rest()), end]) }
     let ways: Vec<u32> = []
-    for f in bllama.peg.functions(j.tools)? {
-        let doc = bllama.schema.Document.read(f.parameters) catch { e => fail bllama.peg.PegError { why: e.why.clone() } }
+    for f in llama.blood.peg.functions(j.tools)? {
+        let doc = llama.blood.schema.Document.read(f.parameters) catch { e => fail llama.blood.peg.PegError { why: e.why.clone() } }
         let root = doc.root
         let id = p.document(doc)
         let body = if p.docs[id].shape(root) is .Object(_) { mm3_members(mut p, id, root, "tool-${f.index}-arg") } else { p.eps() }
@@ -430,7 +430,7 @@ fn minimax_m3_reply(mut p: bllama.peg.Parser, j: Job, opening: [u8]) -> u32 fail
 }
 
 /// The properties of an object, each in a tag with its name.
-fn mm3_members(mut p: bllama.peg.Parser, doc: u64, node: u64, prefix: str) -> u32 {
+fn mm3_members(mut p: llama.blood.peg.Parser, doc: u64, node: u64, prefix: str) -> u32 {
     let (required, others): (Vec<u32>, Vec<u32>) = ([], [])
     let properties = p.docs[doc].properties(node)
     for i in 0..properties.len() {
@@ -442,7 +442,7 @@ fn mm3_members(mut p: bllama.peg.Parser, doc: u64, node: u64, prefix: str) -> u3
     in_order(mut p, required, others)
 }
 
-fn mm3_value(mut p: bllama.peg.Parser, doc: u64, node: u64, name: str, close: str) -> u32 {
+fn mm3_value(mut p: llama.blood.peg.Parser, doc: u64, node: u64, name: str, close: str) -> u32 {
     let close_tag = p.tool_arg_close(p.lit(close))
     if p.docs[doc].may_be_text(node) { return p.through(p.tool_arg_text(p.until_str(close)), close_tag) }
     match p.docs[doc].shape(node) {
@@ -467,7 +467,7 @@ fn mm3_value(mut p: bllama.peg.Parser, doc: u64, node: u64, name: str, close: st
 }
 
 /// Results of tools go in the order of their calls.
-fn sort_results(mut items: Vec<bllama.json.Json>) {
+fn sort_results(mut items: Vec<llama.blood.json.Json>) {
     let order: Map<str, u64> = Map.new()
     let i: u64 = 0
     while i < items.len() {
@@ -490,7 +490,7 @@ fn sort_results(mut items: Vec<bllama.json.Json>) {
             i += 1
         }
         if places.len() < 2 || order.is_empty() { continue }
-        let results: Vec<(u64, bllama.json.Json)> = []
+        let results: Vec<(u64, llama.blood.json.Json)> = []
         for at in places { results.push((order.lookup(text_in(items[at], "tool_call_id")) ?? 0, items[at].clone())) }
         results.sort_by({ a, b => a.0.cmp(b.0) })
         for k in 0..places.len() { items[places[k]] = results[k].1.clone() }
@@ -500,7 +500,7 @@ fn sort_results(mut items: Vec<bllama.json.Json>) {
 /// How a version of DeepSeek marks calls.
 struct Dsml { section: str, section_end: str, invoke: str, invoke_end: str, param: str, param_end: str, v4: bool, v41: bool }
 
-fn deepseek(t: Template, given: Job) -> Format fails { bllama.peg.PegError } {
+fn deepseek(t: Template, given: Job) -> Format fails { llama.blood.peg.PegError } {
     let source = t.program.source
     let v4 = !source.contains("function_calls")
     let v41 = v4 && source.contains("｜DSML｜ calls>")
@@ -514,7 +514,7 @@ fn deepseek(t: Template, given: Job) -> Format fails { bllama.peg.PegError } {
     if v4 && j.has_schema() { j.context.set("response_format", j.schema.clone()) }
     if v41 && j.context.get("reasoning_effort") is .Some(effort) && effort is .Text(effort) {
         // The template knows only some of the levels.
-        let mapped: std.Option<bllama.json.Json> = match effort {
+        let mapped: std.Option<llama.blood.json.Json> = match effort {
             "minimal" => .Some(text("low")),
             "xhigh" => .Some(text("max")),
             "medium" => .Some(.Null),
@@ -525,7 +525,7 @@ fn deepseek(t: Template, given: Job) -> Format fails { bllama.peg.PegError } {
     let f = Format.of(t, j)?
     if v41 && !j.has_tools() {
         // Tools can also be in a system message.
-        let tools: Vec<bllama.json.Json> = []
+        let tools: Vec<llama.blood.json.Json> = []
         for m in items_of(given) {
             if text_in(m, "role") != "system" { continue }
             if m.get("tools") is .Some(more) { if more is .List(more) { for tool in more { tools.push(tool.clone()) } } }
@@ -553,7 +553,7 @@ fn deepseek(t: Template, given: Job) -> Format fails { bllama.peg.PegError } {
     } else {
         f.go_on(j, "<｜Assistant｜><think>", "</think>")?
     }
-    let p = bllama.peg.Parser.new(Map.new())
+    let p = llama.blood.peg.Parser.new(Map.new())
     let root = deepseek_reply(mut p, j, d)?
     f.read_with(p, root)?
     if j.has_schema() || j.may_call() {
@@ -564,12 +564,12 @@ fn deepseek(t: Template, given: Job) -> Format fails { bllama.peg.PegError } {
     f
 }
 
-fn deepseek_reply(mut p: bllama.peg.Parser, j: Job, d: Dsml) -> u32 fails { bllama.peg.PegError } {
+fn deepseek_reply(mut p: llama.blood.peg.Parser, j: Job, d: Dsml) -> u32 fails { llama.blood.peg.PegError } {
     let start = p.lit("<｜Assistant｜>")
     let end = p.end()
     let ways: Vec<u32> = []
     if j.may_call() {
-        for f in bllama.peg.functions(j.tools)? {
+        for f in llama.blood.peg.functions(j.tools)? {
             let (required, others): (Vec<u32>, Vec<u32>) = ([], [])
             for a in p.arguments(f)? {
                 let name = "tool-${f.index}-arg-${a.index}"

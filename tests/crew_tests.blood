@@ -1,5 +1,5 @@
 /// Checklist Item #12: a crew of threads gives the same bits as one thread.
-namespace bllama.crew_tests
+namespace llama.blood.crew_tests
 
 /// Rows of random bytes for each quantized format, or of small numbers for F32.
 fn random_file(mut t: std.Tape, bytes: u64) -> Vec<u8> {
@@ -10,32 +10,32 @@ fn random_file(mut t: std.Tape, bytes: u64) -> Vec<u8> {
 }
 
 /// Multiplies matrices of many shapes with and without the crew, `rounds` times.
-fn compare(crew: bllama.crew.Crew, file: [u8], rounds: u64) needs { std.tasks.Tasks, std.test.Asserts } {
+fn compare(crew: llama.blood.crew.Crew, file: [u8], rounds: u64) needs { std.tasks.Tasks, std.test.Asserts } {
     scope {
         let helpers = fork { crew.help(file) }
         defer {
             crew.stop()
             move helpers.join_ok()
         }
-        let scratch: Vec<bllama.quant.Activations> = []
+        let scratch: Vec<llama.blood.quant.Activations> = []
         for round in 0..rounds {
             // Bytes for 256 values of each type.
             for (kind, block) in [
-                (bllama.quant.F32, 1024u64), (bllama.quant.F16, 512), (bllama.quant.Q8_0, 272), (bllama.quant.Q4_K, 144),
-                (bllama.quant.Q6_K, 210),
+                (llama.blood.quant.F32, 1024u64), (llama.blood.quant.F16, 512), (llama.blood.quant.Q8_0, 272), (llama.blood.quant.Q4_K, 144),
+                (llama.blood.quant.Q6_K, 210),
             ] {
                 for (blocks, rows) in [(1u64, 1u64), (1, 300), (2, 129), (3, 1000), (8, 67)] {
                     let x: Vec<f32> = []
                     for i in 0..blocks * 256 { x.push(((i * 7 + round * 13) % 97).to_f32() / 48.0 - 1.0) }
-                    let m = bllama.weights.Matrix { span: gguf.Span { offset: round % 5 * 32, len: blocks * block * rows }, kind,
-                        interleaved: bllama.quant.is_interleaved(kind, rows), batched: false, stride: blocks * block }
+                    let m = llama.blood.weights.Matrix { span: gguf.Span { offset: round % 5 * 32, len: blocks * block * rows }, kind,
+                        interleaved: llama.blood.quant.is_interleaved(kind, rows), batched: false, stride: blocks * block }
                     let alone: Vec<f32> = []
                     let shared: Vec<f32> = []
                     for _r in 0..rows {
                         alone.push(0.0)
                         shared.push(1.0)
                     }
-                    bllama.backend.multiply(mut alone, mut scratch, file, m, x, 1)
+                    llama.blood.backend.multiply(mut alone, mut scratch, file, m, x, 1)
                     crew.multiply(mut shared, mut scratch, file, m, x)
                     for r in 0..rows { assert alone[r].to_bits() == shared[r].to_bits() }
                 }
@@ -54,7 +54,7 @@ test "a crew gives the same bits as one thread" {
         let t = std.tape.fresh(1)
         let file = random_file(mut t, 3 * 1024 * 1000 + 256)
         for size in [1u64, 2, 5, 16] {
-            let crew = bllama.crew.Crew.new(size)
+            let crew = llama.blood.crew.Crew.new(size)
             defer crew.release()
             compare(crew, file, 60)
         }
@@ -62,10 +62,10 @@ test "a crew gives the same bits as one thread" {
 }
 
 test "the default is half of the CPUs, and some always stay free" {
-    assert bllama.crew.threads(0, 16) == 8
-    assert bllama.crew.threads(0, 1) == 1
-    assert bllama.crew.threads(3, 16) == 3
-    assert bllama.crew.threads(16, 16) == 14
-    assert bllama.crew.threads(4, 4) == 3
-    assert bllama.crew.threads(9, 1) == 1
+    assert llama.blood.crew.threads(0, 16) == 8
+    assert llama.blood.crew.threads(0, 1) == 1
+    assert llama.blood.crew.threads(3, 16) == 3
+    assert llama.blood.crew.threads(16, 16) == 14
+    assert llama.blood.crew.threads(4, 4) == 3
+    assert llama.blood.crew.threads(9, 1) == 1
 }

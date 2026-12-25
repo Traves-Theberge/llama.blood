@@ -1,13 +1,13 @@
-/// GPU programs for vision and audio models, which round differently from text models: see `bllama.vision.products`.
+/// GPU programs for vision and audio models, which round differently from text models: see `llama.blood.vision.products`.
 ///
 /// Attention looks at `CELLS` cells at a time. Each group's weights are relative to the largest score so far, so what was added up
 /// before is scaled down when a larger one comes.
-namespace bllama.ptx
+namespace llama.blood.ptx
 
 /// Every program of this file.
 pub fn tower() -> str {
     let out = "${erf_table()}${copy()}${center(true)}${center(false)}${halve()}${turn()}${look()}${judge()}${collect()}${bend_table()}${bend_exact()}"
-    for kind in [bllama.quant.F32, bllama.quant.F16] {
+    for kind in [llama.blood.quant.F32, llama.blood.quant.F16] {
         out.push(single_tile(kind))
         for odd in [false, true] { out.push(single(kind, odd)) }
     }
@@ -20,9 +20,9 @@ pub const CELLS: u64 = 64
 /// The program that multiplies a matrix of single numbers with vectors of `cols` values.
 pub fn single_name(kind: u32, cols: u64) -> str { "single_$kind${if cols % 4 == 0 { "" } else { ODD }}" }
 
-/// `center(x, scale, shift, vectors, values, eps)`: see `bllama.vision.normalize`. Vectors have a multiple of 8 values.
+/// `center(x, scale, shift, vectors, values, eps)`: see `llama.blood.vision.normalize`. Vectors have a multiple of 8 values.
 ///
-/// `level(out, x, 0, vectors, values, eps)` is `bllama.backend.center`, which leaves the last step out.
+/// `level(out, x, 0, vectors, values, eps)` is `llama.blood.backend.center`, which leaves the last step out.
 fn center(shifts: bool) -> str {
     let b = "${place("%r3", "1")}mul.lo.u32 %r25, %r20, %r4;\n${address("%d20", if shifts { "%d0" } else { "%d1" }, "%r25", "4")}${address("%d22", "%d0", "%r25", "4")}mov.u64 %d21, %d20;\nmov.u64 %d23, %d22;\nshr.u32 %r26, %r4, 3;\nmov.u32 %r27, %r26;\nmov.u32 %r28, %r26;\n"
     let sum = load_floats(0, 8, "%d20", 0)
@@ -56,7 +56,7 @@ fn store_floats(first: u64, count: u64, to: str) -> str {
 fn single(kind: u32, odd: bool) -> str {
     let b = "${place("%r3", "%r4")}${address("%d20", "%d1", "%r21", "%r6")}mul.lo.u32 %r25, %r20, %r5;\n${address("%d22", "%d2", "%r25", "4")}"
     b.push("mad.lo.u32 %r25, %r20, %r4, %r21;\n${address("%d25", "%d0", "%r25", "4")}")
-    let size: u64 = if kind == bllama.quant.F32 { 4 } else { 2 }
+    let size: u64 = if kind == llama.blood.quant.F32 { 4 } else { 2 }
     let eight = "${if size == 4 { load_floats(8, 8, "%d20", 0) } else { load_words(40, 4, "%d20", 0) }}${load_vector(odd, 16, 8)}"
     for i in 0..8u64 {
         if size == 2 {
@@ -88,7 +88,7 @@ fn single_tile(kind: u32) -> str {
         b.push("add.u32 %r29, %r32, $i;\n${address("%d${30 + i}", "%d1", "%r29", "%r6")}mul.lo.u32 %r28, %r${40 + i}, %r5;\n${address("%d${40 + i}", "%d2", "%r28", "4")}")
         b.push("mad.lo.u32 %r28, %r${40 + i}, %r4, %r32;\n${address("%d${20 + i}", "%d0", "%r28", "4")}")
     }
-    let size: u64 = if kind == bllama.quant.F32 { 4 } else { 2 }
+    let size: u64 = if kind == llama.blood.quant.F32 { 4 } else { 2 }
     let eight = ""
     for r in 0..TOGETHER {
         if size == 4 { eight.push(load_floats(130 + r * 8, 8, "%d${30 + r}", 0)) } else {
@@ -189,7 +189,7 @@ fn collect() -> str {
     kernel("collect", 10, b)
 }
 
-/// `bend_table(x, count, table)`: see `bllama.backend.gelu`.
+/// `bend_table(x, count, table)`: see `llama.blood.backend.gelu`.
 fn bend_table() -> str {
     let b = "${place("%r1", "1")}${address("%d20", "%d0", "%r20", "4")}ld.global.f32 %f0, [%d20];\ncvt.rn.f16.f32 %h0, %f0;\ncvt.u32.u16 %r25, %h0;\n${address("%d22", "%d2", "%r25", "2")}"
     b.push("ld.global.b16 %h1, [%d22];\ncvt.f32.f16 %f2, %h1;\nsetp.ge.f32 %p3, %f0, ${float(10.0)};\nselp.f32 %f2, %f0, %f2, %p3;\nsetp.le.f32 %p3, %f0, ${float(-10.0)};\nselp.f32 %f2, 0f00000000, %f2, %p3;\nst.global.f32 [%d20], %f2;\n")
@@ -198,7 +198,7 @@ fn bend_table() -> str {
 
 fn erf_table() -> str {
     let all: Vec<str> = []
-    for v in bllama.mathf.ERF { all.push("${v.to_bits()}") }
+    for v in llama.blood.mathf.ERF { all.push("${v.to_bits()}") }
     ".global .align 8 .u64 bends[${all.len()}] = {${std.text.join(all, ", ")}};\n"
 }
 
@@ -207,7 +207,7 @@ fn cubic(to: u64, a: u64) -> str {
     "mul.rn.f64 %g$to, %g2, %g${a + 1};\nadd.rn.f64 %g$to, %g$a, %g$to;\nmul.rn.f64 %g15, %g2, %g${a + 3};\nadd.rn.f64 %g15, %g${a + 2}, %g15;\nmul.rn.f64 %g15, %g3, %g15;\nadd.rn.f64 %g$to, %g$to, %g15;\n"
 }
 
-/// `bend_exact(x, count)`: GELU with `bllama.mathf.erf`.
+/// `bend_exact(x, count)`: GELU with `llama.blood.mathf.erf`.
 fn bend_exact() -> str {
     let near: [f64; 8] = [
         1.1283791670955126, -0.3761263890317818, 0.1128379167034242, -0.026866170388309935,

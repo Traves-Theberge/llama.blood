@@ -1,4 +1,4 @@
-"""Chat requests for `bllama_parity.py text-suite`: random ones for each chat template in llama.cpp's folder."""
+"""Chat requests for `llama_blood_parity.py text-suite`: random ones for each chat template in llama.cpp's folder."""
 
 import json
 import random

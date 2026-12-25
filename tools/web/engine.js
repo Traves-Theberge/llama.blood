@@ -1,4 +1,4 @@
-// Calls the WebAssembly build of bllama. Runs in browsers, workers and Node.
+// Calls the WebAssembly build of llama.blood. Runs in browsers, workers and Node.
 
 const TEXT_BYTES = 65536
 const MAX_FILE_BYTES = 2 ** 30
@@ -43,7 +43,7 @@ export class Engine {
   load(ctx) {
     const { at, size, filled } = this.#file
     if (filled !== size) throw new EngineError('The file changed while it was being read')
-    this.#handle = this.#call('bllama_load', at, size, ctx, this.#text, TEXT_BYTES, this.#text + TEXT_BYTES)
+    this.#handle = this.#call('llama_blood_load', at, size, ctx, this.#text, TEXT_BYTES, this.#text + TEXT_BYTES)
     if (this.#handle === 0n) throw new EngineError(this.#message(this.#length()))
   }
 
@@ -56,7 +56,7 @@ export class Engine {
     const now = new Date()
     const at = this.#alloc(Math.max(bytes.length, 1))
     this.#bytes(at, bytes.length).set(bytes)
-    const failed = this.#call('bllama_start', this.#handle, at, bytes.length, maxTokens,
+    const failed = this.#call('llama_blood_start', this.#handle, at, bytes.length, maxTokens,
       chat ? 1 : 0, temp, seed, now / 1000, now.getTimezoneOffset() * -60, this.#text, TEXT_BYTES)
     this.#wasm.blood_free(at, Math.max(bytes.length, 1))
     if (failed) throw new EngineError(this.#message(failed))
@@ -65,17 +65,17 @@ export class Engine {
   /** Runs one token, or some of the prompt. `text` is empty until the whole prompt has been run. */
   step() {
     const { at, size } = this.#file
-    const status = this.#call('bllama_step', this.#handle, at, size, this.#text, TEXT_BYTES, this.#text + TEXT_BYTES)
+    const status = this.#call('llama_blood_step', this.#handle, at, size, this.#text, TEXT_BYTES, this.#text + TEXT_BYTES)
     const text = this.#message(this.#length())
     if (status < 0) throw new EngineError(text)
     return { done: status === 1, text }
   }
 
   /** The sequence so far, prompt included. */
-  tokens() { return this.#array('bllama_tokens', Uint32Array) }
+  tokens() { return this.#array('llama_blood_tokens', Uint32Array) }
 
   /** The scores that chose the last token. */
-  logits() { return this.#array('bllama_logits', Float32Array) }
+  logits() { return this.#array('llama_blood_logits', Float32Array) }
 
   #array(name, Type) {
     const length = this.#call(name, this.#handle, 0, 0) >>> 0

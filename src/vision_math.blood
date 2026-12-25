@@ -1,6 +1,6 @@
 /// The products of a vision model. Unlike with text, llama.cpp computes all of a picture's vectors together
 /// there, with other kernels, which round differently: each result has one running total of 8 lanes.
-namespace bllama.vision
+namespace llama.blood.vision
 
 /// Rows of weights and vectors that `products` works on together.
 const ROWS: u64 = 4
@@ -25,21 +25,21 @@ fn products(w: [f32], x: [f32], count: u64) -> [f32; 12] {
         while i < whole {
             let (u, v, t) = (std.simd.f32x8.load_slice(x0, i), std.simd.f32x8.load_slice(x1, i), std.simd.f32x8.load_slice(x2, i))
             let r = std.simd.f32x8.load_slice(w0, i)
-            a0 = bllama.fma.x8(r, u, a0)
-            b0 = bllama.fma.x8(r, v, b0)
-            c0 = bllama.fma.x8(r, t, c0)
+            a0 = llama.blood.fma.x8(r, u, a0)
+            b0 = llama.blood.fma.x8(r, v, b0)
+            c0 = llama.blood.fma.x8(r, t, c0)
             r = std.simd.f32x8.load_slice(w1, i)
-            a1 = bllama.fma.x8(r, u, a1)
-            b1 = bllama.fma.x8(r, v, b1)
-            c1 = bllama.fma.x8(r, t, c1)
+            a1 = llama.blood.fma.x8(r, u, a1)
+            b1 = llama.blood.fma.x8(r, v, b1)
+            c1 = llama.blood.fma.x8(r, t, c1)
             r = std.simd.f32x8.load_slice(w2, i)
-            a2 = bllama.fma.x8(r, u, a2)
-            b2 = bllama.fma.x8(r, v, b2)
-            c2 = bllama.fma.x8(r, t, c2)
+            a2 = llama.blood.fma.x8(r, u, a2)
+            b2 = llama.blood.fma.x8(r, v, b2)
+            c2 = llama.blood.fma.x8(r, t, c2)
             r = std.simd.f32x8.load_slice(w3, i)
-            a3 = bllama.fma.x8(r, u, a3)
-            b3 = bllama.fma.x8(r, v, b3)
-            c3 = bllama.fma.x8(r, t, c3)
+            a3 = llama.blood.fma.x8(r, u, a3)
+            b3 = llama.blood.fma.x8(r, v, b3)
+            c3 = llama.blood.fma.x8(r, t, c3)
             i += 8
         }
         s = [a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3]
@@ -47,7 +47,7 @@ fn products(w: [f32], x: [f32], count: u64) -> [f32; 12] {
         while i < whole {
             for k in 0..count {
                 let v = std.simd.f32x8.load_slice(x, k * cols + i)
-                for r in 0..ROWS { s[k * ROWS + r] = bllama.fma.x8(std.simd.f32x8.load_slice(w, r * cols + i), v, s[k * ROWS + r]) }
+                for r in 0..ROWS { s[k * ROWS + r] = llama.blood.fma.x8(std.simd.f32x8.load_slice(w, r * cols + i), v, s[k * ROWS + r]) }
             }
             i += 8
         }
@@ -57,7 +57,7 @@ fn products(w: [f32], x: [f32], count: u64) -> [f32; 12] {
         for r in 0..ROWS {
             let total = s[k * ROWS + r].to_array()
             for j in whole..cols { total[j - whole] = std.f32.fma(w[r * cols + j], x[k * cols + j], total[j - whole]) }
-            out[k * ROWS + r] = bllama.mathf.sum8(total)
+            out[k * ROWS + r] = llama.blood.mathf.sum8(total)
         }
     }
     out
@@ -69,12 +69,12 @@ pub fn dot_single(w: [f32], x: [f32]) -> f32 {
     let whole = w.len() / 8 * 8
     let i: u64 = 0
     while i < whole {
-        total = bllama.fma.x8(std.simd.f32x8.load_slice(w, i), std.simd.f32x8.load_slice(x, i), total)
+        total = llama.blood.fma.x8(std.simd.f32x8.load_slice(w, i), std.simd.f32x8.load_slice(x, i), total)
         i += 8
     }
     let lanes = total.to_array()
     for j in whole..w.len() { lanes[j - whole] = std.f32.fma(w[j], x[j], lanes[j - whole]) }
-    bllama.mathf.sum8(lanes)
+    llama.blood.mathf.sum8(lanes)
 }
 
 /// Every vector in `x` times every row of `w`. Each of `x`'s vectors has `cols` values.
@@ -101,7 +101,7 @@ fn multiply_rows(mut out: [f32], four: [f32], x: [f32], cols: u64, rows: u64, r:
 
 /// Whether llama.cpp uses these kernels for a matrix when it multiplies several vectors at once.
 pub fn takes_batch(kind: u32, rows: u64) -> bool {
-    rows % ROWS == 0 && (kind == bllama.quant.F32 || kind == bllama.quant.F16 || kind == bllama.quant.BF16)
+    rows % ROWS == 0 && (kind == llama.blood.quant.F32 || kind == llama.blood.quant.F16 || kind == llama.blood.quant.BF16)
 }
 
 /// Like `multiply_single`, with a matrix as it is in the file, for which `takes_batch` holds.
@@ -110,12 +110,12 @@ pub fn multiply_batch(mut out: [f32], w: [u8], kind: u32, x: [f32], cols: u64) {
     let stride = w.len() / rows
     // ggml multiplies F16 by the vectors as they are, but rounds them for BF16.
     let rounded: Vec<f32> = []
-    if kind == bllama.quant.BF16 { for v in x { rounded.push(bllama.quant.to_bf16(v)) } }
+    if kind == llama.blood.quant.BF16 { for v in x { rounded.push(llama.blood.quant.to_bf16(v)) } }
     let four: Vec<f32> = std.Vec.filled(ROWS * cols, 0.0f32)
     let r: u64 = 0
     while r < rows {
         for i in 0..ROWS {
-            bllama.quant.decode_row(kind, w[(r + i) * stride..(r + i + 1) * stride], mut four.slice_mut(i * cols, (i + 1) * cols))
+            llama.blood.quant.decode_row(kind, w[(r + i) * stride..(r + i + 1) * stride], mut four.slice_mut(i * cols, (i + 1) * cols))
         }
         multiply_rows(mut out, four, if rounded.is_empty() { x } else { rounded[..] }, cols, rows, r)
         r += ROWS
@@ -129,7 +129,7 @@ pub fn mix_batch(mut out: [f32], scores: [f32], values: [f32]) {
     while start + 8 <= width {
         let acc: [simd<f32, 8>; 8] = [std.simd.f32x8.splat(0.0); 8]
         for t in 0..scores.len() {
-            acc[t % 8] = bllama.fma.x8(std.simd.f32x8.splat(scores[t]), std.simd.f32x8.load_slice(values, t * width + start), acc[t % 8])
+            acc[t % 8] = llama.blood.fma.x8(std.simd.f32x8.splat(scores[t]), std.simd.f32x8.load_slice(values, t * width + start), acc[t % 8])
         }
         std.simd.f32x8.store_slice(sum_lanes(acc), mut out, start)
         start += 8
@@ -137,11 +137,11 @@ pub fn mix_batch(mut out: [f32], scores: [f32], values: [f32]) {
     for i in start..width {
         let acc: [f32; 8] = [0.0; 8]
         for t in 0..scores.len() { acc[t % 8] = std.f32.fma(scores[t], values[t * width + i], acc[t % 8]) }
-        out[i] = bllama.mathf.sum8(acc)
+        out[i] = llama.blood.mathf.sum8(acc)
     }
 }
 
-/// `bllama.mathf.sum8` of 8 vectors, for each place in them.
+/// `llama.blood.mathf.sum8` of 8 vectors, for each place in them.
 fn sum_lanes(v: [simd<f32, 8>; 8]) -> simd<f32, 8> {
     let even = std.simd.f32x8.add(std.simd.f32x8.add(v[0], v[4]), std.simd.f32x8.add(v[2], v[6]))
     std.simd.f32x8.add(even, std.simd.f32x8.add(std.simd.f32x8.add(v[1], v[5]), std.simd.f32x8.add(v[3], v[7])))
@@ -163,17 +163,17 @@ fn add_weighted(mut out: [f32], a: [f32], b: [f32], width: u64) {
         for k in 0..depth {
             let (low, high) = (std.simd.f32x8.load_slice(b, k * width + j), std.simd.f32x8.load_slice(b, k * width + j + 8))
             let v = std.simd.f32x8.splat(a0[k])
-            s0 = bllama.fma.x8(low, v, s0)
-            s1 = bllama.fma.x8(high, v, s1)
+            s0 = llama.blood.fma.x8(low, v, s0)
+            s1 = llama.blood.fma.x8(high, v, s1)
             v = std.simd.f32x8.splat(a1[k])
-            s2 = bllama.fma.x8(low, v, s2)
-            s3 = bllama.fma.x8(high, v, s3)
+            s2 = llama.blood.fma.x8(low, v, s2)
+            s3 = llama.blood.fma.x8(high, v, s3)
             v = std.simd.f32x8.splat(a2[k])
-            s4 = bllama.fma.x8(low, v, s4)
-            s5 = bllama.fma.x8(high, v, s5)
+            s4 = llama.blood.fma.x8(low, v, s4)
+            s5 = llama.blood.fma.x8(high, v, s5)
             v = std.simd.f32x8.splat(a3[k])
-            s6 = bllama.fma.x8(low, v, s6)
-            s7 = bllama.fma.x8(high, v, s7)
+            s6 = llama.blood.fma.x8(low, v, s6)
+            s7 = llama.blood.fma.x8(high, v, s7)
         }
         s = [s0, s1, s2, s3, s4, s5, s6, s7]
         for r in 0..ROWS {
@@ -185,7 +185,7 @@ fn add_weighted(mut out: [f32], a: [f32], b: [f32], width: u64) {
     while j < width {
         for r in 0..ROWS {
             let s = std.simd.f32x8.load_slice(out, r * width + j)
-            for k in 0..depth { s = bllama.fma.x8(std.simd.f32x8.load_slice(b, k * width + j), std.simd.f32x8.splat(a[r * depth + k]), s) }
+            for k in 0..depth { s = llama.blood.fma.x8(std.simd.f32x8.load_slice(b, k * width + j), std.simd.f32x8.splat(a[r * depth + k]), s) }
             std.simd.f32x8.store_slice(s, mut out, r * width + j)
         }
         j += 8
@@ -228,7 +228,7 @@ fn Head.attend(head: Head, mut out: [f32], q: [f32], dim: u64, scale: f32) {
             for c in 0..cells { most = std.f32.max(most, scores[r * CELLS + c]) }
             if most > largest[r] {
                 // What was added up so far was relative to a smaller maximum.
-                let less = bllama.mathf.libm_exp(largest[r] - most)
+                let less = llama.blood.mathf.libm_exp(largest[r] - most)
                 for i in 0..dim { out[r * dim + i] *= less }
                 sums[r] *= less
                 largest[r] = most
@@ -236,9 +236,9 @@ fn Head.attend(head: Head, mut out: [f32], q: [f32], dim: u64, scale: f32) {
             let sum: f64 = 0.0
             let start = r * CELLS
             while start < (r + 1) * CELLS {
-                let weights = bllama.mathf.exp_x8(std.simd.f32x8.sub(std.simd.f32x8.load_slice(scores, start), std.simd.f32x8.splat(most)))
+                let weights = llama.blood.mathf.exp_x8(std.simd.f32x8.sub(std.simd.f32x8.load_slice(scores, start), std.simd.f32x8.splat(most)))
                 std.simd.f32x8.store_slice(weights, mut scores, start)
-                sum += bllama.mathf.sum8(weights.to_array()).to_f64()
+                sum += llama.blood.mathf.sum8(weights.to_array()).to_f64()
                 start += 8
             }
             sums[r] = (sums[r].to_f64() + sum).to_f32()
@@ -254,6 +254,6 @@ fn Head.attend(head: Head, mut out: [f32], q: [f32], dim: u64, scale: f32) {
 
 /// Moves `x`'s mean to 0 and its variance to 1, and then scales and shifts it.
 fn normalize(mut x: [f32], scale: [f32], shift: [f32], eps: f32) {
-    bllama.backend.center(mut x, eps)
+    llama.blood.backend.center(mut x, eps)
     for i in 0..x.len() { x[i] = x[i] * scale[i] + shift[i] }
 }

@@ -1,10 +1,10 @@
-/// Runs the layers of a vision or audio model on a GPU, with the results of `bllama.vision.Tower.run`.
-namespace bllama.gpu
+/// Runs the layers of a vision or audio model on a GPU, with the results of `llama.blood.vision.Tower.run`.
+namespace llama.blood.gpu
 
 @derive(Copy)
 struct NormAt { scale: u64, shift: u64 }
 
-/// See `bllama.vision.Dense`.
+/// See `llama.blood.vision.Dense`.
 @derive(Copy)
 struct DenseAt { m: Placed, cols: u64, shift: u64 }
 
@@ -29,7 +29,7 @@ struct TowerDesk {
 }
 
 /// `ComputeBackend.tower` on the GPU. Whatever goes wrong, the CPU does it from then on.
-pub fn Card.run_tower(card: Card, t: bllama.vision.Tower, file: [u8], mut x: [f32]) -> bool needs { Accelerator } {
+pub fn Card.run_tower(card: Card, t: llama.blood.vision.Tower, file: [u8], mut x: [f32]) -> bool needs { Accelerator } {
     if card.most == 0 || x.is_empty() { return false }
     card.turn.acquire(1)
     let b = card.senses.with { mut b => b.take() } ?? Board.new()
@@ -61,15 +61,15 @@ fn Board.keep(mut b: Board, numbers: [f32]) -> u64 needs { Accelerator } fails {
     at
 }
 
-fn Board.keep_norm(mut b: Board, n: bllama.vision.Norm) -> NormAt needs { Accelerator } fails { GpuError } {
+fn Board.keep_norm(mut b: Board, n: llama.blood.vision.Norm) -> NormAt needs { Accelerator } fails { GpuError } {
     NormAt { scale: b.keep(n.scale)?, shift: b.keep(n.shift)? }
 }
 
-fn Board.keep_dense(mut b: Board, file: [u8], d: bllama.vision.Dense) -> DenseAt needs { Accelerator } fails { GpuError } {
+fn Board.keep_dense(mut b: Board, file: [u8], d: llama.blood.vision.Dense) -> DenseAt needs { Accelerator } fails { GpuError } {
     DenseAt { m: b.place(file, d.m, d.rows)?, cols: d.cols, shift: b.keep(d.shift)? }
 }
 
-fn Board.place_tower(mut b: Board, t: bllama.vision.Tower, file: [u8]) -> TowerAt needs { Accelerator } fails { GpuError } {
+fn Board.place_tower(mut b: Board, t: llama.blood.vision.Tower, file: [u8]) -> TowerAt needs { Accelerator } fails { GpuError } {
     let layers: Vec<TowerLayerAt> = []
     for l in t.layers {
         layers.push(TowerLayerAt {
@@ -91,7 +91,7 @@ fn Board.place_tower(mut b: Board, t: bllama.vision.Tower, file: [u8]) -> TowerA
 /// Queries whose attention is worked out at the same time.
 fn queries_together(heads: u64, cells: u64, count: u64) -> u64 { std.num.clamp(SCORES / (heads * cells * 4), 1, count) }
 
-fn tower_desk(mut s: Shelf, t: bllama.vision.Tower, count: u64, cells: u64) -> TowerDesk {
+fn tower_desk(mut s: Shelf, t: llama.blood.vision.Tower, count: u64, cells: u64) -> TowerDesk {
     let hidden: u64 = 0
     for l in t.layers { hidden = std.num.max(hidden, l.up.rows) }
     let size = count * t.width * 4
@@ -99,7 +99,7 @@ fn tower_desk(mut s: Shelf, t: bllama.vision.Tower, count: u64, cells: u64) -> T
     TowerDesk {
         rounded: s.rounded(std.num.max(t.width, hidden), count), x: s.take(size), y: s.take(size), q: s.take(size), k: s.take(size), v: s.take(size),
         mixed: s.take(size), wide: s.take(count * hidden * 4), values: s.take(cells * t.width * 4), scores: s.take(rows * cells * 4),
-        factors: s.take(rows * cells / bllama.ptx.CELLS * 4), totals: s.take(rows * 4),
+        factors: s.take(rows * cells / llama.blood.ptx.CELLS * 4), totals: s.take(rows * 4),
     }
 }
 
@@ -107,14 +107,14 @@ fn center(x: u64, n: NormAt, count: u64, len: u64, eps: f32) needs { Accelerator
     Accelerator.start("center", (groups(count, 32), 1), (32, 1), [x, n.scale, n.shift, count, len, bits(eps)])?
 }
 
-/// See `bllama.vision.Tower.apply`.
+/// See `llama.blood.vision.Tower.apply`.
 fn Board.apply(mut b: Board, out: u64, d: DenseAt, x: u64, count: u64, r: Rounded) needs { Accelerator } fails { GpuError } {
-    if bllama.ptx.block_size(d.m.kind) == .Some(0) {
+    if llama.blood.ptx.block_size(d.m.kind) == .Some(0) {
         let args = [out, d.m.numbers, x, count, d.m.rows, d.cols, d.m.stride]
-        if d.cols % 8 == 0 && d.m.rows % bllama.ptx.TOGETHER == 0 {
-            Accelerator.start("single_tile_${d.m.kind}", (groups(groups(count, bllama.ptx.TOGETHER), 16), groups(d.m.rows / bllama.ptx.TOGETHER, 8)), (16, 8), args)?
+        if d.cols % 8 == 0 && d.m.rows % llama.blood.ptx.TOGETHER == 0 {
+            Accelerator.start("single_tile_${d.m.kind}", (groups(groups(count, llama.blood.ptx.TOGETHER), 16), groups(d.m.rows / llama.blood.ptx.TOGETHER, 8)), (16, 8), args)?
         } else {
-            Accelerator.start(bllama.ptx.single_name(d.m.kind, d.cols), (groups(count, 32), groups(d.m.rows, 4)), (32, 4), args)?
+            Accelerator.start(llama.blood.ptx.single_name(d.m.kind, d.cols), (groups(count, 32), groups(d.m.rows, 4)), (32, 4), args)?
         }
     } else {
         b.last = (0, 0)
@@ -123,10 +123,10 @@ fn Board.apply(mut b: Board, out: u64, d: DenseAt, x: u64, count: u64, r: Rounde
     add(out, d.shift, count * d.m.rows, d.m.rows)?
 }
 
-fn Board.run_tower(mut b: Board, t: bllama.vision.Tower, file: [u8], mut x: [f32]) -> bool needs { Accelerator } fails { GpuError } {
+fn Board.run_tower(mut b: Board, t: llama.blood.vision.Tower, file: [u8], mut x: [f32]) -> bool needs { Accelerator } fails { GpuError } {
     let count = x.len() / t.width
-    let parts = groups(count, bllama.ptx.CELLS)
-    let cells = parts * bllama.ptx.CELLS
+    let parts = groups(count, llama.blood.ptx.CELLS)
+    let cells = parts * llama.blood.ptx.CELLS
     let shelf = Shelf { at: 0 }
     let _ = tower_desk(mut shelf, t, count, cells)
     if b.tower.is_none() { b.tower = .Some(b.place_tower(t, file)?) }
@@ -154,10 +154,10 @@ fn Board.run_tower(mut b: Board, t: bllama.vision.Tower, file: [u8], mut x: [f32
         while first < count {
             let some = std.num.min(most, count - first)
             let rows = some * t.heads
-            let tiles = groups(some, bllama.ptx.TOGETHER)
-            grid("look", cells / bllama.ptx.TOGETHER, tiles * t.heads, [d.scores, d.q + first * t.width * 4, d.k, some, t.heads, dim, cells, count, bits(1.0f32 / std.f32.sqrt(dim.to_f32()))])?
+            let tiles = groups(some, llama.blood.ptx.TOGETHER)
+            grid("look", cells / llama.blood.ptx.TOGETHER, tiles * t.heads, [d.scores, d.q + first * t.width * 4, d.k, some, t.heads, dim, cells, count, bits(1.0f32 / std.f32.sqrt(dim.to_f32()))])?
             each("judge", rows, [d.scores, d.factors, d.totals, rows, parts])?
-            grid("collect", t.width / bllama.ptx.TOGETHER, tiles, [d.mixed + first * t.width * 4, d.scores, d.factors, d.totals, d.values, some, t.heads, dim, cells, parts])?
+            grid("collect", t.width / llama.blood.ptx.TOGETHER, tiles, [d.mixed + first * t.width * 4, d.scores, d.factors, d.totals, d.values, some, t.heads, dim, cells, parts])?
             first += some
         }
         b.apply(d.y, l.out, d.mixed, count, d.rounded)?

@@ -1,10 +1,10 @@
 /// What only the backbones of Kokoro and Tiny-voca have, which read phonemes for models that speak.
 ///
 /// Follows llama.cpp's `src/models/kokoro.cpp` and `tiny-voca.cpp`.
-namespace bllama.model
+namespace llama.blood.model
 
 /// Tokens and positions have shorter vectors than the layers. These are normalized, and a matrix makes them longer.
-struct Front { short: u64, norm: Norm, matrix: bllama.weights.Matrix, bias: gguf.Span }
+struct Front { short: u64, norm: Norm, matrix: llama.blood.weights.Matrix, bias: gguf.Span }
 
 fn read_front(file: [u8], info: gguf.Info, c: Config) -> Front fails { ModelError } {
     let .Some(positions) = gguf.find_tensor(file, info, "position_embd.weight") else { fail .MissingTensor }
@@ -13,18 +13,18 @@ fn read_front(file: [u8], info: gguf.Info, c: Config) -> Front fails { ModelErro
     Front {
         short,
         norm: read_norm(file, info, c, "token_embd_norm", short)?,
-        matrix: bllama.weights.matrix(file, info, "token_embd_proj.weight", short, c.dim)?,
-        bias: bllama.weights.norm(file, info, "token_embd_proj.bias", c.dim)?,
+        matrix: llama.blood.weights.matrix(file, info, "token_embd_proj.weight", short, c.dim)?,
+        bias: llama.blood.weights.norm(file, info, "token_embd_proj.bias", c.dim)?,
     }
 }
 
 /// Makes the vectors that the first layer reads from the starts of those in `x`.
-fn Group.lengthen_tokens(mut g: Group, file: [u8], f: Front, c: Config, batched: bool) needs { bllama.backend.ComputeBackend } {
+fn Group.lengthen_tokens(mut g: Group, file: [u8], f: Front, c: Config, batched: bool) needs { llama.blood.backend.ComputeBackend } {
     let n = g.count
     let starts: Vec<f32> = Vec.with_capacity(n * f.short)
     for i in 0..n { for v in g.x[i * c.dim..i * c.dim + f.short] { starts.push(v) } }
     normalize_all(mut starts, file, .Some(f.norm), c, f.short)
-    bllama.backend.ComputeBackend.matmul(mut g.x, mut g.scratch, file, bllama.weights.Matrix { batched, ..f.matrix }, starts, n)
+    llama.blood.backend.ComputeBackend.matmul(mut g.x, mut g.scratch, file, llama.blood.weights.Matrix { batched, ..f.matrix }, starts, n)
     for i in 0..n { add_bias(mut g.x.slice_mut(i * c.dim, (i + 1) * c.dim), file, .Some(f.bias)) }
 }
 
@@ -36,13 +36,13 @@ pub struct Taps { weights: Vec<f32>, bias: Vec<f32> }
 
 fn read_taps(file: [u8], info: gguf.Info, c: Config, l: u64) -> Taps fails { ModelError } {
     Taps {
-        weights: read_numbers(file, .Some(bllama.weights.norms(file, info, "blk.$l.ssm_conv1d.weight", TAPS, c.dim)?)),
-        bias: read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$l.ssm_conv1d.bias", c.dim)?)),
+        weights: read_numbers(file, .Some(llama.blood.weights.norms(file, info, "blk.$l.ssm_conv1d.weight", TAPS, c.dim)?)),
+        bias: read_numbers(file, .Some(llama.blood.weights.norm(file, info, "blk.$l.ssm_conv1d.bias", c.dim)?)),
     }
 }
 
 /// The second part of a layer whose network reads each token's neighbours too, so that it needs the whole text.
-fn tap_batch(mut groups: [Group], file: [u8], w: Layer, t: Taps, c: Config) needs { bllama.backend.ComputeBackend } {
+fn tap_batch(mut groups: [Group], file: [u8], w: Layer, t: Taps, c: Config) needs { llama.blood.backend.ComputeBackend } {
     let .Some(network) = w.network else { return }
     let dim = c.dim
     let all: Vec<f32> = []
@@ -71,13 +71,13 @@ fn tap_batch(mut groups: [Group], file: [u8], w: Layer, t: Taps, c: Config) need
 }
 
 /// Adds what the network makes of `mixed`.
-fn Group.feed_mixed(mut g: Group, file: [u8], network: Network, mixed: [f32], c: Config) needs { bllama.backend.ComputeBackend } {
+fn Group.feed_mixed(mut g: Group, file: [u8], network: Network, mixed: [f32], c: Config) needs { llama.blood.backend.ComputeBackend } {
     let (n, dim) = (g.count, c.dim)
     let up = zeros(n * network.hidden)
-    bllama.backend.ComputeBackend.matmul(mut up, mut g.scratch, file, network.up, mixed, n)
+    llama.blood.backend.ComputeBackend.matmul(mut up, mut g.scratch, file, network.up, mixed, n)
     for i in 0..n { add_bias(mut up.slice_mut(i * network.hidden, (i + 1) * network.hidden), file, network.up_bias) }
-    for v in mut up { v = bllama.backend.exact_gelu(v) }
-    bllama.backend.ComputeBackend.matmul(mut g.projected, mut g.scratch, file, network.down, up, n)
+    for v in mut up { v = llama.blood.backend.exact_gelu(v) }
+    llama.blood.backend.ComputeBackend.matmul(mut g.projected, mut g.scratch, file, network.down, up, n)
     for i in 0..n { add_bias(mut g.projected.slice_mut(i * dim, (i + 1) * dim), file, network.down_bias) }
     for i in 0..n * dim { g.x[i] += g.projected[i] }
 }

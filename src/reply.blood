@@ -1,7 +1,7 @@
 /// What a chat model said, taken from what it wrote: its reasoning, its content and its tool calls.
 ///
 /// Follows llama.cpp's mappers in `common/chat-peg-parser.cpp`, also for replies that aren't finished.
-namespace bllama.reply
+namespace llama.blood.reply
 
 @derive(Eq)
 pub struct Call { pub name: Vec<u8>, pub args: Vec<u8>, pub id: Vec<u8> }
@@ -27,7 +27,7 @@ pub fn Style.name(s: Style) -> str {
 }
 
 /// Makes a reply of what a parser found.
-pub fn Reply.of(p: bllama.peg.Parser, c: bllama.peg.Input, nodes: [u32], style: Style) -> Reply {
+pub fn Reply.of(p: llama.blood.peg.Parser, c: llama.blood.peg.Input, nodes: [u32], style: Style) -> Reply {
     if style == .Native {
         let m = Mapper { out: Reply.new(), state: .Closed, args: 0, quote: false, buffer: [], id: [] }
         for n in nodes { m.visit(p, c, n) }
@@ -75,11 +75,11 @@ fn without_space_after(text: [u8]) -> [u8] {
 
 /// What is inside the quotes of a JSON text.
 fn escaped(text: [u8]) -> Vec<u8> {
-    let quoted = std.bytes.of_str(bllama.json.quoted(std.text.from_utf8_lossy(text)))
+    let quoted = std.bytes.of_str(llama.blood.json.quoted(std.text.from_utf8_lossy(text)))
     quoted[1..quoted.len() - 1].to_vec()
 }
 
-fn Mapper.visit(mut m: Mapper, p: bllama.peg.Parser, c: bllama.peg.Input, id: u32) {
+fn Mapper.visit(mut m: Mapper, p: llama.blood.peg.Parser, c: llama.blood.peg.Input, id: u32) {
     let node = c.nodes[id.to_u64()]
     m.map(p.tag_of(node), c, node)
     for child in node.children { m.visit(p, c, child) }
@@ -105,7 +105,7 @@ fn Mapper.has_args(m: Mapper) -> bool {
     !m.buffer.is_empty()
 }
 
-fn Mapper.map(mut m: Mapper, tag: str, c: bllama.peg.Input, node: bllama.peg.Node) {
+fn Mapper.map(mut m: Mapper, tag: str, c: llama.blood.peg.Input, node: llama.blood.peg.Node) {
     match tag {
         "" => return,
         "reasoning" => m.out.reasoning.push_bytes(c.clean_text(node)),
@@ -122,7 +122,7 @@ fn Mapper.map(mut m: Mapper, tag: str, c: bllama.peg.Input, node: bllama.peg.Nod
     }
 }
 
-fn Mapper.map_call(mut m: Mapper, tag: str, c: bllama.peg.Input, node: bllama.peg.Node) {
+fn Mapper.map_call(mut m: Mapper, tag: str, c: llama.blood.peg.Input, node: llama.blood.peg.Node) {
     match tag {
         "tool-id" => {
             let clean = c.clean_text(node)
@@ -273,20 +273,20 @@ fn as_json(text: [u8]) -> Vec<u8> {
 
 // Gemma 4 and MiniMax M3, whose arguments are trees.
 
-fn visit(p: bllama.peg.Parser, c: bllama.peg.Input, mut out: Reply, id: u32, style: Style) {
+fn visit(p: llama.blood.peg.Parser, c: llama.blood.peg.Input, mut out: Reply, id: u32, style: Style) {
     let node = c.nodes[id.to_u64()]
     match p.tag_of(node) {
         "reasoning" => out.reasoning.push_bytes(c.clean_text(node)),
         "content" => out.content.push_bytes(c.clean_text(node)),
         "tool" => {
             let name = p.find_tag(c, id, "tool-name")
-            if name == bllama.peg.NONE { return }
+            if name == llama.blood.peg.NONE { return }
             if style == .MinimaxM3 {
                 out.calls.push(Call { name: c.text_of(c.nodes[name.to_u64()]).to_vec(), args: members(p, c, node, true, !node.partial), id: [] })
                 return
             }
             let args = p.find_tag(c, id, "tool-args")
-            if args == bllama.peg.NONE || c.nodes[name.to_u64()].partial { return }
+            if args == llama.blood.peg.NONE || c.nodes[name.to_u64()].partial { return }
             let call = Call { name: c.text_of(c.nodes[name.to_u64()]).to_vec(), args: [], id: [] }
             let children = c.nodes[args.to_u64()].children
             if !children.is_empty() { call.args = gemma(p, c, children[0]) }
@@ -297,7 +297,7 @@ fn visit(p: bllama.peg.Parser, c: bllama.peg.Input, mut out: Reply, id: u32, sty
 }
 
 /// The nearest nodes below that have the tag.
-fn collect(p: bllama.peg.Parser, c: bllama.peg.Input, node: bllama.peg.Node, tag: str, mut out: Vec<u32>) {
+fn collect(p: llama.blood.peg.Parser, c: llama.blood.peg.Input, node: llama.blood.peg.Node, tag: str, mut out: Vec<u32>) {
     for child in node.children {
         let below = c.nodes[child.to_u64()]
         if p.is_tag(below, tag) { out.push(child) } else { collect(p, c, below, tag, mut out) }
@@ -305,7 +305,7 @@ fn collect(p: bllama.peg.Parser, c: bllama.peg.Input, node: bllama.peg.Node, tag
 }
 
 /// A value in Gemma 4's own notation as JSON.
-fn gemma(p: bllama.peg.Parser, c: bllama.peg.Input, id: u32) -> Vec<u8> {
+fn gemma(p: llama.blood.peg.Parser, c: llama.blood.peg.Input, id: u32) -> Vec<u8> {
     let node = c.nodes[id.to_u64()]
     let out: Vec<u8> = []
     if node.start == node.end { return out }
@@ -328,7 +328,7 @@ fn gemma(p: bllama.peg.Parser, c: bllama.peg.Input, id: u32) -> Vec<u8> {
         "gemma4-dict-key" => {
             out.push('"')
             let name = p.find_tag(c, id, "gemma4-dict-key-name")
-            if name != bllama.peg.NONE { out.push_bytes(escaped(c.text_of(c.nodes[name.to_u64()]))) }
+            if name != llama.blood.peg.NONE { out.push_bytes(escaped(c.text_of(c.nodes[name.to_u64()]))) }
             if !node.partial { out.push_str("\":") }
         },
         "gemma4-dict" => {
@@ -347,7 +347,7 @@ fn gemma(p: bllama.peg.Parser, c: bllama.peg.Input, id: u32) -> Vec<u8> {
 }
 
 /// An object or a list of MiniMax M3 as JSON.
-fn members(p: bllama.peg.Parser, c: bllama.peg.Input, node: bllama.peg.Node, object: bool, closed: bool) -> Vec<u8> {
+fn members(p: llama.blood.peg.Parser, c: llama.blood.peg.Input, node: llama.blood.peg.Node, object: bool, closed: bool) -> Vec<u8> {
     let entries: Vec<u32> = []
     collect(p, c, node, if object { "tool-arg" } else { "tool-arg-item" }, mut entries)
     let out: Vec<u8> = [if object { '{' } else { '[' }]
@@ -356,7 +356,7 @@ fn members(p: bllama.peg.Parser, c: bllama.peg.Input, node: bllama.peg.Node, obj
         let text: Vec<u8> = []
         if object {
             let name = p.find_tag(c, id, "tool-arg-name")
-            if name == bllama.peg.NONE { continue }
+            if name == llama.blood.peg.NONE { continue }
             text.push('"')
             text.push_bytes(escaped(c.text_of(c.nodes[name.to_u64()])))
             text.push_str("\":")
@@ -371,7 +371,7 @@ fn members(p: bllama.peg.Parser, c: bllama.peg.Input, node: bllama.peg.Node, obj
 }
 
 /// The value in an entry of an object or a list of MiniMax M3.
-fn value(p: bllama.peg.Parser, c: bllama.peg.Input, entry: bllama.peg.Node) -> Vec<u8> {
+fn value(p: llama.blood.peg.Parser, c: llama.blood.peg.Input, entry: llama.blood.peg.Node) -> Vec<u8> {
     for id in entry.children {
         let node = c.nodes[id.to_u64()]
         match p.tag_of(node) {

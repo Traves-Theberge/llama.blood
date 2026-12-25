@@ -1,12 +1,12 @@
 /// Audio models: sound turned into vectors that a text model reads like tokens.
 ///
 /// The kind supported here is Whisper's encoder with the projector of Ultravox.
-namespace bllama.vision
+namespace llama.blood.vision
 
 const MOST_STACK: u64 = 64
 
 pub struct Listener {
-    pitches: bllama.sound.Pitches,
+    pitches: llama.blood.sound.Pitches,
     first: Dense, second: Dense, positions: Vec<f32>, tower: Tower,
     /// How many vectors in a row become one.
     stack: u64,
@@ -15,8 +15,8 @@ pub struct Listener {
     pub out_width: u64,
 }
 
-/// Reads the settings of an `mmproj` file, which `bllama.loader.open_vision` checked, and finds its tensors.
-pub fn Listener.load(file: [u8], info: gguf.Info, threads: u64) -> Listener fails { bllama.model.ModelError } {
+/// Reads the settings of an `mmproj` file, which `llama.blood.loader.open_vision` checked, and finds its tensors.
+pub fn Listener.load(file: [u8], info: gguf.Info, threads: u64) -> Listener fails { llama.blood.model.ModelError } {
     let kind = gguf.get_str(file, "clip.audio.projector_type") ?? (gguf.get_str(file, "clip.projector_type") ?? "")
     if !(gguf.get_bool(file, "clip.has_audio_encoder") ?? false) || kind != "ultravox" { fail .Unsupported }
     let count = setting(file, "audio", "num_mel_bins")?
@@ -34,8 +34,8 @@ pub fn Listener.load(file: [u8], info: gguf.Info, threads: u64) -> Listener fail
     let (gated, out_width) = (gate.dims[1], end.dims[1])
     if gated % 2 != 0 { fail .BadShape }
     Listener {
-        pitches: bllama.sound.Pitches.new(count), first, second,
-        positions: numbers(file, info, "a.position_embd.weight", width, bllama.sound.MOMENTS / 2)?,
+        pitches: llama.blood.sound.Pitches.new(count), first, second,
+        positions: numbers(file, info, "a.position_embd.weight", width, llama.blood.sound.MOMENTS / 2)?,
         tower, stack,
         before: numbers(file, info, "mm.a.norm_pre.weight", width * stack, 1)?,
         wide: plain(file, info, "mm.a.mlp.1.weight", width * stack, gated)?,
@@ -46,15 +46,15 @@ pub fn Listener.load(file: [u8], info: gguf.Info, threads: u64) -> Listener fail
 }
 
 /// How many vectors each piece of sound turns into. A last one that is only partly full is left out.
-pub fn Listener.vectors(l: Listener) -> u64 { (bllama.sound.MOMENTS + l.stack - 1) / l.stack / 2 }
+pub fn Listener.vectors(l: Listener) -> u64 { (llama.blood.sound.MOMENTS + l.stack - 1) / l.stack / 2 }
 
 /// The pieces of 30 seconds that a sound is cut into.
 pub fn Listener.pieces(l: Listener, sound: [f32]) -> Vec<Vec<f32>> { l.pitches.of(sound) }
 
 /// Turns one of `pieces` into vectors for the text model. `file` is what the listener was opened with.
-pub fn Listener.encode(l: Listener, file: [u8], piece: [f32]) -> Vec<f32> needs { std.tasks.Tasks, bllama.backend.ComputeBackend } {
+pub fn Listener.encode(l: Listener, file: [u8], piece: [f32]) -> Vec<f32> needs { std.tasks.Tasks, llama.blood.backend.ComputeBackend } {
     let t = l.tower
-    let (moments, count) = (bllama.sound.MOMENTS, l.pitches.count)
+    let (moments, count) = (llama.blood.sound.MOMENTS, l.pitches.count)
     let turned: Vec<f32> = Vec.with_capacity(piece.len())
     for m in 0..moments { for p in 0..count { turned.push(piece[p * moments + m]) } }
     let y = t.apply(file, l.first, neighbours(turned, count, 1))
@@ -73,7 +73,7 @@ pub fn Listener.encode(l: Listener, file: [u8], piece: [f32]) -> Vec<f32> needs 
     for i in 0..gated.len() / l.wide.rows {
         // The second half opens and closes the first.
         let gate = gated[(i * 2 + 1) * half..(i * 2 + 2) * half].to_vec()
-        bllama.backend.gate_silu(mut gate, gated[i * 2 * half..(i * 2 + 1) * half])
+        llama.blood.backend.gate_silu(mut gate, gated[i * 2 * half..(i * 2 + 1) * half])
         rescale(mut gate, l.middle)
         for v in gate { kept.push(v) }
     }

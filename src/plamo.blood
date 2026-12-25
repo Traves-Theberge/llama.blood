@@ -2,7 +2,7 @@
 ///
 /// PLaMo's splits a text into the tokens whose scores add up to the most, like `llm_tokenizer_plamo2` in llama.cpp, which finds the tokens
 /// at each place with a table instead. RWKV's always takes the longest token.
-namespace bllama.plamo
+namespace llama.blood.plamo
 
 /// What a character that no token covers scores, in ten-thousandths, and the score that stands for none.
 const UNKNOWN: i64 = -10000000
@@ -12,7 +12,7 @@ const NONE: i64 = -20000000
 const NO_TOKEN: u32 = 4294967295
 
 pub struct Plamo {
-    tokens: bllama.unigram.Prefixes,
+    tokens: llama.blood.unigram.Prefixes,
     /// By token, in ten-thousandths.
     scores: Vec<i64>,
     /// The token for each byte.
@@ -41,7 +41,7 @@ pub fn Plamo.new(pieces: [str], scores: [f32], is_byte: [bool], cuts: bool) -> s
     }
     // llama.cpp takes token 0 for a missing one.
     for id in bytes { if id == NO_TOKEN || id == 0 { return .None } }
-    .Some(Plamo { tokens: bllama.unigram.Prefixes.new(pieces, move all), scores: rounded, bytes, cuts })
+    .Some(Plamo { tokens: llama.blood.unigram.Prefixes.new(pieces, move all), scores: rounded, bytes, cuts })
 }
 
 /// C's `round`, which moves halves away from 0.
@@ -108,7 +108,7 @@ fn parts(codes: [u32]) -> Vec<bool> {
             continue
         }
         let j = i + 8
-        while j < n && j - (i + 8) < 64 && codes[j] != 124 && (codes[j] < 0x1C || codes[j] > 0x1F) && bllama.unicode.kind_of(codes[j]) != bllama.unicode.SPACE { j += 1 }
+        while j < n && j - (i + 8) < 64 && codes[j] != 124 && (codes[j] < 0x1C || codes[j] > 0x1F) && llama.blood.unicode.kind_of(codes[j]) != llama.blood.unicode.SPACE { j += 1 }
         if j + 1 < n && codes[j] == 124 && codes[j + 1] == 62 {
             cuts[i] = true
             cuts[j + 2] = true
@@ -164,7 +164,7 @@ fn Plamo.split(p: Plamo, pieces: [str], codes: [u32], starts: [u64], text: [u8],
 }
 
 /// RWKV's vocabulary. Its tokens can have any bytes, so each stands here as the character with its number.
-pub struct Longest { tokens: bllama.unigram.Prefixes, spelled: Vec<str> }
+pub struct Longest { tokens: llama.blood.unigram.Prefixes, spelled: Vec<str> }
 
 /// `None` if a byte has no token, with which llama.cpp never stops.
 pub fn Longest.new(pieces: [str]) -> std.Option<Longest> {
@@ -178,7 +178,7 @@ pub fn Longest.new(pieces: [str]) -> std.Option<Longest> {
         spelled.push(as_text(bytes))
     }
     if single.contains(false) { return .None }
-    let tokens = bllama.unigram.Prefixes.new(spelled, move ids)
+    let tokens = llama.blood.unigram.Prefixes.new(spelled, move ids)
     .Some(Longest { tokens, spelled })
 }
 

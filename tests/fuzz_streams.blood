@@ -1,5 +1,5 @@
 /// Whole models that keep several streams of vectors for each token: DeepSeek 4 and 4.1, Hunyuan 4, Xing 4, GLM 5 Next and Qwen 4.
-namespace bllama.fuzz_files
+namespace llama.blood.fuzz_files
 
 pub const STREAMED: [str; 6] = ["deepseek4", "deepseek41", "hy_v4", "xing4_0", "glm5-next", "qwen4exp"]
 
@@ -42,7 +42,7 @@ fn Draft.several(mut d: Draft, mut t: std.Tape, l: u64, b: Basis, joined: bool, 
     let kind = kinds[t.pick(kinds.len())]
     if joined { d.stack(mut t, "$n.ffn_gate_up_exps.weight", b.dim, 2 * b.small, b.experts, kind) }
     else { for part in ["gate", "up"] { d.stack(mut t, "$n.ffn_${part}_exps.weight", b.dim, b.small, b.experts, kind) } }
-    d.stack(mut t, "$n.ffn_down_exps.weight", b.small, b.dim, b.experts, bllama.quant.F16)
+    d.stack(mut t, "$n.ffn_down_exps.weight", b.small, b.dim, b.experts, llama.blood.quant.F16)
     for part in ["gate", "up"] { d.weights(mut t, "$n.ffn_${part}_shexp.weight", b.dim, b.shared, kinds) }
     d.weights(mut t, "$n.ffn_down_shexp.weight", b.shared, b.dim, kinds)
 }
@@ -50,8 +50,8 @@ fn Draft.several(mut d: Draft, mut t: std.Tape, l: u64, b: Basis, joined: bool, 
 /// Adds what mixes streams.
 fn Draft.mixer(mut d: Draft, mut t: std.Tape, name: str, wide: u64, rows: u64, scales: u64, kinds: [u32]) {
     d.weights(mut t, "${name}_fn.weight", wide, rows, kinds)
-    d.tensor(mut t, "${name}_base.weight", rows, 1, bllama.quant.F32)
-    d.tensor(mut t, "${name}_scale.weight", scales, 1, bllama.quant.F32)
+    d.tensor(mut t, "${name}_base.weight", rows, 1, llama.blood.quant.F32)
+    d.tensor(mut t, "${name}_scale.weight", scales, 1, llama.blood.quant.F32)
 }
 
 /// Adds the settings and the table for vectors of the last tokens, and returns how many hashes there are of them. Those of all tokens make up a
@@ -79,7 +79,7 @@ fn Draft.hashes(mut d: Draft, mut t: std.Tape, a: str, layers: [u64], longest: u
 
 fn Draft.streams(mut d: Draft, mut t: std.Tape, a: str, vocab: u64) {
     let blocky = t.pick(4) == 3
-    let kinds: Vec<u32> = if blocky { [bllama.quant.F32, bllama.quant.Q8_0, bllama.quant.Q4_0] } else { [bllama.quant.F32, bllama.quant.F16] }
+    let kinds: Vec<u32> = if blocky { [llama.blood.quant.F32, llama.blood.quant.Q8_0, llama.blood.quant.Q4_0] } else { [llama.blood.quant.F32, llama.blood.quant.F16] }
     let b = d.basis(mut t, a, vocab, blocky, kinds)
     if a == "qwen4exp" { d.qwen4(mut t, a, b, blocky, kinds) }
     else if a.starts_with("deepseek") { d.pressed(mut t, a, b, vocab, kinds) }
@@ -88,7 +88,7 @@ fn Draft.streams(mut d: Draft, mut t: std.Tape, a: str, vocab: u64) {
 
 /// Hunyuan 4, Xing 4 and GLM 5 Next.
 fn Draft.mixed(mut d: Draft, mut t: std.Tape, a: str, b: Basis, blocky: bool, kinds: [u32]) {
-    let plain: Vec<u32> = [bllama.quant.F32, bllama.quant.F16]
+    let plain: Vec<u32> = [llama.blood.quant.F32, llama.blood.quant.F16]
     let (hunyuan, glm) = (a == "hy_v4", a == "glm5-next")
     let turned: u64 = if glm { 0 } else { 2 * (1 + t.pick(2)) }
     let (rank, short, value) = (if blocky { 32u64 } else { 1 + t.pick(9) }, if blocky { 32u64 } else { 1 + t.pick(9) }, if blocky { 32u64 } else { 1 + t.pick(6) })
@@ -139,7 +139,7 @@ fn Draft.mixed(mut d: Draft, mut t: std.Tape, a: str, b: Basis, blocky: bool, ki
         if keeps[l] {
             let inner = size * heads
             for part in ["q", "k", "v"] {
-                d.stack(mut t, "$n.ssm_conv1d_$part.weight", kernel, 1, inner, bllama.quant.F32)
+                d.stack(mut t, "$n.ssm_conv1d_$part.weight", kernel, 1, inner, llama.blood.quant.F32)
                 d.weights(mut t, "$n.attn_$part.weight", dim, inner, kinds)
             }
             for part in ["f", "g"] {
@@ -147,8 +147,8 @@ fn Draft.mixed(mut d: Draft, mut t: std.Tape, a: str, b: Basis, blocky: bool, ki
                 d.weights(mut t, "$n.ssm_${part}_b.weight", size, inner, kinds)
             }
             d.weights(mut t, "$n.ssm_beta.weight", dim, heads, kinds)
-            d.tensor(mut t, "$n.ssm_dt.bias", inner, 1, bllama.quant.F32)
-            d.tensor(mut t, "$n.ssm_a", heads, 1, bllama.quant.F32)
+            d.tensor(mut t, "$n.ssm_dt.bias", inner, 1, llama.blood.quant.F32)
+            d.tensor(mut t, "$n.ssm_a", heads, 1, llama.blood.quant.F32)
             d.norm(mut t, "$n.ssm_norm", size, false)
             d.weights(mut t, "$n.attn_output.weight", inner, dim, plain)
         } else {
@@ -158,12 +158,12 @@ fn Draft.mixed(mut d: Draft, mut t: std.Tape, a: str, b: Basis, blocky: bool, ki
             d.weights(mut t, "$n.attn_q_b.weight", short, heads * query, kinds)
             d.weights(mut t, "$n.attn_kv_a_mqa.weight", dim, rank + turned, kinds)
             d.norm(mut t, "$n.attn_kv_a_norm", rank, false)
-            d.stack(mut t, "$n.attn_k_b.weight", still, rank, heads, bllama.quant.F16)
-            d.stack(mut t, "$n.attn_v_b.weight", rank, value, heads, bllama.quant.F32)
+            d.stack(mut t, "$n.attn_k_b.weight", still, rank, heads, llama.blood.quant.F16)
+            d.stack(mut t, "$n.attn_v_b.weight", rank, value, heads, llama.blood.quant.F32)
             d.weights(mut t, "$n.attn_output.weight", heads * value, dim, plain)
             if hunyuan {
                 d.weights(mut t, "$n.attn_gate.weight", dim, heads * value, kinds)
-                d.tensor(mut t, "$n.attn_sinks.weight", heads, 1, bllama.quant.F32)
+                d.tensor(mut t, "$n.attn_sinks.weight", heads, 1, llama.blood.quant.F32)
             }
             if indexed && owns[l] != 0 {
                 d.weights(mut t, "$n.indexer.attn_q_b.weight", short, asks * long, kinds)
@@ -172,7 +172,7 @@ fn Draft.mixed(mut d: Draft, mut t: std.Tape, a: str, b: Basis, blocky: bool, ki
                 d.weights(mut t, "$n.indexer.proj.weight", dim, asks, kinds)
                 if glm {
                     d.weights(mut t, "$n.indexer_compressor_gate.weight", dim, long, kinds)
-                    d.tensor(mut t, "$n.indexer_compressor_ape.weight", long, pool, bllama.quant.F32)
+                    d.tensor(mut t, "$n.indexer_compressor_ape.weight", long, pool, llama.blood.quant.F32)
                 }
             }
         }
@@ -180,7 +180,7 @@ fn Draft.mixed(mut d: Draft, mut t: std.Tape, a: str, b: Basis, blocky: bool, ki
             for part in ["gate", "up"] { d.weights(mut t, "$n.ffn_$part.weight", dim, b.hidden, kinds) }
             d.weights(mut t, "$n.ffn_down.weight", b.hidden, dim, kinds)
         } else {
-            if t.bool() { d.tensor(mut t, "$n.exp_probs_b.bias", b.experts, 1, bllama.quant.F32) }
+            if t.bool() { d.tensor(mut t, "$n.exp_probs_b.bias", b.experts, 1, llama.blood.quant.F32) }
             let joined = a == "xing4_0" && t.bool()
             d.several(mut t, l, b, joined, kinds)
         }
@@ -190,7 +190,7 @@ fn Draft.mixed(mut d: Draft, mut t: std.Tape, a: str, b: Basis, blocky: bool, ki
 /// Adds one of what mixes the streams of a Qwen 4.
 fn Draft.low(mut d: Draft, mut t: std.Tape, name: str, sizes: (u64, u64, u64), writes: bool, kinds: [u32]) {
     let (dim, count, low) = sizes
-    d.tensor(mut t, "${name}_norm.weight", dim, count, bllama.quant.F32)
+    d.tensor(mut t, "${name}_norm.weight", dim, count, llama.blood.quant.F32)
     d.weights(mut t, "${name}_up.weight", low, count * dim, kinds)
     if writes && t.bool() {
         d.weights(mut t, "${name}_down_inject.weight", count * dim, low + count, kinds)
@@ -201,7 +201,7 @@ fn Draft.low(mut d: Draft, mut t: std.Tape, name: str, sizes: (u64, u64, u64), w
 }
 
 fn Draft.qwen4(mut d: Draft, mut t: std.Tape, a: str, b: Basis, blocky: bool, kinds: [u32]) {
-    let plain: Vec<u32> = [bllama.quant.F32, bllama.quant.F16]
+    let plain: Vec<u32> = [llama.blood.quant.F32, llama.blood.quant.F16]
     let (dim, count, low) = (b.dim, 2 + t.pick(3), if blocky { 32u64 } else { 1 + t.pick(9) })
     let sizes = (dim, count, low)
     let (head, own) = (2 * (1 + t.pick(4)), b.heads >> t.pick(2))
@@ -239,10 +239,10 @@ fn Draft.qwen4(mut d: Draft, mut t: std.Tape, a: str, b: Basis, blocky: bool, ki
         d.hashes(mut t, a, [0], longest, each, dim / ((longest - 1) * each), if whole { kinds.to_vec() } else { plain.clone() })
         let made: Vec<(str, u64)> = [("ple.conv_kernel", taps), ("ple.eos_token_id", 1), ("ple.image_token_id", t.pick(3))]
         d.set_all(mut t, a, made)
-        if t.bool() { d.tensor(mut t, "per_layer_token_embd.scale", 1, 1, bllama.quant.F32) }
+        if t.bool() { d.tensor(mut t, "per_layer_token_embd.scale", 1, 1, llama.blood.quant.F32) }
         d.weights(mut t, "blk.0.ple_key.weight", dim, count * dim, kinds)
         d.weights(mut t, "blk.0.ple_value.weight", dim, dim, kinds)
-        for part in ["key", "query", "conv"] { d.tensor(mut t, "blk.0.ple_norm_$part.weight", dim, count, bllama.quant.F32) }
+        for part in ["key", "query", "conv"] { d.tensor(mut t, "blk.0.ple_norm_$part.weight", dim, count, llama.blood.quant.F32) }
         d.weights(mut t, "blk.0.ple_conv1d.weight", taps, count * dim, plain)
     }
     for l in 0..b.layers {
@@ -258,9 +258,9 @@ fn Draft.qwen4(mut d: Draft, mut t: std.Tape, a: str, b: Basis, blocky: bool, ki
             }
             if t.bool() { d.weights(mut t, "$n.ssm_beta_alpha.weight", dim, 2 * heads, kinds) }
             else { for part in ["alpha", "beta"] { d.weights(mut t, "$n.ssm_$part.weight", dim, heads, kinds) } }
-            d.tensor(mut t, "$n.ssm_conv1d.weight", kernel, wide, bllama.quant.F32)
-            d.tensor(mut t, "$n.ssm_dt.bias", heads, 1, bllama.quant.F32)
-            d.tensor(mut t, "$n.ssm_a", heads, 1, bllama.quant.F32)
+            d.tensor(mut t, "$n.ssm_conv1d.weight", kernel, wide, llama.blood.quant.F32)
+            d.tensor(mut t, "$n.ssm_dt.bias", heads, 1, llama.blood.quant.F32)
+            d.tensor(mut t, "$n.ssm_a", heads, 1, llama.blood.quant.F32)
             d.norm(mut t, "$n.ssm_norm", size, false)
             d.weights(mut t, "$n.ssm_out.weight", inner, dim, plain)
         } else {
@@ -281,7 +281,7 @@ fn Draft.qwen4(mut d: Draft, mut t: std.Tape, a: str, b: Basis, blocky: bool, ki
 
 /// DeepSeek 4 and 4.1.
 fn Draft.pressed(mut d: Draft, mut t: std.Tape, a: str, b: Basis, vocab: u64, kinds: [u32]) {
-    let plain: Vec<u32> = [bllama.quant.F32, bllama.quant.F16]
+    let plain: Vec<u32> = [llama.blood.quant.F32, llama.blood.quant.F16]
     let newer = a == "deepseek41"
     let (dim, heads, turned) = (b.dim, b.heads, 2 * (1 + t.pick(2)))
     let head = turned + 2 * t.pick(4)
@@ -331,7 +331,7 @@ fn Draft.pressed(mut d: Draft, mut t: std.Tape, a: str, b: Basis, vocab: u64, ki
         d.weights(mut t, "$n.attn_q_b.weight", short, heads * head, kinds)
         d.weights(mut t, "$n.attn_kv.weight", dim, head, kinds)
         d.norm(mut t, "$n.attn_kv_a_norm", head, false)
-        d.tensor(mut t, "$n.attn_sinks.weight", heads, 1, bllama.quant.F32)
+        d.tensor(mut t, "$n.attn_sinks.weight", heads, 1, llama.blood.quant.F32)
         d.weights(mut t, "$n.attn_output_a.weight", heads * head / groups, rank * groups, plain)
         d.weights(mut t, "$n.attn_output_b.weight", rank * groups, dim, plain)
         if newer {
@@ -343,14 +343,14 @@ fn Draft.pressed(mut d: Draft, mut t: std.Tape, a: str, b: Basis, vocab: u64, ki
                 d.norm(mut t, "$n.indexer.k_norm", size, false)
                 if recalls {
                     d.weights(mut t, "$n.engram_kv.weight", (longest - 1) * each * wide, 5 * dim, plain)
-                    d.tensor(mut t, "$n.engram_gate.weight", dim, 4, bllama.quant.F32)
+                    d.tensor(mut t, "$n.engram_gate.weight", dim, 4, llama.blood.quant.F32)
                 }
             }
         } else if r != 0 {
             for (name, long, own) in [("attn_compressor", if r == 4 { 2 * head } else { head }, head), ("indexer_compressor", 2 * size, size)] {
                 if name == "indexer_compressor" && r != 4 { continue }
                 for part in ["kv", "gate"] { d.weights(mut t, "$n.${name}_$part.weight", dim, long, kinds) }
-                d.tensor(mut t, "$n.${name}_ape.weight", long, r, bllama.quant.F32)
+                d.tensor(mut t, "$n.${name}_ape.weight", long, r, llama.blood.quant.F32)
                 d.norm(mut t, "$n.${name}_norm", own, false)
             }
         }
@@ -358,7 +358,7 @@ fn Draft.pressed(mut d: Draft, mut t: std.Tape, a: str, b: Basis, vocab: u64, ki
             d.weights(mut t, "$n.indexer.attn_q_b.weight", short, asks * size, kinds)
             d.weights(mut t, "$n.indexer.proj.weight", dim, asks, kinds)
         }
-        d.tensor(mut t, "$n.exp_probs_b.bias", b.experts, 1, bllama.quant.F32)
+        d.tensor(mut t, "$n.exp_probs_b.bias", b.experts, 1, llama.blood.quant.F32)
         d.several(mut t, l, b, false, kinds)
     }
 }

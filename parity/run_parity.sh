@@ -16,14 +16,14 @@ if [[ -z "${PYTHON}" ]]; then
   exit 1
 fi
 
-echo "==> [1/3] Running bllama_parity.py self-test (7 suites)..."
-"${PYTHON}" parity/bllama_parity.py self-test
+echo "==> [1/3] Running llama_blood_parity.py self-test (7 suites)..."
+"${PYTHON}" parity/llama_blood_parity.py self-test
 
 echo "==> [2/3] Inspecting synthetic GGUF v3 fixture..."
-"${PYTHON}" parity/bllama_parity.py inspect-gguf parity/fixtures/synthetic_valid.gguf >/dev/null
+"${PYTHON}" parity/llama_blood_parity.py inspect-gguf parity/fixtures/synthetic_valid.gguf >/dev/null
 echo "    OK: synthetic_valid.gguf passed header, alignment, and bounds checks."
 
 echo "==> [3/3] Checking fixtures against freshly generated data..."
-"${PYTHON}" parity/bllama_parity.py check-fixtures
+"${PYTHON}" parity/llama_blood_parity.py check-fixtures
 
 echo "Baseline parity checks PASSED."

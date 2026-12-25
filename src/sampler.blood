@@ -2,7 +2,7 @@
 ///
 /// Follows llama.cpp's samplers, in the same order and with the same rounding, so the same seed
 /// and logits give the same token. That includes the order of equal logits, which `gnu_sort` decides.
-namespace bllama.sampler
+namespace llama.blood.sampler
 
 @derive(std.Json)
 pub struct Settings {
@@ -140,8 +140,8 @@ pub struct Sampler {
     /// What ends a sequence for the DRY penalty; empty when that is off.
     priv breaks: Map<u32, Vec<Vec<u32>>>,
     /// One for each XTC step.
-    priv xtc_random: Vec<bllama.mt19937.Random>,
-    priv random: bllama.mt19937.Random,
+    priv xtc_random: Vec<llama.blood.mt19937.Random>,
+    priv random: llama.blood.mt19937.Random,
     /// Mirostat's running limit on surprise.
     priv mu: f32,
     /// The tokens still in the running at the last draw.
@@ -157,9 +157,9 @@ pub struct Sampler {
     priv texts: Vec<Vec<u8>>,
     priv ends: Vec<u32>,
     /// What the tokens picked by `pick_allowed` must follow.
-    pub grammar: std.Option<bllama.grammar.Grammar>,
+    pub grammar: std.Option<llama.blood.grammar.Grammar>,
     /// How long the model may think. While it thinks, a grammar that waits for its start is not looked at.
-    pub budget: std.Option<bllama.budget.Budget>,
+    pub budget: std.Option<llama.blood.budget.Budget>,
     /// Whether `grammar` is one that waits, or waited, for its start.
     pub lazy: bool,
     /// Added to the logits of tokens before anything else.
@@ -168,14 +168,14 @@ pub struct Sampler {
     pub weigh: bool,
 }
 
-pub fn Sampler.new(s: Settings, t: bllama.tokenizer.Tokenizer) -> Sampler fails { SettingsError } { Sampler.with(s, Chain.standard(), t)? }
+pub fn Sampler.new(s: Settings, t: llama.blood.tokenizer.Tokenizer) -> Sampler fails { SettingsError } { Sampler.with(s, Chain.standard(), t)? }
 
 /// A sampler that takes other steps than the usual ones. Mirostat ignores them.
-pub fn Sampler.with(s: Settings, chain: Chain, t: bllama.tokenizer.Tokenizer) -> Sampler fails { SettingsError } {
+pub fn Sampler.with(s: Settings, chain: Chain, t: llama.blood.tokenizer.Tokenizer) -> Sampler fails { SettingsError } {
     s.check()?
     let breaks: Map<u32, Vec<Vec<u32>>> = if s.dry_multiplier != 0.0 && chain.steps.contains(.Dry) { t.sequence_breaks(chain.breakers) } else { Map.new() }
-    let xtc_random: Vec<bllama.mt19937.Random> = []
-    for step in chain.steps { if step == .Xtc { xtc_random.push(bllama.mt19937.Random.new(s.seed)) } }
+    let xtc_random: Vec<llama.blood.mt19937.Random> = []
+    for step in chain.steps { if step == .Xtc { xtc_random.push(llama.blood.mt19937.Random.new(s.seed)) } }
     let texts: Vec<Vec<u8>> = []
     if chain.steps.contains(.Infill) {
         for id in 0..t.count() {
@@ -188,7 +188,7 @@ pub fn Sampler.with(s: Settings, chain: Chain, t: bllama.tokenizer.Tokenizer) ->
     let biases: Vec<(u32, f32)> = []
     for id in t.suppressed { biases.push((id, std.f32.NEG_INFINITY)) }
     Sampler {
-        settings: s.clone(), chain: chain.clone(), history: [], breaks, xtc_random, random: bllama.mt19937.Random.new(s.seed),
+        settings: s.clone(), chain: chain.clone(), history: [], breaks, xtc_random, random: llama.blood.mt19937.Random.new(s.seed),
         mu: 2.0 * s.mirostat_tau, candidates: [], sorted: false, whole: false,
         adaptive: (chain.adaptive_target / (1.0 - chain.adaptive_decay), weight, .None), texts, ends: t.ends.clone(),
         grammar: .None, budget: .None, lazy: false, biases, weigh: false,
@@ -197,8 +197,8 @@ pub fn Sampler.with(s: Settings, chain: Chain, t: bllama.tokenizer.Tokenizer) ->
 
 /// Records a token of the prompt, for the penalties. `pick` records its own choice.
 pub fn Sampler.reseed(mut s: Sampler, seed: u32) {
-    for r in mut s.xtc_random { r = bllama.mt19937.Random.new(seed) }
-    s.random = bllama.mt19937.Random.new(seed)
+    for r in mut s.xtc_random { r = llama.blood.mt19937.Random.new(seed) }
+    s.random = llama.blood.mt19937.Random.new(seed)
 }
 
 pub fn Sampler.accept(mut s: Sampler, id: u32) { s.history.push(id) }
@@ -223,8 +223,8 @@ fn Sampler.keep(mut s: Sampler, id: u32) {
 
 /// `pick`, but only among the tokens that `grammar` and `budget` allow. Like llama.cpp, this first tries a
 /// token without looking at the grammar, and picks again if it does not fit.
-pub fn Sampler.pick_allowed(mut s: Sampler, t: bllama.tokenizer.Tokenizer, logits: [f32]) -> u32
-fails { bllama.grammar.GrammarError } {
+pub fn Sampler.pick_allowed(mut s: Sampler, t: llama.blood.tokenizer.Tokenizer, logits: [f32]) -> u32
+fails { llama.blood.grammar.GrammarError } {
     s.load_allowed(logits)
     let id = s.choose()
     let strict = s.budget.is_none() || s.budget is .Some(b) && b.is_idle()
@@ -255,7 +255,7 @@ fails { bllama.grammar.GrammarError } {
 }
 
 /// Tells the budget about a token.
-pub fn Sampler.think(mut s: Sampler, t: bllama.tokenizer.Tokenizer, id: u32) {
+pub fn Sampler.think(mut s: Sampler, t: llama.blood.tokenizer.Tokenizer, id: u32) {
     if std.mem.replace(mut s.budget, .None) is .Some(b) {
         let piece = std.bytes.Bytes.new()
         let _ = try { t.push_piece(id, mut piece)? }
@@ -395,7 +395,7 @@ fn Sampler.softmax(mut s: Sampler) {
     let high = s.candidates[s.likeliest()].logit
     let sum: f32 = 0.0
     for c in mut s.candidates {
-        c.p = bllama.mathf.libm_exp(c.logit - high)
+        c.p = llama.blood.mathf.libm_exp(c.logit - high)
         sum += c.p
     }
     for c in mut s.candidates { c.p /= sum }
@@ -504,7 +504,7 @@ fn Sampler.penalize_sequences(mut s: Sampler) {
     let places = s.places(s.history[end - count..])
     let base = s.settings.dry_base
     // Keeps the power below the largest F32.
-    let most = if base > 1.000001 { (88.72284 / bllama.mathf.log(base)).to_u64() } else { 0 }
+    let most = if base > 1.000001 { (88.72284 / llama.blood.mathf.log(base)).to_u64() } else { 0 }
     for k in 1..count {
         let id = s.history[end - k]
         let .Some(length) = longest.remove(id) else { continue }
@@ -563,10 +563,10 @@ fn Sampler.keep_typical(mut s: Sampler) {
     s.softmax()
     let entropy: f32 = 0.0
     // A probability of 0 makes this NaN, and then the scores as well.
-    for c in s.candidates { entropy += -c.p * bllama.mathf.log(c.p) }
+    for c in s.candidates { entropy += -c.p * llama.blood.mathf.log(c.p) }
     let order: Vec<Keyed> = []
     for i in 0..s.candidates.len() {
-        order.push(Keyed { key: std.f32.abs(-bllama.mathf.log(s.candidates[i].p) - entropy), at: i })
+        order.push(Keyed { key: std.f32.abs(-llama.blood.mathf.log(s.candidates[i].p) - entropy), at: i })
     }
     gnu_sort(mut order, 0, order.len())
     let kept: Vec<Candidate> = []
@@ -614,7 +614,7 @@ fn reach(all: [Candidate], p: f32, least: u64) -> std.Option<u64> {
 fn Sampler.keep_min_p(mut s: Sampler) {
     if s.settings.min_p <= 0.0 { return }
     let least = std.num.max(s.chain.min_keep, 1)
-    let below = bllama.mathf.log(s.settings.min_p)
+    let below = llama.blood.mathf.log(s.settings.min_p)
     if !s.sorted {
         let lowest = s.candidates[s.likeliest()].logit + below
         let kept: Vec<Candidate> = []
@@ -656,14 +656,14 @@ fn Sampler.vary_temperature(mut s: Sampler) {
     if s.candidates.len() <= 1 { return }
     let low = std.f32.max(0.0, s.settings.temp - range)
     let high = s.settings.temp + range
-    let most = -bllama.mathf.log(1.0 / s.candidates.len().to_f32())
+    let most = -llama.blood.mathf.log(1.0 / s.candidates.len().to_f32())
     s.sort()
     s.softmax()
     let entropy: f32 = 0.0
     for c in s.candidates {
-        if c.p > 0.0 { entropy -= c.p * bllama.mathf.log(c.p) }
+        if c.p > 0.0 { entropy -= c.p * llama.blood.mathf.log(c.p) }
     }
-    s.apply_temperature(low + (high - low) * bllama.mathf.pow(entropy / most, s.settings.dynatemp_exponent))
+    s.apply_temperature(low + (high - low) * llama.blood.mathf.pow(entropy / most, s.settings.dynatemp_exponent))
 }
 
 fn Sampler.apply_temperature(mut s: Sampler, temp: f32) {
@@ -762,7 +762,7 @@ fn Sampler.draw(mut s: Sampler) -> u64 {
     let high = s.candidates[s.likeliest()].logit
     let sum: f64 = 0.0
     for c in mut s.candidates {
-        c.p = bllama.mathf.libm_exp(c.logit - high)
+        c.p = llama.blood.mathf.libm_exp(c.logit - high)
         sum += c.p.to_f64()
     }
     let target = sum * s.random.next_f64()
@@ -811,7 +811,7 @@ pub fn plain_odds(logits: [f32], id: u32, n: u64) -> Odds {
     // The order of the additions, and with it the rounding, comes from the sort.
     let sum: f32 = 0.0
     for k in mut all {
-        k.key = bllama.mathf.libm_exp(-k.key - high)
+        k.key = llama.blood.mathf.libm_exp(-k.key - high)
         sum += k.key
     }
     let out = Odds { p: 1.0, top: [] }
@@ -953,16 +953,16 @@ fn Sampler.mirostat_v1(mut s: Sampler, vocab: u64) -> u64 {
     let products: f32 = 0.0
     let squares: f32 = 0.0
     for i in 0..std.num.min(99u64, s.candidates.len() - 1) {
-        let t = bllama.mathf.log((i + 2).to_f32() / (i + 1).to_f32())
-        let b = bllama.mathf.log(s.candidates[i].p / s.candidates[i + 1].p)
+        let t = llama.blood.mathf.log((i + 2).to_f32() / (i + 1).to_f32())
+        let b = llama.blood.mathf.log(s.candidates[i].p / s.candidates[i + 1].p)
         products += t * b
         squares += t * t
     }
     let slope = products / squares
     let epsilon = slope - 1.0
-    let top = epsilon * bllama.mathf.pow(2.0, s.mu)
-    let bottom = 1.0 - bllama.mathf.pow(vocab.to_f32(), -epsilon)
-    let k = bllama.mathf.pow(top / bottom, 1.0 / slope)
+    let top = epsilon * llama.blood.mathf.pow(2.0, s.mu)
+    let bottom = 1.0 - llama.blood.mathf.pow(vocab.to_f32(), -epsilon)
+    let k = llama.blood.mathf.pow(top / bottom, 1.0 / slope)
     // Out of range counts as 1, as it does for llama.cpp on x86.
     let keep: u64 = if k >= 1.0 && k < 2147483648.0 { k.to_u64() } else { 1 }
     s.candidates.truncate(keep)
@@ -974,7 +974,7 @@ fn Sampler.mirostat_v2(mut s: Sampler) -> u64 {
     s.sort()
     s.softmax()
     let keep: u64 = 0
-    while keep < s.candidates.len() && !(-bllama.mathf.log2(s.candidates[keep].p) > s.mu) { keep += 1 }
+    while keep < s.candidates.len() && !(-llama.blood.mathf.log2(s.candidates[keep].p) > s.mu) { keep += 1 }
     s.candidates.truncate(std.num.max(1u64, keep))
     s.softmax()
     s.learn()
@@ -983,7 +983,7 @@ fn Sampler.mirostat_v2(mut s: Sampler) -> u64 {
 /// Mirostat's draw. Moves the limit toward the wanted average surprise.
 fn Sampler.learn(mut s: Sampler) -> u64 {
     let at = s.draw_discrete()
-    let surprise = -bllama.mathf.log2(s.candidates[at].p)
+    let surprise = -llama.blood.mathf.log2(s.candidates[at].p)
     s.mu -= s.settings.mirostat_eta * (surprise - s.settings.mirostat_tau)
     at
 }

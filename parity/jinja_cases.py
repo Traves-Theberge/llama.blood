@@ -1,4 +1,4 @@
-"""Random Jinja templates and conversations for `bllama_parity.py text-suite`."""
+"""Random Jinja templates and conversations for `llama_blood_parity.py text-suite`."""
 
 import json
 import math

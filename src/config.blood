@@ -1,5 +1,5 @@
 /// What a model file says about its architecture, and how each supported family differs from Llama.
-namespace bllama.model
+namespace llama.blood.model
 
 /// Largest accepted value for any size in the metadata.
 const MAX_SIZE: u64 = 1048576
@@ -480,13 +480,13 @@ pub struct Config {
     pub norms_late: bool,
     /// Whether networks have a gate.
     pub gated: bool,
-    /// `bllama.backend.gelu_table` for models that use it, otherwise empty, which means SiLU, or squares if there is no gate.
+    /// `llama.blood.backend.gelu_table` for models that use it, otherwise empty, which means SiLU, or squares if there is no gate.
     pub gelu: Vec<u16>,
     /// What the networks of each layer do instead, if there are any.
-    pub curves: Vec<bllama.backend.Curve>,
+    pub curves: Vec<llama.blood.backend.Curve>,
     /// The most that gates of each layer may let through, or 0 for any amount: for its experts, then for its other network.
     pub limits: (Vec<f32>, Vec<f32>),
-    /// Whether gates and what they let through stay between -7 and 7, as gpt-oss does it. See `bllama.backend.gate_capped`.
+    /// Whether gates and what they let through stay between -7 and 7, as gpt-oss does it. See `llama.blood.backend.gate_capped`.
     pub caps_gates: bool,
     /// Whether gates let through what they multiply if they are positive, and nothing otherwise.
     pub opens_linearly: bool,
@@ -512,8 +512,8 @@ pub struct Config {
     /// Layers for which this is false don't rotate anything.
     pub rotated: Vec<bool>,
     /// The rotation of ordinary layers and of windowed ones.
-    pub rope: bllama.backend.Rope,
-    pub window_rope: bllama.backend.Rope,
+    pub rope: llama.blood.backend.Rope,
+    pub window_rope: llama.blood.backend.Rope,
     /// Phi-3 and some Llama models divide the angles by one list for contexts of up to `long_after`
     /// tokens and by another beyond.
     pub long_factors: Vec<f32>,
@@ -545,8 +545,8 @@ fn Config.expert_hidden_at(c: Config, at: u64) -> u64 { if c.expert_sizes.is_emp
 pub fn Config.has_near(c: Config) -> bool { c.sees_all && c.windowed.contains(true) }
 
 /// How the queries of a layer are divided.
-pub fn Config.shape(c: Config, w: Layer) -> bllama.backend.Heads {
-    bllama.backend.Heads { count: w.heads, kv_count: w.kv_heads, dim: w.head_dim, value_dim: w.value_dim, scale: if c.window_squeeze.is_some() && w.squeeze is .Some(s) { 1.0f32 / std.f32.sqrt(s.query_dim.to_f32()) } else if c.turns_apart && w.head_dim != c.head_dim { 1.0f32 / std.f32.sqrt(w.head_dim.to_f32()) } else { c.score_scale }, cap: c.score_cap, squeeze: c.score_squeeze, tilt: c.tilt }
+pub fn Config.shape(c: Config, w: Layer) -> llama.blood.backend.Heads {
+    llama.blood.backend.Heads { count: w.heads, kv_count: w.kv_heads, dim: w.head_dim, value_dim: w.value_dim, scale: if c.window_squeeze.is_some() && w.squeeze is .Some(s) { 1.0f32 / std.f32.sqrt(s.query_dim.to_f32()) } else if c.turns_apart && w.head_dim != c.head_dim { 1.0f32 / std.f32.sqrt(w.head_dim.to_f32()) } else { c.score_scale }, cap: c.score_cap, squeeze: c.score_squeeze, tilt: c.tilt }
 }
 
 /// How many values of a token's queries or keys, of which there are `all`, are normalized together.
@@ -555,11 +555,11 @@ pub fn Config.normed_together(c: Config, all: u64, head_dim: u64) -> u64 { if c.
 /// What Mistral 3 multiplies the queries of the token at `pos` by.
 pub fn Config.warmth_at(c: Config, pos: u64) -> f32 {
     if c.warms_smoothly {
-        let log = bllama.mathf.log_f64(1.0 + (pos.to_f64() + c.warm_from.to_f64()) / c.warm_every.to_f64())
-        return bllama.mathf.exp_f64(c.warmth.to_f64() * log).to_f32()
+        let log = llama.blood.mathf.log_f64(1.0 + (pos.to_f64() + c.warm_from.to_f64()) / c.warm_every.to_f64())
+        return llama.blood.mathf.exp_f64(c.warmth.to_f64() * log).to_f32()
     }
     let times = std.f32.floor((pos.to_f32() + c.warm_from) / c.warm_every.to_f32()).to_f64() + 1.0
-    (bllama.mathf.log_f64(times) * c.warmth.to_f64() + 1.0).to_f32()
+    (llama.blood.mathf.log_f64(times) * c.warmth.to_f64() + 1.0).to_f32()
 }
 
 /// Bytes a KV cache of `ctx` tokens takes. Every size is at most 2^20 and `read_config` limits their
@@ -615,7 +615,7 @@ fn Keys.sizes(k: Keys, file: [u8], key: str, layers: u64) -> Vec<u64> fails { Mo
     let sizes: Vec<u64> = []
     for l in 0..layers {
         sizes.push(match list.elem_type {
-            .Uint32 | .Int32 => bllama.quant.u32_le(file, list.data_offset + l * 4).to_u64(),
+            .Uint32 | .Int32 => llama.blood.quant.u32_le(file, list.data_offset + l * 4).to_u64(),
             _ => fail .Unsupported,
         })
         if sizes[l] > MAX_SIZE || sizes[l] != sizes[0] && (!is_in(VARIES, k.kind) || key == "feed_forward_length" && k.arch != "gemma4" && k.arch != "openelm" && k.arch != "deci" && !is_in(ONE_PART, k.arch)) || sizes[l] == 0 && k.arch != "deci" && !is_in(ONE_PART, k.arch) && (key == "feed_forward_length" || !is_in(SCANS, k.arch)) { fail .Unsupported }
@@ -633,7 +633,7 @@ fn Keys.numbers(k: Keys, file: [u8], key: str, layers: u64) -> Vec<u64> fails { 
     let .Some(list) = gguf.get_array_info(file, k.name(key)) else { fail .MissingKey }
     if list.count < layers || list.elem_type != .Uint32 && list.elem_type != .Int32 { fail .BadShape }
     let all: Vec<u64> = []
-    for i in 0..layers { all.push(bllama.quant.u32_le(file, list.data_offset + i * 4).to_u64()) }
+    for i in 0..layers { all.push(llama.blood.quant.u32_le(file, list.data_offset + i * 4).to_u64()) }
     for n in all { if n > MAX_SIZE { fail .Unsupported } }
     all
 }
@@ -645,7 +645,7 @@ fn Keys.flags(k: Keys, file: [u8], key: str, layers: u64) -> Vec<bool> fails { M
     for l in 0..layers {
         flags.push(match list.elem_type {
             .Bool => file[list.data_offset + l] != 0,
-            .Uint32 | .Int32 => bllama.quant.u32_le(file, list.data_offset + l * 4) != 0,
+            .Uint32 | .Int32 => llama.blood.quant.u32_le(file, list.data_offset + l * 4) != 0,
             _ => fail .Unsupported,
         })
     }
@@ -680,7 +680,7 @@ fn numbers(file: [u8], name: str, layers: u64) -> Vec<f32> fails { ModelError } 
     let numbers: Vec<f32> = []
     for l in 0..layers {
         numbers.push(match list.elem_type {
-            .Float32 => bllama.quant.f32_le(file, list.data_offset + l * 4),
+            .Float32 => llama.blood.quant.f32_le(file, list.data_offset + l * 4),
             _ => fail .Unsupported,
         })
     }
@@ -688,18 +688,18 @@ fn numbers(file: [u8], name: str, layers: u64) -> Vec<f32> fails { ModelError } 
 }
 
 /// The curve of each layer's network, which only Apertus has.
-fn read_curves(file: [u8], layers: u64) -> Vec<bllama.backend.Curve> fails { ModelError } {
+fn read_curves(file: [u8], layers: u64) -> Vec<llama.blood.backend.Curve> fails { ModelError } {
     let below = numbers(file, "xielu.alpha_n", layers)?
     let above = numbers(file, "xielu.alpha_p", layers)?
     let slope = numbers(file, "xielu.beta", layers)?
     let cap = numbers(file, "xielu.eps", layers)?
-    let curves: Vec<bllama.backend.Curve> = []
-    for l in 0..layers { curves.push(bllama.backend.Curve { below: slope[l] + softplus(below[l]), above: softplus(above[l]), slope: slope[l], cap: cap[l] }) }
+    let curves: Vec<llama.blood.backend.Curve> = []
+    for l in 0..layers { curves.push(llama.blood.backend.Curve { below: slope[l] + softplus(below[l]), above: softplus(above[l]), slope: slope[l], cap: cap[l] }) }
     curves
 }
 
 /// ggml's `ggml_compute_softplus_f32`.
-fn softplus(x: f32) -> f32 { if x > 20.0 { x } else { bllama.mathf.log(1.0f32 + bllama.mathf.libm_exp(x)) } }
+fn softplus(x: f32) -> f32 { if x > 20.0 { x } else { llama.blood.mathf.log(1.0f32 + llama.blood.mathf.libm_exp(x)) } }
 
 /// Which layers have a sliding window: those that the file lists, or all but one of each `every`, the first or the last.
 fn Keys.windowed(k: Keys, file: [u8], layers: u64, every: u32, skips_first: bool) -> Vec<bool> fails { ModelError } {
@@ -712,7 +712,7 @@ fn Keys.windowed(k: Keys, file: [u8], layers: u64, every: u32, skips_first: bool
         for l in 0..layers {
             windowed.push(match list.elem_type {
                 .Bool => file[list.data_offset + l] != 0,
-                .Uint32 | .Int32 => bllama.quant.u32_le(file, list.data_offset + l * 4) != 0,
+                .Uint32 | .Int32 => llama.blood.quant.u32_le(file, list.data_offset + l * 4) != 0,
                 _ => fail .Unsupported,
             })
         }
@@ -1093,9 +1093,9 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
         if !k.has(file, "rope.dimension_count_swa") { fail .MissingKey }
         // Yarn depends on how much of a head turns.
         if rope.yarn.is_some() && window_turned != turned || !rope.factors.is_empty() { fail .Unsupported }
-        window_rope = bllama.backend.Rope { dims: window_turned, ..rope.clone() }
+        window_rope = llama.blood.backend.Rope { dims: window_turned, ..rope.clone() }
     } else if apart_heads {
-        window_rope = bllama.backend.Rope { dims: window_turned, first: 0, base: window_rope.base, scale: 1.0, factors: if arch == "gemma4" { [] } else { window_rope.factors.clone() }, ..window_rope }
+        window_rope = llama.blood.backend.Rope { dims: window_turned, first: 0, base: window_rope.base, scale: 1.0, factors: if arch == "gemma4" { [] } else { window_rope.factors.clone() }, ..window_rope }
         if arch == "gemma4" && windowed.contains(false) && gguf.find_tensor(file, info, "rope_freqs.weight").is_none() { fail .MissingTensor }
         // These have a length for each kind of layer, but one list of divisors.
         if arch != "gemma4" && !rope.factors.is_empty() { fail .Unsupported }
@@ -1107,17 +1107,17 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
         window_rope.factors.clear()
         window_rope.scale = 1.0
     }
-    if arch == "olmo2" { window_rope = bllama.backend.Rope { dims: turned, first: 0, base: rope.base, scale: 1.0, magnitude: 1.0, split: true, yarn: .None, factors: [] } }
+    if arch == "olmo2" { window_rope = llama.blood.backend.Rope { dims: turned, first: 0, base: rope.base, scale: 1.0, magnitude: 1.0, split: true, yarn: .None, factors: [] } }
     if arch == "moshi" || arch == "lfm2" || arch == "exaone4" || arch == "exaone-moe" || arch == "cohere2" || arch == "cohere2moe" || arch == "kolibri1" { window_rope.base = rope.base }
     if arch == "limite" || arch == "granite_swa" || arch == "flint" || arch == "maion-coder" { window_rope.base = rope.base }
     if arch == "mellum" || arch == "laguna" {
-        window_rope = bllama.backend.Rope { dims: window_turned, first: 0, base: window_rope.base, scale: 1.0, magnitude: 1.0, split: true, yarn: .None, factors: [] }
+        window_rope = llama.blood.backend.Rope { dims: window_turned, first: 0, base: window_rope.base, scale: 1.0, magnitude: 1.0, split: true, yarn: .None, factors: [] }
     }
     if arch == "step35" {
         // The file has divisors for the longer part, and ordinary layers use the first of them. Others have none.
         rope.factors = factors(file, info, "rope_freqs.weight", window_turned)?
         rope.factors.truncate(turned / 2)
-        window_rope = bllama.backend.Rope { dims: window_turned, factors: [], base: k.float(file, "rope.freq_base_swa", 10000.0), scale: 1.0, ..window_rope }
+        window_rope = llama.blood.backend.Rope { dims: window_turned, factors: [], base: k.float(file, "rope.freq_base_swa", 10000.0), scale: 1.0, ..window_rope }
         if rope.yarn.is_some() || rope.scale != 1.0 || !rope.factors.is_empty() && kind_is(file, k, "longrope") { fail .Unsupported }
     }
     if !(window_rope.base > 0.0) { fail .Unsupported }
@@ -1460,7 +1460,7 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
         norms_queries_plainly,
         norms_late: arch == "bitnet",
         gated: !ungated && !is_in(SQUARES, arch) && !is_in(BENDS, arch) && arch != "apertus",
-        gelu: if gemma || arch == "grok" || arch == "spark2_5" || arch == "jina-bert-v2" || quick_gelu || is_t5(arch) || is_in(BENDS, arch) { bllama.backend.gelu_table() } else { [] },
+        gelu: if gemma || arch == "grok" || arch == "spark2_5" || arch == "jina-bert-v2" || quick_gelu || is_t5(arch) || is_in(BENDS, arch) { llama.blood.backend.gelu_table() } else { [] },
         curves: if arch == "apertus" { read_curves(file, layers)? } else { [] },
         limits: if arch == "glm5-next" {
             let found = k.limits(file, "swiglu_clamp_exp", layers + unused)?
@@ -1523,8 +1523,8 @@ fn read_squeeze(
 }
 
 /// What DeepSeek 2 multiplies scores by: more if YaRN makes the context longer.
-fn stretched(file: [u8], k: Keys, rope: bllama.backend.Rope, query_dim: u64) -> f32 {
-    let grows = bllama.mathf.log(1.0f32 / rope.scale)
+fn stretched(file: [u8], k: Keys, rope: llama.blood.backend.Rope, query_dim: u64) -> f32 {
+    let grows = llama.blood.mathf.log(1.0f32 / rope.scale)
     // llama.cpp doesn't read it for GLM.
     let evens = if k.kind == "glm-dsa" { 0.0f32 } else { k.float(file, "rope.scaling.yarn_log_multiplier", 0.0) / 0.1f32 }
     let by = rope.magnitude * (1.0f32 + 0.1f32 * grows) * (1.0f32 + 0.1f32 * evens * grows)
@@ -1543,7 +1543,7 @@ fn read_sections(file: [u8], k: Keys) -> Vec<u64> fails { ModelError } {
     if list.count != 4 { fail .BadShape }
     for i in 0..4 {
         sections.push(match list.elem_type {
-            .Uint32 | .Int32 => bllama.quant.u32_le(file, list.data_offset + i * 4).to_u64(),
+            .Uint32 | .Int32 => llama.blood.quant.u32_le(file, list.data_offset + i * 4).to_u64(),
             _ => fail .Unsupported,
         })
         if sections[i] > MAX_SIZE { fail .Unsupported }
@@ -1570,19 +1570,19 @@ fn still_pairs(sections: [u64], pairs: u64, woven: bool) -> Vec<f32> {
 }
 
 /// `dims` is how many of each head's values turn.
-fn read_rope(file: [u8], info: gguf.Info, k: Keys, dims: u64, train_ctx: u64) -> bllama.backend.Rope fails { ModelError } {
+fn read_rope(file: [u8], info: gguf.Info, k: Keys, dims: u64, train_ctx: u64) -> llama.blood.backend.Rope fails { ModelError } {
     // A matrix has a row for each of these, so refuse a false size before making lists as long.
     if dims > file.len() { fail .BadShape }
     let base = k.float(file, "rope.freq_base", 10000.0)
     if !(base > 0.0) { fail .Unsupported }
     let stretch = k.float(file, "rope.scaling.alpha", 0.0)
-    if (k.kind == "hunyuan-dense" || k.kind == "hunyuan_vl") && stretch > 0.0 { base *= bllama.mathf.pow(stretch, dims.to_f32() / (dims.to_f32() - 2.0)) }
+    if (k.kind == "hunyuan-dense" || k.kind == "hunyuan_vl") && stretch > 0.0 { base *= llama.blood.mathf.pow(stretch, dims.to_f32() / (dims.to_f32() - 2.0)) }
     let kind = (gguf.get_str(file, k.name("rope.scaling.type")) ?? "linear")
     let factor = k.float(file, "rope.scaling.factor", k.float(file, "rope.scale_linear", 0.0))
     if !(factor >= 0.0) { fail .Unsupported }
     let scale = if kind == "none" || factor == 0.0 { 1.0f32 } else { 1.0f32 / factor }
     let magnitude = k.float(file, "rope.scaling.attn_factor", 1.0)
-    let rope = bllama.backend.Rope {
+    let rope = llama.blood.backend.Rope {
         dims, first: 0, base, scale, magnitude, split: is_in(SPLIT, k.arch), yarn: .None,
         // Step's are for twice as many dimensions, so its own code reads them.
         factors: if k.kind == "step35" { [] } else { factors(file, info, "rope_freqs.weight", dims)? },
@@ -1611,7 +1611,7 @@ fn read_rope(file: [u8], info: gguf.Info, k: Keys, dims: u64, train_ctx: u64) ->
 }
 
 /// The rotation of ordinary layers for a context of `ctx` tokens.
-fn Config.rope_for(c: Config, ctx: u64) -> bllama.backend.Rope {
+fn Config.rope_for(c: Config, ctx: u64) -> llama.blood.backend.Rope {
     let rope = c.rope.clone()
     if ctx > c.long_after && !c.long_factors.is_empty() { rope.factors = c.long_factors.clone() }
     rope
@@ -1621,7 +1621,7 @@ fn Config.rope_for(c: Config, ctx: u64) -> bllama.backend.Rope {
 fn factors(file: [u8], info: gguf.Info, name: str, dims: u64) -> Vec<f32> fails { ModelError } {
     let list: Vec<f32> = []
     if gguf.find_tensor(file, info, name).is_none() { return list }
-    let bytes = bllama.weights.bytes(file, bllama.weights.norm(file, info, name, dims / 2)?)
-    for i in 0..dims / 2 { list.push(bllama.quant.f32_le(bytes, i * 4)) }
+    let bytes = llama.blood.weights.bytes(file, llama.blood.weights.norm(file, info, name, dims / 2)?)
+    for i in 0..dims / 2 { list.push(llama.blood.quant.f32_le(bytes, i * 4)) }
     list
 }

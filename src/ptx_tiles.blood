@@ -3,24 +3,24 @@
 /// `tile_*` is for many vectors: each thread multiplies a vector with several rows, so that it loads the vector once for all of
 /// them. `row_*` is for a single vector: the whole numbers of a row's blocks are added up by different threads, and then one
 /// thread adds up the blocks in order.
-namespace bllama.ptx
+namespace llama.blood.ptx
 
 /// Rows for each thread of `tile_*`, or 0 if there is no such program. The matrix must have a multiple of that.
 pub fn tile_rows(kind: u32, interleaved: bool) -> u64 {
-    if (kind == bllama.quant.Q4_K || kind == bllama.quant.Q4_0) && interleaved { return 8 }
-    if kind == bllama.quant.Q8_0 || kind == bllama.quant.Q6_K { return 4 }
+    if (kind == llama.blood.quant.Q4_K || kind == llama.blood.quant.Q4_0) && interleaved { return 8 }
+    if kind == llama.blood.quant.Q8_0 || kind == llama.blood.quant.Q6_K { return 4 }
     0
 }
 
 /// Whether there is a `row_*` program.
-pub fn has_row(kind: u32, interleaved: bool) -> bool { kind == bllama.quant.Q6_K || kind == bllama.quant.Q4_K && interleaved }
+pub fn has_row(kind: u32, interleaved: bool) -> bool { kind == llama.blood.quant.Q6_K || kind == llama.blood.quant.Q4_K && interleaved }
 
 /// Threads in a group of `row_*`.
 pub const ROW_THREADS: u64 = 128
 
 /// Every program of this file.
 pub fn tiles() -> str {
-    "${tile(bllama.quant.Q4_K, true, tile_q4_k)}${tile(bllama.quant.Q4_0, true, tile_q4_0)}${tile(bllama.quant.Q8_0, false, tile_q8_0)}${tile(bllama.quant.Q6_K, false, tile_q6_k)}${row_q4_k()}${row_q6_k()}"
+    "${tile(llama.blood.quant.Q4_K, true, tile_q4_k)}${tile(llama.blood.quant.Q4_0, true, tile_q4_0)}${tile(llama.blood.quant.Q8_0, false, tile_q8_0)}${tile(llama.blood.quant.Q6_K, false, tile_q6_k)}${row_q4_k()}${row_q6_k()}"
 }
 
 // Registers of row `r` in `tile_*`: its numbers are at `%d<30 + r>`, its heads at `%d<40 + r>`, its totals from `%f<200 + r * 10>`
@@ -29,13 +29,13 @@ pub fn tiles() -> str {
 /// `tile_*` takes what `dot_*` does. `body(rows)` adds a block of each row to its totals.
 fn tile(kind: u32, interleaved: bool, body: fn(u64) -> str) -> str {
     let rows = tile_rows(kind, interleaved)
-    let (values, size, head): (u64, u64, u64) = if kind == bllama.quant.Q8_0 { (32, 32, 4) } else if kind == bllama.quant.Q4_0 { (32, 16, 4) }
-        else if kind == bllama.quant.Q4_K { (256, 128, 32) } else { (256, 192, 32) }
+    let (values, size, head): (u64, u64, u64) = if kind == llama.blood.quant.Q8_0 { (32, 32, 4) } else if kind == llama.blood.quant.Q4_0 { (32, 16, 4) }
+        else if kind == llama.blood.quant.Q4_K { (256, 128, 32) } else { (256, 192, 32) }
     let b = "div.u32 %r26, %r7, $rows;\n${place("%r6", "%r26")}mul.lo.u32 %r21, %r21, $rows;\n${address("%d30", "%d1", "%r21", "%r9")}${address("%d40", "%d2", "%r21", "%r10")}"
     for r in 1..rows { b.push("add.u64 %d${30 + r}, %d${29 + r}, %d9;\nadd.u64 %d${40 + r}, %d${39 + r}, %d10;\n") }
     b.push("${address("%d22", "%d3", "%r20", "%r11")}${address("%d23", "%d4", "%r20", "%r12")}mul.wide.u32 %d24, %r20, %r12;\nshl.b64 %d24, %d24, 4;\nadd.u64 %d24, %d24, %d5;\n")
     b.push("mul.wide.u32 %d25, %r20, %r7;\ncvt.u64.u32 %d26, %r21;\nadd.u64 %d25, %d25, %d26;\nshl.b64 %d25, %d25, 2;\nadd.u64 %d25, %d25, %d0;\nmov.u32 %r25, %r8;\n")
-    let totals: u64 = if !interleaved { 8 } else if kind == bllama.quant.Q4_K { 2 } else { 1 }
+    let totals: u64 = if !interleaved { 8 } else if kind == llama.blood.quant.Q4_K { 2 } else { 1 }
     for r in 0..rows { for i in 0..totals { b.push("mov.f32 %f${200 + r * 10 + i}, 0f00000000;\n") } }
     let step = "add.u64 %d22, %d22, $values;\nadd.u64 %d23, %d23, 4;\nadd.u64 %d24, %d24, 64;\n"
     for r in 0..rows { step.push("add.u64 %d${30 + r}, %d${30 + r}, $size;\nadd.u64 %d${40 + r}, %d${40 + r}, $head;\n") }
@@ -43,7 +43,7 @@ fn tile(kind: u32, interleaved: bool, body: fn(u64) -> str) -> str {
     for r in 0..rows {
         let f = 200 + r * 10
         if !interleaved { b.push(sum8(f)) }
-        if interleaved && kind == bllama.quant.Q4_K { b.push("sub.rn.f32 %f$f, %f$f, %f${f + 1};\n") }
+        if interleaved && kind == llama.blood.quant.Q4_K { b.push("sub.rn.f32 %f$f, %f$f, %f${f + 1};\n") }
         b.push("st.global.f32 [%d25+${r * 4}], %f$f;\n")
     }
     kernel("tile_${dot_name(kind, interleaved)}", 13, b)
@@ -187,7 +187,7 @@ fn row_q4_k() -> str {
     b.push("mov.b32 %f0, %r400;\nmul.rn.f32 %f0, %f0, %f21;\nmov.b32 %f1, %r401;\nmul.rn.f32 %f1, %f1, %f21;\n${mins_q4_k(90, 404)}")
     b.push("cvt.rn.f32.s32 %f2, %r300;\ncvt.rn.f32.s32 %f3, %r90;\nst.shared.v4.f32 [%d28], {%f2, %f0, %f3, %f1};\n")
     let chain = "ld.shared.v4.f32 {%f10, %f11, %f12, %f13}, [%d28];\nfma.rn.f32 %f0, %f10, %f11, %f0;\nfma.rn.f32 %f1, %f12, %f13, %f1;\n"
-    row("row_dot_${bllama.quant.Q4_K}_i", 128, 32, 16, b, chain, "sub.rn.f32 %f0, %f0, %f1;\n")
+    row("row_dot_${llama.blood.quant.Q4_K}_i", 128, 32, 16, b, chain, "sub.rn.f32 %f0, %f0, %f1;\n")
 }
 
 fn row_q6_k() -> str {
@@ -200,5 +200,5 @@ fn row_q6_k() -> str {
     b.push("st.shared.v4.f32 [%d28], {%f0, %f1, %f2, %f3};\nst.shared.v4.f32 [%d28+16], {%f4, %f5, %f6, %f7};\nst.shared.f32 [%d28+32], %f20;\n")
     let chain = "ld.shared.v4.f32 {%f10, %f11, %f12, %f13}, [%d28];\nld.shared.v4.f32 {%f14, %f15, %f16, %f17}, [%d28+16];\nld.shared.f32 %f20, [%d28+32];\n"
     for i in 0..8u64 { chain.push("fma.rn.f32 %f$i, %f20, %f${10 + i}, %f$i;\n") }
-    row("row_dot_${bllama.quant.Q6_K}", 192, 32, 48, b, chain, sum8(0))
+    row("row_dot_${llama.blood.quant.Q6_K}", 192, 32, 48, b, chain, sum8(0))
 }

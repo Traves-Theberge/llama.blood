@@ -1,15 +1,15 @@
-# `bllama` — Full Engineering Handoff & Parity Verification Specification
+# `llama.blood` — Full Engineering Handoff & Parity Verification Specification
 
 **Target Language:** Blood (`anomalyco/blood`, `blood-lang.org`) — early pre-alpha systems language (LLVM native + Wasm)
 **Reference Implementation:** `llama.cpp` (`ggml-org/llama.cpp`) & `ggml` (`ggml-org/ggml`)
 **Document Date:** December 23, 2026
-**Companion Harness:** `parity/bllama_parity.py` (Python 3.10+ stdlib only; optional `llama-cpp-python` for `dump-ref`)
+**Companion Harness:** `parity/llama_blood_parity.py` (Python 3.10+ stdlib only; optional `llama-cpp-python` for `dump-ref`)
 
 ---
 
 ## 1. Executive Summary & Architectural Boundaries
 
-`bllama` is a memory-safe, zero-GC implementation of the `llama.cpp` inference stack designed to eliminate C/C++ parser and HTTP-server memory vulnerabilities while preserving drop-in model, tokenizer, quantization, and OpenAI-compatible API compatibility.
+`llama.blood` is a memory-safe, zero-GC implementation of the `llama.cpp` inference stack designed to eliminate C/C++ parser and HTTP-server memory vulnerabilities while preserving drop-in model, tokenizer, quantization, and OpenAI-compatible API compatibility.
 
 **Pure-Blood Core (stays 100% memory-safe):**
 - GGUF v3 binary header, metadata KV, and tensor-table parser (`src/gguf.blood`)
@@ -31,14 +31,14 @@
 ## 2. Repository Layout
 
 ```text
-bllama/
+llama.blood/
 ├── README.md, AGENTS.md, CLAUDE.md, THIRD_PARTY_NOTICES.md
 ├── blood.sh                # Runs `blood` on a mirror of the project (needed under WSL)
 ├── docs/                   # This document, the checklist and upstream references
-├── parity/                 # bllama_parity.py, run_parity.sh, checklist.json and reference fixtures
+├── parity/                 # llama_blood_parity.py, run_parity.sh, checklist.json and reference fixtures
 ├── src/
-│   ├── main.blood          # bllama-cli: flags, streaming output, `provide` wiring
-│   ├── server.blood        # Chat requests, generation and JSON shapes of bllama-server
+│   ├── main.blood          # llama-blood-cli: flags, streaming output, `provide` wiring
+│   ├── server.blood        # Chat requests, generation and JSON shapes of llama-blood-server
 │   ├── gguf.blood          # Strict GGUF v3 loading via the `gguf` package
 │   ├── weights.blood       # Borrowed tensor slices from the model file
 │   ├── tokenizer.blood     # SentencePiece and BPE; bpe.blood and unicode.blood split text
@@ -58,7 +58,7 @@ bllama/
 ├── tests/                  # Unit, golden, fuzz and proof tests
 └── tools/
     ├── parity/             # Runs saved token sequences for the harness
-    ├── server/             # bllama-server's HTTP routes, queue and `main`
+    ├── server/             # llama-blood-server's HTTP routes, queue and `main`
     ├── text/               # Runs JSON, schema and grammar cases for the harness
     └── web/                # WebAssembly build, page and its checks
 ```
@@ -171,11 +171,11 @@ Canonical block definitions live in `ggml-org/ggml/include/ggml.h`, `src/ggml-co
 ### Phase 5 — Sampling, Streaming CLI & HTTP/SSE Server (Items 13–15, 18)
 
 1. **Sampler Chain (`src/sampler.blood`):** `llama.cpp`'s default order, ported from `src/llama-sampler.cpp`: penalties, DRY, top-n-sigma, top-k, typical, top-p, min-p, XTC, dynamic temperature, then a draw with `std::mt19937`. Mirostat 1 and 2 replace everything but the temperature. A grammar (`src/grammar.blood`) is asked as in llama.cpp: first about the picked token alone, and only if it is refused about all of them.
-2. **CLI (`tools/cli/main.blood` — `bllama-cli`):** `@derive` CLI flag parsing (`-m/--model`, `-p/--prompt`, `-n/--max-tokens`, `-t/--temp`) + streaming UTF-8 piece output to stdout.
-3. **HTTP/SSE Server (`src/server.blood` — `bllama-server`):**
+2. **CLI (`tools/cli/main.blood` — `llama-blood-cli`):** `@derive` CLI flag parsing (`-m/--model`, `-p/--prompt`, `-n/--max-tokens`, `-t/--temp`) + streaming UTF-8 piece output to stdout.
+3. **HTTP/SSE Server (`src/server.blood` — `llama-blood-server`):**
    - Expose `POST /v1/chat/completions` with OpenAI-compatible `chat.completion.chunk` SSE frames (`id`, `object`, `created`, `model`, `choices[0].delta`), terminating with `data: [DONE]\n\n`.
    - Wrap each request in a structured concurrency timeout/cancellation scope so client disconnects stop token generation immediately.
-   - Test routing and JSON serialization using Blood's loopback HTTP test pattern (`http.Call.Loopback`), and verify live SSE framing with `python3 parity/bllama_parity.py verify-sse`.
+   - Test routing and JSON serialization using Blood's loopback HTTP test pattern (`http.Call.Loopback`), and verify live SSE framing with `python3 parity/llama_blood_parity.py verify-sse`.
    - **Deployment rule:** Do not expose Blood's unaudited TLS directly to the public internet; terminate TLS behind Caddy or nginx.
 
 ---
@@ -201,12 +201,12 @@ Canonical block definitions live in `ggml-org/ggml/include/ggml.h`, `src/ggml-co
 
 | ID | Parity Layer | Tool / Test | Pass Criteria |
 | :--- | :--- | :--- | :--- |
-| **P1** | GGUF v3 Parser & CVE Safety | `parity/bllama_parity.py inspect-gguf` + `self-test` + `tests/fuzz_gguf.blood` | Parses `synthetic_valid.gguf` and target models; rejects bad magic, wrong version, huge counts, truncated EOF, nested arrays, bad alignment, and every other file in `parity/fixtures/malformed/`; zero panics under fuzzing |
+| **P1** | GGUF v3 Parser & CVE Safety | `parity/llama_blood_parity.py inspect-gguf` + `self-test` + `tests/fuzz_gguf.blood` | Parses `synthetic_valid.gguf` and target models; rejects bad magic, wrong version, huge counts, truncated EOF, nested arrays, bad alignment, and every other file in `parity/fixtures/malformed/`; zero panics under fuzzing |
 | **P2** | Tokenizer & Chat Templates | `compare-tokens --field prompt` vs. `ref_golden.json` + `llama.cpp` `test-tokenizer-1-bpe` | Exact token-ID sequence equality on ASCII, punctuation, whitespace, leading spaces, Unicode/multi-byte, and special tokens |
 | **P3** | Quantization & FP16 Kernels | `parity/fixtures/quant_vectors.json` | FP16 matches bit-exact values (incl. subnormals/±0/±Inf); `Q4_0`, `Q8_0`, `Q4_K`, `Q6_K` match `expected_y_f32` within `1e-5` and `expected_dot_f32` within `1e-5 * max(1, abs(expected))` (f32 accumulation error alone exceeds an absolute `1e-5`) |
-| **P4** | F32 / Quant Logits & Tokens | `parity/bllama_parity.py compare-logits` + `compare-tokens` (+ `llama-perplexity --kl-divergence`) | **F32:** `max_abs_diff <= 1e-4`, `kl <= 1e-7`, `top1 == 1.0`, `cos >= 0.999999`, 32/32 exact tokens.<br>**Q8_0:** `max_abs_diff <= 2e-2`, `kl <= 1e-3`, `top1 >= 0.98`, `cos >= 0.9995`.<br>**Q4_K_M:** `max_abs_diff <= 5e-2`, `kl <= 1e-2`, `top1 >= 0.95`, `cos >= 0.995`.<br>**Quant reference:** the same quantized GGUF run in `llama.cpp` via `dump-ref`; compare all steps in `ref_logits.f32`, feeding bllama the reference tokens. Quant thresholds are provisional until measured. |
-| **P5** | Throughput & KV Invariants | `parity/bllama_parity.py bench-suite` vs. `llama-bench` (`pp`, `tg`, `-d`) + `blood bench` + `tests/verify_kv.blood` | `verify.Proof.Proved` on all 3 KV invariants; baseline `pp`/`tg` tokens/sec recorded per commit in `parity/bench_history.jsonl` with no regressions |
-| **P6** | HTTP / SSE Server Schema | `parity/bllama_parity.py verify-sse` | HTTP 200, `Content-Type: text/event-stream`, valid `chat.completion.chunk` JSON on every event, terminated by `data: [DONE]` |
+| **P4** | F32 / Quant Logits & Tokens | `parity/llama_blood_parity.py compare-logits` + `compare-tokens` (+ `llama-perplexity --kl-divergence`) | **F32:** `max_abs_diff <= 1e-4`, `kl <= 1e-7`, `top1 == 1.0`, `cos >= 0.999999`, 32/32 exact tokens.<br>**Q8_0:** `max_abs_diff <= 2e-2`, `kl <= 1e-3`, `top1 >= 0.98`, `cos >= 0.9995`.<br>**Q4_K_M:** `max_abs_diff <= 5e-2`, `kl <= 1e-2`, `top1 >= 0.95`, `cos >= 0.995`.<br>**Quant reference:** the same quantized GGUF run in `llama.cpp` via `dump-ref`; compare all steps in `ref_logits.f32`, feeding llama.blood the reference tokens. Quant thresholds are provisional until measured. |
+| **P5** | Throughput & KV Invariants | `parity/llama_blood_parity.py bench-suite` vs. `llama-bench` (`pp`, `tg`, `-d`) + `blood bench` + `tests/verify_kv.blood` | `verify.Proof.Proved` on all 3 KV invariants; baseline `pp`/`tg` tokens/sec recorded per commit in `parity/bench_history.jsonl` with no regressions |
+| **P6** | HTTP / SSE Server Schema | `parity/llama_blood_parity.py verify-sse` | HTTP 200, `Content-Type: text/event-stream`, valid `chat.completion.chunk` JSON on every event, terminated by `data: [DONE]` |
 
 ---
 
@@ -216,7 +216,7 @@ Canonical block definitions live in `ggml-org/ggml/include/ggml.h`, `src/ggml-co
 | :--- | :--- | :--- |
 | Blood pre-alpha compiler/stdlib churn (e.g., workspace `caps` mismatch in issue #952) | Working code can stop compiling | Always run `blood guide <topic>` and check `examples.blood` on the installed binary before editing |
 | Ownership checker gaps in pre-alpha Blood | Potential soundness edge cases until 1.0 | Keep data structures flat/indexed, avoid tricky aliasing, fuzz parser aggressively with `std.Tape` |
-| Unaudited Blood crypto / TLS | Security exposure if internet-facing | Bind `bllama-server` to localhost; terminate TLS behind Caddy or nginx |
+| Unaudited Blood crypto / TLS | Security exposure if internet-facing | Bind `llama-blood-server` to localhost; terminate TLS behind Caddy or nginx |
 | `ggml-common.h` C23 `static_assert` warnings on clang 22+ (`ggml` #1662) | Build noise if compiling C reference headers for FFI | Pin standard flag or track upstream `ggml` fix |
 | `llama-perplexity` `.kld` dump size | 11 GiB (Llama 2) / 37 GiB (Llama 3) on full Wikitext-2 | Use `dump-ref` for single-prompt fixtures first; run `--kl-divergence` on a small text slice |
 | OpenAI Chat Completions marked legacy in favor of Responses | Upstream API doc drift | Keep Chat Completions SSE as the drop-in baseline matching `llama-server` |

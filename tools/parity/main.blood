@@ -1,5 +1,5 @@
 /// Development tool: replays reference token sequences and writes the logits of every step, so
-/// `parity/bllama_parity.py parity-suite` can compare them with llama.cpp.
+/// `parity/llama_blood_parity.py parity-suite` can compare them with llama.cpp.
 namespace parity_tool
 
 @derive(cli.Command)
@@ -28,41 +28,41 @@ struct Jobs { jobs: Vec<Job> }
 pub fn main() -> ()
 fails {
     cli.Usage, Mismatch, std.sys.IoError, std.Malformed, std.json.Bad,
-    bllama.loader.LoadError, bllama.tokenizer.TokenizerError, bllama.model.ModelError, bllama.gpu.GpuError,
+    llama.blood.loader.LoadError, llama.blood.tokenizer.TokenizerError, llama.blood.model.ModelError, llama.blood.gpu.GpuError,
 } {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { bllama_cuda.Driver } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { llama_blood_cuda.Driver } {
         let a = cli.parse<Args>(std.os.args())?
         let file = std.sys.Fs.read(a.model)?
-        let crew = bllama.crew.Crew.new(bllama.crew.threads(0, std.tasks.Tasks.width()))
+        let crew = llama.blood.crew.Crew.new(llama.blood.crew.threads(0, std.tasks.Tasks.width()))
         defer crew.release()
         if a.gpu_layers == 0 {
-            provide { bllama.gpu.Absent } { run_on(crew, a, file)? }
+            provide { llama.blood.gpu.Absent } { run_on(crew, a, file)? }
             return
         }
-        let cuda = bllama_cuda.Cuda.open(bllama.gpu.programs())?
-        provide { bllama_cuda.Nvidia(cuda) } { run_on(crew, a, file)? }
+        let cuda = llama_blood_cuda.Cuda.open(llama.blood.gpu.programs())?
+        provide { llama_blood_cuda.Nvidia(cuda) } { run_on(crew, a, file)? }
     } }
 }
 
 /// `run_with` with a card, which holds what is in the GPU's memory.
-fn run_on(crew: bllama.crew.Crew, a: Args, file: [u8]) -> ()
-needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bllama.gpu.Accelerator }
+fn run_on(crew: llama.blood.crew.Crew, a: Args, file: [u8]) -> ()
+needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, llama.blood.gpu.Accelerator }
 fails {
     Mismatch, std.sys.IoError, std.Malformed, std.json.Bad,
-    bllama.loader.LoadError, bllama.tokenizer.TokenizerError, bllama.model.ModelError,
+    llama.blood.loader.LoadError, llama.blood.tokenizer.TokenizerError, llama.blood.model.ModelError,
 } {
-    let card = bllama.gpu.Card.new(1, a.gpu_layers, 0)
+    let card = llama.blood.gpu.Card.new(1, a.gpu_layers, 0)
     defer card.release()
     run_with(crew, card, a, file)?
     if a.gpu_layers > 0 { std.sys.Stdio.eprintln("${card.layers()} layers on the GPU") }
 }
 
 /// `run` with the crew's helpers working beside it.
-fn run_with(crew: bllama.crew.Crew, card: bllama.gpu.Card, a: Args, file: [u8]) -> ()
-needs { std.sys.Fs, std.tasks.Tasks, bllama.gpu.Accelerator }
+fn run_with(crew: llama.blood.crew.Crew, card: llama.blood.gpu.Card, a: Args, file: [u8]) -> ()
+needs { std.sys.Fs, std.tasks.Tasks, llama.blood.gpu.Accelerator }
 fails {
     Mismatch, std.sys.IoError, std.Malformed, std.json.Bad,
-    bllama.loader.LoadError, bllama.tokenizer.TokenizerError, bllama.model.ModelError,
+    llama.blood.loader.LoadError, llama.blood.tokenizer.TokenizerError, llama.blood.model.ModelError,
 } {
     scope {
         let helpers = fork { crew.help(file) }
@@ -70,19 +70,19 @@ fails {
             crew.stop()
             move helpers.join_ok()
         }
-        provide { bllama.crew.Shared(crew) } { provide { bllama.gpu.GpuBackend(card) } { run(a, file)? } }
+        provide { llama.blood.crew.Shared(crew) } { provide { llama.blood.gpu.GpuBackend(card) } { run(a, file)? } }
     }
 }
 
 fn run(a: Args, file: [u8]) -> ()
-needs { std.sys.Fs, bllama.backend.ComputeBackend }
+needs { std.sys.Fs, llama.blood.backend.ComputeBackend }
 fails {
     Mismatch, std.sys.IoError, std.Malformed, std.json.Bad,
-    bllama.loader.LoadError, bllama.tokenizer.TokenizerError, bllama.model.ModelError,
+    llama.blood.loader.LoadError, llama.blood.tokenizer.TokenizerError, llama.blood.model.ModelError,
 } {
-    let info = bllama.loader.open(file)?
-    let tokenizer = bllama.tokenizer.Tokenizer.load(file)?
-    let model = bllama.model.Model.load(file, info)?
+    let info = llama.blood.loader.open(file)?
+    let tokenizer = llama.blood.tokenizer.Tokenizer.load(file)?
+    let model = llama.blood.model.Model.load(file, info)?
     let input = std.json.decode<Jobs>(std.sys.Fs.read_text(a.jobs)?)?
     let out = std.bytes.Bytes.new()
     for job in input.jobs {
@@ -91,7 +91,7 @@ fails {
         }
         // As large as the harness makes llama.cpp's, since some models scale rotations by the context's size.
         let ctx = std.num.max(job.prompt_tokens.len() + job.generated_tokens.len(), 256)
-        let s = bllama.model.Session.new(model.config, ctx)
+        let s = llama.blood.model.Session.new(model.config, ctx)
         if model.config.sees_all {
             let tokens = job.prompt_tokens.clone()
             for id in job.generated_tokens { tokens.push(id) }

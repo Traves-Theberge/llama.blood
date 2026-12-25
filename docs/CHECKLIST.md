@@ -1,4 +1,4 @@
-# Blood-Llama (`bllama`) End-to-End Build Checklist
+# Blood-Llama (`llama.blood`) End-to-End Build Checklist
 
 Canonical 18-item milestone checklist exported from the design session (`parity/checklist.json`).
 Check off items only after passing their corresponding parity gate in `docs/HANDOFF_AND_PARITY.md`.
@@ -59,11 +59,11 @@ Check off items only after passing their corresponding parity gate in `docs/HAND
   - Extended 2026-12-23 to every step in any order, with `min_keep`, adaptive-p, infill and custom DRY breakers: `api_suite.py --set samplers` gives the same replies as `llama-server` for all 172 requests, 150 of them with random settings
 - [x] **#18 — Implement chat templates**
   - Format messages exactly as llama.cpp does for the template named in the model's metadata; refuse templates that aren't recognized
-  - Passed 2026-12-23: `./blood.sh test` compares 55 formats x 15 conversations and 1,648 template sources with llama.cpp. `bllama-cli --chat` gives the same prompt and reply tokens as llama.cpp for 3 SmolLM2 conversations rendered with its real Jinja template
-- [x] **#14 — Build the streaming CLI (bllama-cli)**
+  - Passed 2026-12-23: `./blood.sh test` compares 55 formats x 15 conversations and 1,648 template sources with llama.cpp. `llama-blood-cli --chat` gives the same prompt and reply tokens as llama.cpp for 3 SmolLM2 conversations rendered with its real Jinja template
+- [x] **#14 — Build the streaming CLI (llama-blood-cli)**
   - Use @derive for CLI flags and stream decoded tokens to stdout as they are generated
   - Passed 2026-12-23: reading stdout unbuffered over three runs (emoji, Chinese, English) gave 61, 30 and 201 separate chunks, every one valid UTF-8
-- [x] **#15 — Build OpenAI-compatible HTTP server (bllama-server)**
+- [x] **#15 — Build OpenAI-compatible HTTP server (llama-blood-server)**
   - Expose /v1/chat/completions with Server-Sent Events (SSE) using Blood's built-in HTTP and structured concurrency
   - Passed 2026-12-23: against a live server on 127.0.0.1, `verify-sse` exits 0 and `server-suite` reports `identical: true` for 11 conversations, streamed and not. Hostile requests (bad JSON, 200,000 nested arrays, 3 MB bodies) get errors, and decoding stops when the client leaves
 
@@ -78,7 +78,7 @@ Check off items only after passing their corresponding parity gate in `docs/HAND
   - Passed 2026-12-23 (WebAssembly; no GPU backend): `node tools/web/check.mjs` finds every logit bit-identical to llama.cpp over 32 greedy tokens for stories15M F32 (1,024,000 logits), stories15M Q4_0 (1,024,000) and SmolLM2 Q4_K_M (1,572,864). SmolLM2 also answered a chat message in Chrome
   - GPU passed 2026-12-24 (NVIDIA RTX 5070 Laptop, `tools/cuda`): with `--gpu-layers 999`, `parity-suite --tier exact` reports `max_abs_diff 0.0` on 65 of 65 models. 33 of them ran every layer on the GPU; the others have formats or parts that it leaves to the CPU. The command line and the server gave the same text and log probabilities with and without the GPU
   - Every format and architecture on the GPU, passed 2026-12-24: `parity-suite --tier exact` with `--gpu-layers 999` reports `max_abs_diff 0.0` on 65 of 65 models, and all 65 ran every layer on the GPU, including Gemma 2 and three mixtures of experts. The limit on Gemma 2's scores gives the CPU's bits for every F32 value from 2^-31 to 22
-  - Image and audio models on the GPU, passed 2026-12-24: with SmolVLM 256M (vision model in Q8_0 and in F16) and Llama 3.2 1B with Ultravox's audio model, `bllama-cli --logits-out` writes the same bytes with `--gpu-layers` 0 and 99. A sound of up to 30 seconds takes 2.9 s instead of 11.6 s
+  - Image and audio models on the GPU, passed 2026-12-24: with SmolVLM 256M (vision model in Q8_0 and in F16) and Llama 3.2 1B with Ultravox's audio model, `llama-blood-cli --logits-out` writes the same bytes with `--gpu-layers` 0 and 99. A sound of up to 30 seconds takes 2.9 s instead of 11.6 s
 
 ## 7. Wider Coverage
 
@@ -103,11 +103,11 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - `expm1f` was compared with glibc's for every number that isn't positive
 - [x] **10 more architectures:** `mistral4`, `granite_swa`, `nanbeige`, `mellum`, `laguna`, `flint`, `maion-coder`, `spark2_5`, `step35` and `talkie`. They bring gates for attention, experts that read shorter vectors or have limits, layers that run more than once, and windows listed layer by layer
   - Passed 2026-12-24: `parity-suite --tier exact` on all 169 models, on the CPU and with `--gpu-layers 999`, where only the tiny `mpt` had no layers on the GPU. All 206 tests and 13 GPU tests pass, and WebAssembly gives the same tokens for 3 models
-  - `log1pf` was compared with glibc's for the numbers from 0 to 2^33. Like llama.cpp, bllama doesn't shift the context of `step35`
+  - `log1pf` was compared with glibc's for the numbers from 0 to 2^33. Like llama.cpp, llama.blood doesn't shift the context of `step35`
 - [x] **Tokenizers for them:** 91 of llama.cpp's 100 names of BPE pre-tokenizers, with the regular expressions that `parity/gen_splitters.py` takes from its source
   - Passed 2026-12-24: `text-suite --only split` finds all 156,000 random texts split into the same words, and `--only tokens` finds the same tokens for 2,752,432 texts in 16 real vocabularies: random ones, and every token on its own and between other words
   - Refused: `gemma4`, `granite-embed-multi-311m`, `mmbert`, `sarvam-moe`, `whitespace`, `domyn-small`, `kimi-k2`, `nemotron-3.5-embed` and `soprano`
-- [x] **4 architectures that fill in masked tokens:** `dream`, `llada`, `llada-moe` and `rnd1`, and `bllama-diffusion-cli`. They see the whole text at once, so they bring llama.cpp's products for several vectors at a time, which round differently from those for one
+- [x] **4 architectures that fill in masked tokens:** `dream`, `llada`, `llada-moe` and `rnd1`, and `llama-blood-diffusion-cli`. They see the whole text at once, so they bring llama.cpp's products for several vectors at a time, which round differently from those for one
   - Passed 2026-12-24: `parity-suite --tier exact` on all 178 models, on the CPU and with `--gpu-layers 999`, where the tiny `mpt` and these 4 had no layers on the GPU. All 211 tests and 13 GPU tests pass, and WebAssembly gives the same tokens for 3 models
   - Passed 2026-12-24: with F32, F16 and Q8_0 weights, 240 of 240 texts have the same tokens as those of llama.cpp's `diffusion_generate`, over random settings: all 5 ways to choose tokens, both schedules, noise, and top-k, top-p and temperature. `tests/diffusion_tests.blood` keeps 60 more from `parity/ref_diffusion.cpp`
   - Not the same: `Q4_K` and the other types that llama.cpp packs for several vectors may differ in the last digits here. No full-size model was tried
@@ -128,7 +128,7 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - Refused: files without a bias for the convolution, on which llama.cpp crashes, Nemotron-H with different experts for each layer, and LFM2 for embeddings. No full-size model was tried
 - [x] **12 more architectures:** `rwkv6`, `rwkv6qwen2`, `rwkv7` and `arwkv7`; `qwen3next`, `qwen35`, `qwen35moe`, `kimi-linear` and `bailingmoe3`; `maple`, `sensenova_u1` and `lfm3`. The first four mix each token with the one before it instead of paying attention (`src/rwkv.blood`), and the next five have layers that correct a matrix for each head with every token (`src/deltas.blood`)
   - Passed 2026-12-24: `parity-suite --tier exact` on all 257 models, on the CPU and with `--gpu-layers 999`, where the first nine and `lfm3` had no layers on the GPU: they run on the CPU only. The GPU run found that `sensenova_u1` used the norm weights of each half head's first part for both; the other 256 models had passed, and this one passes since the fix, checked again with 5 others. All 223 tests and 13 GPU tests pass, and WebAssembly gives the same tokens for 3 models
-  - Fuzzing: 160,000 random and damaged model files are read or refused without a crash (`tests/fuzz_gguf.blood`). It found one that made bllama reserve 1 MB before it checked that the file was large enough
+  - Fuzzing: 160,000 random and damaged model files are read or refused without a crash (`tests/fuzz_gguf.blood`). It found one that made llama.blood reserve 1 MB before it checked that the file was large enough
   - Of Qwen 3.5 and SenseNova this is only the language model. These layers use one thread. No full-size model was tried
 - [x] **11 more architectures:** `gemma3n`, `gemma4`, `gemma-embedding2`, `muse-glimmer`, `muse-spark`, `ricursive`, `beam`, `domynedge`, `clover_moe`, `hrm_text` and `limite`. They bring short vectors for each layer and heads of two sizes (`src/extras.blood`), several streams of vectors that are mixed again (`src/strands.blood`), and stacks that run in turns or read the results of earlier layers (`src/links.blood`)
   - Passed 2026-12-24: `parity-suite --tier exact` on all 290 models, on the CPU and with `--gpu-layers 999`, where only `muse-glimmer` and one form of `ricursive` had layers on the GPU: the others run on the CPU only. The GPU run found that a limit on what a network's gate reads was ignored there, in one model; the other 289 had passed. Such layers stay on the CPU now, and this model and 11 others passed again. All 228 tests and 13 GPU tests pass, and WebAssembly gives the same tokens for 3 models
@@ -159,15 +159,15 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
 - [x] **More tensor types:** `BF16`, `Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, the IQ types, `TQ1_0`, `TQ2_0` and `MXFP4`
   - Passed 2026-12-23: `parity-suite --tier exact` reports `max_abs_diff 0.0` for SmolLM2-135M in Q2_K, Q3_K_S, Q3_K_M, Q3_K_L, Q5_K_S, Q5_K_M, IQ3_XS, IQ3_M and IQ4_XS, and for 24 tiny models with one tensor type each. Decoded rows and row products also match ggml's in `./blood.sh test`
 - [x] **Server:** log probabilities, grammars and JSON schemas
-  - Passed 2026-12-23: `parity/api_suite.py` finds all 180 replies of `bllama-server` identical to those of `llama-server` (SmolLM2-135M F16, `--no-jinja`), streamed and not, with their odds and errors. IDs, dates and measured times are not compared
-  - Passed 2026-12-23: `text-suite` finds no difference from llama.cpp in 60,020 schemas, 122,751 JSON values and 7,506 grammars. Each grammar was followed for up to 12 tokens, comparing which of the 49,152 tokens it allows. llama.cpp did not finish 2 more grammars, which bllama refuses
+  - Passed 2026-12-23: `parity/api_suite.py` finds all 180 replies of `llama-blood-server` identical to those of `llama-server` (SmolLM2-135M F16, `--no-jinja`), streamed and not, with their odds and errors. IDs, dates and measured times are not compared
+  - Passed 2026-12-23: `text-suite` finds no difference from llama.cpp in 60,020 schemas, 122,751 JSON values and 7,506 grammars. Each grammar was followed for up to 12 tokens, comparing which of the 49,152 tokens it allows. llama.cpp did not finish 2 more grammars, which llama.blood refuses
 - [x] **Jinja templates:** the engine, and finding out what a template supports
-  - Passed 2026-12-23: `text-suite` finds 216,893 of 216,900 renders identical to llama.cpp's, errors included: random templates and the ones in its `models/templates/`. llama.cpp didn't finish the other 7 (endless or out of memory), which bllama stops with an error. All 6,082 capability checks are the same
+  - Passed 2026-12-23: `text-suite` finds 216,893 of 216,900 renders identical to llama.cpp's, errors included: random templates and the ones in its `models/templates/`. llama.cpp didn't finish the other 7 (endless or out of memory), which llama.blood stops with an error. All 6,082 capability checks are the same
 - [x] **Server and CLI:** use the Jinja templates; tool calls and reasoning
-  - Passed 2026-12-23: `parity/api_suite.py --set chat` finds all 172 replies of `bllama-server` identical to those of `llama-server` for SmolLM2-135M F16, Qwen2.5-0.5B Q4_K_M, Llama-3.2-1B Q4_K_M, Qwen3-0.6B Q8_0 and Gemma-3-270m Q8_0, streamed and not: tool calls, thoughts and their limits, continued replies, and errors. bllama keeps the whole context of a model with a sliding window (Gemma), so `llama-server` ran with `--swa-full`. Without it, `llama-server` forgets old tokens and reports fewer `cached_tokens`
+  - Passed 2026-12-23: `parity/api_suite.py --set chat` finds all 172 replies of `llama-blood-server` identical to those of `llama-server` for SmolLM2-135M F16, Qwen2.5-0.5B Q4_K_M, Llama-3.2-1B Q4_K_M, Qwen3-0.6B Q8_0 and Gemma-3-270m Q8_0, streamed and not: tool calls, thoughts and their limits, continued replies, and errors. llama.blood keeps the whole context of a model with a sliding window (Gemma), so `llama-server` ran with `--swa-full`. Without it, `llama-server` forgets old tokens and reports fewer `cached_tokens`
   - Passed 2026-12-23: with `--no-jinja`, all 180 replies of `parity/api_suite.py` are still identical
 - [x] **Server:** several replies at once and prompt progress
-  - Passed 2026-12-23: all 36 replies of `api_suite.py --set replies` and all 24 of `--set progress` are identical to those of `llama-server` (SmolLM2-135M F16). With several replies, llama.cpp computes the next token of each as one batch, which changes the last digits of the odds, so those are compared to 2 decimals. bllama's odds are exactly the ones that `llama-server` gives for the same seeds one at a time
+  - Passed 2026-12-23: all 36 replies of `api_suite.py --set replies` and all 24 of `--set progress` are identical to those of `llama-server` (SmolLM2-135M F16). With several replies, llama.cpp computes the next token of each as one batch, which changes the last digits of the odds, so those are compared to 2 decimals. llama.blood's odds are exactly the ones that `llama-server` gives for the same seeds one at a time
   - Passed 2026-12-23: the same 36 and 24 for Gemma-3-270m Q8_0, with `llama-server --swa-full`
 - [x] **Server:** `verbose` and `response_fields`
   - Passed 2026-12-23: all 98 replies of `api_suite.py --set verbose` are identical to those of `llama-server`, streamed and not, for SmolLM2-135M F16 (also with `--no-jinja`), Qwen3-0.6B Q8_0, Llama-3.2-1B Q4_K_M and Gemma-3-270m Q8_0. The fields of `__verbose` are compared in order. The N in the grammar rules named `until-N` is not compared: it depends on the C++ compiler that built llama.cpp
@@ -177,16 +177,16 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
 - [x] **Server:** Anthropic's `/v1/messages` and OpenAI's `/v1/responses`
   - Passed 2026-12-23 against `llama-server`: `api_suite.py --set messages` (350 replies) and `--set responses` (392) are identical for SmolLM2-135M F16, Qwen3-0.6B Q8_0 and Qwen2.5-0.5B Q4_K_M, streamed and not: tools, thoughts, stop strings, token counts and errors
 - [x] **Server:** which slot a prompt gets, `--cache-ram`, and ending the thinking of a running reply
-  - Passed 2026-12-23: the two sets above ran with 2 slots, so their `cached_tokens` show that both servers pick the same ones. With `--cache-ram 8192` on both and SmolLM2, 741 of 742 are identical. The other one follows a prompt that is too long, which `llama-server` gives a slot before it refuses it; `bllama-server` refuses it first
+  - Passed 2026-12-23: the two sets above ran with 2 slots, so their `cached_tokens` show that both servers pick the same ones. With `--cache-ram 8192` on both and SmolLM2, 741 of 742 are identical. The other one follows a prompt that is too long, which `llama-server` gives a slot before it refuses it; `llama-blood-server` refuses it first
   - Conversations that come back from memory give the same replies (`tests/slot_tests.blood`, also for Gemma's sliding window)
 - [x] **Server:** `/metrics`, and slots saved to files (`--metrics`, `--slot-save-path`)
-  - Passed 2026-12-24 against `llama-server`: all 91 replies of `api_suite.py --set kept` are identical for SmolLM2-135M F16. Measured times and file sizes are not compared. The files have bllama's own format, so the two servers can't read each other's
+  - Passed 2026-12-24 against `llama-server`: all 91 replies of `api_suite.py --set kept` are identical for SmolLM2-135M F16. Measured times and file sizes are not compared. The files have llama.blood's own format, so the two servers can't read each other's
   - Files that are cut short, too long, changed in their header or made by another model are refused, and file names can't lead out of the directory (`tests/slot_tests.blood`)
 - [x] **Server:** `/embeddings` and `/rerank` (`--embeddings`, `--reranking`, `--pooling`, `--embd-normalize`)
   - Passed 2026-12-24: `parity/embedding_suite.py` finds every number bit-identical to llama.cpp's, reading one token at a time. That is 619,968 numbers for each token's vector with stories15M F32, SmolLM2-135M F16, Qwen3-0.6B Q8_0, Gemma-3-270m Q8_0 and stories110M Q4_K_M, 4,032 with `--pooling last`, and 21 scores of the small `qwen3-rank` model from `make_models.py`
   - Passed 2026-12-24 against `llama-server`: `api_suite.py --set vectors` with `--pooling last` 144 of 144 replies for SmolLM2-135M F16, Qwen3-0.6B Q8_0 and Gemma-3-270m Q8_0, and `--set ranks` 68 of 68. `llama-server` computes at least 2 tokens at once here, which changes its last digits, so numbers are compared to 4 decimals (2 for the Q8_0 models)
-  - With the other kinds of pooling, `llama-server` refuses prompts longer than its physical batch. bllama has no such limit and takes prompts up to the context size, so those replies differ: 6 of 144 with `mean` and `cls`, and 4 with `none`
-  - For `/embeddings` on a reranking server, `llama-server` reads past the end of the score. `bllama-server` returns the score
+  - With the other kinds of pooling, `llama-server` refuses prompts longer than its physical batch. llama.blood has no such limit and takes prompts up to the context size, so those replies differ: 6 of 144 with `mean` and `cls`, and 4 with `none`
+  - For `/embeddings` on a reranking server, `llama-server` reads past the end of the score. `llama-blood-server` returns the score
 - [x] **Images:** PNG and JPEG files, and vision models with the Idefics 3 projector such as SmolVLM (`--mmproj`, `--image`)
   - Passed 2026-12-24: `vision_suite.py pixels` finds all 22,770 pictures the same as stb_image reads them: PNG and JPEG of every kind, and damaged copies
   - Passed 2026-12-24: `vision_suite.py encode` finds the same tokens and bit-identical vectors as llama.cpp for 28 pictures with SmolVLM-256M (Q8_0 and F16), and the same vectors for 12 with the tiny model of `make_models.py`
@@ -194,11 +194,11 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - Damaged pictures and vision models are read or refused without a crash (`tests/vision_tests.blood`)
   - Differences: images come only as `data:` URLs, because the server neither downloads them nor reads them from its disk (`--media-path`). There is no video, and `/embeddings` and `/rerank` refuse images. Attention is always computed the way of llama.cpp's flash attention, its default. Models that cut a tile into fewer than 64 patches are refused, because llama.cpp computes those in another way
 - [x] **Audio:** WAV, FLAC and MP3 files, and audio models with the Ultravox projector (`--mmproj`, `--audio`)
-  - Passed 2026-12-24: `sound_suite.py samples` finds the same samples as llama.cpp's miniaudio for 52,399 of 52,400 files: every format, up to 254 channels, and damaged copies. The other one is a small damaged file that claims 268 million samples. bllama refuses files with more than 345,600,000 samples over all channels, an hour of stereo at 48 kHz
+  - Passed 2026-12-24: `sound_suite.py samples` finds the same samples as llama.cpp's miniaudio for 52,399 of 52,400 files: every format, up to 254 channels, and damaged copies. The other one is a small damaged file that claims 268 million samples. llama.blood refuses files with more than 345,600,000 samples over all channels, an hour of stereo at 48 kHz
   - Passed 2026-12-24: `sound_suite.py encode` finds the same tokens and bit-identical vectors as llama.cpp for 9 sounds with Ultravox (F16, for Llama 3.2 1B), and for 44 with tiny models
   - Passed 2026-12-24 against `llama-server`: all 94 replies of `api_suite.py --set audio` are identical, for a tiny audio model beside SmolLM2-135M and for Ultravox beside Llama-3.2-1B
   - Damaged sounds and audio models are read or refused without a crash (`tests/sound_tests.blood`)
-  - Difference: `llama-server` ends with a failed assertion if a prompt ends with a sound. `bllama-server` answers
+  - Difference: `llama-server` ends with a failed assertion if a prompt ends with a sound. `llama-blood-server` answers
 - [x] **Server:** `/v1/audio/transcriptions`, and forms (`multipart/form-data`) on every page
   - Passed 2026-12-24 against `llama-server`: all 158 replies of `api_suite.py --set forms` are identical: recordings, streams, settings given as texts, and forms with something wrong
-  - Difference: a `temperature` in a form can't be hexadecimal, `inf` or `nan`. The prompts that llama.cpp has for LFM2, LFM3 and VibeVoice are missing, because bllama doesn't run those audio models
+  - Difference: a `temperature` in a form can't be hexadecimal, `inf` or `nan`. The prompts that llama.cpp has for LFM2, LFM3 and VibeVoice are missing, because llama.blood doesn't run those audio models

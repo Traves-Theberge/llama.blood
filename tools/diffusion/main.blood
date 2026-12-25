@@ -1,5 +1,5 @@
-/// The `bllama-diffusion-cli` program: text from models that fill in masked tokens instead of adding one after another.
-namespace bllama_diffusion
+/// The `llama-blood-diffusion-cli` program: text from models that fill in masked tokens instead of adding one after another.
+namespace llama_blood_diffusion
 
 /// Generates text with a diffusion language model such as Dream or LLaDA. Use either --diffusion-eps or --diffusion-block-length.
 @derive(cli.Command)
@@ -48,22 +48,22 @@ const MAX_LENGTH: u64 = 1048576
 /// A failure to show the user.
 struct Failure { message: str }
 
-fn prompt_text(a: Args, file: [u8], t: bllama.tokenizer.Tokenizer) -> str needs { std.sys.Clock } fails { Failure } {
+fn prompt_text(a: Args, file: [u8], t: llama.blood.tokenizer.Tokenizer) -> str needs { std.sys.Clock } fails { Failure } {
     if a.no_chat { return a.prompt.clone() }
-    let .Some((usual, tools)) = bllama.chat.sources(file) else { fail Failure { message: "the chat template is not valid UTF-8" } }
-    let now = bllama.strftime.Moment.now()
-    let templates = bllama.template.Templates.read(usual, tools, t, now) catch { e => fail Failure { message: "cannot use the chat template: ${e.why}" } }
-    let messages: Vec<bllama.template.Message> = []
-    if !a.system.is_empty() { messages.push(bllama.template.Message.new("system", a.system)) }
-    messages.push(bllama.template.Message.new("user", a.prompt))
+    let .Some((usual, tools)) = llama.blood.chat.sources(file) else { fail Failure { message: "the chat template is not valid UTF-8" } }
+    let now = llama.blood.strftime.Moment.now()
+    let templates = llama.blood.template.Templates.read(usual, tools, t, now) catch { e => fail Failure { message: "cannot use the chat template: ${e.why}" } }
+    let messages: Vec<llama.blood.template.Message> = []
+    if !a.system.is_empty() { messages.push(llama.blood.template.Message.new("system", a.system)) }
+    messages.push(llama.blood.template.Message.new("user", a.prompt))
     templates.prompt(move messages, now) catch { e => fail Failure { message: "cannot use the chat template: ${e.why}" } }
 }
 
-fn plan(a: Args) -> bllama.diffusion.Plan needs { std.sys.Random, std.sys.Stdio } fails { Failure } {
+fn plan(a: Args) -> llama.blood.diffusion.Plan needs { std.sys.Random, std.sys.Stdio } fails { Failure } {
     if a.seed < -1 || a.seed > std.u32.MAX.to_i64() { fail Failure { message: "the seed must fit in 32 bits" } }
     if (a.diffusion_eps == 0.0) == (a.diffusion_block_length == 0) { fail Failure { message: "use either --diffusion-eps or --diffusion-block-length" } }
     if !(a.diffusion_eps >= 0.0 && a.diffusion_eps <= 1.0) { fail Failure { message: "--diffusion-eps must be between 0 and 1" } }
-    if a.diffusion_algorithm >= bllama.diffusion.CHOICES.len() { fail Failure { message: "--diffusion-algorithm must be from 0 to 4" } }
+    if a.diffusion_algorithm >= llama.blood.diffusion.CHOICES.len() { fail Failure { message: "--diffusion-algorithm must be from 0 to 4" } }
     if a.length > MAX_LENGTH { fail Failure { message: "the text can have at most $MAX_LENGTH tokens" } }
     let seed: u32 = if a.seed >= 0 {
         a.seed.to_u32()
@@ -72,22 +72,22 @@ fn plan(a: Args) -> bllama.diffusion.Plan needs { std.sys.Random, std.sys.Stdio 
         r.u32_le() ?? 0
     }
     if a.seed < 0 { std.sys.Stdio.eprintln("seed: $seed") }
-    bllama.diffusion.Plan {
-        steps: a.diffusion_steps, length: a.length, choice: bllama.diffusion.CHOICES[a.diffusion_algorithm], seed,
+    llama.blood.diffusion.Plan {
+        steps: a.diffusion_steps, length: a.length, choice: llama.blood.diffusion.CHOICES[a.diffusion_algorithm], seed,
         temp: a.temp, top_k: a.top_k, top_p: a.top_p, eps: a.diffusion_eps, block: a.diffusion_block_length, noisy: a.diffusion_add_gumbel_noise,
     }
 }
 
 fn run(a: Args, file: [u8]) -> ()
-needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, bllama.backend.ComputeBackend }
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, llama.blood.backend.ComputeBackend }
 fails { std.sys.IoError, Failure } {
-    let info = bllama.loader.open(file) catch { e => fail Failure { message: "cannot load the model: $e" } }
-    let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch { e => fail Failure { message: "cannot use the vocabulary: $e" } }
-    let model = bllama.model.Model.load(file, info) catch { e => fail Failure { message: "cannot use the weights: $e" } }
+    let info = llama.blood.loader.open(file) catch { e => fail Failure { message: "cannot load the model: $e" } }
+    let tokenizer = llama.blood.tokenizer.Tokenizer.load(file) catch { e => fail Failure { message: "cannot use the vocabulary: $e" } }
+    let model = llama.blood.model.Model.load(file, info) catch { e => fail Failure { message: "cannot use the weights: $e" } }
     let plan = plan(a)?
     let prompt = tokenizer.encode(prompt_text(a, file, tokenizer)?, true)
-    let mask = bllama.diffusion.mask(file) ?? 0
-    let text = bllama.diffusion.generate(model, file, tokenizer, plan, prompt, { text, step =>
+    let mask = llama.blood.diffusion.mask(file) ?? 0
+    let text = llama.blood.diffusion.generate(model, file, tokenizer, plan, prompt, { text, step =>
         if a.diffusion_visual {
             let shown: Vec<u32> = []
             for id in text[prompt.len()..] { if id != mask { shown.push(id) } }
@@ -95,11 +95,11 @@ fails { std.sys.IoError, Failure } {
             std.sys.Stdio.eprintln("step $step of ${plan.steps}, $left tokens left: ${std.text.from_utf8_lossy(tokenizer.plain_text_of(shown))}")
         }
     }) catch {
-        bllama.diffusion.PlanError.NotForThis => fail Failure { message: "this model doesn't fill in masked tokens; use bllama-cli for it" },
-        bllama.diffusion.PlanError.BadLength => fail Failure { message: "the prompt has ${prompt.len()} tokens, which must be from 1 to ${a.length - std.num.min(a.length, 1)}, or --length larger" },
-        bllama.diffusion.PlanError.BadBlocks => fail Failure { message: "--diffusion-block-length must divide --length evenly, and the number of blocks must divide --diffusion-steps" },
-        bllama.diffusion.PlanError.BadSettings => fail Failure { message: "cannot use these sampling settings" },
-        bllama.diffusion.PlanError.Model { why } => fail Failure { message: "cannot run the model: $why" },
+        llama.blood.diffusion.PlanError.NotForThis => fail Failure { message: "this model doesn't fill in masked tokens; use llama-blood-cli for it" },
+        llama.blood.diffusion.PlanError.BadLength => fail Failure { message: "the prompt has ${prompt.len()} tokens, which must be from 1 to ${a.length - std.num.min(a.length, 1)}, or --length larger" },
+        llama.blood.diffusion.PlanError.BadBlocks => fail Failure { message: "--diffusion-block-length must divide --length evenly, and the number of blocks must divide --diffusion-steps" },
+        llama.blood.diffusion.PlanError.BadSettings => fail Failure { message: "cannot use these sampling settings" },
+        llama.blood.diffusion.PlanError.Model { why } => fail Failure { message: "cannot run the model: $why" },
     }
     let made = text[prompt.len()..].to_vec()
     std.sys.Stdio.write_out(std.text.from_utf8_lossy(tokenizer.plain_text_of(made)))?
@@ -108,7 +108,7 @@ fails { std.sys.IoError, Failure } {
 }
 
 /// `run` with the crew's helpers working beside it.
-fn run_with(crew: bllama.crew.Crew, a: Args, file: [u8]) -> ()
+fn run_with(crew: llama.blood.crew.Crew, a: Args, file: [u8]) -> ()
 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
 fails { std.sys.IoError, Failure } {
     scope {
@@ -117,7 +117,7 @@ fails { std.sys.IoError, Failure } {
             crew.stop()
             move helpers.join_ok()
         }
-        provide { bllama.crew.Shared(crew) } { run(a, file)? }
+        provide { llama.blood.crew.Shared(crew) } { run(a, file)? }
     }
 }
 
@@ -126,7 +126,7 @@ pub fn main() -> u8 {
         try {
             let a = cli.parse<Args>(std.os.args())?
             let file = std.sys.Fs.read(a.model)?
-            let crew = bllama.crew.Crew.new(bllama.crew.threads(a.threads, std.tasks.Tasks.width()))
+            let crew = llama.blood.crew.Crew.new(llama.blood.crew.threads(a.threads, std.tasks.Tasks.width()))
             defer crew.release()
             run_with(crew, a, file)?
             0
@@ -139,6 +139,6 @@ pub fn main() -> u8 {
 }
 
 fn report(message: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bllama-diffusion-cli: $message")
+    std.sys.Stdio.eprintln("llama-blood-diffusion-cli: $message")
     1
 }

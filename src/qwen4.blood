@@ -2,11 +2,11 @@
 /// One layer also reads vectors for the last few tokens together, and layers that attend may have an index for blocks of tokens.
 ///
 /// Follows `build_hc_mix`, `build_hc_combine`, `build_qsa_sel` and `build_ple` in llama.cpp's `src/models/qwen4exp.cpp`.
-namespace bllama.model
+namespace llama.blood.model
 
 /// What mixes the streams for a part of a layer. `down` makes a short vector and, after it, how much each stream gets of the result. The gates
 /// come from the short vector.
-struct Low { norm: Norm, down: Vec<bllama.weights.Matrix>, up: bllama.weights.Matrix }
+struct Low { norm: Norm, down: Vec<llama.blood.weights.Matrix>, up: llama.blood.weights.Matrix }
 
 /// That for both parts of a layer, and after the last layer.
 struct Lows { parts: [Low; 2], head: Option<Low> }
@@ -16,10 +16,10 @@ pub struct Recalls { layer: u64, grams: Grams, kernel: u64, picture: u64 }
 
 /// The weights for that.
 struct Recaller {
-    table: bllama.weights.Matrix,
+    table: llama.blood.weights.Matrix,
     scale: f32,
-    key: bllama.weights.Matrix,
-    value: bllama.weights.Matrix,
+    key: llama.blood.weights.Matrix,
+    value: llama.blood.weights.Matrix,
     key_norm: Norm,
     query_norm: Norm,
     result_norm: Norm,
@@ -67,21 +67,21 @@ fn read_recalls(file: [u8], k: Keys, dim: u64, count: u64, scans: [bool]) -> Opt
 fn read_stream_norm(file: [u8], info: gguf.Info, c: Config, name: str, count: u64) -> Norm fails { ModelError } {
     let flat = if gguf.find_tensor(file, info, name) is .Some(t) { t.dims[1] == 1 } else { false }
     Norm {
-        weights: .Some(if flat { bllama.weights.norm(file, info, name, c.dim * count)? } else { bllama.weights.norms(file, info, name, c.dim, count)? }),
+        weights: .Some(if flat { llama.blood.weights.norm(file, info, name, c.dim * count)? } else { llama.blood.weights.norms(file, info, name, c.dim, count)? }),
         bias: .None, centers: false, eps: c.eps,
     }
 }
 
 fn read_low(file: [u8], info: gguf.Info, c: Config, h: Hyper, name: str, writes: bool) -> Low fails { ModelError } {
     let wide = c.dim * h.count
-    let down: Vec<bllama.weights.Matrix> = []
+    let down: Vec<llama.blood.weights.Matrix> = []
     if writes && gguf.find_tensor(file, info, "${name}_down_inject.weight").is_some() {
-        down.push(bllama.weights.matrix(file, info, "${name}_down_inject.weight", wide, h.low + h.count)?)
+        down.push(llama.blood.weights.matrix(file, info, "${name}_down_inject.weight", wide, h.low + h.count)?)
     } else {
-        down.push(bllama.weights.matrix(file, info, "${name}_down.weight", wide, h.low)?)
-        if writes { down.push(bllama.weights.matrix(file, info, "${name}_inject.weight", wide, h.count)?) }
+        down.push(llama.blood.weights.matrix(file, info, "${name}_down.weight", wide, h.low)?)
+        if writes { down.push(llama.blood.weights.matrix(file, info, "${name}_inject.weight", wide, h.count)?) }
     }
-    Low { norm: read_stream_norm(file, info, c, "${name}_norm.weight", h.count)?, down, up: bllama.weights.matrix(file, info, "${name}_up.weight", h.low, wide)? }
+    Low { norm: read_stream_norm(file, info, c, "${name}_norm.weight", h.count)?, down, up: llama.blood.weights.matrix(file, info, "${name}_up.weight", h.low, wide)? }
 }
 
 fn read_lows(file: [u8], info: gguf.Info, c: Config, h: Hyper, l: u64, last: bool) -> Lows fails { ModelError } {
@@ -95,18 +95,18 @@ fn read_recaller(file: [u8], info: gguf.Info, c: Config, r: Recalls, count: u64)
     let (b, wide) = ("blk.${r.layer}", c.dim * count)
     let .Some(t) = gguf.find_tensor(file, info, "per_layer_token_embd.weight") else { fail .MissingTensor }
     for i in 0..r.grams.columns() { if r.grams.offsets[i] + r.grams.counts[i] > t.dims[1] { fail .BadShape } }
-    let taps = bllama.weights.matrix(file, info, "$b.ple_conv1d.weight", r.kernel, wide)?
+    let taps = llama.blood.weights.matrix(file, info, "$b.ple_conv1d.weight", r.kernel, wide)?
     let across = zeros(r.kernel * wide)
     for d in 0..wide {
         let from = taps.span.offset + d * taps.stride
-        bllama.quant.decode_row(taps.kind, file[from..from + taps.stride], mut across.slice_mut(d * r.kernel, (d + 1) * r.kernel))
+        llama.blood.quant.decode_row(taps.kind, file[from..from + taps.stride], mut across.slice_mut(d * r.kernel, (d + 1) * r.kernel))
     }
-    let scales = read_numbers(file, bllama.weights.optional(file, info, "per_layer_token_embd.scale", 1)?)
+    let scales = read_numbers(file, llama.blood.weights.optional(file, info, "per_layer_token_embd.scale", 1)?)
     Recaller {
-        table: bllama.weights.matrix(file, info, "per_layer_token_embd.weight", r.grams.dim, t.dims[1])?,
+        table: llama.blood.weights.matrix(file, info, "per_layer_token_embd.weight", r.grams.dim, t.dims[1])?,
         scale: if scales.is_empty() { 1.0 } else { scales[0] },
-        key: bllama.weights.matrix(file, info, "$b.ple_key.weight", c.dim, wide)?,
-        value: bllama.weights.matrix(file, info, "$b.ple_value.weight", c.dim, c.dim)?,
+        key: llama.blood.weights.matrix(file, info, "$b.ple_key.weight", c.dim, wide)?,
+        value: llama.blood.weights.matrix(file, info, "$b.ple_value.weight", c.dim, c.dim)?,
         key_norm: read_stream_norm(file, info, c, "$b.ple_norm_key.weight", count)?,
         query_norm: read_stream_norm(file, info, c, "$b.ple_norm_query.weight", count)?,
         result_norm: read_stream_norm(file, info, c, "$b.ple_norm_conv.weight", count)?,
@@ -117,7 +117,7 @@ fn read_recaller(file: [u8], info: gguf.Info, c: Config, r: Recalls, count: u64)
 /// Fills `x` with a mixture of the streams, and works out how much each stream gets of the result, unless this is after the last layer.
 fn Group.mix_low(
     mut g: Group, file: [u8], w: Low, h: Hyper, c: Config, last: bool,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) {
     let (n, s, dim) = (g.count, h.count, c.dim)
     let wide = s * dim
@@ -140,7 +140,7 @@ fn Group.mix_low(
         at += rows
     }
     let ones: Vec<f32> = Vec.filled(h.low, 1.0f32)
-    for i in 0..n { bllama.backend.gate_silu(mut short.slice_mut(i * h.low, (i + 1) * h.low), ones) }
+    for i in 0..n { llama.blood.backend.gate_silu(mut short.slice_mut(i * h.low, (i + 1) * h.low), ones) }
     let gates = zeros(n * wide)
     multiply(mut gates, mut g.scratch, w.up, short, n)
     for i in 0..n {
@@ -174,7 +174,7 @@ fn Group.share_low(mut g: Group, s: u64, dim: u64) {
 }
 
 /// Adds what the vectors for the last tokens say to the streams of a whole batch. `tokens` is empty if its vectors aren't of tokens.
-fn recall_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Recaller, r: Recalls, tokens: [u32], s: u64, c: Config) needs { bllama.backend.ComputeBackend } {
+fn recall_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Recaller, r: Recalls, tokens: [u32], s: u64, c: Config) needs { llama.blood.backend.ComputeBackend } {
     let (g, dim, wide, reach) = (r.grams.clone(), c.dim, s * c.dim, r.reach())
     let before = carried.state.len() - r.kept(wide)
     let past = carried.state[before..before + reach * wide].to_vec()
@@ -192,7 +192,7 @@ fn recall_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Recall
             let rows = g.rows(0, last)
             for q in 0..rows.len() {
                 let from = w.table.span.offset + rows[q] * w.table.stride
-                bllama.quant.decode_row(w.table.kind, file[from..from + w.table.stride], mut read.slice_mut(q * g.dim, (q + 1) * g.dim))
+                llama.blood.quant.decode_row(w.table.kind, file[from..from + w.table.stride], mut read.slice_mut(q * g.dim, (q + 1) * g.dim))
             }
             scale(mut read, w.scale)
             let (key, value) = (times(file, w.key, read, 1, false), times(file, w.value, read, 1, false))
@@ -218,7 +218,7 @@ fn recall_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Recall
                     said[d] = if t == 0 { v } else { said[d] + v }
                 }
             }
-            bllama.backend.gate_silu(mut said, ones)
+            llama.blood.backend.gate_silu(mut said, ones)
             for d in 0..wide { part.strands[i * wide + d] += let_in[d] + said[d] }
             n += 1
         }
@@ -250,18 +250,18 @@ fn read_mean_index(file: [u8], k: Keys, layers: u64, turned: u64, eps: f32, scan
 fn read_mean_indexer(file: [u8], info: gguf.Info, c: Config, x: Index, l: u64) -> Indexer fails { ModelError } {
     let b = "blk.$l.indexer"
     Indexer {
-        q: bllama.weights.matrix(file, info, "$b.q_proj.weight", c.dim, x.heads * x.size)?,
-        k: bllama.weights.matrix(file, info, "$b.k_proj.weight", c.dim, x.size)?,
-        norm: Norm { weights: .Some(bllama.weights.norm(file, info, "$b.k_norm.weight", x.size)?), bias: .None, centers: false, eps: x.eps },
-        query_norm: .Some(Norm { weights: .Some(bllama.weights.norm(file, info, "$b.q_norm.weight", x.size)?), bias: .None, centers: false, eps: x.eps }),
-        shares: bllama.weights.NOTHING, sharpness: .None, gate: .None, places: .None,
+        q: llama.blood.weights.matrix(file, info, "$b.q_proj.weight", c.dim, x.heads * x.size)?,
+        k: llama.blood.weights.matrix(file, info, "$b.k_proj.weight", c.dim, x.size)?,
+        norm: Norm { weights: .Some(llama.blood.weights.norm(file, info, "$b.k_norm.weight", x.size)?), bias: .None, centers: false, eps: x.eps },
+        query_norm: .Some(Norm { weights: .Some(llama.blood.weights.norm(file, info, "$b.q_norm.weight", x.size)?), bias: .None, centers: false, eps: x.eps }),
+        shares: llama.blood.weights.NOTHING, sharpness: .None, gate: .None, places: .None,
     }
 }
 
 /// `ask` for an index whose blocks have the mean of their tokens' keys, which are only normalized and turned after that.
 fn Group.ask_means(
-    mut g: Group, file: [u8], w: Indexer, x: Index, c: Config, rope: bllama.backend.Rope, start: u64,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    mut g: Group, file: [u8], w: Indexer, x: Index, c: Config, rope: llama.blood.backend.Rope, start: u64,
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) {
     let (n, all) = (g.count, x.heads * x.size)
     let own = x.rope(rope)
@@ -271,20 +271,20 @@ fn Group.ask_means(
     let keys = zeros(n * x.size)
     multiply(mut keys, mut g.scratch, w.k, g.normed, n)
     for i in 0..n {
-        bllama.backend.rotate(mut asked.queries.slice_mut(i * all, (i + 1) * all), (start + g.first + i).to_i64(), x.size, own)
+        llama.blood.backend.rotate(mut asked.queries.slice_mut(i * all, (i + 1) * all), (start + g.first + i).to_i64(), x.size, own)
         for d in 0..x.size { asked.keys[i * x.row() + d] = keys[i * x.size + d] }
     }
     g.asked = asked
 }
 
 /// Makes the key of a block from its tokens' if `cell` ends one. `pos` is the position of the token there.
-fn Index.mean_block(x: Index, mut keys: Vec<f32>, cell: u64, pos: u64, file: [u8], norm: Norm, c: Config, rope: bllama.backend.Rope) {
+fn Index.mean_block(x: Index, mut keys: Vec<f32>, cell: u64, pos: u64, file: [u8], norm: Norm, c: Config, rope: llama.blood.backend.Rope) {
     if (cell + 1) % x.pool != 0 { return }
     let (row, from) = (x.row(), (cell + 1 - x.pool) * x.row())
     let mean = keys[from..from + x.size].to_vec()
     for t in 1..x.pool { for d in 0..x.size { mean[d] += keys[from + t * row + d] } }
     scale(mut mean, 1.0f32 / x.pool.to_f32())
     normalize_all(mut mean, file, .Some(norm), c, x.size)
-    bllama.backend.rotate(mut mean, (pos + 1 - x.pool).to_i64(), x.size, x.rope(rope))
+    llama.blood.backend.rotate(mut mean, (pos + 1 - x.pool).to_i64(), x.size, x.rope(rope))
     for d in 0..x.size { keys[cell * row + x.size + d] = mean[d] }
 }

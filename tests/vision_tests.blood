@@ -1,5 +1,5 @@
 /// Pictures and vision models, compared with what llama.cpp makes of them.
-namespace bllama.vision_tests
+namespace llama.blood.vision_tests
 
 @derive(std.Json)
 struct Case { name: str, file: str, width: u64, height: u64, pixels: str, vectors: str }
@@ -14,7 +14,7 @@ test "pictures have the same pixels as in llama.cpp" {
     provide { std.sys.Host } {
         let (read, refused): (u64, u64) = (0, 0)
         for c in cases()? {
-            match try { bllama.image.read(bllama.server.from_base64(c.file))? } {
+            match try { llama.blood.image.read(llama.blood.server.from_base64(c.file))? } {
                 .Ok(p) => {
                     assert p.width == c.width && p.height == c.height && hash(p.rgb) == c.pixels
                     read += 1
@@ -30,15 +30,15 @@ test "pictures have the same pixels as in llama.cpp" {
 }
 
 test "a vision model gives the same vectors as in llama.cpp, on any number of threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
-        let file = bllama.testing_tests.model("arch/vision.gguf")?
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
+        let file = llama.blood.testing_tests.model("arch/vision.gguf")?
         let seen: u64 = 0
         for threads in [1u64, 2, 5] {
-            let e = bllama.vision.Encoder.load(file, bllama.loader.open_vision(file)?, threads)?
+            let e = llama.blood.vision.Encoder.load(file, llama.blood.loader.open_vision(file)?, threads)?
             assert e.vectors() == 16 && e.out_width == 48
             for c in cases()? {
                 if c.vectors.is_empty() { continue }
-                let tiles = bllama.image.read(bllama.server.from_base64(c.file))?.tiled(e.side, e.longest)?
+                let tiles = llama.blood.image.read(llama.blood.server.from_base64(c.file))?.tiled(e.side, e.longest)?
                 let bytes = std.bytes.Bytes.new()
                 for t in tiles.tiles { for v in e.encode(file, t) { bytes.push_u32_le(v.to_bits()) } }
                 for v in e.encode(file, tiles.overview) { bytes.push_u32_le(v.to_bits()) }
@@ -52,13 +52,13 @@ test "a vision model gives the same vectors as in llama.cpp, on any number of th
 
 /// Whether the file is refused, and not with a crash.
 fn is_refused(file: [u8]) -> bool {
-    let info = bllama.loader.open_vision(file) catch { _ => return true }
-    (try { let _ = bllama.vision.Encoder.load(file, info, 2)? }) is .Err(_)
+    let info = llama.blood.loader.open_vision(file) catch { _ => return true }
+    (try { let _ = llama.blood.vision.Encoder.load(file, info, 2)? }) is .Err(_)
 }
 
 test "vision models with something wrong are refused" {
     provide { std.sys.Host } {
-        let file = bllama.testing_tests.model("arch/vision.gguf")?
+        let file = llama.blood.testing_tests.model("arch/vision.gguf")?
         assert !is_refused(file)
         for name in ["clip.vision.image_size", "clip.vision.patch_size", "clip.vision.embedding_length", "clip.vision.attention.head_count",
             "clip.vision.feed_forward_length", "clip.vision.block_count", "clip.vision.projector.scale_factor"] {
@@ -71,23 +71,23 @@ test "vision models with something wrong are refused" {
             }
         }
         for n in [0u64, 4, 100, 1000, file.len() / 2, file.len() - 1] { assert is_refused(file[0..n]) }
-        let text = bllama.testing_tests.model("arch/llama-bias.gguf")?
+        let text = llama.blood.testing_tests.model("arch/llama-bias.gguf")?
         assert is_refused(text)
     }
 }
 
 test "damaged vision models never crash" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bllama.backend.SingleThread } {
-        let whole = bllama.testing_tests.model("arch/vision.gguf")?
-        let header = bllama.loader.open_vision(whole)?.header_end
-        let p = bllama.image.Picture { width: 40, height: 9, rgb: std.Vec.filled(40 * 9 * 3, 90u8) }
-        let random = bllama.mt19937.Random.new(11)
+    provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
+        let whole = llama.blood.testing_tests.model("arch/vision.gguf")?
+        let header = llama.blood.loader.open_vision(whole)?.header_end
+        let p = llama.blood.image.Picture { width: 40, height: 9, rgb: std.Vec.filled(40 * 9 * 3, 90u8) }
+        let random = llama.blood.mt19937.Random.new(11)
         let ran: u64 = 0
         for _i in 0..3000u32 {
             let file = whole.clone()
             for _j in 0..1 + random.next() % 3 { file[random.next().to_u64() % header] = (random.next() & 255).to_u8() }
-            let info = bllama.loader.open_vision(file) catch { _ => continue }
-            if try { bllama.vision.Encoder.load(file, info, 1)? } is .Ok(e) {
+            let info = llama.blood.loader.open_vision(file) catch { _ => continue }
+            if try { llama.blood.vision.Encoder.load(file, info, 1)? } is .Ok(e) {
                 if try { p.tiled(e.side, e.longest)? } is .Ok(t) {
                     assert e.encode(file, t.overview).len() == e.vectors() * e.out_width
                     ran += 1
@@ -101,13 +101,13 @@ test "damaged vision models never crash" {
 test "damaged pictures never crash" {
     provide { std.sys.Host } {
         let all = cases()?
-        let random = bllama.mt19937.Random.new(3)
+        let random = llama.blood.mt19937.Random.new(3)
         let read: u64 = 0
         for _i in 0..3000u32 {
-            let bytes = bllama.server.from_base64(all[random.next().to_u64() % all.len()].file)
+            let bytes = llama.blood.server.from_base64(all[random.next().to_u64() % all.len()].file)
             for _j in 0..random.next() % 6 { bytes[random.next().to_u64() % bytes.len()] = (random.next() & 255).to_u8() }
             if random.next() % 4 == 0 { bytes.truncate(random.next().to_u64() % bytes.len()) }
-            if try { bllama.image.read(bytes)? } is .Ok(p) {
+            if try { llama.blood.image.read(bytes)? } is .Ok(p) {
                 assert p.rgb.len() == p.width * p.height * 3
                 read += 1
             }
@@ -117,28 +117,28 @@ test "damaged pictures never crash" {
 }
 
 test "products give each row and vector one running total" {
-    let random = bllama.mt19937.Random.new(9)
+    let random = llama.blood.mt19937.Random.new(9)
     for cols in [8u64, 9, 23, 40] {
         let w: Vec<f32> = []
         let x: Vec<f32> = []
         for _i in 0..8 * cols { w.push((random.next() % 2001).to_f32() / 1000.0 - 1.0) }
         for _i in 0..5 * cols { x.push((random.next() % 2001).to_f32() / 1000.0 - 1.0) }
         let out: Vec<f32> = std.Vec.filled(40, 0.0f32)
-        bllama.vision.multiply_single(mut out, w, x, cols)
+        llama.blood.vision.multiply_single(mut out, w, x, cols)
         for v in 0..5u64 {
             for r in 0..8u64 {
                 let total: [f32; 8] = [0.0; 8]
                 for i in 0..cols { total[i % 8] = std.f32.fma(w[r * cols + i], x[v * cols + i], total[i % 8]) }
-                assert out[v * 8 + r].to_bits() == bllama.mathf.sum8(total).to_bits()
+                assert out[v * 8 + r].to_bits() == llama.blood.mathf.sum8(total).to_bits()
             }
         }
     }
 }
 
-fn text_of(base64: str) -> str { std.text.from_utf8_lossy(bllama.server.from_base64(base64)) }
+fn text_of(base64: str) -> str { std.text.from_utf8_lossy(llama.blood.server.from_base64(base64)) }
 
 test "Base64 is read up to the first character that isn't" {
     assert text_of("SGVsbG8=") == "Hello" && text_of("SGVsbG8") == "Hello" && text_of("SGVs*bG8") == "Hel"
     assert text_of("") == "" && text_of("S") == "" && text_of("=SGVs") == ""
-    assert bllama.server.from_base64("+/+/") == [251u8, 255, 191]
+    assert llama.blood.server.from_base64("+/+/") == [251u8, 255, 191]
 }

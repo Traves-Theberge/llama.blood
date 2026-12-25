@@ -1,5 +1,5 @@
 /// Runs a Jinja template, step by step as llama.cpp's `common/jinja/runtime.cpp` does.
-namespace bllama.jinja
+namespace llama.blood.jinja
 
 /// How deep one part of a template may run in another. Keeps the stack from running out.
 const MAX_DEPTH: u64 = 1000
@@ -23,11 +23,11 @@ pub struct Run {
     /// The variables that the call blocks saw.
     saved: Vec<Map<str, u32>>,
     depth: u64,
-    pub now: bllama.strftime.Moment,
+    pub now: llama.blood.strftime.Moment,
 }
 
 /// Gets ready to run `t`. `watch` is for finding out what the template uses.
-pub fn Run.new(t: Template, now: bllama.strftime.Moment, watch: bool) -> Run {
+pub fn Run.new(t: Template, now: llama.blood.strftime.Moment, watch: bool) -> Run {
     let heap = Heap.new(watch)
     for value in t.values { heap.values.push(value.clone()) }
     let r = Run { heap, scopes: [], saved: [], depth: 0, now }
@@ -46,7 +46,7 @@ pub fn Run.new(t: Template, now: bllama.strftime.Moment, watch: bool) -> Run {
 pub fn Run.set(mut r: Run, name: str, value: u32) { r.scopes[0].vars.insert(name.clone(), value) }
 
 /// Sets a variable to a JSON value; `input` marks its texts as the user's.
-pub fn Run.set_json(mut r: Run, name: str, json: bllama.json.Json, input: bool) -> u32 fails { Stop } {
+pub fn Run.set_json(mut r: Run, name: str, json: llama.blood.json.Json, input: bool) -> u32 fails { Stop } {
     let value = r.heap.of_json(json, input)?
     r.set(name, value)
     value
@@ -179,7 +179,7 @@ fn execute(t: Template, mut r: Run, id: u32, scope: u32) -> u32 fails { Stop } {
     r.depth += 1
     if r.depth > MAX_DEPTH { fail .Told { why: "the template is nested too deep" } }
     let out = run_node(t, mut r, id, scope) catch {
-        bllama.jinja.Stop.Wrong { why } => fail .Told { why: placed(t, id, why) },
+        llama.blood.jinja.Stop.Wrong { why } => fail .Told { why: placed(t, id, why) },
         other => fail other,
     }
     r.depth -= 1
@@ -384,7 +384,7 @@ fn run_binary(t: Template, mut r: Run, id: u32, scope: u32) -> u32 fails { Stop 
         r.heap.spend(4)?
         let node = nodes[nodes.len() - back]
         value = run_operator(t, mut r, node, value, scope) catch {
-            bllama.jinja.Stop.Wrong { why } => fail if node == id { wrong(why) } else { bllama.jinja.Stop.Told { why: placed(t, node, why) } },
+            llama.blood.jinja.Stop.Wrong { why } => fail if node == id { wrong(why) } else { llama.blood.jinja.Stop.Told { why: placed(t, node, why) } },
             other => fail other,
         }
     }
@@ -638,8 +638,8 @@ enum End { Whole, Break, Continue }
 fn run_body(t: Template, mut r: Run, body: [u32], scope: u32, mut done: Vec<u32>) -> End fails { Stop } {
     for id in body {
         let value = execute(t, mut r, id, scope) catch {
-            bllama.jinja.Stop.Break => return .Break,
-            bllama.jinja.Stop.Continue => return .Continue,
+            llama.blood.jinja.Stop.Break => return .Break,
+            llama.blood.jinja.Stop.Continue => return .Continue,
             other => fail other,
         }
         done.push(value)

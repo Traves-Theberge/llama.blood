@@ -1,16 +1,16 @@
-"""Sends the same chat requests to llama.cpp's `llama-server` and to `bllama-server`, and compares the replies whole.
+"""Sends the same chat requests to llama.cpp's `llama-server` and to `llama-blood-server`, and compares the replies whole.
 
     python parity/api_suite.py --url http://127.0.0.1:8081 --dump parity/fixtures/golden/ref_api.json
     python parity/api_suite.py --url http://127.0.0.1:8080 --ref parity/fixtures/golden/ref_api.json
 
 The reference must run as `llama-server -m models/SmolLM2-135M-Instruct-F16.gguf --no-jinja -c 1024 -np 1 -ctk f32 -ctv f32 -fa off
 -b 64 -ub 1 --cache-ram 0`: with larger batches its logits differ slightly from one token at a time, and its cache of earlier
-conversations changes `cached_tokens`. bllama-server runs with the same model, `--no-jinja` and `-c 1024`.
+conversations changes `cached_tokens`. llama-blood-server runs with the same model, `--no-jinja` and `-c 1024`.
 
 Other sets need other options on both servers:
   --set chat      no `--no-jinja`, and `-c 2048`; any model with a chat template will do
   --set samplers  as above, but only needed for replies that don't stream
-  --set replies   3 slots of 4096 tokens: `-c 12288 -np 3 --no-kv-unified -b 2048`, and `-c 4096 --parallel 3` for bllama-server
+  --set replies   3 slots of 4096 tokens: `-c 12288 -np 3 --no-kv-unified -b 2048`, and `-c 4096 --parallel 3` for llama-blood-server
   --set progress  `-c 8192 -b 2048`, as the batch decides when progress is told
   --set verbose   like chat
   --set vectors   `--embeddings --pooling last`, and on the reference `-b 2 -ub 2`. Other kinds of pooling need `-b 1024 -ub 1024` there.
@@ -710,7 +710,7 @@ def plainer(value: Any, path: str) -> Any:
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():
-            # bllama doesn't read videos.
+            # llama.blood doesn't read videos.
             if k == "input_modalities":
                 v = [x for x in v if x != "video"]
             elif k == "modalities":

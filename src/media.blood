@@ -1,19 +1,19 @@
 /// Pictures and sound in requests.
 ///
 /// Follows `handle_media` and `process_mtmd_prompt` in llama.cpp's `tools/server/server-common.cpp`.
-namespace bllama.server
+namespace llama.blood.server
 
 /// A vision or audio model beside the text model.
 pub struct Senses {
     pub file: Vec<u8>,
-    pub sense: bllama.vision.Sense,
+    pub sense: llama.blood.vision.Sense,
     /// Stands for a file in the text of a prompt. Users must not know it when they write the other text.
     pub marker: str,
 }
 
 /// Lets the engine see or hear, with the model in `file`.
 pub fn Engine.add_senses(mut e: Engine, move file: Vec<u8>, marker: str, threads: u64) fails { EngineError } {
-    let sense = bllama.vision.Sense.load(file, e.tokenizer, e.model.config.dim, threads) catch { why => fail .Sense { why } }
+    let sense = llama.blood.vision.Sense.load(file, e.tokenizer, e.model.config.dim, threads) catch { why => fail .Sense { why } }
     // A picture can't be cut in half.
     e.shift = false
     e.senses = .Some(Senses { file, sense, marker: marker.clone() })
@@ -53,7 +53,7 @@ pub fn from_base64(text: str) -> Vec<u8> {
 
 /// The file that a request gives as a data URL, or as Base64 alone.
 fn file_at(url: str) -> Vec<u8> fails { ApiError } {
-    if url.starts_with("http") { fail internal("bllama does not download files; send them as data: URLs") }
+    if url.starts_with("http") { fail internal("llama.blood does not download files; send them as data: URLs") }
     if url.starts_with("file://") { fail invalid("file:// URLs are not allowed unless --media-path is specified") }
     if url.starts_with("data:") {
         let parts = url.split(",")
@@ -69,7 +69,7 @@ fn file_at(url: str) -> Vec<u8> fails { ApiError } {
 }
 
 /// Takes the files out of a message's content, and puts markers in their places.
-fn take_files(mut parts: Vec<bllama.json.Json>, mut files: Vec<Vec<u8>>, allowed: Allowed) fails { ApiError } {
+fn take_files(mut parts: Vec<llama.blood.json.Json>, mut files: Vec<Vec<u8>>, allowed: Allowed) fails { ApiError } {
     for i in 0..parts.len() {
         let (media, key, good) = match text_or(parts[i], "type", "") {
             "text" | "tool_reference" => continue,
@@ -91,17 +91,17 @@ fn take_files(mut parts: Vec<bllama.json.Json>, mut files: Vec<Vec<u8>>, allowed
 }
 
 /// The tokens of a text, with places for files instead of its markers.
-fn Engine.see(e: Engine, text: str, files: [Vec<u8>]) -> bllama.vision.Prompt fails { ApiError } {
-    let .Some(s) = e.senses else { return bllama.vision.Prompt { tokens: e.tokenizer.encode(text, true), media: [] } }
+fn Engine.see(e: Engine, text: str, files: [Vec<u8>]) -> llama.blood.vision.Prompt fails { ApiError } {
+    let .Some(s) = e.senses else { return llama.blood.vision.Prompt { tokens: e.tokenizer.encode(text, true), media: [] } }
     s.sense.prompt(e.tokenizer, text, s.marker, files) catch {
-        bllama.vision.PromptError.Unreadable { .. } | bllama.vision.PromptError.Unclear { .. } => fail invalid("Failed to load image or audio file"),
+        llama.blood.vision.PromptError.Unreadable { .. } | llama.blood.vision.PromptError.Unclear { .. } => fail invalid("Failed to load image or audio file"),
         _ => fail invalid("Failed to tokenize prompt"),
     }
 }
 
 /// Runs the piece whose place in the prompt is at `at`, and returns where the prompt goes on.
 fn Engine.look(e: Engine, mut s: Slot, job: Job, at: u64) -> u64
-needs { std.tasks.Tasks, bllama.backend.ComputeBackend } fails { GenerateError } {
+needs { std.tasks.Tasks, llama.blood.backend.ComputeBackend } fails { GenerateError } {
     if e.senses is .Some(senses) {
         for m in job.media {
             if m.at != at { continue }

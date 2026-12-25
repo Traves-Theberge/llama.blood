@@ -1,6 +1,6 @@
 /// Forms with files, and the requests for transcripts that come in them. `parity/api_suite.py --set forms` compares both
 /// with llama-server.
-namespace bllama.form_tests
+namespace llama.blood.form_tests
 
 const KIND: str = "multipart/form-data; boundary=XX"
 
@@ -9,9 +9,9 @@ fn part(head: str, text: str) -> str { "--XX\r\nContent-Disposition: form-data; 
 
 /// The fields of a form as JSON and the names of its files, or why it is refused.
 fn read(kind: str, form: str) -> (str, str) {
-    let f = bllama.forms.read(kind, std.bytes.of_str(form)) catch {
-        bllama.forms.BadForm {} => return ("bad", ""),
-        bllama.forms.BadText { why } => return (why.clone(), ""),
+    let f = llama.blood.forms.read(kind, std.bytes.of_str(form)) catch {
+        llama.blood.forms.BadForm {} => return ("bad", ""),
+        llama.blood.forms.BadText { why } => return (why.clone(), ""),
     }
     let names = ""
     for file in f.files { names.push("${std.text.from_utf8_lossy(file.key)}=${std.text.from_utf8_lossy(file.file)};") }
@@ -31,7 +31,7 @@ test "forms with something wrong are refused" {
     for form in ["", good, "$good--XX", "$good--XX -", "--XX--", part("x=1", "x"), part("name=a; filename*=b", "x"), "--XX\r\nno colon\r\n\r\nx\r\n--XX--"] {
         assert read(KIND, form).0 == "bad"
     }
-    assert bllama.forms.is_form("multipart/form-data") && !bllama.forms.is_form("multipart/form-data2") && !bllama.forms.is_form("")
+    assert llama.blood.forms.is_form("multipart/form-data") && !llama.blood.forms.is_form("multipart/form-data2") && !llama.blood.forms.is_form("")
 }
 
 test "text that is not UTF-8 is refused with nlohmann's words" {
@@ -45,11 +45,11 @@ test "text that is not UTF-8 is refused with nlohmann's words" {
         form.push_bytes(text)
         form.push_str("\r\n--XX--")
         let why = try {
-            let _ = bllama.forms.read(KIND, form)?
+            let _ = llama.blood.forms.read(KIND, form)?
             ""
         } catch {
-            bllama.forms.BadForm {} => "bad",
-            bllama.forms.BadText { why } => why,
+            llama.blood.forms.BadForm {} => "bad",
+            llama.blood.forms.BadText { why } => why,
         }
         assert why == "[json.exception.type_error.316] $want"
     }
@@ -58,7 +58,7 @@ test "text that is not UTF-8 is refused with nlohmann's words" {
 test "damaged forms never crash" {
     let whole = std.bytes.of_str("${part("name=\"a\\\"b\"", "x")}${part("name=f; filename*=UTF-8''a", "y")}--XX--")
     let marks = b"\r\n-X\";=\\: \xff"
-    let random = bllama.mt19937.Random.new(5)
+    let random = llama.blood.mt19937.Random.new(5)
     let read: u64 = 0
     for _i in 0..20000u32 {
         let form = whole.clone()
@@ -70,15 +70,15 @@ test "damaged forms never crash" {
 }
 
 fn read_any(form: [u8]) -> bool {
-    let _ = bllama.forms.read(KIND, form) catch { _ => return false }
+    let _ = llama.blood.forms.read(KIND, form) catch { _ => return false }
     true
 }
 
 test "numbers in forms are read like C++ does" {
     let wholes: [(str, u64)] = [("3", 3), (" \t+3x", 3), ("3.9", 3), ("-1", 18446744073709551615), ("18446744073709551615", 18446744073709551615)]
-    for (text, want) in wholes { assert bllama.server.leading_whole(text)? == want }
-    for text in ["", "x", "-", "18446744073709551616"] { assert (try { bllama.server.leading_whole(text)? }) is .Err(_) }
+    for (text, want) in wholes { assert llama.blood.server.leading_whole(text)? == want }
+    for text in ["", "x", "-", "18446744073709551616"] { assert (try { llama.blood.server.leading_whole(text)? }) is .Err(_) }
     let numbers: [(str, f32)] = [("0.7", 0.7), ("1.", 1.0), (" -.5", -0.5), ("2e", 2.0), ("2e1x", 20.0), ("1E-1", 0.1), ("0x1", 0.0)]
-    for (text, want) in numbers { assert bllama.server.leading_number(text)? == want }
-    for text in ["", ".", "x", "-", "1e99", "1e-99"] { assert (try { bllama.server.leading_number(text)? }) is .Err(_) }
+    for (text, want) in numbers { assert llama.blood.server.leading_number(text)? == want }
+    for text in ["", ".", "x", "-", "1e99", "1e-99"] { assert (try { llama.blood.server.leading_number(text)? }) is .Err(_) }
 }

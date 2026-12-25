@@ -4,7 +4,7 @@
 /// thread. So the crew's helpers keep watching for work for a while before they go to sleep, as
 /// ggml's threads do. Everything they share is atomic, so a mistake here could give wrong numbers
 /// but not unsafe memory access.
-namespace bllama.crew
+namespace llama.blood.crew
 
 /// Largest vector and most rows per job. Longer vectors stay on the calling thread, and matrices
 /// with more rows take several jobs.
@@ -36,15 +36,15 @@ const ATTENTION: u32 = 4294967295
 
 /// Attention of one token for one key and value head. The cache is only lent while the job runs.
 struct Part {
-    cache: bllama.backend.HeadCache,
+    cache: llama.blood.backend.HeadCache,
     q: Vec<f32>,
     out: Vec<f32>,
     scores: Vec<f32>,
-    heads: bllama.backend.Heads,
+    heads: llama.blood.backend.Heads,
     sinks: Vec<f32>,
     /// The first of the heads that have these keys and values.
     first: u64,
-    reach: bllama.backend.Reach,
+    reach: llama.blood.backend.Reach,
 }
 
 /// The bits of an F32 that several threads can reach.
@@ -88,9 +88,9 @@ pub fn Crew.new(size: u64) -> Crew {
     let parts: Vec<std.sync.Mutex<Part>> = Vec.new_linear()
     for _i in 0..MAX_PARTS {
         parts.push_linear(std.sync.Mutex.new(Part {
-            cache: bllama.backend.HeadCache { keys: [], values: [] }, q: [], out: [], scores: [],
-            heads: bllama.backend.Heads { count: 0, kv_count: 0, dim: 0, value_dim: 0, scale: 1.0, cap: 0.0, squeeze: 1.0, tilt: 0.0 }, sinks: [], first: 0,
-            reach: bllama.backend.Reach { cells: 0, holes: [], gaps: [], spot: .None },
+            cache: llama.blood.backend.HeadCache { keys: [], values: [] }, q: [], out: [], scores: [],
+            heads: llama.blood.backend.Heads { count: 0, kv_count: 0, dim: 0, value_dim: 0, scale: 1.0, cap: 0.0, squeeze: 1.0, tilt: 0.0 }, sinks: [], first: 0,
+            reach: llama.blood.backend.Reach { cells: 0, holes: [], gaps: [], spot: .None },
         }))
     }
     Crew {
@@ -135,7 +135,7 @@ pub fn Crew.stop(c: Crew) {
 }
 
 fn Crew.watch(c: Crew, file: [u8]) {
-    let scratch = bllama.quant.Activations.new()
+    let scratch = llama.blood.quant.Activations.new()
     let last: u64 = 0
     let since = std.perf.now_ns()
     let idle: u64 = 0
@@ -168,7 +168,7 @@ fn Crew.sleep(c: Crew) {
 
 /// Takes chunks of the current job until none are left. `scratch` holds the rounded vector of job
 /// `last`. Returns the job it holds afterwards.
-fn Crew.do_chunks(c: Crew, file: [u8], mut scratch: bllama.quant.Activations, last: u64) -> u64 {
+fn Crew.do_chunks(c: Crew, file: [u8], mut scratch: llama.blood.quant.Activations, last: u64) -> u64 {
     let held = last
     loop {
         let seen = c.work.value.load(.Acquire)
@@ -180,7 +180,7 @@ fn Crew.do_chunks(c: Crew, file: [u8], mut scratch: bllama.quant.Activations, la
         let kind = c.kind.load(.Relaxed)
         if kind == ATTENTION {
             c.parts[left - 1].with { mut p =>
-                bllama.backend.attend_shared(mut p.out, mut p.scores, p.q, p.cache, p.heads, p.sinks, p.first, p.reach)
+                llama.blood.backend.attend_shared(mut p.out, mut p.scores, p.q, p.cache, p.heads, p.sinks, p.first, p.reach)
             }
             let _ = c.finished.value.fetch_add(1, .Release)
             continue
@@ -211,19 +211,19 @@ fn cells(n: u64) -> Vec<Cell> {
     v
 }
 
-/// `bllama.backend.multiply` for one vector, with the crew's help.
+/// `llama.blood.backend.multiply` for one vector, with the crew's help.
 pub fn Crew.multiply(
-    c: Crew, mut out: [f32], mut scratch: Vec<bllama.quant.Activations>, file: [u8], m: bllama.weights.Matrix, x: [f32],
+    c: Crew, mut out: [f32], mut scratch: Vec<llama.blood.quant.Activations>, file: [u8], m: llama.blood.weights.Matrix, x: [f32],
 ) {
     // The helpers only round like llama.cpp does for one vector.
     let alone = c.size == 1 || m.batched || x.len() > MAX_X || out.len() * x.len() < MIN_ELEMENTS
     // Another conversation may be using the crew.
     if alone || c.taken.swap(true, .Acquire) {
-        bllama.backend.multiply(mut out, mut scratch, file, m, x, 1)
+        llama.blood.backend.multiply(mut out, mut scratch, file, m, x, 1)
         return
     }
     defer c.taken.store(false, .Release)
-    if scratch.is_empty() { scratch.push(bllama.quant.Activations.new()) }
+    if scratch.is_empty() { scratch.push(llama.blood.quant.Activations.new()) }
     scratch[0].set(m.kind, x)
     for i in 0..x.len() { c.x[i].set(x[i]) }
     c.x_len.store(x.len(), .Relaxed)
@@ -243,8 +243,8 @@ pub fn Crew.multiply(
 /// `Group.attend` for a single token with the crew's help. Returns false, having done nothing, if that
 /// wouldn't be worth it or another conversation is using the crew.
 fn Crew.attend(
-    c: Crew, file: [u8], mut g: bllama.model.Group, w: bllama.model.Layer, m: bllama.model.Config, mut cache: [bllama.backend.HeadCache],
-    r: bllama.backend.Reach,
+    c: Crew, file: [u8], mut g: llama.blood.model.Group, w: llama.blood.model.Layer, m: llama.blood.model.Config, mut cache: [llama.blood.backend.HeadCache],
+    r: llama.blood.backend.Reach,
 ) -> bool {
     let count = cache.len()
     if c.size == 1 || count < 2 || count > MAX_PARTS || r.cells * w.inner() < MIN_ATTENTION { return false }
@@ -272,7 +272,7 @@ fn Crew.attend(
         }
     }
     c.kind.store(ATTENTION, .Relaxed)
-    let scratch = bllama.quant.Activations.new()
+    let scratch = llama.blood.quant.Activations.new()
     c.start(file, mut scratch, count)
     for h in 0..count {
         c.parts[h].with { mut p =>
@@ -284,7 +284,7 @@ fn Crew.attend(
 }
 
 /// Runs one job, whose vector and format are already set, and waits for it.
-fn Crew.run(c: Crew, file: [u8], mut scratch: bllama.quant.Activations, offset: u64, rows: u64) {
+fn Crew.run(c: Crew, file: [u8], mut scratch: llama.blood.quant.Activations, offset: u64, rows: u64) {
     let chunks = std.num.min(c.size * CHUNKS_PER_THREAD, rows)
     let chunk_rows = (rows + chunks - 1) / chunks
     let used = (rows + chunk_rows - 1) / chunk_rows
@@ -295,7 +295,7 @@ fn Crew.run(c: Crew, file: [u8], mut scratch: bllama.quant.Activations, offset: 
 }
 
 /// Shares out the chunks of a job that is otherwise ready, and waits for them.
-fn Crew.start(c: Crew, file: [u8], mut scratch: bllama.quant.Activations, used: u64) {
+fn Crew.start(c: Crew, file: [u8], mut scratch: llama.blood.quant.Activations, used: u64) {
     c.finished.value.store(0, .Relaxed)
     let job = (c.work.value.load(.Relaxed) >> CHUNK_BITS) + 1
     c.work.value.store(job << CHUNK_BITS | used, .SeqCst)
@@ -306,9 +306,9 @@ fn Crew.start(c: Crew, file: [u8], mut scratch: bllama.quant.Activations, used: 
 }
 
 /// The CPU kernels, with single vectors shared among a crew and batches among `std.tasks` threads.
-pub layer Shared(crew: Crew): bllama.backend.ComputeBackend needs { std.tasks.Tasks } {
+pub layer Shared(crew: Crew): llama.blood.backend.ComputeBackend needs { std.tasks.Tasks } {
     fn matmul(
-        mut out: [f32], mut scratch: Vec<bllama.quant.Activations>, file: [u8], m: bllama.weights.Matrix, x: [f32], count: u64,
+        mut out: [f32], mut scratch: Vec<llama.blood.quant.Activations>, file: [u8], m: llama.blood.weights.Matrix, x: [f32], count: u64,
     ) -> () {
         if count == 1 {
             crew.multiply(mut out, mut scratch, file, m, x)
@@ -317,49 +317,49 @@ pub layer Shared(crew: Crew): bllama.backend.ComputeBackend needs { std.tasks.Ta
             let few = (count + crew.size * 12 - 1) / (crew.size * 12) * 12
             std.tasks.par_for_chunks_mut(mut out, few * rows) { i, mut part =>
                 let n = part.len() / rows
-                let own: Vec<bllama.quant.Activations> = []
-                bllama.backend.multiply(mut part, mut own, file, m, x[i * few * cols..(i * few + n) * cols], n)
+                let own: Vec<llama.blood.quant.Activations> = []
+                llama.blood.backend.multiply(mut part, mut own, file, m, x[i * few * cols..(i * few + n) * cols], n)
             }
         }
     }
-    fn rope(mut x: [f32], pos: i64, head_dim: u64, rope: bllama.backend.Rope) -> () { bllama.backend.rotate(mut x, pos, head_dim, rope) }
+    fn rope(mut x: [f32], pos: i64, head_dim: u64, rope: llama.blood.backend.Rope) -> () { llama.blood.backend.rotate(mut x, pos, head_dim, rope) }
     fn project(
-        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
-        rope: bllama.backend.Rope, start: u64,
+        mut groups: [llama.blood.model.Group], file: [u8], w: llama.blood.model.Layer, c: llama.blood.model.Config,
+        rope: llama.blood.backend.Rope, start: u64,
     ) -> () {
         if groups.len() == 1 && groups[0].count == 1 {
             groups[0].project(file, w, c, rope, start) { mut out, mut scratch, m, x, n =>
                 // A token may ask the same helper of its experts twice.
-                if n == 1 { crew.multiply(mut out, mut scratch, file, m, x) } else { bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+                if n == 1 { crew.multiply(mut out, mut scratch, file, m, x) } else { llama.blood.backend.multiply(mut out, mut scratch, file, m, x, n) }
             }
             return
         }
         if crew.size == 1 {
-            bllama.backend.project_in_turn(mut groups, file, w, c, rope, start)
+            llama.blood.backend.project_in_turn(mut groups, file, w, c, rope, start)
             return
         }
         // Each thread takes the next group when it is done with one, but only `size` work at a time.
         let turns = std.sync.Semaphore.new(crew.size)
         std.tasks.par_for_chunks_mut(mut groups, 1) { _, mut one =>
             turns.acquire(1)
-            one[0].project(file, w, c, rope, start) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+            one[0].project(file, w, c, rope, start) { mut out, mut scratch, m, x, n => llama.blood.backend.multiply(mut out, mut scratch, file, m, x, n) }
             turns.release(1)
         }
     }
     fn finish(
-        mut groups: [bllama.model.Group], file: [u8], w: bllama.model.Layer, c: bllama.model.Config,
-        mut cache: [bllama.backend.HeadCache], reach: [bllama.backend.Reach],
+        mut groups: [llama.blood.model.Group], file: [u8], w: llama.blood.model.Layer, c: llama.blood.model.Config,
+        mut cache: [llama.blood.backend.HeadCache], reach: [llama.blood.backend.Reach],
     ) -> () {
         if groups.len() == 1 && groups[0].count == 1 {
             if !crew.attend(file, mut groups[0], w, c, mut cache, reach[0]) { groups[0].attend(w, c, cache, reach) }
             groups[0].finish(file, w, c) { mut out, mut scratch, m, x, n =>
                 // A token may ask the same helper of its experts twice.
-                if n == 1 { crew.multiply(mut out, mut scratch, file, m, x) } else { bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+                if n == 1 { crew.multiply(mut out, mut scratch, file, m, x) } else { llama.blood.backend.multiply(mut out, mut scratch, file, m, x, n) }
             }
             return
         }
         if crew.size == 1 {
-            bllama.backend.finish_in_turn(mut groups, file, w, c, cache, reach)
+            llama.blood.backend.finish_in_turn(mut groups, file, w, c, cache, reach)
             return
         }
         // Each thread takes the next group when it is done with one, but only `size` work at a time.
@@ -367,13 +367,13 @@ pub layer Shared(crew: Crew): bllama.backend.ComputeBackend needs { std.tasks.Ta
         std.tasks.par_for_chunks_mut(mut groups, 1) { _, mut one =>
             turns.acquire(1)
             one[0].attend(w, c, cache, reach)
-            one[0].finish(file, w, c) { mut out, mut scratch, m, x, n => bllama.backend.multiply(mut out, mut scratch, file, m, x, n) }
+            one[0].finish(file, w, c) { mut out, mut scratch, m, x, n => llama.blood.backend.multiply(mut out, mut scratch, file, m, x, n) }
             turns.release(1)
         }
     }
     fn layers(
-        _m: bllama.model.Model, _file: [u8], mut _groups: [bllama.model.Group], mut _cache: [bllama.backend.HeadCache],
-        _rope: bllama.backend.Rope, _batch: bllama.model.Batch, mut _logits: [f32],
+        _m: llama.blood.model.Model, _file: [u8], mut _groups: [llama.blood.model.Group], mut _cache: [llama.blood.backend.HeadCache],
+        _rope: llama.blood.backend.Rope, _batch: llama.blood.model.Batch, mut _logits: [f32],
     ) -> u64 { 0 }
-    fn tower(_t: bllama.vision.Tower, _file: [u8], mut _x: [f32]) -> bool { false }
+    fn tower(_t: llama.blood.vision.Tower, _file: [u8], mut _x: [f32]) -> bool { false }
 }

@@ -1,6 +1,6 @@
 /// The vocabularies of T5, XLM-RoBERTa and similar models (`t5` in GGUF files): of all ways to split a text into tokens, they
 /// use the one whose scores add up to the most. And a way to look up which tokens a text starts with.
-namespace bllama.unigram
+namespace llama.blood.unigram
 
 /// What a token that isn't in the vocabulary scores below the worst one that is.
 const PENALTY: f32 = 10.0
@@ -189,7 +189,7 @@ pub fn Unigram.push(u: Unigram, pieces: [str], score: |u32| -> f64, text: str, m
         let codes: Vec<u32> = []
         for c: u32 in text.chars() { codes.push(c) }
         let whole = std.bytes.Bytes.new()
-        for c in bllama.letters.composed(codes) { whole.push_str(std.text.from_scalar(std.text.Char(c))) }
+        for c in llama.blood.letters.composed(codes) { whole.push_str(std.text.from_scalar(std.text.Char(c))) }
         plain = whole.into_vec()
     }
     let text = u.normalize(pieces, plain)

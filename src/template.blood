@@ -2,7 +2,7 @@
 ///
 /// The same as llama.cpp's `common/chat.cpp`, with its error messages. The `formats` files know the formats that
 /// need special care. For all other templates, `analysis.blood` finds the format by trying the template.
-namespace bllama.template
+namespace llama.blood.template
 
 /// `invalid` is for what llama-server answers as a bad request.
 @derive(Eq, Show)
@@ -22,7 +22,7 @@ pub struct Message {
     pub name: str,
     pub call_id: str,
     /// What else the message had, for templates that look at it.
-    pub extra: bllama.json.Json,
+    pub extra: llama.blood.json.Json,
 }
 
 /// How to go on with a last message of the assistant.
@@ -46,19 +46,19 @@ pub struct Mark { pub role: Role, pub text: Vec<u8> }
 pub struct Request {
     pub messages: Vec<Message>,
     /// As `read_tools` gives them.
-    pub tools: bllama.json.Json,
+    pub tools: llama.blood.json.Json,
     pub choice: Choice,
     pub parallel: bool,
     pub grammar: str,
     /// Null if there is none.
-    pub schema: bllama.json.Json,
+    pub schema: llama.blood.json.Json,
     /// Whether to put the reasoning in a field of its own.
     pub reasoning: bool,
     pub thinking: bool,
     pub add_prompt: bool,
     pub continuation: Continuation,
     /// Variables for the template.
-    pub kwargs: bllama.json.Json,
+    pub kwargs: llama.blood.json.Json,
     /// Takes the whole reply as content.
     pub pure_content: bool,
 }
@@ -82,19 +82,19 @@ pub fn Request.new(move messages: Vec<Message>) -> Request {
 
 /// A request as a template sees it.
 pub struct Job {
-    pub messages: bllama.json.Json,
-    pub tools: bllama.json.Json,
+    pub messages: llama.blood.json.Json,
+    pub tools: llama.blood.json.Json,
     pub choice: Choice,
     pub parallel: bool,
-    pub schema: bllama.json.Json,
+    pub schema: llama.blood.json.Json,
     pub reasoning: bool,
     pub thinking: bool,
     pub add_prompt: bool,
     pub continuation: Continuation,
     /// The message to continue.
     pub last: Message,
-    pub context: bllama.json.Json,
-    pub now: bllama.strftime.Moment,
+    pub context: llama.blood.json.Json,
+    pub now: llama.blood.strftime.Moment,
     pub specials: Map<str, u32>,
     pub add_bos: bool,
     pub add_eos: bool,
@@ -102,7 +102,7 @@ pub struct Job {
     pub adjusted: bool,
 }
 
-pub fn Job.new(now: bllama.strftime.Moment) -> Job {
+pub fn Job.new(now: llama.blood.strftime.Moment) -> Job {
     Job {
         messages: .List([]),
         tools: .Null,
@@ -137,8 +137,8 @@ pub fn Job.continues(j: Job) -> bool { j.continuation != .No && !j.last.is_empty
 
 /// A prompt and how to read the reply to it.
 pub struct Format {
-    pub style: bllama.reply.Style,
-    pub prompt: Vec<bllama.jinja.Part>,
+    pub style: llama.blood.reply.Style,
+    pub prompt: Vec<llama.blood.jinja.Part>,
     pub grammar: Vec<u8>,
     /// The grammar starts at one of the triggers.
     pub lazy: bool,
@@ -151,7 +151,7 @@ pub struct Format {
     /// Special tokens to show as text.
     pub preserved: Vec<Vec<u8>>,
     pub stops: Vec<Vec<u8>>,
-    pub parser: bllama.peg.Parser,
+    pub parser: llama.blood.peg.Parser,
     pub marks: Vec<Mark>,
 }
 
@@ -168,7 +168,7 @@ pub fn Message.is_empty(m: Message) -> bool {
 const BOTH: str = "Cannot specify both content and content_parts"
 
 /// The content as one text.
-pub fn Message.text(m: Message) -> str fails { bllama.peg.PegError } {
+pub fn Message.text(m: Message) -> str fails { llama.blood.peg.PegError } {
     if m.content.is_empty() {
         let out = ""
         for piece in m.pieces {
@@ -178,7 +178,7 @@ pub fn Message.text(m: Message) -> str fails { bllama.peg.PegError } {
         }
         return out
     }
-    if !m.pieces.is_empty() { fail bllama.peg.PegError { why: BOTH } }
+    if !m.pieces.is_empty() { fail llama.blood.peg.PegError { why: BOTH } }
     m.content.clone()
 }
 
@@ -205,19 +205,19 @@ fn joined(pieces: [Piece]) -> str {
     out
 }
 
-fn field(key: str, move value: bllama.json.Json) -> bllama.json.Field { bllama.json.Field { key: key.clone(), value } }
+fn field(key: str, move value: llama.blood.json.Json) -> llama.blood.json.Field { llama.blood.json.Field { key: key.clone(), value } }
 
-fn text(s: str) -> bllama.json.Json { .Text(s.clone()) }
+fn text(s: str) -> llama.blood.json.Json { .Text(s.clone()) }
 
-pub fn Message.to_json(m: Message) -> bllama.json.Json fails { bllama.peg.PegError } {
-    if !m.content.is_empty() && !m.pieces.is_empty() { fail bllama.peg.PegError { why: BOTH } }
-    let out: Vec<bllama.json.Field> = [field("role", text(m.role))]
+pub fn Message.to_json(m: Message) -> llama.blood.json.Json fails { llama.blood.peg.PegError } {
+    if !m.content.is_empty() && !m.pieces.is_empty() { fail llama.blood.peg.PegError { why: BOTH } }
+    let out: Vec<llama.blood.json.Field> = [field("role", text(m.role))]
     if m.pieces.is_empty() {
         out.push(field("content", text(m.content)))
     } else if is_media(m) {
         out.push(field("content", .Text(joined(m.pieces))))
     } else {
-        let parts: Vec<bllama.json.Json> = []
+        let parts: Vec<llama.blood.json.Json> = []
         for piece in m.pieces {
             let (key, value) = if piece.kind == "tool_reference" { ("name", piece.name.clone()) } else { ("text", piece.text.clone()) }
             parts.push(.Object([field("type", text(piece.kind)), field(key, .Text(value))]))
@@ -228,10 +228,10 @@ pub fn Message.to_json(m: Message) -> bllama.json.Json fails { bllama.peg.PegErr
     if !m.name.is_empty() { out.push(field("name", text(m.name))) }
     if !m.call_id.is_empty() { out.push(field("tool_call_id", text(m.call_id))) }
     if !m.calls.is_empty() {
-        let calls: Vec<bllama.json.Json> = []
+        let calls: Vec<llama.blood.json.Json> = []
         for c in m.calls {
-            let function: bllama.json.Json = .Object([field("name", text(c.name)), field("arguments", text(c.args))])
-            let call: Vec<bllama.json.Field> = [field("type", text("function")), field("function", function)]
+            let function: llama.blood.json.Json = .Object([field("name", text(c.name)), field("arguments", text(c.args))])
+            let call: Vec<llama.blood.json.Field> = [field("type", text("function")), field("function", function)]
             if !c.id.is_empty() { call.push(field("id", text(c.id))) }
             calls.push(.Object(call))
         }
@@ -242,7 +242,7 @@ pub fn Message.to_json(m: Message) -> bllama.json.Json fails { bllama.peg.PegErr
 
 // Reading requests, with the errors of nlohmann's JSON library.
 
-pub fn kind_of(j: bllama.json.Json) -> str {
+pub fn kind_of(j: llama.blood.json.Json) -> str {
     match j {
         .Null => "null",
         .Bool(_) => "boolean",
@@ -255,24 +255,24 @@ pub fn kind_of(j: bllama.json.Json) -> str {
 
 fn wrong(why: str) -> ChatError { ChatError { why: why.clone(), invalid: false } }
 
-pub fn text_of(j: bllama.json.Json) -> str fails { ChatError } {
+pub fn text_of(j: llama.blood.json.Json) -> str fails { ChatError } {
     if j is .Text(s) { return s.clone() }
     fail wrong("[json.exception.type_error.302] type must be string, but is ${kind_of(j)}")
 }
 
-fn at(j: bllama.json.Json, key: str) -> view bllama.json.Json from { j } fails { ChatError } {
+fn at(j: llama.blood.json.Json, key: str) -> view llama.blood.json.Json from { j } fails { ChatError } {
     if j.get(key) is .Some(value) { return value }
     if j.is_object() { fail wrong("[json.exception.out_of_range.403] key '$key' not found") }
     fail wrong("[json.exception.type_error.304] cannot use at() with ${kind_of(j)}")
 }
 
 /// The values in a list or an object. Any other value but null is its only one.
-fn values(j: bllama.json.Json) -> Vec<bllama.json.Json> {
+fn values(j: llama.blood.json.Json) -> Vec<llama.blood.json.Json> {
     match j {
         .Null => [],
         .List(items) => items.clone(),
         .Object(fields) => {
-            let out: Vec<bllama.json.Json> = []
+            let out: Vec<llama.blood.json.Json> = []
             for f in fields { out.push(f.value.clone()) }
             out
         },
@@ -280,14 +280,14 @@ fn values(j: bllama.json.Json) -> Vec<bllama.json.Json> {
     }
 }
 
-pub fn read_messages(j: bllama.json.Json) -> Vec<Message> fails { ChatError } {
+pub fn read_messages(j: llama.blood.json.Json) -> Vec<Message> fails { ChatError } {
     let .List(items) = j else { fail wrong("Failed to parse messages: Expected 'messages' to be an array, got ${j.dump()}") }
     let out: Vec<Message> = []
     for item in items { out.push(read_message(item) catch { e => fail wrong("Failed to parse messages: ${e.why}") }) }
     out
 }
 
-fn read_message(j: bllama.json.Json) -> Message fails { ChatError } {
+fn read_message(j: llama.blood.json.Json) -> Message fails { ChatError } {
     let .Object(fields) = j else { fail wrong("Expected 'message' to be an object, got ${j.dump()}") }
     let .Some(role) = j.get("role") else { fail wrong("Missing 'role' in message: ${j.dump()}") }
     let m = Message.new(text_of(role)?, "")
@@ -299,7 +299,7 @@ fn read_message(j: bllama.json.Json) -> Message fails { ChatError } {
             _ => fail wrong("Invalid 'content' type: expected string or array, got ${content.dump()} (ref: https://github.com/ggml-org/llama.cpp/issues/8367)"),
         }
     }
-    let calls: Vec<bllama.json.Json> = []
+    let calls: Vec<llama.blood.json.Json> = []
     if j.get("tool_calls") is .Some(given) { calls = values(given) }
     for call in calls { m.calls.push(read_call(call)?) }
     if !j.has("content") && !j.has("tool_calls") {
@@ -308,14 +308,14 @@ fn read_message(j: bllama.json.Json) -> Message fails { ChatError } {
     if j.get("reasoning_content") is .Some(given) { m.reasoning = text_of(given)? }
     if j.get("name") is .Some(given) { m.name = text_of(given)? }
     if j.get("tool_call_id") is .Some(given) { m.call_id = text_of(given)? }
-    let extra: Vec<bllama.json.Field> = []
+    let extra: Vec<llama.blood.json.Field> = []
     for f in fields { if !is_one_of(["role", "content", "tool_calls", "reasoning_content", "name", "tool_call_id"], f.key) { extra.push(f.clone()) } }
-    let more: Vec<bllama.json.Json> = []
+    let more: Vec<llama.blood.json.Json> = []
     let any = false
     for call in calls {
-        let e: Vec<bllama.json.Field> = []
+        let e: Vec<llama.blood.json.Field> = []
         if call is .Object(given) { for f in given { if !is_one_of(["type", "function", "id"], f.key) { e.push(f.clone()) } } }
-        let inner: Vec<bllama.json.Field> = []
+        let inner: Vec<llama.blood.json.Field> = []
         if at(call, "function")? is .Object(given) { for f in given { if !is_one_of(["name", "arguments"], f.key) { inner.push(f.clone()) } } }
         if !inner.is_empty() { e.push(field("function", .Object(inner))) }
         if !e.is_empty() { any = true }
@@ -333,7 +333,7 @@ fn is_one_of(all: [str], one: str) -> bool {
     false
 }
 
-fn read_piece(j: bllama.json.Json) -> Piece fails { ChatError } {
+fn read_piece(j: llama.blood.json.Json) -> Piece fails { ChatError } {
     let .Some(kind) = j.get("type") else { fail wrong("Missing content part type: ${j.dump()}") }
     let shown = kind.dump()
     let kind = if kind is .Text(s) { s.clone() } else { "" }
@@ -344,9 +344,9 @@ fn read_piece(j: bllama.json.Json) -> Piece fails { ChatError } {
     }
 }
 
-fn is_text(j: bllama.json.Json, wanted: str) -> bool { if j is .Text(s) { s == wanted } else { false } }
+fn is_text(j: llama.blood.json.Json, wanted: str) -> bool { if j is .Text(s) { s == wanted } else { false } }
 
-fn read_call(j: bllama.json.Json) -> ToolCall fails { ChatError } {
+fn read_call(j: llama.blood.json.Json) -> ToolCall fails { ChatError } {
     let .Some(kind) = j.get("type") else { fail wrong("Missing tool call type: ${j.dump()}") }
     if !is_text(kind, "function") { fail wrong("Unsupported tool call type: ${j.dump()}") }
     let .Some(function) = j.get("function") else { fail wrong("Missing tool call function: ${j.dump()}") }
@@ -359,15 +359,15 @@ fn read_call(j: bllama.json.Json) -> ToolCall fails { ChatError } {
 }
 
 /// Checks tools, and keeps the fields that templates get. Without tools, gives null.
-pub fn read_tools(j: bllama.json.Json) -> bllama.json.Json fails { ChatError } {
+pub fn read_tools(j: llama.blood.json.Json) -> llama.blood.json.Json fails { ChatError } {
     if j.is_null() { return .Null }
-    let out: Vec<bllama.json.Json> = []
+    let out: Vec<llama.blood.json.Json> = []
     let .List(items) = j else { fail wrong("Failed to parse tools: Expected 'tools' to be an array, got ${j.dump()}; tools = ${j.pretty()}") }
     for item in items { out.push(read_tool(item) catch { e => fail wrong("Failed to parse tools: ${e.why}; tools = ${j.pretty()}") }) }
     if out.is_empty() { .Null } else { .List(out) }
 }
 
-fn read_tool(j: bllama.json.Json) -> bllama.json.Json fails { ChatError } {
+fn read_tool(j: llama.blood.json.Json) -> llama.blood.json.Json fails { ChatError } {
     let .Some(kind) = j.get("type") else { fail wrong("Missing tool type: ${j.dump()}") }
     if !is_text(kind, "function") { fail wrong("Unsupported tool type: ${j.dump()}") }
     let .Some(function) = j.get("function") else { fail wrong("Missing tool function: ${j.dump()}") }
@@ -380,8 +380,8 @@ fn read_tool(j: bllama.json.Json) -> bllama.json.Json fails { ChatError } {
     }
     let name = text_of(at(function, "name")?)?
     let about = if function.get("description") is .Some(given) { text_of(given)? } else { "" }
-    let parameters: bllama.json.Json = if function.get("parameters") is .Some(given) { given.to_owned() } else { .Object([]) }
-    let fields: Vec<bllama.json.Field> = [field("name", .Text(name)), field("description", .Text(about)), field("parameters", parameters)]
+    let parameters: llama.blood.json.Json = if function.get("parameters") is .Some(given) { given.to_owned() } else { .Object([]) }
+    let fields: Vec<llama.blood.json.Field> = [field("name", .Text(name)), field("description", .Text(about)), field("parameters", parameters)]
     if deferred { fields.push(field("defer_loading", .Bool(true))) }
     .Object([field("type", text("function")), field("function", .Object(fields))])
 }
@@ -396,7 +396,7 @@ pub fn read_choice(name: str) -> Choice fails { ChatError } {
 }
 
 /// The request's `continue_final_message`.
-pub fn read_continuation(j: bllama.json.Json) -> Continuation fails { ChatError } {
+pub fn read_continuation(j: llama.blood.json.Json) -> Continuation fails { ChatError } {
     if j.is_null() { return .No }
     if j is .Bool(on) { return if on { .Auto } else { .No } }
     if is_text(j, "reasoning_content") { return .Reasoning }
@@ -407,11 +407,11 @@ pub fn read_continuation(j: bllama.json.Json) -> Continuation fails { ChatError 
 // Making messages fit a template.
 
 /// Makes contents texts or lists of parts, if the template takes only one of them.
-fn normalize(mut messages: bllama.json.Json, caps: bllama.jinja.Caps) {
+fn normalize(mut messages: llama.blood.json.Json, caps: llama.blood.jinja.Caps) {
     if caps.string_content == caps.typed_content { return }
     let .List(items) = std.mem.replace(mut messages, .Null) else { return }
     for i in 0..items.len() {
-        let changed: std.Option<bllama.json.Json> = .None
+        let changed: std.Option<llama.blood.json.Json> = .None
         if items[i].get("content") is .Some(content) {
             if caps.typed_content && content is .Text(s) {
                 changed = .Some(.List([.Object([field("type", text("text")), field("text", .Text(s.clone()))])]))
@@ -427,13 +427,13 @@ fn normalize(mut messages: bllama.json.Json, caps: bllama.jinja.Caps) {
 }
 
 /// A field's text, or an empty one.
-pub fn text_in(j: bllama.json.Json, key: str) -> str {
+pub fn text_in(j: llama.blood.json.Json, key: str) -> str {
     if j.get(key) is .Some(value) { if value is .Text(s) { return s.clone() } }
     ""
 }
 
 /// DeepSeek V4.1 also reads fields that others don't, and wants media in parts of their own.
-fn deepseek_json(m: Message) -> bllama.json.Json fails { bllama.peg.PegError } {
+fn deepseek_json(m: Message) -> llama.blood.json.Json fails { llama.blood.peg.PegError } {
     let typed = m.clone()
     if m.content.is_empty() && is_media(m) { for i in 0..typed.pieces.len() { typed.pieces[i].kind = "text" } }
     let out = typed.to_json()?
@@ -444,14 +444,14 @@ fn deepseek_json(m: Message) -> bllama.json.Json fails { bllama.peg.PegError } {
             continue
         }
         if !(f.value is .List(_)) { continue }
-        let calls: Vec<bllama.json.Json> = if out.get("tool_calls") is .Some(given) { values(given) } else { [] }
+        let calls: Vec<llama.blood.json.Json> = if out.get("tool_calls") is .Some(given) { values(given) } else { [] }
         let more = values(f.value)
         for i in 0..calls.len() {
             if i >= more.len() { break }
             let .Object(fields) = more[i] else { continue }
             for g in fields {
                 if g.key == "function" && g.value is .Object(inner) {
-                    let function: bllama.json.Json = if calls[i].get("function") is .Some(given) { given.to_owned() } else { .Null }
+                    let function: llama.blood.json.Json = if calls[i].get("function") is .Some(given) { given.to_owned() } else { .Null }
                     for h in inner { function.set(h.key, h.value.clone()) }
                     calls[i].set("function", function)
                 } else {
@@ -464,7 +464,7 @@ fn deepseek_json(m: Message) -> bllama.json.Json fails { bllama.peg.PegError } {
     out
 }
 
-fn message_json(m: Message, deepseek: bool) -> bllama.json.Json fails { bllama.peg.PegError } { if deepseek { deepseek_json(m)? } else { m.to_json()? } }
+fn message_json(m: Message, deepseek: bool) -> llama.blood.json.Json fails { llama.blood.peg.PegError } { if deepseek { deepseek_json(m)? } else { m.to_json()? } }
 
 fn is_blank(b: u8) -> bool { b == 32 || b >= 9 && b <= 13 }
 
@@ -488,7 +488,7 @@ fn trim_all(mut messages: Vec<Message>) {
 }
 
 /// Puts a system message into the next one.
-fn merge_system(mut items: Vec<bllama.json.Json>) fails { ChatError } {
+fn merge_system(mut items: Vec<llama.blood.json.Json>) fails { ChatError } {
     if items.is_empty() || !is_text(at(items[0], "role")?, "system") { return }
     if items.len() > 1 {
         let whole = "${text_of(at(items[0], "content")?)?}\n${text_of(at(items[1], "content")?)?}"
@@ -498,14 +498,14 @@ fn merge_system(mut items: Vec<bllama.json.Json>) fails { ChatError } {
 }
 
 /// Parses the arguments of tool calls for templates that want objects.
-fn parse_arguments(mut item: bllama.json.Json) fails { ChatError } {
+fn parse_arguments(mut item: llama.blood.json.Json) fails { ChatError } {
     let .Some(given) = item.get("tool_calls") else { return }
     let calls = values(given)
     for i in 0..calls.len() {
         let .Some(function) = calls[i].get("function") else { continue }
         let .Some(args) = function.get("arguments") else { continue }
         let .Text(s) = args else { continue }
-        let parsed = bllama.json.Json.parse(s) catch { _ => fail wrong("Failed to parse tool call arguments as JSON: ${bllama.json.why_not(s)}") }
+        let parsed = llama.blood.json.Json.parse(s) catch { _ => fail wrong("Failed to parse tool call arguments as JSON: ${llama.blood.json.why_not(s)}") }
         let function = function.to_owned()
         function.set("arguments", parsed)
         calls[i].set("function", function)
@@ -516,10 +516,10 @@ fn parse_arguments(mut item: bllama.json.Json) fails { ChatError } {
 // Templates.
 
 pub struct Template {
-    pub program: bllama.jinja.Template,
+    pub program: llama.blood.jinja.Template,
     pub bos: str,
     pub eos: str,
-    pub caps: bllama.jinja.Caps,
+    pub caps: llama.blood.jinja.Caps,
     pub handler: Handler,
     /// How replies look, if no handler knows it.
     pub analysis: Analysis,
@@ -527,9 +527,9 @@ pub struct Template {
     pub problem: str,
 }
 
-pub fn Template.new(source: str, bos: str, eos: str, now: bllama.strftime.Moment) -> Template fails { bllama.jinja.TemplateError } {
-    let program = bllama.jinja.Template.parse(source)?
-    let caps = bllama.jinja.Caps.of(program)?
+pub fn Template.new(source: str, bos: str, eos: str, now: llama.blood.strftime.Moment) -> Template fails { llama.blood.jinja.TemplateError } {
+    let program = llama.blood.jinja.Template.parse(source)?
+    let caps = llama.blood.jinja.Caps.of(program)?
     let handler = detect(program.source)
     let t = Template { program, bos: bos.clone(), eos: eos.clone(), caps, handler, analysis: Analysis.new(), problem: "" }
     if handler == .Auto {
@@ -544,12 +544,12 @@ pub fn Template.new(source: str, bos: str, eos: str, now: bllama.strftime.Moment
     t
 }
 
-fn told(stop: bllama.jinja.Stop) -> bllama.peg.PegError { bllama.peg.PegError { why: bllama.jinja.reason(stop) } }
+fn told(stop: llama.blood.jinja.Stop) -> llama.blood.peg.PegError { llama.blood.peg.PegError { why: llama.blood.jinja.reason(stop) } }
 
 /// What the template makes of the job.
-pub fn Template.render(t: Template, j: Job) -> Vec<bllama.jinja.Part> fails { bllama.peg.PegError } {
-    let r = bllama.jinja.Run.new(t.program, j.now, false)
-    let vars: bllama.json.Json = .Object([field("messages", j.messages.clone())])
+pub fn Template.render(t: Template, j: Job) -> Vec<llama.blood.jinja.Part> fails { llama.blood.peg.PegError } {
+    let r = llama.blood.jinja.Run.new(t.program, j.now, false)
+    let vars: llama.blood.json.Json = .Object([field("messages", j.messages.clone())])
     if !j.adjusted { normalize_in(mut vars, t.caps) }
     vars.set("enable_thinking", .Bool(j.thinking))
     if !j.tools.is_empty() { vars.set("tools", j.tools.clone()) }
@@ -578,21 +578,21 @@ pub fn Template.render(t: Template, j: Job) -> Vec<bllama.jinja.Part> fails { bl
     parts
 }
 
-fn normalize_in(mut vars: bllama.json.Json, caps: bllama.jinja.Caps) {
-    let messages: bllama.json.Json = if vars.get("messages") is .Some(given) { given.to_owned() } else { .Null }
+fn normalize_in(mut vars: llama.blood.json.Json, caps: llama.blood.jinja.Caps) {
+    let messages: llama.blood.json.Json = if vars.get("messages") is .Some(given) { given.to_owned() } else { .Null }
     normalize(mut messages, caps)
     vars.set("messages", messages)
 }
 
 /// The text of a prompt.
-pub fn whole(parts: [bllama.jinja.Part]) -> Vec<u8> {
+pub fn whole(parts: [llama.blood.jinja.Part]) -> Vec<u8> {
     let out: Vec<u8> = []
     for part in parts { out.push_bytes(part.text) }
     out
 }
 
 /// The prompt, and what the template adds to start a reply.
-pub fn Template.prompts(t: Template, j: Job) -> (Vec<bllama.jinja.Part>, Vec<u8>) fails { bllama.peg.PegError } {
+pub fn Template.prompts(t: Template, j: Job) -> (Vec<llama.blood.jinja.Part>, Vec<u8>) fails { llama.blood.peg.PegError } {
     let prompt = t.render(j)?
     let other = j.clone()
     other.add_prompt = !j.add_prompt
@@ -607,7 +607,7 @@ pub fn Template.prompts(t: Template, j: Job) -> (Vec<bllama.jinja.Part>, Vec<u8>
 // Formats.
 
 /// Starts a format with the prompt of the job.
-pub fn Format.of(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+pub fn Format.of(t: Template, j: Job) -> Format fails { llama.blood.peg.PegError } {
     let (prompt, opening) = t.prompts(j)?
     Format {
         style: .Native,
@@ -621,18 +621,18 @@ pub fn Format.of(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
         think_ends: [],
         preserved: [],
         stops: [],
-        parser: bllama.peg.Parser.new(Map.new()),
+        parser: llama.blood.peg.Parser.new(Map.new()),
         marks: [],
     }
 }
 
 /// A format whose replies are all content.
 pub fn Format.plain(prompt: str, grammar: [u8]) -> Format {
-    let p = bllama.peg.Parser.new(Map.new())
+    let p = llama.blood.peg.Parser.new(Map.new())
     p.root = p.seq([p.content(p.rest()), p.end()])
     Format {
         style: .Native,
-        prompt: [bllama.jinja.Part { input: false, text: std.bytes.of_str(prompt) }],
+        prompt: [llama.blood.jinja.Part { input: false, text: std.bytes.of_str(prompt) }],
         grammar: grammar.to_vec(),
         lazy: false,
         triggers: [],
@@ -653,12 +653,12 @@ pub fn Format.append(mut f: Format, text: [u8]) {
     if !f.prompt.is_empty() && !f.prompt[f.prompt.len() - 1].input {
         f.prompt[f.prompt.len() - 1].text.push_bytes(text)
     } else {
-        f.prompt.push(bllama.jinja.Part { input: false, text: text.to_vec() })
+        f.prompt.push(llama.blood.jinja.Part { input: false, text: text.to_vec() })
     }
 }
 
 /// If the job continues a message, starts the reply with it: `open` and the reasoning, then `close` and the content.
-pub fn Format.go_on(mut f: Format, j: Job, open: str, close: str) fails { bllama.peg.PegError } {
+pub fn Format.go_on(mut f: Format, j: Job, open: str, close: str) fails { llama.blood.peg.PegError } {
     if !j.continues() { return }
     let start = "$open${j.last.reasoning}"
     if j.continuation == .Content { start.push("$close${j.last.text()?}") }
@@ -685,16 +685,16 @@ pub fn Format.word(mut f: Format, text: str) { f.triggers.push(.Word(std.bytes.o
 pub fn Format.pattern(mut f: Format, text: str) { f.triggers.push(.Pattern(text.clone())) }
 
 /// Finishes the parser.
-pub fn Format.read_with(mut f: Format, move p: bllama.peg.Parser, root: u32) fails { bllama.peg.PegError } {
+pub fn Format.read_with(mut f: Format, move p: llama.blood.peg.Parser, root: u32) fails { llama.blood.peg.PegError } {
     p.finish(root)?
     f.parser = p
 }
 
 /// Takes the parser's grammar, or if `calls`, that of its tool calls.
-pub fn Format.constrain(mut f: Format, calls: bool) fails { bllama.peg.PegError } {
+pub fn Format.constrain(mut f: Format, calls: bool) fails { llama.blood.peg.PegError } {
     f.grammar = f.parser.grammar(calls) catch {
-        bllama.peg.PegError { why } => fail bllama.peg.PegError { why },
-        bllama.schema.SchemaError { why } => fail bllama.peg.PegError { why },
+        llama.blood.peg.PegError { why } => fail llama.blood.peg.PegError { why },
+        llama.blood.schema.SchemaError { why } => fail llama.blood.peg.PegError { why },
     }
 }
 
@@ -716,7 +716,7 @@ const CHATML: str = "{%- for message in messages -%}\n  {{- '<|im_start|>' + mes
 const CHANNEL_CHECK: str = "{%- if \"<|channel|>analysis<|message|>\" in message.content or \"<|channel|>final<|message|>\" in message.content %}"
 
 /// Reads the templates. Either can be empty.
-pub fn Templates.new(source: str, tool_source: str, bos: str, eos: str, now: bllama.strftime.Moment) -> Templates fails { bllama.jinja.TemplateError } {
+pub fn Templates.new(source: str, tool_source: str, bos: str, eos: str, now: llama.blood.strftime.Moment) -> Templates fails { llama.blood.jinja.TemplateError } {
     let text = source.clone()
     if text.is_empty() || text == "chatml" { text = if tool_source.is_empty() { CHATML } else { tool_source.clone() } }
     // This template would refuse messages with its own markers.
@@ -736,7 +736,7 @@ pub fn Templates.new(source: str, tool_source: str, bos: str, eos: str, now: bll
 }
 
 /// Reads the templates for the vocabulary `t`.
-pub fn Templates.read(source: str, tool_source: str, t: bllama.tokenizer.Tokenizer, now: bllama.strftime.Moment) -> Templates fails { bllama.jinja.TemplateError } {
+pub fn Templates.read(source: str, tool_source: str, t: llama.blood.tokenizer.Tokenizer, now: llama.blood.strftime.Moment) -> Templates fails { llama.blood.jinja.TemplateError } {
     let ts = Templates.new(source, tool_source, special_text(t, t.bos), special_text(t, t.eos), now)?
     ts.add_bos = t.add_bos
     ts.add_eos = t.add_eos
@@ -744,26 +744,26 @@ pub fn Templates.read(source: str, tool_source: str, t: bllama.tokenizer.Tokeniz
     ts
 }
 
-fn special_text(t: bllama.tokenizer.Tokenizer, id: u32) -> str {
+fn special_text(t: llama.blood.tokenizer.Tokenizer, id: u32) -> str {
     let out = std.bytes.Bytes.new()
     t.push_named_piece(id, mut out)
     std.text.from_utf8_lossy(out)
 }
 
 /// The text of a prompt that a user message starts or ends, without any options.
-pub fn Templates.prompt(ts: Templates, move messages: Vec<Message>, now: bllama.strftime.Moment) -> str fails { ChatError } {
+pub fn Templates.prompt(ts: Templates, move messages: Vec<Message>, now: llama.blood.strftime.Moment) -> str fails { ChatError } {
     let format = ts.apply(Request.new(messages), now)?
     std.text.from_utf8_lossy(whole(format.prompt))
 }
 
 const NO_PARSER: str = "Unable to generate parser for this template. Automatic parser generation failed: "
 
-pub fn Templates.apply(ts: Templates, r: Request, now: bllama.strftime.Moment) -> Format fails { ChatError } {
+pub fn Templates.apply(ts: Templates, r: Request, now: llama.blood.strftime.Moment) -> Format fails { ChatError } {
     if ts.with_tools is .Some(t) { if r.tools is .List(_) { return ts.apply_one(t, r, now)? } }
     ts.apply_one(ts.usual, r, now)?
 }
 
-fn Templates.apply_one(ts: Templates, t: Template, r: Request, now: bllama.strftime.Moment) -> Format fails { ChatError } {
+fn Templates.apply_one(ts: Templates, t: Template, r: Request, now: llama.blood.strftime.Moment) -> Format fails { ChatError } {
     let j = ts.job(t, r, now)?
     if r.tools is .List(_) && r.choice != .None && !r.grammar.is_empty() { fail wrong("Cannot specify grammar with tools") }
     if r.pure_content { return pure(t, j) catch { e => fail wrong(e.why) } }
@@ -772,24 +772,24 @@ fn Templates.apply_one(ts: Templates, t: Template, r: Request, now: bllama.strft
     t.analysis.build(t, j) catch { e => fail ChatError { why: "$NO_PARSER${e.why}", invalid: true } }
 }
 
-fn pure(t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+fn pure(t: Template, j: Job) -> Format fails { llama.blood.peg.PegError } {
     let f = Format.of(t, j)?
-    let p = bllama.peg.Parser.new(Map.new())
+    let p = llama.blood.peg.Parser.new(Map.new())
     let root = p.spaced([p.bytes(f.opening), p.content(p.rest())])
     f.read_with(p, root)?
     f
 }
 
-fn Templates.job(ts: Templates, t: Template, r: Request, now: bllama.strftime.Moment) -> Job fails { ChatError } {
+fn Templates.job(ts: Templates, t: Template, r: Request, now: llama.blood.strftime.Moment) -> Job fails { ChatError } {
     let source = t.program.source
     let messages = r.messages.clone()
     if source.contains("You have access to the following functions in JSONSchema format") { trim_all(mut messages) }
     let deepseek = source.contains("｜DSML｜ calls>")
-    let items: Vec<bllama.json.Json> = []
+    let items: Vec<llama.blood.json.Json> = []
     for m in messages { items.push(message_json(m, deepseek) catch { e => fail wrong(e.why) }) }
-    let list: bllama.json.Json = .List(items)
+    let list: llama.blood.json.Json = .List(items)
     normalize(mut list, t.caps)
-    let items: Vec<bllama.json.Json> = values(list)
+    let items: Vec<llama.blood.json.Json> = values(list)
 
     let j = Job.new(now)
     j.tools = r.tools.clone()
@@ -830,10 +830,10 @@ fn Templates.job(ts: Templates, t: Template, r: Request, now: bllama.strftime.Mo
 }
 
 /// The template that says what the model can do.
-pub fn Templates.caps(ts: Templates) -> bllama.jinja.Caps { if ts.with_tools is .Some(t) { t.caps.clone() } else { ts.usual.caps.clone() } }
+pub fn Templates.caps(ts: Templates) -> llama.blood.jinja.Caps { if ts.with_tools is .Some(t) { t.caps.clone() } else { ts.usual.caps.clone() } }
 
 /// Whether the model can think before it answers.
-pub fn Templates.can_think(ts: Templates, now: bllama.strftime.Moment) -> bool fails { ChatError } {
+pub fn Templates.can_think(ts: Templates, now: llama.blood.strftime.Moment) -> bool fails { ChatError } {
     let r = Request.new([Message.new("user", "test")])
     r.reasoning = true
     ts.apply(r, now)?.thinks
@@ -842,11 +842,11 @@ pub fn Templates.can_think(ts: Templates, now: bllama.strftime.Moment) -> bool f
 // Reading replies.
 
 /// What the parser makes of the text so far. `tokens` has the token at each byte where one starts.
-pub fn Format.read(f: Format, text: [u8], tokens: [u32], partial: bool) -> bllama.reply.Reply fails { ChatError } {
-    let c = bllama.peg.Input.new(text.to_vec(), tokens.to_vec(), true, !partial)
+pub fn Format.read(f: Format, text: [u8], tokens: [u32], partial: bool) -> llama.blood.reply.Reply fails { ChatError } {
+    let c = llama.blood.peg.Input.new(text.to_vec(), tokens.to_vec(), true, !partial)
     let m = f.parser.parse(mut c, 0) catch { e => fail wrong(e.why) }
     if m.state == .Failed && !(partial && m.end > 0) {
         fail wrong("The model produced output that does not match the expected ${f.style.name()} format")
     }
-    bllama.reply.Reply.of(f.parser, c, m.nodes, f.style)
+    llama.blood.reply.Reply.of(f.parser, c, m.nodes, f.style)
 }

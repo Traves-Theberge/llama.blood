@@ -2,7 +2,7 @@
 ///
 /// Follows `task_params::to_json` and `server_task_result_cmpl_final::to_json_non_oaicompat` in llama.cpp's
 /// `tools/server/server-task.cpp`.
-namespace bllama.server
+namespace llama.blood.server
 
 /// What only `__verbose` reports.
 pub struct Report {
@@ -45,7 +45,7 @@ fn Report.new(reasoning: ReasoningFormat) -> Report {
 }
 
 /// A list of texts. One with anything else in it counts as missing.
-fn texts_of(values: bllama.json.Json, key: str) -> Vec<str> {
+fn texts_of(values: llama.blood.json.Json, key: str) -> Vec<str> {
     let out: Vec<str> = []
     if value_of(values, key) is .Some(.List(items)) {
         for item in items {
@@ -56,7 +56,7 @@ fn texts_of(values: bllama.json.Json, key: str) -> Vec<str> {
     out
 }
 
-fn scale_of(adapter: bllama.json.Json) -> f32 {
+fn scale_of(adapter: llama.blood.json.Json) -> f32 {
     match value_of(adapter, "scale") ?? .Null {
         .Int { n } => n.to_f32(),
         .Big { n } => n.to_f32(),
@@ -66,21 +66,21 @@ fn scale_of(adapter: bllama.json.Json) -> f32 {
     }
 }
 
-fn real(x: f32) -> str { bllama.json.number(x.to_f64()) }
+fn real(x: f32) -> str { llama.blood.json.number(x.to_f64()) }
 
 fn list_of(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
 
 fn quoted_list(items: [str]) -> str {
     let out: Vec<str> = []
-    for s in items { out.push(bllama.json.quoted(s)) }
+    for s in items { out.push(llama.blood.json.quoted(s)) }
     list_of(out)
 }
 
-fn quoted_bytes(text: [u8]) -> str { bllama.json.quoted(std.text.from_utf8_lossy(text)) }
+fn quoted_bytes(text: [u8]) -> str { llama.blood.json.quoted(std.text.from_utf8_lossy(text)) }
 
 /// The settings of the reply at `index` of `job`.
 fn Engine.settings_json(e: Engine, job: Job, index: u64) -> str {
-    let f: view bllama.template.Format = job.turn.format
+    let f: view llama.blood.template.Format = job.turn.format
     let shown = job.shown.clone()
     shown.sort_by({ a, b => a.cmp(b) })
     let preserved: Vec<str> = []
@@ -93,8 +93,8 @@ fn Engine.settings_json(e: Engine, job: Job, index: u64) -> str {
 /// The settings as JSON. `opening` is a JSON string, and `start` tells what starts the grammar. Without that, everything
 /// that can be long is left out, as in `/props` and `/slots`.
 fn Request.settings_json(r: Request, index: u64, style: str, opening: str, start: std.Option<str>) -> str {
-    let s: view bllama.sampler.Settings = r.settings
-    let c: view bllama.sampler.Chain = r.chain
+    let s: view llama.blood.sampler.Settings = r.settings
+    let c: view llama.blood.sampler.Chain = r.chain
     let seed = if r.report.seed == std.u32.MAX { std.u32.MAX } else { std.u32.wrapping_add(r.report.seed, index.to_u32()) }
 
     let stops: Vec<str> = []
@@ -102,7 +102,7 @@ fn Request.settings_json(r: Request, index: u64, style: str, opening: str, start
     let biases: Vec<str> = []
     for (id, bias) in r.biases { biases.push("{\"bias\":${real(bias)},\"token\":$id}") }
     let steps: Vec<str> = []
-    for step in c.steps { steps.push(bllama.json.quoted(step.name())) }
+    for step in c.steps { steps.push(llama.blood.json.quoted(step.name())) }
     let ids = r.report.lora.keys()
     ids.sort_by({ a, b => a.cmp(b) })
     let lora: Vec<str> = []
@@ -136,7 +136,7 @@ fn Request.settings_json(r: Request, index: u64, style: str, opening: str, start
 }
 
 /// What starts a lazy grammar. llama.cpp numbers the kinds: 0 is a token, 1 a word and 2 a pattern.
-fn Engine.triggers_json(e: Engine, triggers: [bllama.template.Trigger]) -> str {
+fn Engine.triggers_json(e: Engine, triggers: [llama.blood.template.Trigger]) -> str {
     let out: Vec<str> = []
     for t in triggers {
         out.push(match t {
@@ -148,7 +148,7 @@ fn Engine.triggers_json(e: Engine, triggers: [bllama.template.Trigger]) -> str {
                     "{\"type\":1,\"value\":${quoted_bytes(text)}}"
                 }
             },
-            .Pattern { text } => "{\"type\":2,\"value\":${bllama.json.quoted(text)}}",
+            .Pattern { text } => "{\"type\":2,\"value\":${llama.blood.json.quoted(text)}}",
         })
     }
     list_of(out)
@@ -162,9 +162,9 @@ pub fn Engine.verbose_json(e: Engine, job: Job, index: u64, done: Finished, odds
     if job.request.report.tokens { for id in done.tokens { tokens.push("$id") } }
     let word = if end.word is .Some(i) { quoted_bytes(job.request.stops[i]) } else { "\"\"" }
     let out = "{\"index\":${job.first + index},\"content\":${quoted_bytes(done.written.text)},\"tokens\":${list_of(tokens)},\"id_slot\":${end.slot},\"stop\":true,"
-    out.push("\"model\":${bllama.json.quoted(e.name)},\"tokens_predicted\":${end.generated},\"tokens_evaluated\":${end.prompt_tokens},")
+    out.push("\"model\":${llama.blood.json.quoted(e.name)},\"tokens_predicted\":${end.generated},\"tokens_evaluated\":${end.prompt_tokens},")
     let words: Vec<u32> = []
-    for id in job.prompt { if !bllama.vision.is_place(id) { words.push(id) } }
+    for id in job.prompt { if !llama.blood.vision.is_place(id) { words.push(id) } }
     out.push("\"generation_settings\":${e.settings_json(job, index)},\"prompt\":${quoted_bytes(e.tokenizer.text_of(words))},")
     out.push("\"has_new_line\":${end.has_line_break},\"truncated\":${end.truncated},\"stop_type\":\"${end.stop.name()}\",")
     out.push("\"stopping_word\":$word,\"tokens_cached\":${end.held},\"timings\":${timings(end)}")
@@ -175,10 +175,10 @@ pub fn Engine.verbose_json(e: Engine, job: Job, index: u64, done: Finished, odds
 
 /// Only the fields at `paths` of an object, each under its whole path.
 fn picked(object: str, paths: [str]) -> str {
-    let all = bllama.json.Json.parse(object) catch { bllama.json.Bad => return object.clone() }
-    let out: bllama.json.Json = .Object([])
+    let all = llama.blood.json.Json.parse(object) catch { llama.blood.json.Bad => return object.clone() }
+    let out: llama.blood.json.Json = .Object([])
     for path in paths {
-        let at: std.Option<bllama.json.Json> = .Some(all.clone())
+        let at: std.Option<llama.blood.json.Json> = .Some(all.clone())
         for key in path.split("/") {
             at = if at is .Some(inside) { if inside.get(key) is .Some(v) { .Some(v.to_owned()) } else { .None } } else { .None }
         }

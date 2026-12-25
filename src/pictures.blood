@@ -1,7 +1,7 @@
 /// Prompts with pictures or sound in them.
 ///
 /// Follows `mtmd_tokenizer` in llama.cpp's `tools/mtmd/mtmd.cpp`.
-namespace bllama.vision
+namespace llama.blood.vision
 
 /// Marks the place in a prompt that a picture's or a sound's vectors take. No vocabulary has tokens this high.
 const PLACE: u32 = 0x80000000
@@ -15,7 +15,7 @@ pub fn is_place(id: u32) -> bool { id >= PLACE }
 pub fn is_inside(id: u32) -> bool { is_place(id) && id & FIRST == 0 }
 
 /// What a model turns into vectors in one go: a tile of a picture, or up to 30 seconds of sound.
-pub enum Piece { Tile(bllama.image.Picture), Sound(Vec<f32>) }
+pub enum Piece { Tile(llama.blood.image.Picture), Sound(Vec<f32>) }
 
 /// A piece, and where its vectors start in the prompt.
 pub struct Media { pub at: u64, pub piece: Piece }
@@ -39,8 +39,8 @@ pub enum PromptError {
     WrongNumber { number: u64 },
     /// The text model's vocabulary lacks a token that goes around pictures.
     MissingToken { text: str },
-    Unreadable { why: bllama.image.ImageError },
-    Unclear { why: bllama.sound.SoundError },
+    Unreadable { why: llama.blood.image.ImageError },
+    Unclear { why: llama.blood.sound.SoundError },
     /// A picture for a model that only hears.
     Blind,
 }
@@ -48,14 +48,14 @@ pub enum PromptError {
 /// The tokens around tiles.
 pub struct Frame { priv blank: u32, priv fake: u32, priv whole: u32, priv line: u32 }
 
-pub fn Frame.find(t: bllama.tokenizer.Tokenizer) -> Frame fails { PromptError } {
+pub fn Frame.find(t: llama.blood.tokenizer.Tokenizer) -> Frame fails { PromptError } {
     Frame {
         blank: find(t, "\n\n")?, fake: find(t, "<fake_token_around_image>")?, whole: find(t, "<global-img>")?, line: find(t, "\n")?,
     }
 }
 
 /// The first token that is written like this.
-fn find(t: bllama.tokenizer.Tokenizer, text: str) -> u32 fails { PromptError } {
+fn find(t: llama.blood.tokenizer.Tokenizer, text: str) -> u32 fails { PromptError } {
     let bytes = std.bytes.of_str(text)
     for id in 0..t.count() { if t.full_text(id.to_u32()) == bytes { return id.to_u32() } }
     fail .MissingToken { text: text.clone() }
@@ -65,11 +65,11 @@ fn find(t: bllama.tokenizer.Tokenizer, text: str) -> u32 fails { PromptError } {
 pub enum Sense { Sight { encoder: Encoder, frame: Frame }, Hearing { listener: Listener } }
 
 @derive(Show)
-pub enum SenseError { File { why: bllama.loader.LoadError }, Model { why: bllama.model.ModelError }, Token { why: PromptError } }
+pub enum SenseError { File { why: llama.blood.loader.LoadError }, Model { why: llama.blood.model.ModelError }, Token { why: PromptError } }
 
 /// Reads an `mmproj` file for the text model that `t` belongs to, whose vectors have `dim` numbers.
-pub fn Sense.load(file: [u8], t: bllama.tokenizer.Tokenizer, dim: u64, threads: u64) -> Sense fails { SenseError } {
-    let info = bllama.loader.open_vision(file) catch { why => fail .File { why } }
+pub fn Sense.load(file: [u8], t: llama.blood.tokenizer.Tokenizer, dim: u64, threads: u64) -> Sense fails { SenseError } {
+    let info = llama.blood.loader.open_vision(file) catch { why => fail .File { why } }
     let sense = if gguf.get_bool(file, "clip.has_audio_encoder") ?? false {
         let listener = Listener.load(file, info, threads) catch { why => fail .Model { why } }
         Sense.Hearing { listener }
@@ -90,7 +90,7 @@ pub fn Sense.vectors(s: Sense) -> u64 { match s { .Sight { encoder, .. } => enco
 pub fn Sense.hears(s: Sense) -> bool { s is .Hearing { .. } }
 
 /// Turns a piece of a prompt into vectors for the text model. `file` is what the model was read from.
-pub fn Sense.encode(s: Sense, file: [u8], piece: Piece) -> Vec<f32> needs { std.tasks.Tasks, bllama.backend.ComputeBackend } {
+pub fn Sense.encode(s: Sense, file: [u8], piece: Piece) -> Vec<f32> needs { std.tasks.Tasks, llama.blood.backend.ComputeBackend } {
     match (s, piece) {
         (.Sight { encoder, .. }, .Tile(tile)) => encoder.encode(file, tile),
         (.Hearing { listener }, .Sound(sound)) => listener.encode(file, sound),
@@ -99,7 +99,7 @@ pub fn Sense.encode(s: Sense, file: [u8], piece: Piece) -> Vec<f32> needs { std.
 }
 
 /// Splits up `text`, in which each `marker` is the place of the next one of `files`.
-pub fn Sense.prompt(s: Sense, t: bllama.tokenizer.Tokenizer, text: str, marker: str, files: [Vec<u8>]) -> Prompt fails { PromptError } {
+pub fn Sense.prompt(s: Sense, t: llama.blood.tokenizer.Tokenizer, text: str, marker: str, files: [Vec<u8>]) -> Prompt fails { PromptError } {
     let parts = text.split(marker)
     if parts.len() != files.len() + 1 { fail .WrongNumber { number: parts.len() - 1 } }
     let p = Prompt { tokens: [], media: [] }
@@ -119,17 +119,17 @@ pub fn Sense.prompt(s: Sense, t: bllama.tokenizer.Tokenizer, text: str, marker: 
 }
 
 fn Listener.push_sound(l: Listener, mut p: Prompt, file: [u8]) fails { PromptError } {
-    if !bllama.sound.is_sound(file) {
-        let _ = bllama.image.read(file) catch { why => fail .Unreadable { why } }
+    if !llama.blood.sound.is_sound(file) {
+        let _ = llama.blood.image.read(file) catch { why => fail .Unreadable { why } }
         fail .Blind
     }
-    let sound = bllama.sound.read(file) catch { why => fail .Unclear { why } }
+    let sound = llama.blood.sound.read(file) catch { why => fail .Unclear { why } }
     let hash = std.crypto.sha256(file)
     for piece in l.pieces(sound) { push_places(mut p, hash, .Sound(piece.clone()), l.vectors()) }
 }
 
-fn Encoder.push_picture(e: Encoder, mut p: Prompt, t: bllama.tokenizer.Tokenizer, f: Frame, file: [u8]) fails { PromptError } {
-    let picture = bllama.image.read(file) catch { why => fail .Unreadable { why } }
+fn Encoder.push_picture(e: Encoder, mut p: Prompt, t: llama.blood.tokenizer.Tokenizer, f: Frame, file: [u8]) fails { PromptError } {
+    let picture = llama.blood.image.read(file) catch { why => fail .Unreadable { why } }
     let tiles = picture.tiled(e.side, e.longest) catch { why => fail .Unreadable { why } }
     let hash = std.crypto.sha256(file)
     for i in 0..tiles.tiles.len() {

@@ -1,5 +1,5 @@
 /// Diffusion models fill in the same tokens as llama.cpp's `diffusion_generate`.
-namespace bllama.diffusion_tests
+namespace llama.blood.diffusion_tests
 
 @derive(std.Json)
 struct Case {
@@ -11,30 +11,30 @@ struct Golden { cases: Vec<Case> }
 
 // References from `parity/ref_diffusion.cpp`.
 test "diffusion fills in the same tokens as llama.cpp" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
         let golden = std.json.decode<Golden>(std.sys.Fs.read_text("parity/fixtures/golden/ref_diffusion.json")?)?
         assert golden.cases.len() == 60
         for c in golden.cases {
-            let file = bllama.testing_tests.model("arch/${c.model}.gguf")?
-            let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
-            let t = bllama.tokenizer.Tokenizer.load(file)?
-            let plan = bllama.diffusion.Plan {
-                steps: c.steps, length: c.text.len(), choice: bllama.diffusion.CHOICES[c.choice], seed: c.seed,
+            let file = llama.blood.testing_tests.model("arch/${c.model}.gguf")?
+            let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
+            let t = llama.blood.tokenizer.Tokenizer.load(file)?
+            let plan = llama.blood.diffusion.Plan {
+                steps: c.steps, length: c.text.len(), choice: llama.blood.diffusion.CHOICES[c.choice], seed: c.seed,
                 temp: c.temp, top_k: 40, top_p: 0.95, eps: c.eps, block: c.block, noisy: c.noisy,
             }
-            std.test.assert_eq("${c.model} ${c.seed}", bllama.diffusion.generate(model, file, t, plan, c.prompt, { _text, _step => })?, c.text)
+            std.test.assert_eq("${c.model} ${c.seed}", llama.blood.diffusion.generate(model, file, t, plan, c.prompt, { _text, _step => })?, c.text)
         }
     }
 }
 
 test "a model that adds one token after another is refused" {
-    provide { std.sys.Host, bllama.backend.SingleThread } {
-        let file = bllama.testing_tests.model("arch/llama-bias.gguf")?
-        let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
-        let t = bllama.tokenizer.Tokenizer.load(file)?
-        let plan = bllama.diffusion.Plan { steps: 1, length: 8, choice: .Confidence, seed: 1, temp: 0.0, top_k: 0, top_p: 1.0, eps: 0.001, block: 0, noisy: false }
-        let refused = try { let _ = bllama.diffusion.generate(model, file, t, plan, [1], { _text, _step => })?; false } catch {
-            bllama.diffusion.PlanError.NotForThis => true,
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
+        let file = llama.blood.testing_tests.model("arch/llama-bias.gguf")?
+        let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
+        let t = llama.blood.tokenizer.Tokenizer.load(file)?
+        let plan = llama.blood.diffusion.Plan { steps: 1, length: 8, choice: .Confidence, seed: 1, temp: 0.0, top_k: 0, top_p: 1.0, eps: 0.001, block: 0, noisy: false }
+        let refused = try { let _ = llama.blood.diffusion.generate(model, file, t, plan, [1], { _text, _step => })?; false } catch {
+            llama.blood.diffusion.PlanError.NotForThis => true,
             _ => false,
         }
         assert refused

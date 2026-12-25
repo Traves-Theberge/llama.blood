@@ -1,8 +1,8 @@
 /// Tests of tool calls and thoughts without a model's weights. `parity/api_suite.py --chat` compares whole replies.
-namespace bllama.turn_tests
+namespace llama.blood.turn_tests
 
-fn found(pattern: str, text: str) -> i64 fails { bllama.pattern.BadPattern } {
-    if bllama.pattern.Pattern.parse(pattern)?.find(std.bytes.of_str(text)) is .Some(at) { at.to_i64() } else { -1 }
+fn found(pattern: str, text: str) -> i64 fails { llama.blood.pattern.BadPattern } {
+    if llama.blood.pattern.Pattern.parse(pattern)?.find(std.bytes.of_str(text)) is .Some(at) { at.to_i64() } else { -1 }
 }
 
 test "patterns find where a tool call starts" {
@@ -17,7 +17,7 @@ test "patterns find where a tool call starts" {
 
 test "a budget makes the model stop thinking" {
     // 1 starts a thought, 2 ends it, and 9 is said first when the budget of two tokens is used up.
-    let b = bllama.budget.Budget.new([1], [[2]], [9, 2], 2)
+    let b = llama.blood.budget.Budget.new([1], [[2]], [9, 2], 2)
     let piece = std.bytes.of_str("x")
     b.accept(7, piece)
     assert b.is_idle() && b.only().is_none()
@@ -35,8 +35,8 @@ test "a budget makes the model stop thinking" {
 test "a request with tools gives tool calls, streamed or whole" {
     provide { std.sys.Host } {
         let name = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
-        let now = bllama.strftime.Moment.of(std.time.Timestamp { ns: 0 }, 0)
-        let e = bllama.server.Engine.load(bllama.testing_tests.model(name)?, name, 1024, false, bllama.server.ChatOptions.standard(), now)?
+        let now = llama.blood.strftime.Moment.of(std.time.Timestamp { ns: 0 }, 0)
+        let e = llama.blood.server.Engine.load(llama.blood.testing_tests.model(name)?, name, 1024, false, llama.blood.server.ChatOptions.standard(), now)?
         let body = r#"{"messages":[{"role":"user","content":"Add 1 and 2"}],"tool_choice":"required","tools":[{"type":"function","function":
             {"name":"add","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}}]}"#
         let job = e.read(std.bytes.of_str(body), 7, std.bytes.of_str("key"), now)?
@@ -55,7 +55,7 @@ test "a request with tools gives tool calls, streamed or whole" {
         let args = ""
         let named: u64 = 0
         for id in e.tokenizer.encode_part(text, true) {
-            let piece = bllama.turn.Written.new()
+            let piece = llama.blood.turn.Written.new()
             let bytes = std.bytes.Bytes.new()
             e.tokenizer.push_named_piece(id, mut bytes)
             piece.push(bytes, id)
@@ -66,7 +66,7 @@ test "a request with tools gives tool calls, streamed or whole" {
                 }
             }
         }
-        let _ = turn.add(bllama.turn.Written.new(), true)?
+        let _ = turn.add(llama.blood.turn.Written.new(), true)?
         assert named == 1 && args == "{\"a\": 12}"
         let message = turn.message([])
         assert message.contains(r#""tool_calls":[{"type":"function","function":{"name":"add","arguments":"{\"a\": 12}"},"id":""#)

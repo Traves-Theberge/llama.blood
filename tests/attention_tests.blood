@@ -1,6 +1,6 @@
 /// Attention of a batch against a plain version of itself, one number at a time, that adds in ggml's
 /// order. Results must have the same bits, whether queries go 8 at a time or alone.
-namespace bllama.attention_tests
+namespace llama.blood.attention_tests
 
 /// Adds 32 running totals in the order of ggml's `GGML_F32_VEC_REDUCE`.
 fn add_lanes(s: [f32; 32]) -> f32 {
@@ -21,7 +21,7 @@ fn plain_dot(a: [f32], b: [f32]) -> f32 {
 }
 
 /// One query's result.
-fn plain(q: [f32], cache: bllama.backend.HeadCache, scale: f32, r: bllama.backend.Reach, sink: Option<f32>) -> Vec<f32> {
+fn plain(q: [f32], cache: llama.blood.backend.HeadCache, scale: f32, r: llama.blood.backend.Reach, sink: Option<f32>) -> Vec<f32> {
     let dim = q.len()
     let w: Vec<f32> = []
     let max = sink ?? std.f32.NEG_INFINITY
@@ -37,13 +37,13 @@ fn plain(q: [f32], cache: bllama.backend.HeadCache, scale: f32, r: bllama.backen
         for k in 0..8u64 {
             let t = g * 8 + k
             if t < r.cells {
-                v[k] = bllama.mathf.exp(w[t] - max)
+                v[k] = llama.blood.mathf.exp(w[t] - max)
                 w[t] = v[k]
             }
         }
         sum += (((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7]))).to_f64()
     }
-    if sink is .Some(s) { sum += bllama.mathf.libm_exp(s - max).to_f64() }
+    if sink is .Some(s) { sum += llama.blood.mathf.libm_exp(s - max).to_f64() }
     let by = (1.0f64 / sum).to_f32()
     let out: Vec<f32> = []
     for d in 0..dim {
@@ -78,22 +78,22 @@ fn check_with(dim: u64, tokens: u64, shared: u64, before: u64, holes: [u64], siz
     let state: u32 = 20261223
     let kv: u64 = 2
     let cells = before + tokens
-    let cache: Vec<bllama.backend.HeadCache> = []
+    let cache: Vec<llama.blood.backend.HeadCache> = []
     for _h in 0..kv {
-        cache.push(bllama.backend.HeadCache { keys: numbers(mut state, cells * dim, size), values: numbers(mut state, cells * dim, 1.0) })
+        cache.push(llama.blood.backend.HeadCache { keys: numbers(mut state, cells * dim, size), values: numbers(mut state, cells * dim, 1.0) })
     }
     let q = numbers(mut state, tokens * kv * shared * dim, size)
-    let reach: Vec<bllama.backend.Reach> = []
+    let reach: Vec<llama.blood.backend.Reach> = []
     for i in 0..tokens {
-        let r = bllama.backend.Reach { cells: before + i + 1, holes: [], gaps: [], spot: .None }
+        let r = llama.blood.backend.Reach { cells: before + i + 1, holes: [], gaps: [], spot: .None }
         for t in holes { if t < before + i { r.holes.push(t) } }
         reach.push(r)
     }
     let scale = 1.0f32 / std.f32.sqrt(dim.to_f32())
-    let heads = bllama.backend.Heads { count: kv * shared, kv_count: kv, dim, value_dim: dim, scale, cap: 0.0, squeeze: 1.0, tilt: 0.0 }
+    let heads = llama.blood.backend.Heads { count: kv * shared, kv_count: kv, dim, value_dim: dim, scale, cap: 0.0, squeeze: 1.0, tilt: 0.0 }
     let out: Vec<f32> = []
     for _v in q { out.push(9.0) }
-    bllama.backend.attend(mut out, q, cache, heads, sinks, reach)
+    llama.blood.backend.attend(mut out, q, cache, heads, sinks, reach)
     for i in 0..tokens * kv * shared {
         let want = plain(q[i * dim..(i + 1) * dim], cache[i / shared % kv], scale, reach[i / shared / kv], if sinks.is_empty() { .None } else { .Some(sinks[i % heads.count]) })
         for d in 0..dim {

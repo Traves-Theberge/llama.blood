@@ -1,15 +1,15 @@
 /// Every sampler keeps the same candidates, with the same logits, and picks the same tokens as llama.cpp.
-namespace bllama.sampler_tests
+namespace llama.blood.sampler_tests
 
 @derive(std.Json)
-struct Case { settings: bllama.sampler.Settings, picks: Vec<u32>, kept: Vec<u64>, checksums: Vec<u64> }
+struct Case { settings: llama.blood.sampler.Settings, picks: Vec<u32>, kept: Vec<u64>, checksums: Vec<u64> }
 
 @derive(std.Json)
 struct Cases { history: Vec<u32>, cases: Vec<Case> }
 
 test "samplers match llama.cpp" {
     provide { std.sys.Host } {
-        let tokenizer = bllama.tokenizer.Tokenizer.load(bllama.testing_tests.model("stories15M.gguf")?)?
+        let tokenizer = llama.blood.tokenizer.Tokenizer.load(llama.blood.testing_tests.model("stories15M.gguf")?)?
         let golden = std.json.decode<Cases>(std.sys.Fs.read_text("parity/fixtures/golden/ref_sampler.json")?)?
         assert golden.cases.len() >= 30
         let rows: Vec<Vec<f32>> = []
@@ -21,7 +21,7 @@ test "samplers match llama.cpp" {
         }
         for n in 0..golden.cases.len() {
             let c: view Case = golden.cases[n]
-            let sampler = bllama.sampler.Sampler.new(c.settings, tokenizer)?
+            let sampler = llama.blood.sampler.Sampler.new(c.settings, tokenizer)?
             for id in golden.history { sampler.accept(id) }
             assert c.picks.len() == rows.len()
             for step in 0..rows.len() {
@@ -37,8 +37,8 @@ test "samplers match llama.cpp" {
 
 /// The `kept` and `checksum` of `dump-sampler`.
 @overflow(wrap)
-fn summarize(candidates: [bllama.sampler.Candidate]) -> (u64, u64) {
-    let finite: Vec<bllama.sampler.Candidate> = []
+fn summarize(candidates: [llama.blood.sampler.Candidate]) -> (u64, u64) {
+    let finite: Vec<llama.blood.sampler.Candidate> = []
     for c in candidates {
         if c.logit == std.f32.NEG_INFINITY { continue }
         // List equal logits by ID, as the reference does.
@@ -60,9 +60,9 @@ fn summarize(candidates: [bllama.sampler.Candidate]) -> (u64, u64) {
 }
 
 /// What a sampler with these steps picks and leaves of four candidates.
-fn left(chain: bllama.sampler.Chain, s: bllama.sampler.Settings, t: bllama.tokenizer.Tokenizer, logits: [f32]) -> (u32, Vec<u32>)
-fails { bllama.sampler.SettingsError } {
-    let sampler = bllama.sampler.Sampler.with(s, chain, t)?
+fn left(chain: llama.blood.sampler.Chain, s: llama.blood.sampler.Settings, t: llama.blood.tokenizer.Tokenizer, logits: [f32]) -> (u32, Vec<u32>)
+fails { llama.blood.sampler.SettingsError } {
+    let sampler = llama.blood.sampler.Sampler.with(s, chain, t)?
     let id = sampler.pick(logits)
     let ids: Vec<u32> = []
     for c in sampler.candidates { ids.push(c.id) }
@@ -71,12 +71,12 @@ fails { bllama.sampler.SettingsError } {
 
 test "steps run in the given order" {
     provide { std.sys.Host } {
-        let t = bllama.tokenizer.Tokenizer.load(bllama.testing_tests.model("stories15M.gguf")?)?
+        let t = llama.blood.tokenizer.Tokenizer.load(llama.blood.testing_tests.model("stories15M.gguf")?)?
         let logits: [f32; 4] = [1.0, 4.0, 3.9, 0.0]
-        let s = bllama.sampler.Settings.standard()
+        let s = llama.blood.sampler.Settings.standard()
         s.temp = 100.0
         s.min_p = 0.5
-        let chain = bllama.sampler.Chain.standard()
+        let chain = llama.blood.sampler.Chain.standard()
         // A high temperature evens out the odds, so it matters whether it comes first.
         chain.steps = [.MinP, .Temperature]
         assert left(chain, s, t, logits)?.1 == [1u32, 2]
@@ -94,14 +94,14 @@ test "steps run in the given order" {
 }
 
 test "unusable settings are refused" {
-    let s = bllama.sampler.Settings.standard()
+    let s = llama.blood.sampler.Settings.standard()
     s.check()?
     s.repeat_penalty = 0.0
     assert (try s.check()).is_err()
-    s = bllama.sampler.Settings.standard()
+    s = llama.blood.sampler.Settings.standard()
     s.temp = std.f32.NAN
     assert (try s.check()).is_err()
-    s = bllama.sampler.Settings.standard()
+    s = llama.blood.sampler.Settings.standard()
     s.mirostat = 3
     assert (try s.check()).is_err()
 }

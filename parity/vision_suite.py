@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compares what bllama makes of pictures with llama.cpp, exactly.
+"""Compares what llama.blood makes of pictures with llama.cpp, exactly.
 
     vision_suite.py pixels --tool vision_tool --ref ref_pixels [--count 400] [--seed 1]
     vision_suite.py encode --tool vision_tool --ref ref_vision -m model.gguf --mmproj mmproj.gguf [--count 6]
@@ -159,7 +159,7 @@ def run_pixels(args):
             wrong += 1
             if wrong <= args.show:
                 off = [j for j, (x, y) in enumerate(zip(a[2], b[2])) if x != y]
-                print(f"{name}: llama.cpp {a[0]}x{a[1]}, bllama {b[0]}x{b[1]}, {len(off)} bytes differ, first {off[:1]}")
+                print(f"{name}: llama.cpp {a[0]}x{a[1]}, llama.blood {b[0]}x{b[1]}, {len(off)} bytes differ, first {off[:1]}")
                 if args.keep:
                     pathlib.Path(args.keep, f"{i}.bin").write_bytes(data)
     read = sum(1 for r in ref if r[0])
@@ -203,7 +203,7 @@ def run_encode(args):
             wrong += not (good and same_prompt)
             note = "the same"
             if len(ref) != len(ours):
-                note = f"DIFFERENT: {len(ref) // 4} numbers in llama.cpp, {len(ours) // 4} in bllama"
+                note = f"DIFFERENT: {len(ref) // 4} numbers in llama.cpp, {len(ours) // 4} in llama.blood"
             elif not good:
                 pairs = [(struct.unpack_from("<f", ref, i)[0], struct.unpack_from("<f", ours, i)[0])
                          for i in range(0, len(ref), 4) if ref[i : i + 4] != ours[i : i + 4]]

@@ -3,7 +3,7 @@
 /// pass before them found.
 ///
 /// Follows llama.cpp's `src/models/inkling2.cpp` and `src/models/inkling2-loop.cpp`.
-namespace bllama.model
+namespace llama.blood.model
 
 /// ggml adds this to sums of squares here, whatever the file says.
 const TINY: f32 = 0.000001
@@ -74,39 +74,39 @@ fn Inkling.kept(x: Inkling, s: Sizes, dim: u64) -> u64 { (x.kernel - 1) * (2 * s
 
 /// What a part of a layer takes from the pass before.
 struct Message {
-    down: bllama.weights.Matrix,
-    gain: bllama.weights.Matrix,
-    forget: bllama.weights.Matrix,
+    down: llama.blood.weights.Matrix,
+    gain: llama.blood.weights.Matrix,
+    forget: llama.blood.weights.Matrix,
 }
 
 struct Knot {
     /// For what queries, keys and values are made of. They are the same in layers with a window.
     norms: [gguf.Span; 3],
-    q: bllama.weights.Matrix,
-    k: bllama.weights.Matrix,
-    v: bllama.weights.Matrix,
-    out: bllama.weights.Matrix,
-    gate: bllama.weights.Matrix,
+    q: llama.blood.weights.Matrix,
+    k: llama.blood.weights.Matrix,
+    v: llama.blood.weights.Matrix,
+    out: llama.blood.weights.Matrix,
+    gate: llama.blood.weights.Matrix,
     /// What scores are compared with.
-    sink: bllama.weights.Matrix,
+    sink: llama.blood.weights.Matrix,
     /// What each head wants to know of a distance, the factors for that, and what there is to know of each.
-    wish: bllama.weights.Matrix,
+    wish: llama.blood.weights.Matrix,
     wish_scales: Vec<f32>,
     distances: Vec<f32>,
     q_scales: Vec<f32>,
     /// The convolutions for keys, values, and the results of attention and of the network.
     kernels: [Vec<f32>; 4],
     /// Make more weights for the first two, for each token.
-    taps: Option<(bllama.weights.Matrix, bllama.weights.Matrix)>,
+    taps: Option<(llama.blood.weights.Matrix, llama.blood.weights.Matrix)>,
     /// What decides how attention and the network mix earlier results. The first layer's attention doesn't.
     attn_query: Vec<f32>,
     ffn_query: Vec<f32>,
     ffn_norm: gguf.Span,
-    router: bllama.weights.Matrix,
+    router: llama.blood.weights.Matrix,
     leaning: Vec<f32>,
     /// Gates and what they let through, for each expert in turn.
-    open: bllama.weights.Matrix,
-    down: bllama.weights.Matrix,
+    open: llama.blood.weights.Matrix,
+    down: llama.blood.weights.Matrix,
     /// For queries, keys, values and the network, and what decides how each mixes the results of the pass before.
     messages: Vec<Message>,
     message_query: Vec<f32>,
@@ -119,37 +119,37 @@ pub struct Ink {
 }
 
 fn read_floats(file: [u8], info: gguf.Info, name: str, len: u64, count: u64) -> Vec<f32> fails { ModelError } {
-    read_numbers(file, .Some(bllama.weights.norms(file, info, name, len, count)?))
+    read_numbers(file, .Some(llama.blood.weights.norms(file, info, name, len, count)?))
 }
 
 fn read_knot(file: [u8], info: gguf.Info, c: Config, x: Inkling, l: u64) -> Knot fails { ModelError } {
     let (s, dim, windowed) = (c.sizes[l], c.dim, c.windowed[l])
     let b = "blk.$l"
     let (inner, shared) = (s.heads * s.head_dim, s.kv_heads * s.head_dim)
-    let first = bllama.weights.norm(file, info, if windowed { "$b.attn_norm.weight" } else { "$b.attn_q_inp_norm.weight" }, dim)?
+    let first = llama.blood.weights.norm(file, info, if windowed { "$b.attn_norm.weight" } else { "$b.attn_q_inp_norm.weight" }, dim)?
     let messages: Vec<Message> = []
     let message_query: Vec<f32> = []
     if x.loops is .Some(o) && l >= o.start && l < o.end {
         message_query = read_floats(file, info, "$b.loop_msg_query.weight", dim, 4)?
         for part in ["q", "k", "v", "ffn"] {
             messages.push(Message {
-                down: bllama.weights.matrix(file, info, "$b.loop_${part}_ctrl_down.weight", 2 * dim, o.rank)?,
-                gain: bllama.weights.matrix(file, info, "$b.loop_${part}_ctrl_gain.weight", o.rank, dim)?,
-                forget: bllama.weights.matrix(file, info, "$b.loop_${part}_ctrl_forget.weight", o.rank, dim)?,
+                down: llama.blood.weights.matrix(file, info, "$b.loop_${part}_ctrl_down.weight", 2 * dim, o.rank)?,
+                gain: llama.blood.weights.matrix(file, info, "$b.loop_${part}_ctrl_gain.weight", o.rank, dim)?,
+                forget: llama.blood.weights.matrix(file, info, "$b.loop_${part}_ctrl_forget.weight", o.rank, dim)?,
             })
         }
     }
     Knot {
         norms: if windowed { [first, first, first] } else {
-            [first, bllama.weights.norm(file, info, "$b.attn_k_inp_norm.weight", dim)?, bllama.weights.norm(file, info, "$b.attn_v_inp_norm.weight", dim)?]
+            [first, llama.blood.weights.norm(file, info, "$b.attn_k_inp_norm.weight", dim)?, llama.blood.weights.norm(file, info, "$b.attn_v_inp_norm.weight", dim)?]
         },
-        q: bllama.weights.matrix(file, info, "$b.attn_q.weight", dim, inner)?,
-        k: bllama.weights.matrix(file, info, "$b.attn_k.weight", dim, shared)?,
-        v: bllama.weights.matrix(file, info, "$b.attn_v.weight", dim, shared)?,
-        out: bllama.weights.matrix(file, info, "$b.attn_output.weight", inner, dim)?,
-        gate: bllama.weights.matrix(file, info, "$b.attn_gate.weight", dim, inner)?,
-        sink: bllama.weights.matrix(file, info, "$b.attn_sink_proj.weight", dim, s.heads)?,
-        wish: bllama.weights.matrix(file, info, "$b.attn_rel.weight", dim, x.traits * s.heads)?,
+        q: llama.blood.weights.matrix(file, info, "$b.attn_q.weight", dim, inner)?,
+        k: llama.blood.weights.matrix(file, info, "$b.attn_k.weight", dim, shared)?,
+        v: llama.blood.weights.matrix(file, info, "$b.attn_v.weight", dim, shared)?,
+        out: llama.blood.weights.matrix(file, info, "$b.attn_output.weight", inner, dim)?,
+        gate: llama.blood.weights.matrix(file, info, "$b.attn_gate.weight", dim, inner)?,
+        sink: llama.blood.weights.matrix(file, info, "$b.attn_sink_proj.weight", dim, s.heads)?,
+        wish: llama.blood.weights.matrix(file, info, "$b.attn_rel.weight", dim, x.traits * s.heads)?,
         wish_scales: read_floats(file, info, "$b.attn_rel_clip.weight", x.traits, s.heads)?,
         distances: read_floats(file, info, "$b.attn_rel_bias.weight", x.traits, if windowed { c.window } else { x.extent })?,
         q_scales: read_floats(file, info, "$b.attn_q_clip.weight", s.head_dim, s.heads)?,
@@ -161,17 +161,17 @@ fn read_knot(file: [u8], info: gguf.Info, c: Config, x: Inkling, l: u64) -> Knot
         ],
         taps: if windowed { .None } else {
             .Some((
-                bllama.weights.matrix(file, info, "$b.attn_k_conv_proj.weight", dim, x.kernel * s.kv_heads)?,
-                bllama.weights.matrix(file, info, "$b.attn_v_conv_proj.weight", dim, x.kernel * s.kv_heads)?,
+                llama.blood.weights.matrix(file, info, "$b.attn_k_conv_proj.weight", dim, x.kernel * s.kv_heads)?,
+                llama.blood.weights.matrix(file, info, "$b.attn_v_conv_proj.weight", dim, x.kernel * s.kv_heads)?,
             ))
         },
         attn_query: if l == 0 { [] } else { read_floats(file, info, "$b.attn_res_query.weight", dim, if windowed { 1 } else { 3 })? },
         ffn_query: read_floats(file, info, "$b.ffn_res_query.weight", dim, 1)?,
-        ffn_norm: bllama.weights.norm(file, info, "$b.ffn_norm.weight", dim)?,
-        router: bllama.weights.matrix(file, info, "$b.ffn_gate_inp.weight", dim, c.experts)?,
-        leaning: read_numbers(file, bllama.weights.optional(file, info, "$b.exp_probs_b.bias", c.experts)?),
-        open: bllama.weights.stack(file, info, "$b.ffn_gate_up_exps.weight", dim, 2 * s.hidden, c.experts)?,
-        down: bllama.weights.stack(file, info, "$b.ffn_down_exps.weight", s.hidden, dim, c.experts)?,
+        ffn_norm: llama.blood.weights.norm(file, info, "$b.ffn_norm.weight", dim)?,
+        router: llama.blood.weights.matrix(file, info, "$b.ffn_gate_inp.weight", dim, c.experts)?,
+        leaning: read_numbers(file, llama.blood.weights.optional(file, info, "$b.exp_probs_b.bias", c.experts)?),
+        open: llama.blood.weights.stack(file, info, "$b.ffn_gate_up_exps.weight", dim, 2 * s.hidden, c.experts)?,
+        down: llama.blood.weights.stack(file, info, "$b.ffn_down_exps.weight", s.hidden, dim, c.experts)?,
         messages,
         message_query,
     }
@@ -218,7 +218,7 @@ fn blend(past: [Vec<f32>], x: [f32], queries: [f32], dim: u64) -> Vec<f32> {
         for q in 0..many {
             let own = q * count
             for s in 0..count { odds[own + s] = product(states[s * dim..(s + 1) * dim], queries[q * dim..(q + 1) * dim], count, many > 1) * root }
-            bllama.backend.softmax(mut odds.slice_mut(own, own + count), false)
+            llama.blood.backend.softmax(mut odds.slice_mut(own, own + count), false)
             for d in 0..dim { out[(i * many + q) * dim + d] = product(turned[d * count..(d + 1) * count], odds[own..own + count], dim, many > 1) }
         }
     }
@@ -256,7 +256,7 @@ fn follow(mut recent: Vec<f32>, from: u64, x: [f32], kernel: [f32], taps: [f32],
 }
 
 /// Replaces some of `x` by what the pass before found, as much as both say.
-fn Message.tell(m: Message, file: [u8], mut x: Vec<f32>, told: [f32], dim: u64) needs { bllama.backend.ComputeBackend } {
+fn Message.tell(m: Message, file: [u8], mut x: Vec<f32>, told: [f32], dim: u64) needs { llama.blood.backend.ComputeBackend } {
     let n = x.len() / dim
     let both: Vec<f32> = Vec.with_capacity(2 * x.len())
     for i in 0..n {
@@ -268,8 +268,8 @@ fn Message.tell(m: Message, file: [u8], mut x: Vec<f32>, told: [f32], dim: u64) 
     let gate = times(file, m.down, both, n, false)
     let (gain, forget) = (times(file, m.gain, gate, n, false), times(file, m.forget, gate, n, false))
     for i in 0..x.len() {
-        let lost = bllama.mathf.tanh(forget[i]) * x[i]
-        let won = bllama.mathf.tanh(gain[i]) * told[i]
+        let lost = llama.blood.mathf.tanh(forget[i]) * x[i]
+        let won = llama.blood.mathf.tanh(gain[i]) * told[i]
         x[i] = x[i] - lost + won
     }
 }
@@ -282,7 +282,7 @@ fn every_nth(all: [f32], at: u64, many: u64, dim: u64) -> Vec<f32> {
 }
 
 /// What each token's experts say about its vector in `x`.
-fn Knot.consult(w: Knot, file: [u8], x: [f32], hidden: u64, used: u64, c: Config) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+fn Knot.consult(w: Knot, file: [u8], x: [f32], hidden: u64, used: u64, c: Config) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
     let (n, dim) = (x.len() / c.dim, c.dim)
     let odds = times(file, w.router, x, n, false)
     judge_alone(mut odds)
@@ -313,9 +313,9 @@ fn Knot.consult(w: Knot, file: [u8], x: [f32], hidden: u64, used: u64, c: Config
 
 /// What attention finds for each token, from what queries, keys and values are made of. `inputs` has one for all or one for each.
 fn Knot.look(
-    w: Knot, file: [u8], inputs: [Vec<f32>], mut cache: [bllama.backend.HeadCache], mut recent: Vec<f32>, sight: Sight, start: u64, s: Sizes, windowed: bool,
+    w: Knot, file: [u8], inputs: [Vec<f32>], mut cache: [llama.blood.backend.HeadCache], mut recent: Vec<f32>, sight: Sight, start: u64, s: Sizes, windowed: bool,
     x: Inkling, c: Config,
-) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
     let (dim, shared, inner) = (s.head_dim, s.kv_heads * s.head_dim, s.heads * s.head_dim)
     let last = inputs.len() - 1
     let n = inputs[0].len() / c.dim
@@ -350,9 +350,9 @@ fn Knot.look(
     }
     for i in 0..n {
         let pos = start + i
-        let reach: view bllama.backend.Reach = sight.reach[i]
+        let reach: view llama.blood.backend.Reach = sight.reach[i]
         let late = std.f32.max((pos.to_f32() + 1.0f32) * (1.0f32 / x.floor.to_f32()), 1.0)
-        let warmth = std.f32.fma(bllama.mathf.log(late), x.growth, 1.0)
+        let warmth = std.f32.fma(llama.blood.mathf.log(late), x.growth, 1.0)
         for h in 0..s.heads {
             let (at, own) = (i * inner + h * dim, (i * s.heads + h) * x.traits)
             shorten(mut q.slice_mut(at, at + dim), w.q_scales[h * dim..(h + 1) * dim], x.longest)
@@ -361,18 +361,18 @@ fn Knot.look(
                 scale(mut q.slice_mut(at, at + dim), warmth)
                 scale(mut wish.slice_mut(own, own + x.traits), warmth)
             }
-            let kept: view bllama.backend.HeadCache = cache[h / (s.heads / s.kv_heads)]
+            let kept: view llama.blood.backend.HeadCache = cache[h / (s.heads / s.kv_heads)]
             let sink = sinks[i * s.heads + h]
             resize(mut scores, reach.cells)
             // A model with such convolutions never moves its tokens, so each is in the cell with its own number.
             for j in 0..reach.cells {
                 let away = pos - std.num.min(pos, j)
                 let near = if away < extent { product(w.distances[away * x.traits..(away + 1) * x.traits], wish[own..own + x.traits], extent + 1, s.heads > 1) } else { 0.0f32 }
-                scores[j] = bllama.backend.dot(q[at..at + dim], kept.keys[j * dim..(j + 1) * dim]) * root + (near - sink)
+                scores[j] = llama.blood.backend.dot(q[at..at + dim], kept.keys[j * dim..(j + 1) * dim]) * root + (near - sink)
             }
             for j in reach.holes { scores[j] = std.f32.NEG_INFINITY }
-            bllama.backend.softmax_beside(mut scores, true, .Some(0.0))
-            bllama.backend.mix(mut found.slice_mut(at, at + dim), scores, kept.values[0..reach.cells * dim])
+            llama.blood.backend.softmax_beside(mut scores, true, .Some(0.0))
+            llama.blood.backend.mix(mut found.slice_mut(at, at + dim), scores, kept.values[0..reach.cells * dim])
         }
     }
     for i in 0..found.len() { found[i] *= open_by(gates[i]) }
@@ -382,7 +382,7 @@ fn Knot.look(
 /// Runs a layer. `slot` says which cache it has, and `told` what the pass before found, if there was one.
 fn Knot.run(
     w: Knot, file: [u8], slot: u64, mut x: Vec<f32>, mut past: Vec<Vec<f32>>, told: [f32], mut s: Session, sight: Sight, start: u64, ink: Inkling, c: Config,
-) needs { bllama.backend.ComputeBackend } {
+) needs { llama.blood.backend.ComputeBackend } {
     let (size, dim, windowed) = (c.sizes[slot], c.dim, c.windowed[slot])
     let n = x.len() / dim
     let mixed = if w.attn_query.is_empty() { x.clone() } else { blend(past, x, w.attn_query, dim) }
@@ -410,7 +410,7 @@ fn Config.kind_of(c: Config, l: u64) -> u64 { if c.windowed[l] { 1 } else { 0 } 
 
 /// Runs every layer over the vectors of a batch, and leaves what the last norm reads.
 fn Ink.write(w: Ink, file: [u8], mut x: Vec<f32>, mut s: Session, sights: [Sight; 2], start: u64, ink: Inkling, c: Config)
-needs { bllama.backend.ComputeBackend } {
+needs { llama.blood.backend.ComputeBackend } {
     let past: Vec<Vec<f32>> = []
     let layers = w.knots.len()
     let (first, end, passes) = if ink.loops is .Some(o) { (o.start, o.end, o.passes) } else { (layers, layers, 1u64) }

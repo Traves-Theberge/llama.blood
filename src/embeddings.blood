@@ -1,7 +1,7 @@
 /// `/embeddings` and `/rerank`: a vector for a text, and how well documents fit a query.
 ///
 /// Follows `handle_embeddings_impl` and `handle_rerank_impl` in llama.cpp's `tools/server/server-context.cpp`.
-namespace bllama.server
+namespace llama.blood.server
 
 /// Which token's state stands for a text: every token's own, their average, the first, the last, or a score made from the last.
 @derive(Copy, Eq, Show)
@@ -38,12 +38,12 @@ pub struct Embedder {
     pub ranks: bool,
     /// The usual `embd_normalize`; see `normalized`.
     pub normalize: i64,
-    pub judge: bllama.model.Judge,
+    pub judge: llama.blood.model.Judge,
 }
 
 /// Off, with what the model file says.
-fn Embedder.load(file: [u8], info: gguf.Info, c: bllama.model.Config) -> Embedder fails { bllama.model.ModelError } {
-    Embedder { on: false, pooling: Pooling.of(file), ranks: false, normalize: 2, judge: bllama.model.Judge.load(file, info, c)? }
+fn Embedder.load(file: [u8], info: gguf.Info, c: llama.blood.model.Config) -> Embedder fails { llama.blood.model.ModelError } {
+    Embedder { on: false, pooling: Pooling.of(file), ranks: false, normalize: 2, judge: llama.blood.model.Judge.load(file, info, c)? }
 }
 
 /// Divides `v` by its size. As in llama.cpp, that is its Euclidean norm for 2, the largest value that fits 16 bits for 0,
@@ -119,10 +119,10 @@ pub fn Engine.read_embeddings(e: Engine, body: [u8], openai: bool) -> Reading fa
 }
 
 /// One text, as a prompt or as the content of a chat message.
-fn Engine.text_to_embed(e: Engine, v: bllama.json.Json) -> Vec<u32> fails { ApiError } {
+fn Engine.text_to_embed(e: Engine, v: llama.blood.json.Json) -> Vec<u32> fails { ApiError } {
     let .Some(content) = v.get("content") else {
         let p = e.prompt_of(v)?
-        if !p.media.is_empty() { fail unsupported("bllama can't make embeddings of images") }
+        if !p.media.is_empty() { fail unsupported("llama.blood can't make embeddings of images") }
         let prompt = p.tokens
         for id in prompt { if id.to_u64() >= e.tokenizer.count() { fail invalid("Prompt contains invalid tokens") } }
         return prompt
@@ -157,7 +157,7 @@ pub fn Engine.read_ranking(e: Engine, body: [u8]) -> Reading fails { ApiError } 
 }
 
 /// The text of a query or document.
-fn text_to_rank(v: bllama.json.Json) -> str fails { ApiError } {
+fn text_to_rank(v: llama.blood.json.Json) -> str fails { ApiError } {
     if v is .Text(s) { return s.clone() }
     if !v.is_object() { fail invalid("rerank input must be a string or an object of the form {\"text\": ..., \"image\": ...}") }
     if v.has("video") || v.has("fps") || v.has("max_frames") { fail invalid("video/fps/max_frames are not supported for rerank input") }
@@ -206,7 +206,7 @@ pub trait Patience {
 
 /// What the model made of one prompt: its vectors, or for reranking a score.
 fn Engine.vectors<P: Patience>(e: Engine, mut s: Slot, prompt: [u32], normalize: i64, patience: P) -> Vec<Vec<f32>>
-needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
+needs { std.sys.Clock, llama.blood.backend.ComputeBackend } fails { GenerateError } {
     let n = prompt.len()
     let how = e.embedder.pooling
     // llama-server can run a prompt in parts only if just its last token counts. It keeps a cell free for a reply then.
@@ -227,7 +227,7 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
     let at: u64 = 0
     while at < n {
         if patience.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
-        let end = if whole { n } else { std.num.min(at + bllama.model.BATCH, n) }
+        let end = if whole { n } else { std.num.min(at + llama.blood.model.BATCH, n) }
         let all = how == .Each || averages || takes_first && at == 0
         let states = e.model.states(e.file, mut s.session, prompt[at..end], all) catch { why => fail unrunnable(why) }
         if how == .Each { states = e.model.refiner.refine(e.file, e.model.config, states) }
@@ -238,7 +238,7 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
         at = end
     }
     s.empty()
-    if averages { last = bllama.model.average(every, dim) }
+    if averages { last = llama.blood.model.average(every, dim) }
     match how {
         .Each => {},
         .Mean | .First | .Last => out.push(normalized(e.model.refiner.refine(e.file, e.model.config, last), normalize)),
@@ -249,7 +249,7 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
 
 /// Runs what `r` asks for and returns the reply. The slot is empty afterwards.
 pub fn Engine.embed<P: Patience>(e: Engine, mut s: Slot, r: Reading, patience: P) -> str
-needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
+needs { std.sys.Clock, llama.blood.backend.ComputeBackend } fails { GenerateError } {
     let normalize = match r.answer {
         .Plain { normalize } => normalize,
         .OpenAi { normalize, .. } => normalize,
@@ -293,8 +293,8 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
             }
             let out: Vec<str> = []
             for i in order[0..std.num.min(most, order.len())] {
-                let text = if texts is .Some(all) { ",\"text\":${bllama.json.quoted(all[i])}" } else { "" }
-                out.push("{\"index\":$i,\"${if short { "score" } else { "relevance_score" }}\":${bllama.json.number(results[i][0][0].to_f64())}$text}")
+                let text = if texts is .Some(all) { ",\"text\":${llama.blood.json.quoted(all[i])}" } else { "" }
+                out.push("{\"index\":$i,\"${if short { "score" } else { "relevance_score" }}\":${llama.blood.json.number(results[i][0][0].to_f64())}$text}")
             }
             if short { list_of(out) } else { "{${listed(model, count)}\"results\":${list_of(out)}}" }
         },
@@ -303,12 +303,12 @@ needs { std.sys.Clock, bllama.backend.ComputeBackend } fails { GenerateError } {
 
 /// The start of OpenAI's lists.
 fn listed(model: str, tokens: u64) -> str {
-    "\"model\":${bllama.json.quoted(model)},\"object\":\"list\",\"usage\":{\"prompt_tokens\":$tokens,\"total_tokens\":$tokens},"
+    "\"model\":${llama.blood.json.quoted(model)},\"object\":\"list\",\"usage\":{\"prompt_tokens\":$tokens,\"total_tokens\":$tokens},"
 }
 
 fn floats_json(v: [f32]) -> str {
     let out: Vec<str> = Vec.with_capacity(v.len())
-    for x in v { out.push(bllama.json.number(x.to_f64())) }
+    for x in v { out.push(llama.blood.json.number(x.to_f64())) }
     list_of(out)
 }
 

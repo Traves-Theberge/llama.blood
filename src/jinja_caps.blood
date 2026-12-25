@@ -1,6 +1,6 @@
 /// Finds out what a chat template supports, by trying it on small conversations as llama.cpp's
 /// `common/jinja/caps.cpp` does.
-namespace bllama.jinja
+namespace llama.blood.jinja
 
 pub struct Caps {
     pub string_content: bool,
@@ -30,11 +30,11 @@ const LEVELS: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "
 /// What came of one try.
 struct Trial { run: Run, messages: u32, tools: u32, output: std.Option<Vec<u8>> }
 
-fn json(text: str) -> bllama.json.Json { bllama.json.Json.parse(text) catch { _ => bllama.json.Json.Null } }
+fn json(text: str) -> llama.blood.json.Json { llama.blood.json.Json.parse(text) catch { _ => llama.blood.json.Json.Null } }
 
 /// Renders `messages`. `effort` and `reasoning` set the variables for those.
-fn attempt(t: Template, messages: bllama.json.Json, tools: str, effort: str, reasoning: bool) -> Trial fails { Stop } {
-    let now = bllama.strftime.Moment.of(std.time.Timestamp { ns: 1700000000000000000 }, 0)
+fn attempt(t: Template, messages: llama.blood.json.Json, tools: str, effort: str, reasoning: bool) -> Trial fails { Stop } {
+    let now = llama.blood.strftime.Moment.of(std.time.Timestamp { ns: 1700000000000000000 }, 0)
     let r = Run.new(t, now, true)
     let given = r.set_json("messages", messages, true)?
     let known = r.set_json("tools", json(tools), true)?
@@ -60,7 +60,7 @@ fn try_template(t: Template, messages: str, tools: str, effort: str, reasoning: 
     let first = attempt(t, given, tools, effort, reasoning)?
     if first.output is .Some(_) { return first }
     let added = false
-    let out: Vec<bllama.json.Json> = []
+    let out: Vec<llama.blood.json.Json> = []
     if given is .List { items } {
         for item in items {
             let .Object { fields } = item else { continue }
@@ -71,7 +71,7 @@ fn try_template(t: Template, messages: str, tools: str, effort: str, reasoning: 
             }
             let all = fields.clone()
             if assistant && !reasons {
-                all.push(bllama.json.Field { key: "reasoning_content", value: .Text("") })
+                all.push(llama.blood.json.Field { key: "reasoning_content", value: .Text("") })
                 added = true
             }
             out.push(.Object(all))

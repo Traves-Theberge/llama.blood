@@ -3,7 +3,7 @@
 ///
 /// Follows `build_layer_attn_linear` in llama.cpp's `src/models/qwen3next.cpp` and `qwen35.cpp`, `kimi-linear.cpp`, `bailingmoe3.cpp` and
 /// `ggml_compute_forward_gated_delta_net_one_chunk` in its `ops.cpp`.
-namespace bllama.model
+namespace llama.blood.model
 
 /// What such a layer makes from its vectors, before `delta_batch`.
 pub struct Deltas {
@@ -18,10 +18,10 @@ pub struct Deltas {
 
 /// One matrix, or two after another.
 @derive(Copy)
-struct Source { first: Option<bllama.weights.Matrix>, last: bllama.weights.Matrix }
+struct Source { first: Option<llama.blood.weights.Matrix>, last: llama.blood.weights.Matrix }
 
 fn source(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Source fails { ModelError } {
-    Source { first: .None, last: bllama.weights.matrix(file, info, name, cols, rows)? }
+    Source { first: .None, last: llama.blood.weights.matrix(file, info, name, cols, rows)? }
 }
 
 /// The weights of the file's layer `l` of a Kimi or Bailing, except those for the convolution and the forgetting.
@@ -39,8 +39,8 @@ fn read_forgetting(file: [u8], info: gguf.Info, c: Config, s: Scan, l: u64) -> D
         else if part == "g" && c.situ.is_some() { sources.push(source(file, info, "$b.ssm_g.weight", c.dim, s.inner)?) }
         else if twice {
             sources.push(Source {
-                first: .Some(bllama.weights.matrix(file, info, "$b.ssm_${part}_a.weight", c.dim, s.state)?),
-                last: bllama.weights.matrix(file, info, "$b.ssm_${part}_b.weight", s.state, s.inner)?,
+                first: .Some(llama.blood.weights.matrix(file, info, "$b.ssm_${part}_a.weight", c.dim, s.state)?),
+                last: llama.blood.weights.matrix(file, info, "$b.ssm_${part}_b.weight", s.state, s.inner)?,
             })
         } else { sources.push(source(file, info, "$b.ssm_${part}_a.weight", c.dim, s.inner)?) }
     }
@@ -75,7 +75,7 @@ fn read_deltas(file: [u8], info: gguf.Info, c: Config, s: Scan, l: u64) -> Delta
 /// Makes a row for each token in `mixed` from `normed`.
 fn Group.read_deltas(
     mut g: Group, d: Deltas, s: Scan,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) {
     let (n, rows) = (g.count, s.rows())
     resize(mut g.mixed, n * rows)
@@ -121,15 +121,15 @@ fn delta_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Scanner
             }
             for h in 0..heads {
                 let (learn, forget) = if deltas.paired { (h / sharing * 2 * sharing + h % sharing, (h / sharing * 2 + 1) * sharing + h % sharing) } else { (h, heads + h) }
-                learns.push(1.0f32 / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - row[wide + s.inner + learn])))
-                if !each { keeps.push(bllama.mathf.libm_exp(bllama.mathf.softplus(row[wide + s.inner + forget] + w.step_bias[h]) * w.fade[h])) }
+                learns.push(1.0f32 / (1.0f32 + llama.blood.mathf.libm_exp(0.0f32 - row[wide + s.inner + learn])))
+                if !each { keeps.push(llama.blood.mathf.libm_exp(llama.blood.mathf.softplus(row[wide + s.inner + forget] + w.step_bias[h]) * w.fade[h])) }
             }
             if each {
                 for d in 0..s.inner {
                     let v = row[wide + s.inner + heads + d] + w.step_bias[d]
-                    let log = if s.kind == .Kimi { bllama.mathf.softplus(v) * w.fade[d / size] }
-                        else { 1.0f32 / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - v * w.fade[d / size])) * s.floor }
-                    keeps.push(bllama.mathf.libm_exp(log))
+                    let log = if s.kind == .Kimi { llama.blood.mathf.softplus(v) * w.fade[d / size] }
+                        else { 1.0f32 / (1.0f32 + llama.blood.mathf.libm_exp(0.0f32 - v * w.fade[d / size])) * s.floor }
+                    keeps.push(llama.blood.mathf.libm_exp(log))
                 }
             }
         }
@@ -139,11 +139,11 @@ fn delta_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Scanner
     let ones = Vec.filled(wide, 1.0f32)
     let root = 1.0f32 / std.f32.sqrt(size.to_f32())
     for i in 0..n {
-        bllama.backend.gate_silu(mut x.slice_mut(i * wide, (i + 1) * wide), ones)
+        llama.blood.backend.gate_silu(mut x.slice_mut(i * wide, (i + 1) * wide), ones)
         // Queries and keys get a length of 1.
         for h in 0..2 * s.groups {
             let from = i * wide + h * size
-            bllama.backend.normalize_in_place(mut x.slice_mut(from, from + size), c.ones[0..size * 4], c.link_eps / size.to_f32())
+            llama.blood.backend.normalize_in_place(mut x.slice_mut(from, from + size), c.ones[0..size * 4], c.link_eps / size.to_f32())
             for j in from..from + size { x[j] *= root }
         }
     }
@@ -160,25 +160,25 @@ fn delta_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Scanner
             else { for j in from..from + size * size { carried.state[j] *= keeps[i * heads + h] } }
             for j in 0..size {
                 let row = from + j * size
-                missing[j] = (x[value + j] - bllama.backend.dot(carried.state[row..row + size], x[key..key + size])) * learns[i * heads + h]
+                missing[j] = (x[value + j] - llama.blood.backend.dot(carried.state[row..row + size], x[key..key + size])) * learns[i * heads + h]
             }
             for j in 0..size {
                 let row = from + j * size
                 add_scaled(mut carried.state.slice_mut(row, row + size), x[key..key + size], missing[j])
-                out[to + j] = bllama.backend.dot(carried.state[row..row + size], x[query..query + size]) * root
+                out[to + j] = llama.blood.backend.dot(carried.state[row..row + size], x[query..query + size]) * root
             }
         }
     }
     if w.norm is .Some(span) {
-        let weights = bllama.weights.bytes(file, span)
+        let weights = llama.blood.weights.bytes(file, span)
         // Qwen 4 opens its gates like Kimi does.
         let smooth = each || c.hyper.is_some()
         for p in 0..n * heads {
-            bllama.backend.normalize_in_place(mut out.slice_mut(p * size, (p + 1) * size), weights, c.eps)
-            if !smooth { bllama.backend.gate_silu(mut gate.slice_mut(p * size, (p + 1) * size), out[p * size..(p + 1) * size]) }
+            llama.blood.backend.normalize_in_place(mut out.slice_mut(p * size, (p + 1) * size), weights, c.eps)
+            if !smooth { llama.blood.backend.gate_silu(mut gate.slice_mut(p * size, (p + 1) * size), out[p * size..(p + 1) * size]) }
         }
         if smooth {
-            bllama.backend.let_through(mut out, gate, 1, false)
+            llama.blood.backend.let_through(mut out, gate, 1, false)
             gate = out
         }
     }
@@ -192,7 +192,7 @@ fn delta_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Scanner
 fn add_scaled(mut out: [f32], x: [f32], by: f32) {
     let (all, i) = (std.simd.f32x8.splat(by), 0u64)
     while i + 8 <= out.len() {
-        let sum = bllama.fma.x8(std.simd.f32x8.load_slice(x, i), all, std.simd.f32x8.load_slice(out, i))
+        let sum = llama.blood.fma.x8(std.simd.f32x8.load_slice(x, i), all, std.simd.f32x8.load_slice(out, i))
         std.simd.f32x8.store_slice(sum, mut out, i)
         i += 8
     }

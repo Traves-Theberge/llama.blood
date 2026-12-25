@@ -4,7 +4,7 @@
 /// The streams of the last two also mix with each other, like DeepSeek 4's in `press.blood`.
 ///
 /// Follows `build_hc_pre`, `build_hc_post` and `build_hc_head` in llama.cpp's `src/models/hy-v4.cpp`, `xing4-0.cpp` and `glm5-next.cpp`.
-namespace bllama.model
+namespace llama.blood.model
 
 /// The number of streams, what is added to every share, the most that a stream gets of a result, and how often what they give each other is
 /// evened out. That is 0 if they give nothing.
@@ -49,7 +49,7 @@ fn read_mixing(file: [u8], info: gguf.Info, h: Hyper, dim: u64, l: u64, last: bo
 /// Fills `x` with a mixture of the streams, and works out how much each stream gets of the result if `writes`.
 fn Group.mix_streams(
     mut g: Group, w: Streams, h: Hyper, c: Config, writes: bool,
-    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+    multiply: |mut [f32], mut Vec<llama.blood.quant.Activations>, llama.blood.weights.Matrix, [f32], u64| -> (),
 ) {
     let (n, s, size) = (g.count, h.count, h.count * c.dim)
     let flat = g.strands.clone()

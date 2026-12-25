@@ -1,7 +1,7 @@
 /// What the server has done since it started, for `GET /metrics` in Prometheus' text format.
 ///
 /// Follows `server_metrics` and `server_task_result_metrics::to_metrics` in llama.cpp's `tools/server`.
-namespace bllama.server
+namespace llama.blood.server
 
 /// Tokens and the nanoseconds they took. `steps` leaves out the first token of each reply, which came with the prompt.
 @derive(Copy)
@@ -55,7 +55,7 @@ pub fn Metrics.add(mut m: Metrics, e: Ending, first: bool, busy: u64) {
     if first { m.cached += e.cached }
     // The last token never went through the model.
     m.longest = std.num.max(m.longest, e.prompt_tokens + steps)
-    let runs = (read + bllama.model.BATCH - 1) / bllama.model.BATCH + steps
+    let runs = (read + llama.blood.model.BATCH - 1) / llama.blood.model.BATCH + steps
     m.runs += runs
     m.busy += runs * busy
 }

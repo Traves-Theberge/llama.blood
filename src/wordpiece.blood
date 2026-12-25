@@ -1,8 +1,8 @@
 /// The vocabularies of BERT and similar models (`bert` in GGUF files): each word is split into the longest tokens it starts with.
-namespace bllama.wordpiece
+namespace llama.blood.wordpiece
 
 pub struct WordPiece {
-    tokens: bllama.unigram.Prefixes,
+    tokens: llama.blood.unigram.Prefixes,
     unknown: u32,
     lowers: bool,
     strips_accents: bool,
@@ -11,7 +11,7 @@ pub struct WordPiece {
 pub fn WordPiece.new(pieces: [str], unknown: u32, lowers: bool, strips_accents: bool) -> WordPiece {
     let all: Vec<u32> = []
     for id in 0..pieces.len() { all.push(id.to_u32()) }
-    WordPiece { tokens: bllama.unigram.Prefixes.new(pieces, move all), unknown, lowers, strips_accents }
+    WordPiece { tokens: llama.blood.unigram.Prefixes.new(pieces, move all), unknown, lowers, strips_accents }
 }
 
 fn is_chinese(c: u32) -> bool {
@@ -24,19 +24,19 @@ fn WordPiece.words(w: WordPiece, text: str) -> Vec<str> {
     let out: Vec<str> = []
     let word = ""
     for code: u32 in text.chars() {
-        let c = if w.strips_accents { bllama.letters.base(code) } else { code }
-        let kind = bllama.unicode.kind_of(c)
-        let alone = kind == bllama.unicode.PUNCTUATION || c < 0x7F && kind == bllama.unicode.SYMBOL || is_chinese(c)
-        if kind != bllama.unicode.SPACE {
-            if c == 0 || c == 0xFFFD || kind == bllama.unicode.CONTROL { continue }
-            if w.strips_accents && kind == bllama.unicode.MARK { continue }
+        let c = if w.strips_accents { llama.blood.letters.base(code) } else { code }
+        let kind = llama.blood.unicode.kind_of(c)
+        let alone = kind == llama.blood.unicode.PUNCTUATION || c < 0x7F && kind == llama.blood.unicode.SYMBOL || is_chinese(c)
+        if kind != llama.blood.unicode.SPACE {
+            if c == 0 || c == 0xFFFD || kind == llama.blood.unicode.CONTROL { continue }
+            if w.strips_accents && kind == llama.blood.unicode.MARK { continue }
         }
-        if (alone || kind == bllama.unicode.SPACE) && !word.is_empty() {
+        if (alone || kind == llama.blood.unicode.SPACE) && !word.is_empty() {
             out.push(word)
             word = ""
         }
-        if kind == bllama.unicode.SPACE { continue }
-        word.push(std.text.from_scalar(std.text.Char(if w.lowers { bllama.letters.lower(c) } else { c })))
+        if kind == llama.blood.unicode.SPACE { continue }
+        word.push(std.text.from_scalar(std.text.Char(if w.lowers { llama.blood.letters.lower(c) } else { c })))
         if alone {
             out.push(word)
             word = ""

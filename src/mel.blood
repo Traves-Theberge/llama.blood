@@ -1,7 +1,7 @@
 /// Sound as speech models see it: how strong each pitch is in each hundredth of a second.
 ///
 /// Follows `log_mel_spectrogram` in llama.cpp's `tools/mtmd/mtmd-audio.cpp`, for models with Whisper's settings.
-namespace bllama.sound
+namespace llama.blood.sound
 
 /// Samples that are looked at together, and from one time to the next.
 const WINDOW: u64 = 400
@@ -37,10 +37,10 @@ pub fn Pitches.new(count: u64) -> Pitches {
     // A cosine and a sine for each frequency, with the window already in them.
     let waves: Vec<f32> = std.Vec.filled(2 * BINS * WINDOW, 0.0f32)
     for j in 0..WINDOW {
-        let (_, c) = bllama.mathf.sin_cos(angle(j))
+        let (_, c) = llama.blood.mathf.sin_cos(angle(j))
         let window = (0.5f64 * (1.0f64 - c.to_f64())).to_f32()
         for k in 0..BINS {
-            let (sine, cosine) = bllama.mathf.sin_cos(angle(j * k % WINDOW))
+            let (sine, cosine) = llama.blood.mathf.sin_cos(angle(j * k % WINDOW))
             waves[k * WINDOW + j] = window * cosine
             waves[(BINS + k) * WINDOW + j] = window * sine
         }
@@ -71,7 +71,7 @@ pub fn Pitches.of(p: Pitches, sound: [f32]) -> Vec<Vec<f32>> {
     for i in 0..half { padded[i] = padded[half + half - i] }
 
     // Moments after the sound hear nothing at all.
-    let silence = bllama.mathf.log(FLOOR) * per_ten()
+    let silence = llama.blood.mathf.log(FLOOR) * per_ten()
     let heard = std.num.min((length + half + HOP - 1) / HOP, total)
     let strengths: Vec<f32> = std.Vec.filled(heard * p.count, 0.0f32)
     let powers: Vec<f32> = std.Vec.filled(BINS, 0.0f32)
@@ -96,7 +96,7 @@ pub fn Pitches.of(p: Pitches, sound: [f32]) -> Vec<Vec<f32>> {
     out
 }
 
-fn per_ten() -> f32 { 1.0f32 / bllama.mathf.log(10.0) }
+fn per_ten() -> f32 { 1.0f32 / llama.blood.mathf.log(10.0) }
 
 fn leveled(v: f32, least: f64) -> f32 {
     let most = if v.to_f64() < least { least.to_f32() } else { v }
@@ -106,13 +106,13 @@ fn leveled(v: f32, least: f64) -> f32 {
 /// The strengths of all pitches at one moment.
 fn Pitches.hear(p: Pitches, mut out: [f32], mut powers: [f32], samples: [f32], together: bool) {
     for k in 0..BINS {
-        let c = bllama.backend.dot(p.waves[k * WINDOW..(k + 1) * WINDOW], samples)
-        let s = bllama.backend.dot(p.waves[(BINS + k) * WINDOW..(BINS + k + 1) * WINDOW], samples)
+        let c = llama.blood.backend.dot(p.waves[k * WINDOW..(k + 1) * WINDOW], samples)
+        let s = llama.blood.backend.dot(p.waves[(BINS + k) * WINDOW..(BINS + k + 1) * WINDOW], samples)
         powers[k] = c * c + s * s
     }
     for i in 0..p.count {
         let w = p.weights[i * BINS..(i + 1) * BINS]
-        let sum = if together { bllama.vision.dot_single(w, powers) } else { bllama.backend.dot(w, powers) }
-        out[i] = bllama.mathf.log(std.f32.max(sum, FLOOR)) * per_ten()
+        let sum = if together { llama.blood.vision.dot_single(w, powers) } else { llama.blood.backend.dot(w, powers) }
+        out[i] = llama.blood.mathf.log(std.f32.max(sum, FLOOR)) * per_ten()
     }
 }

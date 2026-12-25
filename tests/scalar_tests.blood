@@ -1,6 +1,6 @@
 /// Every row kernel against a plain version of itself, one number at a time, on ordinary and extreme
 /// inputs. The plain versions add in ggml's order, so results must have the same bits.
-namespace bllama.scalar_tests
+namespace llama.blood.scalar_tests
 
 /// A vector rounded to 8 bits as ggml does, with one scale per block.
 struct Rounded { q: Vec<i32>, scale: Vec<f32> }
@@ -241,9 +241,9 @@ fn row_of(mut state: u32, shape: u64, kind: u32, n: u64) -> Vec<u8> {
 
 fn check(kind: u32, lengths: [u64]) needs { std.test.Asserts } {
     let state: u32 = 20261223
-    let one = bllama.quant.Activations.new()
-    let many = bllama.quant.Activations.new()
-    let unpacked = bllama.quant.Unpacked.new()
+    let one = llama.blood.quant.Activations.new()
+    let many = llama.blood.quant.Activations.new()
+    let unpacked = llama.blood.quant.Unpacked.new()
     for n in lengths {
         let x: Vec<f32> = []
         // One more than a multiple of four, so that shapes meet different neighbours.
@@ -251,11 +251,11 @@ fn check(kind: u32, lengths: [u64]) needs { std.test.Asserts } {
         for shape in 0..ROWS + 3 {
             let row = row_of(mut state, if shape < ROWS { shape } else { 0 }, kind, n)
             for interleaved in [false, true] {
-                if interleaved && !bllama.quant.is_interleaved(kind, 8) { continue }
+                if interleaved && !llama.blood.quant.is_interleaved(kind, 8) { continue }
                 for first in [0u64, 4] {
                     many.set_many(kind, x[first * n..(first + 4) * n], 4)
                     let got = many.dot_many(kind, interleaved, row)
-                    let has_unpacked = bllama.quant.is_unpackable(kind, interleaved)
+                    let has_unpacked = llama.blood.quant.is_unpackable(kind, interleaved)
                     if has_unpacked {
                         // As the second of three rows.
                         let rows = row_of(mut state, 0, kind, n)
@@ -264,7 +264,7 @@ fn check(kind: u32, lengths: [u64]) needs { std.test.Asserts } {
                     }
                     // Also as each of three rows, next to others.
                     let of_three: [f32; 12] = [0.0; 12]
-                    if bllama.quant.takes_three(kind) {
+                    if llama.blood.quant.takes_three(kind) {
                         for place in 0..3u64 {
                             let rows: Vec<u8> = []
                             for p in 0..3u64 { for byte in (if p == place { row.clone() } else { row_of(mut state, p, kind, n) }) { rows.push(byte) } }
@@ -281,7 +281,7 @@ fn check(kind: u32, lengths: [u64]) needs { std.test.Asserts } {
                         std.test.assert_eq("$what, alone", one.dot(kind, interleaved, row).to_bits(), want.to_bits())
                         std.test.assert_eq("$what, together", got[k].to_bits(), want.to_bits())
                         std.test.assert_eq("$what, unpacked", from_unpacked[k].to_bits(), want.to_bits())
-                        if bllama.quant.takes_three(kind) {
+                        if llama.blood.quant.takes_three(kind) {
                             for place in 0..3u64 { std.test.assert_eq("$what, place $place of three", of_three[place * 4 + k].to_bits(), want.to_bits()) }
                         }
                     }

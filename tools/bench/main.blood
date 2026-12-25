@@ -1,6 +1,6 @@
 /// Development tool: measures prompt and generation speed the way llama.cpp's `llama-bench` does, so
-/// `parity/bllama_parity.py bench-suite` can compare the two.
-namespace bllama_bench
+/// `parity/llama_blood_parity.py bench-suite` can compare the two.
+namespace llama_blood_bench
 
 @derive(cli.Command)
 struct Args {
@@ -24,49 +24,49 @@ struct Args {
 struct Report { threads: u64, gpu_layers: u64, pp: Vec<f64>, tg: Vec<f64> }
 
 pub fn main() -> ()
-fails { cli.Usage, std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError, bllama.gpu.GpuError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { bllama_cuda.Driver } {
+fails { cli.Usage, std.sys.IoError, llama.blood.loader.LoadError, llama.blood.model.ModelError, llama.blood.gpu.GpuError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { llama_blood_cuda.Driver } {
         let a = cli.parse<Args>(std.os.args())?
         let file = std.sys.Fs.read(a.model)?
-        let threads = bllama.crew.threads(a.threads, std.tasks.Tasks.width())
-        let crew = bllama.crew.Crew.new(threads)
+        let threads = llama.blood.crew.threads(a.threads, std.tasks.Tasks.width())
+        let crew = llama.blood.crew.Crew.new(threads)
         defer crew.release()
         if a.gpu_layers == 0 {
-            provide { bllama.gpu.Absent } { run_on(crew, a, file, threads)? }
+            provide { llama.blood.gpu.Absent } { run_on(crew, a, file, threads)? }
             return
         }
-        let cuda = bllama_cuda.Cuda.open(bllama.gpu.programs())?
-        provide { bllama_cuda.Nvidia(cuda) } { run_on(crew, a, file, threads)? }
+        let cuda = llama_blood_cuda.Cuda.open(llama.blood.gpu.programs())?
+        provide { llama_blood_cuda.Nvidia(cuda) } { run_on(crew, a, file, threads)? }
     } }
 }
 
 /// `run_with` with a card, which holds what is in the GPU's memory.
-fn run_on(crew: bllama.crew.Crew, a: Args, file: [u8], threads: u64) -> ()
-needs { std.sys.Stdio, std.tasks.Tasks, bllama.gpu.Accelerator } fails { std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError } {
-    let card = bllama.gpu.Card.new(1, a.gpu_layers, 0)
+fn run_on(crew: llama.blood.crew.Crew, a: Args, file: [u8], threads: u64) -> ()
+needs { std.sys.Stdio, std.tasks.Tasks, llama.blood.gpu.Accelerator } fails { std.sys.IoError, llama.blood.loader.LoadError, llama.blood.model.ModelError } {
+    let card = llama.blood.gpu.Card.new(1, a.gpu_layers, 0)
     defer card.release()
     run_with(crew, card, a, file, threads)?
 }
 
 /// `run` with the crew's helpers working beside it.
-fn run_with(crew: bllama.crew.Crew, card: bllama.gpu.Card, a: Args, file: [u8], threads: u64) -> ()
-needs { std.sys.Stdio, std.tasks.Tasks, bllama.gpu.Accelerator } fails { std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError } {
+fn run_with(crew: llama.blood.crew.Crew, card: llama.blood.gpu.Card, a: Args, file: [u8], threads: u64) -> ()
+needs { std.sys.Stdio, std.tasks.Tasks, llama.blood.gpu.Accelerator } fails { std.sys.IoError, llama.blood.loader.LoadError, llama.blood.model.ModelError } {
     scope {
         let helpers = fork { crew.help(file) }
         defer {
             crew.stop()
             move helpers.join_ok()
         }
-        provide { bllama.crew.Shared(crew) } { provide { bllama.gpu.GpuBackend(card) } { run(card, a, file, threads)? } }
+        provide { llama.blood.crew.Shared(crew) } { provide { llama.blood.gpu.GpuBackend(card) } { run(card, a, file, threads)? } }
     }
 }
 
-fn run(card: bllama.gpu.Card, a: Args, file: [u8], threads: u64) -> ()
-needs { std.sys.Stdio, bllama.backend.ComputeBackend }
-fails { std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError } {
-    let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
-    let s = bllama.model.Session.new(model.config, std.num.max(a.n_depth + std.num.max(a.n_prompt, a.n_gen), 1))
-    let random = bllama.mt19937.Random.new(1)
+fn run(card: llama.blood.gpu.Card, a: Args, file: [u8], threads: u64) -> ()
+needs { std.sys.Stdio, llama.blood.backend.ComputeBackend }
+fails { std.sys.IoError, llama.blood.loader.LoadError, llama.blood.model.ModelError } {
+    let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
+    let s = llama.blood.model.Session.new(model.config, std.num.max(a.n_depth + std.num.max(a.n_prompt, a.n_gen), 1))
+    let random = llama.blood.mt19937.Random.new(1)
     let report = Report { threads, gpu_layers: 0, pp: [], tg: [] }
     // The first round only warms up.
     for round in 0..a.repetitions + 1 {
@@ -86,9 +86,9 @@ fails { std.sys.IoError, bllama.loader.LoadError, bllama.model.ModelError } {
 
 /// Tokens per second over `count` random tokens after `depth` others.
 fn measure(
-    m: bllama.model.Model, file: [u8], mut s: bllama.model.Session, mut random: bllama.mt19937.Random,
+    m: llama.blood.model.Model, file: [u8], mut s: llama.blood.model.Session, mut random: llama.blood.mt19937.Random,
     depth: u64, count: u64, every_logits: bool,
-) -> f64 needs { bllama.backend.ComputeBackend } fails { bllama.model.ModelError } {
+) -> f64 needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } {
     s.clear()
     let tokens: Vec<u32> = []
     for _i in 0..depth + count { tokens.push(random.next() % m.config.vocab.to_u32()) }

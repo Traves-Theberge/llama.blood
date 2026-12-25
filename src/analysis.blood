@@ -2,7 +2,7 @@
 ///
 /// The same as llama.cpp's `chat-diff-analyzer.cpp` and `chat-auto-parser-generator.cpp`. A "marker" is a text in
 /// angle or square brackets.
-namespace bllama.template
+namespace llama.blood.template
 
 const FIRST_TOOL: str = "FFF_FIRST_FUN_F"
 const SECOND_TOOL: str = "SSS_SECOND_FUN_S"
@@ -277,7 +277,7 @@ struct Found { tags: Map<str, Vec<u8>> }
 
 fn Found.tag(f: Found, name: str) -> Vec<u8> { f.tags.lookup(name) ?? [] }
 
-fn collect_tags(p: bllama.peg.Parser, c: bllama.peg.Input, mut f: Found, id: u32) {
+fn collect_tags(p: llama.blood.peg.Parser, c: llama.blood.peg.Input, mut f: Found, id: u32) {
     let i = id.to_u64()
     let tag = p.tag_of(c.nodes[i])
     if !tag.is_empty() { let _old = f.tags.insert(tag, c.text_of(c.nodes[i]).to_vec()) }
@@ -285,9 +285,9 @@ fn collect_tags(p: bllama.peg.Parser, c: bllama.peg.Input, mut f: Found, id: u32
 }
 
 /// Tries the parser at the start of a text, or if `anywhere`, at each place until it fits.
-fn search(move p: bllama.peg.Parser, root: u32, text: [u8], anywhere: bool) -> std.Option<Found> fails { bllama.peg.PegError } {
+fn search(move p: llama.blood.peg.Parser, root: u32, text: [u8], anywhere: bool) -> std.Option<Found> fails { llama.blood.peg.PegError } {
     p.finish(root)?
-    let c = bllama.peg.Input.new(text.to_vec(), [], false, true)
+    let c = llama.blood.peg.Input.new(text.to_vec(), [], false, true)
     let last = if anywhere && !text.is_empty() { text.len() - 1 } else { 0 }
     for at in 0..last + 1 {
         c.nodes = []
@@ -300,33 +300,33 @@ fn search(move p: bllama.peg.Parser, root: u32, text: [u8], anywhere: bool) -> s
     .None
 }
 
-fn finder() -> bllama.peg.Parser { bllama.peg.Parser.new(Map.new()) }
+fn finder() -> llama.blood.peg.Parser { llama.blood.peg.Parser.new(Map.new()) }
 
 /// A marker and the space after it.
-fn marker_space(mut p: bllama.peg.Parser) -> u32 { p.seq([p.marker(), p.space()]) }
+fn marker_space(mut p: llama.blood.peg.Parser) -> u32 { p.seq([p.marker(), p.space()]) }
 
 /// Bytes up to a marker.
-fn no_markers(mut p: bllama.peg.Parser) -> u32 { p.many(p.seq([p.not(p.marker()), p.any()])) }
+fn no_markers(mut p: llama.blood.peg.Parser) -> u32 { p.many(p.seq([p.not(p.marker()), p.any()])) }
 
 /// The last marker, with what follows it.
-fn last_marker(mut p: bllama.peg.Parser) -> u32 { p.seq([p.marker(), no_markers(mut p), p.end()]) }
+fn last_marker(mut p: llama.blood.peg.Parser) -> u32 { p.seq([p.marker(), no_markers(mut p), p.end()]) }
 
 /// The text from the last marker on, or all of it.
-fn from_last_marker(s: [u8]) -> Vec<u8> fails { bllama.peg.PegError } {
+fn from_last_marker(s: [u8]) -> Vec<u8> fails { llama.blood.peg.PegError } {
     let p = finder()
     let last = last_marker(mut p)
     let root = p.seq([p.many(p.seq([p.not(last), p.any()])), p.tag("m", last)])
     if search(p, root, s, false)? is .Some(f) { f.tag("m") } else { s.to_vec() }
 }
 
-fn only_last_marker(s: [u8]) -> Vec<u8> fails { bllama.peg.PegError } {
+fn only_last_marker(s: [u8]) -> Vec<u8> fails { llama.blood.peg.PegError } {
     let p = finder()
     let last = last_marker(mut p)
     let root = p.seq([p.many(p.seq([p.not(last), p.any()])), p.tag("m", p.marker())])
     if search(p, root, s, true)? is .Some(f) { f.tag("m") } else { [] }
 }
 
-fn first_marker(s: [u8]) -> Vec<u8> fails { bllama.peg.PegError } {
+fn first_marker(s: [u8]) -> Vec<u8> fails { llama.blood.peg.PegError } {
     let p = finder()
     let root = p.tag("m", p.marker())
     if search(p, root, s, true)? is .Some(f) { f.tag("m") } else { [] }
@@ -334,43 +334,43 @@ fn first_marker(s: [u8]) -> Vec<u8> fails { bllama.peg.PegError } {
 
 // Trying the template.
 
-fn user(content: str) -> bllama.json.Json { .Object([field("role", text("user")), field("content", text(content))]) }
+fn user(content: str) -> llama.blood.json.Json { .Object([field("role", text("user")), field("content", text(content))]) }
 
-fn assistant(content: str) -> bllama.json.Json { .Object([field("role", text("assistant")), field("content", text(content))]) }
+fn assistant(content: str) -> llama.blood.json.Json { .Object([field("role", text("assistant")), field("content", text(content))]) }
 
-fn assistant_reasons(content: str) -> bllama.json.Json {
+fn assistant_reasons(content: str) -> llama.blood.json.Json {
     let m = assistant(content)
     m.set("reasoning_content", text(THOUGHT))
     m
 }
 
-fn assistant_calls(calls: [bllama.json.Json]) -> bllama.json.Json {
+fn assistant_calls(calls: [llama.blood.json.Json]) -> llama.blood.json.Json {
     let m = assistant("")
     m.set("tool_calls", .List(calls.to_vec()))
     m
 }
 
-fn call_of(name: str, id: str, args: [(str, str)]) -> bllama.json.Json {
-    let given: Vec<bllama.json.Field> = []
+fn call_of(name: str, id: str, args: [(str, str)]) -> llama.blood.json.Json {
+    let given: Vec<llama.blood.json.Field> = []
     for a in args { given.push(field(a.0, text(a.1))) }
-    let function: bllama.json.Json = .Object([field("name", text(name)), field("arguments", .Object(given))])
+    let function: llama.blood.json.Json = .Object([field("name", text(name)), field("arguments", .Object(given))])
     .Object([field("id", text(id)), field("type", text("function")), field("function", function)])
 }
 
-fn first_call() -> bllama.json.Json { call_of(FIRST_TOOL, FIRST_ID, [(FIRST_ARG, "XXXX"), (SECOND_ARG, "YYYY")]) }
+fn first_call() -> llama.blood.json.Json { call_of(FIRST_TOOL, FIRST_ID, [(FIRST_ARG, "XXXX"), (SECOND_ARG, "YYYY")]) }
 
-fn second_call() -> bllama.json.Json { call_of(SECOND_TOOL, SECOND_ID, [(FIRST_ARG, "XXXX"), (SECOND_ARG, "YYYY")]) }
+fn second_call() -> llama.blood.json.Json { call_of(SECOND_TOOL, SECOND_ID, [(FIRST_ARG, "XXXX"), (SECOND_ARG, "YYYY")]) }
 
-fn sample_tools() -> bllama.json.Json {
-    let out: Vec<bllama.json.Json> = []
+fn sample_tools() -> llama.blood.json.Json {
+    let out: Vec<llama.blood.json.Json> = []
     for (name, about) in [(FIRST_TOOL, "Test function foo"), (SECOND_TOOL, "Test function bar")] {
-        let first: bllama.json.Json = .Object([field("type", text("string")), field("description", text("First argument"))])
-        let second: bllama.json.Json = .Object([field("type", text("string")), field("description", text("Second argument"))])
-        let parameters: bllama.json.Json = .Object([
+        let first: llama.blood.json.Json = .Object([field("type", text("string")), field("description", text("First argument"))])
+        let second: llama.blood.json.Json = .Object([field("type", text("string")), field("description", text("Second argument"))])
+        let parameters: llama.blood.json.Json = .Object([
             field("type", text("object")), field("properties", .Object([field(FIRST_ARG, first), field(SECOND_ARG, second)])),
             field("required", .List([])),
         ])
-        let function: bllama.json.Json = .Object([field("name", text(name)), field("description", text(about)), field("parameters", parameters)])
+        let function: llama.blood.json.Json = .Object([field("name", text(name)), field("description", text(about)), field("parameters", parameters)])
         out.push(.Object([field("type", text("function")), field("function", function)]))
     }
     .List(out)
@@ -379,7 +379,7 @@ fn sample_tools() -> bllama.json.Json {
 /// Two outputs of a template.
 struct Pair { diff: Diff, a: Vec<u8>, b: Vec<u8> }
 
-fn try_job(now: bllama.strftime.Moment, messages: [bllama.json.Json], tools: bool) -> Job {
+fn try_job(now: llama.blood.strftime.Moment, messages: [llama.blood.json.Json], tools: bool) -> Job {
     let j = Job.new(now)
     j.messages = .List(messages.to_vec())
     if tools { j.tools = sample_tools() }
@@ -402,16 +402,16 @@ fn compare(t: Template, a: Job, b: Job) -> std.Option<Pair> {
     .Some(Pair { diff: differ(first, second), a: first, b: second })
 }
 
-fn compare_messages(t: Template, now: bllama.strftime.Moment, tools: bool, a: [bllama.json.Json], b: [bllama.json.Json]) -> std.Option<Pair> {
+fn compare_messages(t: Template, now: llama.blood.strftime.Moment, tools: bool, a: [llama.blood.json.Json], b: [llama.blood.json.Json]) -> std.Option<Pair> {
     compare(t, try_job(now, a, tools), try_job(now, b, tools))
 }
 
 /// Replies with calls to compare, after the same question.
-fn compare_calls(t: Template, now: bllama.strftime.Moment, a: [bllama.json.Json], b: [bllama.json.Json]) -> std.Option<Pair> {
+fn compare_calls(t: Template, now: llama.blood.strftime.Moment, a: [llama.blood.json.Json], b: [llama.blood.json.Json]) -> std.Option<Pair> {
     compare_messages(t, now, true, [user(ASKED), assistant_calls(a)], [user(ASKED), assistant_calls(b)])
 }
 
-pub fn Analysis.of(t: Template, now: bllama.strftime.Moment) -> Analysis fails { bllama.peg.PegError } {
+pub fn Analysis.of(t: Template, now: llama.blood.strftime.Moment) -> Analysis fails { llama.blood.peg.PegError } {
     let a = Analysis.new()
     a.find_reasoning(t, now)?
     a.find_switch(t, now)
@@ -444,7 +444,7 @@ fn Analysis.set_thinking(mut a: Analysis, start: [u8], end: [u8]) {
 }
 
 /// Compares replies with and without reasoning.
-fn Analysis.find_reasoning(mut a: Analysis, t: Template, now: bllama.strftime.Moment) fails { bllama.peg.PegError } {
+fn Analysis.find_reasoning(mut a: Analysis, t: Template, now: llama.blood.strftime.Moment) fails { llama.blood.peg.PegError } {
     let .Some(c) = compare_messages(t, now, false, [user(ASKED), assistant(SAID)], [user(ASKED), assistant_reasons(SAID)]) else { return }
     if find_in(c.diff.right, raw(THOUGHT)).is_none() { return }
     let p = finder()
@@ -462,7 +462,7 @@ fn Analysis.find_reasoning(mut a: Analysis, t: Template, now: bllama.strftime.Mo
 }
 
 /// Compares prompts with reasoning turned on and off.
-fn Analysis.find_switch(mut a: Analysis, t: Template, now: bllama.strftime.Moment) {
+fn Analysis.find_switch(mut a: Analysis, t: Template, now: llama.blood.strftime.Moment) {
     let off = try_job(now, [user(ASKED)], false)
     off.add_prompt = true
     off.thinking = false
@@ -501,7 +501,7 @@ fn Analysis.find_switch(mut a: Analysis, t: Template, now: bllama.strftime.Momen
 }
 
 /// Some templates show reasoning only next to calls.
-fn Analysis.find_call_reasoning(mut a: Analysis, t: Template, now: bllama.strftime.Moment) fails { bllama.peg.PegError } {
+fn Analysis.find_call_reasoning(mut a: Analysis, t: Template, now: llama.blood.strftime.Moment) fails { llama.blood.peg.PegError } {
     let calls = assistant_calls([call_of(FIRST_TOOL, FIRST_ID, [(FIRST_ARG, "VVVV"), (SECOND_ARG, "XXXX")])])
     calls.set("content", .Null)
     calls.set("reasoning_content", text(THOUGHT))
@@ -524,7 +524,7 @@ fn Analysis.find_call_reasoning(mut a: Analysis, t: Template, now: bllama.strfti
 
 // Content.
 
-fn Analysis.find_content(mut a: Analysis, t: Template, now: bllama.strftime.Moment) fails { bllama.peg.PegError } {
+fn Analysis.find_content(mut a: Analysis, t: Template, now: llama.blood.strftime.Moment) fails { llama.blood.peg.PegError } {
     let plain = [user(ASKED), assistant(SAID)]
     let calls = assistant_calls([call_of("test_func", FIRST_ID, [("arg1", "value1")])])
     let .Some(with_calls) = compare_messages(t, now, true, plain, [user(ASKED), calls]) else { return }
@@ -554,13 +554,13 @@ fn Analysis.find_content(mut a: Analysis, t: Template, now: bllama.strftime.Mome
 // Calls.
 
 /// Whether a name is in quotes after a brace or a colon.
-fn is_json_key(s: [u8], name: str) -> bool fails { bllama.peg.PegError } {
+fn is_json_key(s: [u8], name: str) -> bool fails { llama.blood.peg.PegError } {
     let p = finder()
     let root = p.spaced([p.choice([p.lit("{"), p.lit(":")]), p.lit("\"$name\"")])
     search(p, root, s, true)?.is_some()
 }
 
-fn Analysis.find_calls(mut a: Analysis, t: Template, now: bllama.strftime.Moment) fails { bllama.peg.PegError } {
+fn Analysis.find_calls(mut a: Analysis, t: Template, now: llama.blood.strftime.Moment) fails { llama.blood.peg.PegError } {
     let .Some(c) = compare_messages(t, now, true, [user(ASKED), assistant(SAID)], [user(ASKED), assistant_calls([first_call()])]) else { return }
     if c.diff.right.is_empty() { return }
     a.calls = if is_json_key(c.diff.right, FIRST_TOOL)? { .Json } else if is_json_key(c.diff.right, FIRST_ARG)? { .TagJson } else { .Tags }
@@ -594,17 +594,17 @@ fn Analysis.section_is_call(mut a: Analysis) {
     a.call_end = std.mem.replace(mut a.section_end, [])
 }
 
-fn no_place(at: str, len: u64) -> bllama.peg.PegError {
-    bllama.peg.PegError { why: "basic_string::substr: __pos (which is $at) > this->size() (which is $len)" }
+fn no_place(at: str, len: u64) -> llama.blood.peg.PegError {
+    llama.blood.peg.PegError { why: "basic_string::substr: __pos (which is $at) > this->size() (which is $len)" }
 }
 
 /// Finds the keys of a call in JSON, and what is around it.
-fn Analysis.find_json(mut a: Analysis, shown: [u8]) fails { bllama.peg.PegError } {
+fn Analysis.find_json(mut a: Analysis, shown: [u8]) fails { llama.blood.peg.PegError } {
     let .Some(from) = find_in(shown, ['{']) else { fail no_place("18446744073709551615", shown.len()) }
     let to = if find_last(shown, ['}']) is .Some(at) { at + 1 } else { 0 }
     let cut = if to > from { shown[from..to].to_vec() } else { shown[from..].to_vec() }
     let source = std.text.from_utf8_lossy(cut)
-    let call = bllama.json.Json.parse(source) catch { _ => fail bllama.peg.PegError { why: bllama.json.why_not(source) } }
+    let call = llama.blood.json.Json.parse(source) catch { _ => fail llama.blood.peg.PegError { why: llama.blood.json.why_not(source) } }
     let .Object(fields) = call else { return }
     for f in fields {
         if f.key == FIRST_TOOL {
@@ -639,7 +639,7 @@ fn Analysis.find_json(mut a: Analysis, shown: [u8]) fails { bllama.peg.PegError 
     if a.in_list && a.section_end == raw("]") { a.section_end = [] }
 }
 
-fn Analysis.see_field(mut a: Analysis, path: str, key: str, value: bllama.json.Json) {
+fn Analysis.see_field(mut a: Analysis, path: str, key: str, value: llama.blood.json.Json) {
     let said = if value is .Text(s) { s.clone() } else { "" }
     if said.contains("call0000") {
         a.id_key = path.clone()
@@ -653,7 +653,7 @@ fn Analysis.see_field(mut a: Analysis, path: str, key: str, value: bllama.json.J
 }
 
 /// Finds the markers around calls that are not JSON.
-fn Analysis.find_sections(mut a: Analysis, shown: [u8]) fails { bllama.peg.PegError } {
+fn Analysis.find_sections(mut a: Analysis, shown: [u8]) fails { llama.blood.peg.PegError } {
     // The marker that has the function's name, if it is in one.
     let p = finder()
     let after = p.seq([p.not(p.seq([p.space(), p.lit("<")])), p.until_str(">"), p.lit(">")])
@@ -707,7 +707,7 @@ fn count_of(s: [u8], what: [u8]) -> u64 {
 }
 
 /// With two calls it shows which marks are around each.
-fn Analysis.find_call_marks(mut a: Analysis, t: Template, now: bllama.strftime.Moment) {
+fn Analysis.find_call_marks(mut a: Analysis, t: Template, now: llama.blood.strftime.Moment) {
     let .Some(c) = compare_calls(t, now, [first_call()], [first_call(), second_call()]) else { return }
     let second = trim_left(differ(c.diff.suffix, c.diff.right).right)
     if !a.section_start.is_empty() && std.bytes.starts_with(second, a.section_start) { a.section_is_call() }
@@ -717,7 +717,7 @@ fn Analysis.find_call_marks(mut a: Analysis, t: Template, now: bllama.strftime.M
 }
 
 /// Finds what is around a function's name by calling another one.
-fn Analysis.find_function(mut a: Analysis, t: Template, now: bllama.strftime.Moment) fails { bllama.peg.PegError } {
+fn Analysis.find_function(mut a: Analysis, t: Template, now: llama.blood.strftime.Moment) fails { llama.blood.peg.PegError } {
     let .Some(c) = compare_calls(t, now, [first_call()], [second_call()]) else { return }
     let d = c.diff.clone()
     if find_in(d.left, raw(FIRST_TOOL)).is_none() || find_in(d.right, raw(SECOND_TOOL)).is_none() { return }
@@ -751,7 +751,7 @@ fn Analysis.find_function(mut a: Analysis, t: Template, now: bllama.strftime.Mom
 }
 
 /// Finds what is between the last argument and the end of a call.
-fn Analysis.find_close(mut a: Analysis, t: Template, now: bllama.strftime.Moment, suffix: [u8]) fails { bllama.peg.PegError } {
+fn Analysis.find_close(mut a: Analysis, t: Template, now: llama.blood.strftime.Moment, suffix: [u8]) fails { llama.blood.peg.PegError } {
     let end = if a.call_end.is_empty() { a.section_end.clone() } else { a.call_end.clone() }
     let rest: Vec<u8> = []
     if !end.is_empty() {
@@ -781,15 +781,15 @@ fn Analysis.find_close(mut a: Analysis, t: Template, now: bllama.strftime.Moment
     a.close = trim_left(a.close)
 }
 
-fn one_arg(name: str, value: str) -> bllama.json.Json { call_of(FIRST_TOOL, FIRST_ID, [(name.clone(), value.clone())]) }
+fn one_arg(name: str, value: str) -> llama.blood.json.Json { call_of(FIRST_TOOL, FIRST_ID, [(name.clone(), value.clone())]) }
 
-fn around_arg(s: [u8], name: str, value: str) -> std.Option<Found> fails { bllama.peg.PegError } {
+fn around_arg(s: [u8], name: str, value: str) -> std.Option<Found> fails { llama.blood.peg.PegError } {
     let p = finder()
     let root = p.seq([p.tag("pre", p.until_str(name)), p.lit(name), p.tag("suffix", p.until_texts(["\"", value.clone()]))])
     search(p, root, s, true)?
 }
 
-fn Analysis.find_arg_names(mut a: Analysis, t: Template, now: bllama.strftime.Moment) fails { bllama.peg.PegError } {
+fn Analysis.find_arg_names(mut a: Analysis, t: Template, now: llama.blood.strftime.Moment) fails { llama.blood.peg.PegError } {
     let .Some(c) = compare_calls(t, now, [one_arg(FIRST_ARG, "XXXX")], [one_arg(SECOND_ARG, "YYYY")]) else { return }
     let d = c.diff.clone()
     if d.left.is_empty() || d.right.is_empty() { return }
@@ -810,7 +810,7 @@ fn Analysis.find_arg_names(mut a: Analysis, t: Template, now: bllama.strftime.Mo
     if search(p, root, joined_bytes(d.left[FIRST_ARG.len()..], d.suffix), true)? is .Some(f) { a.arg_suffix = f.tag("suffix") }
 }
 
-fn Analysis.find_values(mut a: Analysis, t: Template, now: bllama.strftime.Moment) fails { bllama.peg.PegError } {
+fn Analysis.find_values(mut a: Analysis, t: Template, now: llama.blood.strftime.Moment) fails { llama.blood.peg.PegError } {
     let .Some(c) = compare_calls(t, now, [one_arg(FIRST_ARG, "XXXX")], [one_arg(FIRST_ARG, "YYYY")]) else { return }
     let d = c.diff.clone()
     if d.left != raw("XXXX") || d.right != raw("YYYY") { return }
@@ -823,7 +823,7 @@ fn Analysis.find_values(mut a: Analysis, t: Template, now: bllama.strftime.Momen
 }
 
 /// Finds where a call's ID is by changing it.
-fn Analysis.find_ids(mut a: Analysis, t: Template, now: bllama.strftime.Moment) fails { bllama.peg.PegError } {
+fn Analysis.find_ids(mut a: Analysis, t: Template, now: llama.blood.strftime.Moment) fails { llama.blood.peg.PegError } {
     let other = call_of(FIRST_TOOL, OTHER_ID, [(FIRST_ARG, "XXXX"), (SECOND_ARG, "YYYY")])
     let .Some(c) = compare_calls(t, now, [first_call()], [other]) else { return }
     let d = c.diff.clone()
@@ -860,14 +860,14 @@ fn Analysis.find_ids(mut a: Analysis, t: Template, now: bllama.strftime.Moment) 
 
 // Messages.
 
-fn Analysis.find_assistant(mut a: Analysis, t: Template, now: bllama.strftime.Moment) {
+fn Analysis.find_assistant(mut a: Analysis, t: Template, now: llama.blood.strftime.Moment) {
     let .Some(c) = compare_messages(t, now, false, [user(ASKED)], [user(ASKED), assistant(SAID)]) else { return }
     let start = before(c.diff.right, raw(SAID))
     for mark in [trim(a.think_start), trim(a.think_end)] { if !mark.is_empty() { start = before(start, mark) } }
     a.assistant_start = trim(start)
 }
 
-fn Analysis.find_user(mut a: Analysis, t: Template, now: bllama.strftime.Moment) {
+fn Analysis.find_user(mut a: Analysis, t: Template, now: llama.blood.strftime.Moment) {
     let c = compare_messages(t, now, false, [], [user(ASKED)])
     if c.is_none() {
         let first = [user(ASKED_FIRST), assistant(SAID)]
@@ -1005,7 +1005,7 @@ fn Analysis.start_pattern(a: Analysis) -> str {
     out
 }
 
-pub fn Analysis.build(a: Analysis, t: Template, j: Job) -> Format fails { bllama.peg.PegError } {
+pub fn Analysis.build(a: Analysis, t: Template, j: Job) -> Format fails { llama.blood.peg.PegError } {
     let f = Format.of(t, j)?
     f.preserved = a.preserved.clone()
     f.stops = a.stops.clone()
@@ -1030,7 +1030,7 @@ pub fn Analysis.build(a: Analysis, t: Template, j: Job) -> Format fails { bllama
         if content { start.push_str(j.last.text()?) }
         f.start_with(start)
     }
-    let p = bllama.peg.Parser.new(Map.new())
+    let p = llama.blood.peg.Parser.new(Map.new())
     let reasoning = a.reasoning_part(mut p, j)
     let pure = !a.thinks
     let body = if j.has_full_schema() {
@@ -1067,7 +1067,7 @@ pub fn Analysis.build(a: Analysis, t: Template, j: Job) -> Format fails { bllama
     f
 }
 
-fn Analysis.reasoning_part(a: Analysis, mut p: bllama.peg.Parser, j: Job) -> u32 {
+fn Analysis.reasoning_part(a: Analysis, mut p: llama.blood.peg.Parser, j: Job) -> u32 {
     if !j.reasoning || !a.thinks || a.think_end.is_empty() { return p.eps() }
     let thoughts = p.reasoning(p.until(trim(a.think_end)))
     let end = p.optspace(a.think_end)
@@ -1076,20 +1076,20 @@ fn Analysis.reasoning_part(a: Analysis, mut p: bllama.peg.Parser, j: Job) -> u32
 
 fn Analysis.is_wrapped(a: Analysis) -> bool { a.wrapping == .Always && !a.content_start.is_empty() && !a.content_end.is_empty() }
 
-fn Analysis.wrapped(a: Analysis, mut p: bllama.peg.Parser) -> u32 {
+fn Analysis.wrapped(a: Analysis, mut p: llama.blood.peg.Parser) -> u32 {
     p.seq([p.bytes(a.content_start), p.content(p.until(a.content_end)), p.bytes(a.content_end)])
 }
 
-fn Analysis.content_part(a: Analysis, mut p: bllama.peg.Parser, j: Job, reasoning: u32) -> u32 {
+fn Analysis.content_part(a: Analysis, mut p: llama.blood.peg.Parser, j: Job, reasoning: u32) -> u32 {
     if !a.is_wrapped() { return p.seq([reasoning, p.content(p.rest()), p.end()]) }
     let first = if j.reasoning && a.thinks { reasoning } else { p.content(p.until(a.content_start)) }
     p.seq([first, a.wrapped(mut p), p.end()])
 }
 
-fn Analysis.json_part(a: Analysis, mut p: bllama.peg.Parser, j: Job, reasoning: u32) -> u32 fails { bllama.peg.PegError } {
+fn Analysis.json_part(a: Analysis, mut p: llama.blood.peg.Parser, j: Job, reasoning: u32) -> u32 fails { llama.blood.peg.PegError } {
     let each = a.section_start.is_empty() && !a.call_start.is_empty()
     let (start, end) = if each { (a.call_start.clone(), a.call_end.clone()) } else { (a.section_start.clone(), a.section_end.clone()) }
-    let c = bllama.peg.JsonCalls.new(start, end, j.parallel, j.choice == .Required)
+    let c = llama.blood.peg.JsonCalls.new(start, end, j.parallel, j.choice == .Required)
     c.name_key = a.name_key.clone()
     c.args_key = a.args_key.clone()
     if !a.function_key.is_empty() && a.function_key != "function" && !a.name_key.contains(".") {
@@ -1110,12 +1110,12 @@ fn Analysis.json_part(a: Analysis, mut p: bllama.peg.Parser, j: Job, reasoning: 
     p.seq([reasoning, p.maybe(p.content(p.until(mark))), calls, p.end()])
 }
 
-fn Analysis.tags_part(a: Analysis, mut p: bllama.peg.Parser, j: Job, reasoning: u32) -> u32 fails { bllama.peg.PegError } {
+fn Analysis.tags_part(a: Analysis, mut p: llama.blood.peg.Parser, j: Job, reasoning: u32) -> u32 fails { llama.blood.peg.PegError } {
     // A text needs something that ends it. Without that, it has to be JSON.
     let texts = !a.value_suffix.is_empty()
     let any_text = if a.calls == .Tags && texts { p.rule("until-suffix", p.until(a.value_suffix)) } else { p.eps() }
     let ways: Vec<u32> = []
-    for f in bllama.peg.functions(j.tools)? {
+    for f in llama.blood.peg.functions(j.tools)? {
         let peek: std.Option<u32> = .None
         let args = if a.calls == .TagJson {
             p.json_args(f)?
@@ -1163,7 +1163,7 @@ fn Analysis.tags_part(a: Analysis, mut p: bllama.peg.Parser, j: Job, reasoning: 
 }
 
 /// A call of a function, without the markers around it.
-fn Analysis.function_part(a: Analysis, mut p: bllama.peg.Parser, name: str, args: u32, peek: std.Option<u32>) -> u32 {
+fn Analysis.function_part(a: Analysis, mut p: llama.blood.peg.Parser, name: str, args: u32, peek: std.Option<u32>) -> u32 {
     let open = p.tool_open(p.seq([p.bytes(a.name_prefix), p.named_tool(name), p.bytes(a.name_suffix)]))
     if !a.before_args.is_empty() { open = p.seq([open, p.space(), p.bytes(a.before_args)]) }
     let has_id = a.id_place == .BeforeArgs && !a.id_prefix.is_empty() && !a.id_suffix.is_empty()

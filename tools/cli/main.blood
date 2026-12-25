@@ -1,5 +1,5 @@
-/// The `bllama-cli` program: Checklist Items #1 and #14.
-namespace bllama_cli
+/// The `llama-blood-cli` program: Checklist Items #1 and #14.
+namespace llama_blood_cli
 
 /// Generates text from a GGUF model.
 @derive(cli.Command)
@@ -103,38 +103,38 @@ struct Failure { message: str }
 const MARKER: str = "<__media__>"
 
 /// The text to start from: the prompt itself, or a chat that ends with it.
-fn prompt_text(a: Args, prompt: str, file: [u8], t: bllama.tokenizer.Tokenizer) -> str needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+fn prompt_text(a: Args, prompt: str, file: [u8], t: llama.blood.tokenizer.Tokenizer) -> str needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
     if !a.chat {
         if !a.system.is_empty() { fail Failure { message: "--system only works with --chat" } }
         return prompt.clone()
     }
-    let sources: std.Option<(str, str)> = if a.chat_template_file.is_empty() { bllama.chat.sources(file) } else { .Some((read_text(a.chat_template_file)?, "")) }
+    let sources: std.Option<(str, str)> = if a.chat_template_file.is_empty() { llama.blood.chat.sources(file) } else { .Some((read_text(a.chat_template_file)?, "")) }
     let .Some((usual, tools)) = sources else { fail Failure { message: "the chat template is not valid UTF-8" } }
     if a.no_jinja {
-        let .Some(format) = bllama.chat.from_sources(usual, tools) else { fail Failure { message: "unknown chat template" } }
-        let messages: Vec<bllama.chat.Message> = []
-        if !a.system.is_empty() { messages.push(bllama.chat.Message { role: "system", content: a.system.clone() }) }
-        messages.push(bllama.chat.Message { role: "user", content: prompt.clone() })
-        return bllama.chat.build(format, messages, true)
+        let .Some(format) = llama.blood.chat.from_sources(usual, tools) else { fail Failure { message: "unknown chat template" } }
+        let messages: Vec<llama.blood.chat.Message> = []
+        if !a.system.is_empty() { messages.push(llama.blood.chat.Message { role: "system", content: a.system.clone() }) }
+        messages.push(llama.blood.chat.Message { role: "user", content: prompt.clone() })
+        return llama.blood.chat.build(format, messages, true)
     }
-    let now = bllama.strftime.Moment.now()
-    let templates = bllama.template.Templates.read(usual, tools, t, now) catch { e => fail Failure { message: "cannot use the chat template: ${e.why}" } }
-    let messages: Vec<bllama.template.Message> = []
-    if !a.system.is_empty() { messages.push(bllama.template.Message.new("system", a.system)) }
-    messages.push(bllama.template.Message.new("user", prompt))
+    let now = llama.blood.strftime.Moment.now()
+    let templates = llama.blood.template.Templates.read(usual, tools, t, now) catch { e => fail Failure { message: "cannot use the chat template: ${e.why}" } }
+    let messages: Vec<llama.blood.template.Message> = []
+    if !a.system.is_empty() { messages.push(llama.blood.template.Message.new("system", a.system)) }
+    messages.push(llama.blood.template.Message.new("user", prompt))
     templates.prompt(move messages, now) catch { e => fail Failure { message: "cannot use the chat template: ${e.why}" } }
 }
 
 /// The images or sounds that the prompt has, and what turns them into vectors.
-struct Media { model: Vec<u8>, sense: bllama.vision.Sense, files: Vec<Vec<u8>> }
+struct Media { model: Vec<u8>, sense: llama.blood.vision.Sense, files: Vec<Vec<u8>> }
 
-fn media(a: Args, t: bllama.tokenizer.Tokenizer, dim: u64) -> std.Option<Media> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
+fn media(a: Args, t: llama.blood.tokenizer.Tokenizer, dim: u64) -> std.Option<Media> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
     if a.image.is_empty() && a.audio.is_empty() { return .None }
     if !a.image.is_empty() && !a.audio.is_empty() { fail Failure { message: "use either --image or --audio" } }
     let (option, paths) = if a.image.is_empty() { ("--audio", a.audio.clone()) } else { ("--image", a.image.clone()) }
     if a.mmproj.is_empty() { fail Failure { message: "$option needs a model for it; give one with --mmproj" } }
     let model = std.sys.Fs.read(a.mmproj)?
-    let sense = bllama.vision.Sense.load(model, t, dim, bllama.crew.threads(a.threads, std.tasks.Tasks.width())) catch {
+    let sense = llama.blood.vision.Sense.load(model, t, dim, llama.blood.crew.threads(a.threads, std.tasks.Tasks.width())) catch {
         e => fail Failure { message: "cannot use the model in --mmproj: $e" }
     }
     if sense.hears() == a.audio.is_empty() { fail Failure { message: "the model in --mmproj is not for $option" } }
@@ -144,14 +144,14 @@ fn media(a: Args, t: bllama.tokenizer.Tokenizer, dim: u64) -> std.Option<Media> 
 }
 
 /// The prompt's tokens, with places for the files.
-fn read_prompt(a: Args, given: std.Option<Media>, file: [u8], t: bllama.tokenizer.Tokenizer) -> bllama.vision.Prompt
+fn read_prompt(a: Args, given: std.Option<Media>, file: [u8], t: llama.blood.tokenizer.Tokenizer) -> llama.blood.vision.Prompt
 needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
-    let .Some(m) = given else { return bllama.vision.Prompt { tokens: t.encode(prompt_text(a, a.prompt, file, t)?, a.chat), media: [] } }
+    let .Some(m) = given else { return llama.blood.vision.Prompt { tokens: t.encode(prompt_text(a, a.prompt, file, t)?, a.chat), media: [] } }
     let prompt = a.prompt.clone()
     if !prompt.contains(MARKER) { for _i in m.files { prompt = "$MARKER$prompt" } }
     m.sense.prompt(t, prompt_text(a, prompt, file, t)?, MARKER, m.files) catch {
-        bllama.vision.PromptError.Unreadable { why } => fail Failure { message: "cannot read an image: $why" },
-        bllama.vision.PromptError.Unclear { why } => fail Failure { message: "cannot read a sound: $why" },
+        llama.blood.vision.PromptError.Unreadable { why } => fail Failure { message: "cannot read an image: $why" },
+        llama.blood.vision.PromptError.Unclear { why } => fail Failure { message: "cannot read a sound: $why" },
         _ => fail Failure { message: "the prompt must say $MARKER once for each file" },
     }
 }
@@ -161,21 +161,21 @@ fn read_text(path: str) -> str needs { std.sys.Fs } fails { Failure } {
 }
 
 /// The grammar that the text must follow, if any.
-fn grammar(a: Args, t: bllama.tokenizer.Tokenizer) -> std.Option<bllama.grammar.Grammar> needs { std.sys.Fs } fails { Failure } {
+fn grammar(a: Args, t: llama.blood.tokenizer.Tokenizer) -> std.Option<llama.blood.grammar.Grammar> needs { std.sys.Fs } fails { Failure } {
     let source: Vec<u8> = std.bytes.of_str(if a.grammar_file.is_empty() { a.grammar.clone() } else { read_text(a.grammar_file)? })
     if !a.json_schema.is_empty() {
         if !source.is_empty() { fail Failure { message: "use either a grammar or --json-schema" } }
-        let schema = bllama.json.Json.parse(a.json_schema) catch { _ => fail Failure { message: "--json-schema is not valid JSON" } }
-        source = bllama.schema.to_grammar(schema) catch { e => fail Failure { message: e.why } }
+        let schema = llama.blood.json.Json.parse(a.json_schema) catch { _ => fail Failure { message: "--json-schema is not valid JSON" } }
+        source = llama.blood.schema.to_grammar(schema) catch { e => fail Failure { message: e.why } }
     }
     if source.is_empty() { return .None }
-    .Some(bllama.grammar.Grammar.parse(source, t) catch { e => fail Failure { message: "cannot use the grammar: $e" } })
+    .Some(llama.blood.grammar.Grammar.parse(source, t) catch { e => fail Failure { message: "cannot use the grammar: $e" } })
 }
 
 /// A window of recent tokens; a negative one covers the whole context.
 fn window(n: i64, ctx: u64) -> u64 { if n < 0 { ctx } else { n.to_u64() } }
 
-fn settings(a: Args, ctx: u64) -> bllama.sampler.Settings needs { std.sys.Random, std.sys.Stdio } fails { Failure } {
+fn settings(a: Args, ctx: u64) -> llama.blood.sampler.Settings needs { std.sys.Random, std.sys.Stdio } fails { Failure } {
     if a.seed < -1 || a.seed > std.u32.MAX.to_i64() { fail Failure { message: "the seed must fit in 32 bits" } }
     let seed: u32 = if a.seed >= 0 {
         a.seed.to_u32()
@@ -184,7 +184,7 @@ fn settings(a: Args, ctx: u64) -> bllama.sampler.Settings needs { std.sys.Random
         r.u32_le() ?? 0
     }
     if a.seed < 0 && a.temp > 0.0 { std.sys.Stdio.eprintln("seed: $seed") }
-    bllama.sampler.Settings {
+    llama.blood.sampler.Settings {
         seed,
         top_k: a.top_k, top_p: a.top_p, min_p: a.min_p, typical_p: a.typical, top_n_sigma: a.top_nsigma,
         temp: a.temp, dynatemp_range: a.dynatemp_range, dynatemp_exponent: a.dynatemp_exp,
@@ -198,18 +198,18 @@ fn settings(a: Args, ctx: u64) -> bllama.sampler.Settings needs { std.sys.Random
 }
 
 fn run(a: Args, file: [u8]) -> ()
-needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks, bllama.backend.ComputeBackend }
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend }
 fails { std.sys.IoError, Failure } {
-    let info = bllama.loader.open(file) catch { e => fail Failure { message: "cannot load the model: $e" } }
-    let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch { e => fail Failure { message: "cannot use the vocabulary: $e" } }
-    let model = bllama.model.Model.load(file, info) catch { e => fail Failure { message: "cannot use the weights: $e" } }
+    let info = llama.blood.loader.open(file) catch { e => fail Failure { message: "cannot load the model: $e" } }
+    let tokenizer = llama.blood.tokenizer.Tokenizer.load(file) catch { e => fail Failure { message: "cannot use the vocabulary: $e" } }
+    let model = llama.blood.model.Model.load(file, info) catch { e => fail Failure { message: "cannot use the weights: $e" } }
     let limit = if a.ctx == 0 { model.config.train_ctx } else { a.ctx }
     if limit > MAX_CTX { fail Failure { message: "the context can have at most $MAX_CTX tokens" } }
     // llama.cpp rounds the same way, which decides when a long text runs out of room.
     let ctx = (limit + 255) / 256 * 256
 
     let choices = settings(a, ctx)?
-    let sampler = bllama.sampler.Sampler.new(choices, tokenizer) catch {
+    let sampler = llama.blood.sampler.Sampler.new(choices, tokenizer) catch {
         e => fail Failure { message: "cannot use these sampling settings: $e" }
     }
     sampler.grammar = grammar(a, tokenizer)?
@@ -221,7 +221,7 @@ fails { std.sys.IoError, Failure } {
     if prompt_len > ctx - 4 {
         fail Failure { message: "the prompt has $prompt_len tokens, but the context only has room for ${ctx - 4}" }
     }
-    let session = bllama.model.Session.new(model.config, bllama.kv.context_size(ctx, prompt_len, a.max_tokens))
+    let session = llama.blood.model.Session.new(model.config, llama.blood.kv.context_size(ctx, prompt_len, a.max_tokens))
     let logits = std.bytes.Bytes.new()
     if model.config.listens != 0 {
         // One half of the model reads the prompt, and the other one writes from a token of its own on.
@@ -231,7 +231,7 @@ fails { std.sys.IoError, Failure } {
         sampler.accept(first)
         step(model, file, mut session, first)?
     } else if prompt_len > 0 {
-        for id in dump.prompt_tokens { if !bllama.vision.is_place(id) { sampler.accept(id) } }
+        for id in dump.prompt_tokens { if !llama.blood.vision.is_place(id) { sampler.accept(id) } }
         let start: u64 = 0
         if given is .Some(g) {
             for m in prompt.media {
@@ -251,7 +251,7 @@ fails { std.sys.IoError, Failure } {
         }
     }
 
-    let text = bllama.tokenizer.StreamDecoder.new()
+    let text = llama.blood.tokenizer.StreamDecoder.new()
     while dump.generated_tokens.len() < a.max_tokens {
         if !a.logits_out.is_empty() {
             for v in session.logits { logits.push_u32_le(v.to_bits()) }
@@ -261,7 +261,7 @@ fails { std.sys.IoError, Failure } {
         if tokenizer.is_end(id) { break }
         std.sys.Stdio.write_out(text.push(tokenizer, id) catch { e => fail Failure { message: "cannot decode token $id: $e" } })?
         if dump.generated_tokens.len() == a.max_tokens { break }
-        if bllama.kv.completion_shift(session.pos, ctx, 1, prompt_len, a.keep, tokenizer.add_bos) is .Some(shift) {
+        if llama.blood.kv.completion_shift(session.pos, ctx, 1, prompt_len, a.keep, tokenizer.add_bos) is .Some(shift) {
             // A context with images or sound can't be cut.
             if !a.context_shift || !model.config.shifts || given.is_some() { break }
             session.shift(shift.keep, shift.discard)
@@ -275,28 +275,28 @@ fails { std.sys.IoError, Failure } {
     if !a.tokens_out.is_empty() { std.sys.write_text(a.tokens_out, std.json.encode(dump))? }
 }
 
-fn step(m: bllama.model.Model, file: [u8], mut s: bllama.model.Session, id: u32) -> ()
-needs { bllama.backend.ComputeBackend } fails { Failure } {
+fn step(m: llama.blood.model.Model, file: [u8], mut s: llama.blood.model.Session, id: u32) -> ()
+needs { llama.blood.backend.ComputeBackend } fails { Failure } {
     m.forward(file, mut s, id) catch { e => fail Failure { message: "cannot run the model: $e" } }
 }
 
-fn feed(m: bllama.model.Model, file: [u8], mut s: bllama.model.Session, ids: [u32]) -> ()
-needs { bllama.backend.ComputeBackend } fails { Failure } {
+fn feed(m: llama.blood.model.Model, file: [u8], mut s: llama.blood.model.Session, ids: [u32]) -> ()
+needs { llama.blood.backend.ComputeBackend } fails { Failure } {
     m.feed(file, mut s, ids) catch { e => fail Failure { message: "cannot run the model: $e" } }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { bllama_cuda.Driver } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { llama_blood_cuda.Driver } {
         try {
             let a = cli.parse<Args>(std.os.args())?
             let file = std.sys.Fs.read(a.model)?
-            let crew = bllama.crew.Crew.new(bllama.crew.threads(a.threads, std.tasks.Tasks.width()))
+            let crew = llama.blood.crew.Crew.new(llama.blood.crew.threads(a.threads, std.tasks.Tasks.width()))
             defer crew.release()
             if a.gpu_layers == 0 {
-                provide { bllama.gpu.Absent } { run_on(crew, a, file)? }
+                provide { llama.blood.gpu.Absent } { run_on(crew, a, file)? }
             } else {
-                let cuda = bllama_cuda.Cuda.open(bllama.gpu.programs()) catch { e => fail Failure { message: "cannot use a GPU: ${e.why}" } }
-                provide { bllama_cuda.Nvidia(cuda) } { run_on(crew, a, file)? }
+                let cuda = llama_blood_cuda.Cuda.open(llama.blood.gpu.programs()) catch { e => fail Failure { message: "cannot use a GPU: ${e.why}" } }
+                provide { llama_blood_cuda.Nvidia(cuda) } { run_on(crew, a, file)? }
             }
             0
         } catch {
@@ -308,27 +308,27 @@ pub fn main() -> u8 {
 }
 
 /// `run_with` with a card, which holds what is in the GPU's memory.
-fn run_on(crew: bllama.crew.Crew, a: Args, file: [u8]) -> ()
-needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks, bllama.gpu.Accelerator } fails { std.sys.IoError, Failure } {
-    let card = bllama.gpu.Card.new(1, a.gpu_layers, if a.mmproj.is_empty() { 0 } else { std.sys.Fs.stat(a.mmproj)?.len })
+fn run_on(crew: llama.blood.crew.Crew, a: Args, file: [u8]) -> ()
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks, llama.blood.gpu.Accelerator } fails { std.sys.IoError, Failure } {
+    let card = llama.blood.gpu.Card.new(1, a.gpu_layers, if a.mmproj.is_empty() { 0 } else { std.sys.Fs.stat(a.mmproj)?.len })
     defer card.release()
     run_with(crew, card, a, file)?
 }
 
 /// `run` with the crew's helpers working beside it.
-fn run_with(crew: bllama.crew.Crew, card: bllama.gpu.Card, a: Args, file: [u8]) -> ()
-needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks, bllama.gpu.Accelerator } fails { std.sys.IoError, Failure } {
+fn run_with(crew: llama.blood.crew.Crew, card: llama.blood.gpu.Card, a: Args, file: [u8]) -> ()
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks, llama.blood.gpu.Accelerator } fails { std.sys.IoError, Failure } {
     scope {
         let helpers = fork { crew.help(file) }
         defer {
             crew.stop()
             move helpers.join_ok()
         }
-        provide { bllama.crew.Shared(crew) } { provide { bllama.gpu.GpuBackend(card) } { run(a, file)? } }
+        provide { llama.blood.crew.Shared(crew) } { provide { llama.blood.gpu.GpuBackend(card) } { run(a, file)? } }
     }
 }
 
 fn report(message: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bllama-cli: $message")
+    std.sys.Stdio.eprintln("llama-blood-cli: $message")
     1
 }
