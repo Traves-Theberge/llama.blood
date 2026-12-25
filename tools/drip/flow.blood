@@ -1,0 +1,386 @@
+/// Draws a net at a moment in time. Where the blood is depends only on the time and the place on the page,
+/// so every view of the page fits onto every other.
+namespace llama_blood_drip
+
+/// Pulls drops down, in px/s². Less than on Earth, so that the eye can follow.
+const FALL: f32 = 1500.0
+
+/// The blood that moves: which moment it is, and how far it has got since the page was opened.
+@derive(Copy)
+struct Moment { now: f32, front: f32 }
+
+/// When bead `k` of a train sets out.
+fn Train.start(t: Train, k: u32) -> f32 { (k.to_f32() + 0.55 * roll(t.seed, k)) * t.every + t.due }
+
+/// How large bead `k` is, with 1 as usual.
+fn Train.size(t: Train, k: u32) -> f32 {
+    let x = roll(t.seed, k + 500000)
+    0.72 + 0.85 * x * x
+}
+
+/// Half the width of bead `k` where the run has `r`.
+fn Train.width(t: Train, k: u32, r: f32) -> f32 { r + (1.8 + r * 0.36).min(5.2) * t.size(k) }
+
+/// How late bead `k` is at `y`. Beads stick here and there, then let go and catch up.
+@inline(never)
+fn Train.late(t: Train, k: u32, y: f32, speed: f32) -> f32 {
+    let at = y / 230.0 + roll(t.seed, 7)
+    let n = at.to_u32()
+    let part = at - n.to_f32()
+    let x = roll(mix(t.seed, k), n)
+    let hold = x * x * 100.0 / speed
+    if part < 0.13 { hold * ease(part / 0.13) } else { hold * (1.0 - (part - 0.13) / 0.87) }
+}
+
+/// A bead on its way down: where it is, half its width, and how much it is stuck.
+@derive(Copy)
+struct Bead { y: f32, r: f32, slow: f32 }
+
+/// The point of a run at `y`.
+@inline(never)
+fn Run.at(run: Run, y: f32) -> Point {
+    let at = ((y - run.top) / STEP).max(0.0)
+    let i = std.num.min(at.to_u64(), run.points.len() - 1)
+    let j = std.num.min(i + 1, run.points.len() - 1)
+    let (a, b, t) = (run.points[i], run.points[j], at - i.to_f32())
+    Point { x: a.x + (b.x - a.x) * t, r: a.r + (b.r - a.r) * t, due: a.due + (b.due - a.due) * t }
+}
+
+fn Run.bottom(run: Run) -> f32 { run.top + (run.points.len() - 1).to_f32() * STEP }
+
+/// How far to the side the outline of a run bulges at `y`.
+@inline
+fn Run.rough(run: Run, y: f32) -> f32 { 1.0 + 0.14 * drift(run.seed, y / 37.0) + 0.07 * drift(run.seed, y / 11.0 + 9000.0) }
+
+/// Finds the beads of one train between `top` and `lowest`, from the lowest up. The first and the last one of the
+/// list are outside, or at least one is on either side.
+@inline(never)
+fn Run.beads(run: Run, t: Train, m: Moment, top: f32, lowest: f32, mut out: Vec<Bead>) {
+    out.clear()
+    // It looks at the same places whatever is in view, so that every view finds the same beads.
+    let bottom = run.top + ((lowest - run.top) / HOP).ceil() * HOP
+    let low = run.at(bottom)
+    let speed = pace(low.r)
+    let since = m.now - low.due
+    let k = ((since - t.due) / t.every).max(1.0).to_u32() + 1
+    while k > 0 && since - t.start(k) - t.late(k, bottom, speed) < 0.0 { k -= 1 }
+    out.push(Bead { y: bottom + (since - t.start(k) - t.late(k, bottom, speed)).max(0.0) * speed, r: t.width(k, low.r), slow: 0.0 })
+    let y = bottom
+    let before = since - t.start(k + 1) - t.late(k + 1, y, speed)
+    while y > top {
+        y -= HOP
+        let p = run.at(y)
+        let speed = pace(p.r)
+        let since = m.now - p.due
+        let next = since - t.start(k + 1) - t.late(k + 1, y, speed)
+        if next >= 0.0 {
+            // It is between here and the last look.
+            let step = (next - before).max(0.0001)
+            let slow = (step * speed / HOP - 1.0).max(0.0).min(6.0) / 6.0
+            k += 1
+            out.push(Bead { y: y + HOP * (next / step).min(1.0), r: t.width(k, p.r) * (1.0 + 0.16 * slow), slow })
+            next = since - t.start(k + 1) - t.late(k + 1, y, speed)
+        }
+        before = next
+    }
+    let p = run.at(top)
+    out.push(Bead { y: y + before.min(0.0) * pace(p.r), r: t.width(k + 1, p.r), slow: 0.0 })
+}
+
+/// How far apart the looks for beads are, in px.
+const HOP: f32 = 7.0
+
+/// The larger of two widths, with a soft change from one to the other.
+@inline
+fn meld(a: f32, b: f32, soft: f32) -> f32 {
+    let h = (soft - (a - b).abs()).max(0.0)
+    a.max(b) + h * h / (soft * 4.0)
+}
+
+@inline(never)
+fn Run.draw(run: Run, w: Window, m: Moment, pools: [Pool], mut beads: [Vec<Bead>; 3], mut cells: [f32]) {
+    let end: f32 = 1.0e9
+    for p in pools { if (p.y - run.bottom()).abs() < STEP * 2.0 { end = p.y } }
+    // It ends below the surface of a pool.
+    let bottom = if end < 1.0e8 { end + 5.0 } else { run.bottom() }
+    let (first, last) = w.rows_between(run.top, bottom)
+    if last <= first || run.points.len() < 2 { return }
+    let trains = std.num.min(run.trains.len(), 3)
+    // Beads outside the window count too, because their tails reach into it.
+    for i in 0..trains { run.beads(run.trains[i], m, w.top + first.to_f32() * w.cell - 60.0, w.top + last.to_f32() * w.cell + 160.0, mut beads[i]) }
+    // The bead below the row, per train.
+    let next: [u64; 3] = [0, 0, 0]
+    for i in 0..trains { next[i] = beads[i].len() - 1 }
+    let p = run.at(w.top + (first.to_f32() - 0.5) * w.cell)
+    for row in first..last {
+        let y = w.top + (row.to_f32() + 0.5) * w.cell
+        let above = p
+        p = run.at(y)
+        if p.due > m.front { break }
+        let body = p.r * run.rough(y)
+        // Thin runs nearly dry up between two beads. Heavy ones don't.
+        let least = (0.36 + 0.036 * p.r).min(0.8)
+        let (half, thick) = (body * least, body * 0.42)
+        for i in 0..trains {
+            let new = ((y - run.trains[i].from) / 36.0).min(1.0)
+            if new <= 0.0 { continue }
+            let list: [Bead] = beads[i]
+            while next[i] > 0 && list[next[i]].y < y { next[i] -= 1 }
+            // Behind a bead the blood is thick. Then it thins out.
+            let b = list[next[i]]
+            let far = (b.y - y).max(0.0)
+            let old = fade(far / 210.0)
+            let thin = body * (least + (0.94 - least) * old)
+            let tail = far / (b.r * 2.6)
+            let tail = 1.0 / (1.0 + tail * tail)
+            half = half.max(thin + (b.r - thin).max(0.0) * tail * new)
+            thick = thick.max(body * (0.42 + 0.48 * old) + b.r * 0.7 * tail * new)
+            // The one that comes from above has a round front.
+            if next[i] + 1 < list.len() {
+                let b = list[next[i] + 1]
+                let ahead = (y - b.y) / (b.r * (1.45 - 0.3 * b.slow))
+                if ahead >= 0.0 && ahead < 1.0 {
+                    let front = (1.0 - ahead * ahead).sqrt() * new
+                    half = half.max(meld(thin, b.r * front, b.r * 0.45))
+                    thick = thick.max(body * 0.42 + (body * 0.48 + b.r * 0.7) * front)
+                }
+            }
+        }
+        // Where it leaves an edge or meets a pool, surface tension widens it.
+        half += if run.edge { 5.5 * fade((y - run.top) * 0.16) } else { 0.0 } + if end < 1.0e8 { 11.0 * fade((end - y).max(0.0) * 0.14) } else { 0.0 }
+        // Thinner than this, it would fall between two cells and look torn.
+        half = half.max(w.cell * 0.74)
+        let lean = (p.x - above.x) / w.cell
+        let from = row * w.cols * 2
+        cross(mut cells[from..from + w.cols * 2], w, p.x, half, 1.0 / (1.0 + lean * lean).sqrt(), thick.min(17.0) + 0.6, 5.0)
+    }
+    // The very first blood on its way down the page.
+    if p.due > m.front || (p.due > m.front - 0.1 && m.front < 1.0e6) {
+        let y = w.top + first.to_f32() * w.cell
+        while y < bottom && run.at(y + 3.0).due < m.front { y += 3.0 }
+        let p = run.at(y)
+        if y < bottom - 12.0 { blob(mut cells, w, p.x, y, p.r * 1.7 + 1.5, 1.3, p.r * 1.7, 5.0) }
+    }
+}
+
+/// The dry track beside a run.
+@inline(never)
+fn Run.stain(run: Run, w: Window, mut cells: [f32]) {
+    let (first, last) = w.rows_between(run.top, run.bottom())
+    for row in first..last {
+        let y = w.top + (row.to_f32() + 0.5) * w.cell
+        let p = run.at(y)
+        let r = p.r * (1.2 + 0.5 * drift(mix(run.seed, 71), y / 110.0)) + 1.6 + 1.5 * drift(mix(run.seed, 72), y / 21.0)
+        let from = row * w.cols * 2
+        cross(mut cells[from..from + w.cols * 2], w, p.x + p.r * 0.9 * drift(mix(run.seed, 73), y / 130.0), r, 1.0, 0.0, 5.0)
+    }
+}
+
+/// The middle of a strand at `y`.
+@inline(never)
+fn Strand.middle(s: Strand, y: f32) -> f32 {
+    let down = y - s.y
+    s.x + (3.5 * drift(s.seed, down / 60.0 + 3.0) + 1.6 * drift(s.seed, down / 19.0 + 77.0)) * (down / 25.0).min(1.0)
+}
+
+@inline(never)
+fn Strand.draw(s: Strand, w: Window, m: Moment, mut cells: [f32]) {
+    if s.y > w.bottom() + 20.0 || s.y + s.len + s.r * 6.0 < w.top || m.front < s.due { return }
+    let since = m.now - s.due
+    let k = (since / s.every + roll(s.seed, 1)).to_u32()
+    // The last three that came down this way: how far they got, how much is left of them.
+    let tips: [(f32, f32, f32); 3] = [(0.0, 0.0, 0.0); 3]
+    let new = ((m.front - s.due) * 1.2).min(1.0)
+    for i in 0..3u32 {
+        if k < i { continue }
+        let age = since - ((k - i).to_f32() - roll(s.seed, 1)) * s.every
+        let way = s.len * (0.42 + 0.58 * roll(s.seed, k - i + 10))
+        let speed = 46.0 * (0.5 + roll(s.seed, k - i + 7000))
+        let gone = age * speed / way
+        let left = (1.0 - (age - s.every) / (s.every * 1.75)).max(0.0).min(1.0)
+        tips[i.to_u64()] = (s.y + way * new * (1.0 - fade(gone * 1.4)) * 1.02, left * left * (3.0 - 2.0 * left), age)
+    }
+    for (tip, left, age) in tips {
+        if left <= 0.02 { continue }
+        let r = s.r * (1.55 - 0.35 * (age / s.every).min(1.0)) * left.sqrt()
+        blob(mut cells, w, s.middle(tip), tip, r, 1.22, r * 1.15 + 1.0, r * 0.9)
+    }
+    let (first, last) = w.rows_between(s.y, s.y + s.len)
+    for row in first..last {
+        let y = w.top + (row.to_f32() + 0.5) * w.cell
+        let (half, thick): (f32, f32) = (0.0, 0.0)
+        for (tip, left, age) in tips {
+            if tip < y || left <= 0.02 { continue }
+            let r = s.r * left.sqrt() * (0.5 + 0.5 * fade(age * 0.18) + 0.5 * fade((tip - y) / (s.r * 2.6)))
+            half = half.max(r)
+            thick = thick.max(r * (0.55 + 0.6 * fade(age * 0.22)))
+        }
+        if half <= 0.3 { continue }
+        half = half * (1.0 + 0.16 * drift(s.seed, y / 17.0)) + 7.0 * fade((y - s.y) * 0.17)
+        let from = row * w.cols * 2
+        cross(mut cells[from..from + w.cols * 2], w, s.middle(y), half, 1.0, thick + 1.0, 4.0)
+    }
+}
+
+@inline(never)
+fn Strand.stain(s: Strand, w: Window, mut cells: [f32]) {
+    if s.y > w.bottom() + 20.0 || s.y + s.len + s.r * 6.0 < w.top { return }
+    let (first, last) = w.rows_between(s.y, s.y + s.len)
+    for row in first..last {
+        let y = w.top + (row.to_f32() + 0.5) * w.cell
+        let from = row * w.cols * 2
+        cross(mut cells[from..from + w.cols * 2], w, s.middle(y), (s.r * (0.95 + 0.25 * drift(mix(s.seed, 5), y / 15.0)) + 0.6) * ((s.y + s.len - y) / 30.0).min(1.0) + 0.3, 1.0, 0.0, 4.0)
+    }
+}
+
+@inline(never)
+fn Shelf.draw(s: Shelf, w: Window, m: Moment, mut cells: [f32]) {
+    if s.y < w.top - 40.0 || s.y > w.bottom() + 40.0 || m.front < s.due { return }
+    let reach = (m.front - s.due) * 160.0
+    let (left, right) = (s.left.max(s.from - reach), s.right.min(s.from + reach))
+    let (first, last) = w.cols_between(left - 6.0, right + 6.0)
+    for i in first..last {
+        let x = (i.to_f32() + 0.5) * w.cell
+        // Drops round off at both ends.
+        let near = ((x - left + 4.0).min(right + 4.0 - x) / 16.0).max(0.0).min(1.0)
+        let end = (near * (2.0 - near)).sqrt()
+        let heap = 1.0 + 0.8 * fade((x - s.from).abs() / 34.0) + 0.28 * drift(s.seed, x / 47.0) + 0.18 * drift(s.seed, x / 17.0 + 900.0)
+        let wave = 1.0 + 0.09 * swing(1000.0 + x * 0.0072 - m.now * 0.2 * if x < s.from { -1.0 } else { 1.0 })
+        let up = s.up * heap * wave * end
+        band(mut cells, w, i, s.y, up, s.down * (1.0 + 0.5 * drift(s.seed, x / 23.0 + 400.0)) * end, up * 1.15 + 2.0, 5.0)
+    }
+}
+
+@inline(never)
+fn Brim.draw(b: Brim, w: Window, m: Moment, mut cells: [f32]) {
+    if b.y < w.top - 60.0 || b.y > w.bottom() + 40.0 || m.front < b.due { return }
+    for i in 0..w.cols {
+        let x = (i.to_f32() + 0.5) * w.cell
+        let depth = b.depth * (1.0 + 0.55 * drift(b.seed, x / 93.0) + 0.24 * drift(b.seed, x / 29.0 + 500.0) + 0.05 * swing(x * 0.0048 + m.now * 0.13))
+        // Along the top of the page it hangs in from above. At the lip of a pool it bulges over the edge.
+        if b.lip { band(mut cells, w, i, b.y, 16.0, depth, 21.0, 7.0) } else { band(mut cells, w, i, b.y, 26.0, depth, 19.0, 7.0) }
+    }
+}
+
+/// The time a drop falls from its site to where it lands.
+fn Site.air(s: Site) -> f32 { ((s.land - s.y - s.r * 3.4).max(1.0) * 2.0 / FALL).sqrt() }
+
+/// How many drops have let go by `now`, and how far the next one has grown, from 0 to 1.
+@inline(never)
+fn Site.count(s: Site, now: f32) -> (u32, f32) {
+    let at = ((now - s.due) / s.every + roll(s.seed, 2)).max(0.0)
+    (at.to_u32(), at - at.floor())
+}
+
+/// Whether a drop landed during the `dt` seconds before `now`.
+fn Site.hit(s: Site, now: f32, dt: f32) -> bool {
+    let air = s.air()
+    s.count(now - air).0 > s.count(now - air - dt).0
+}
+
+@inline(never)
+fn Site.draw(s: Site, w: Window, m: Moment, mut cells: [f32]) {
+    if s.y > w.bottom() + 60.0 || s.land < w.top - 90.0 || m.front < s.due { return }
+    let (k, grown) = s.count(m.now)
+    let since = grown * s.every
+    // The drop swells, sags, and hangs from a neck that gets thinner until it breaks.
+    let r = s.r * (0.35 + 0.65 * grown.sqrt())
+    let pull = ease((since - s.every + 0.6) / 0.6)
+    let y = s.y + r * (0.15 + 0.6 * grown) + pull * s.r * 2.65
+    blob(mut cells, w, s.x, y, r, 1.05 + 0.25 * pull, r * 1.2 + 1.0, 4.0 + 3.0 * (1.0 - pull))
+    s.neck(w, y, s.r * (0.75 * grown.sqrt() * (1.0 - pull) + 0.17), mut cells)
+    if k == 0 { return }
+
+    let from = s.y + s.r * 3.4
+    let air = s.air()
+    // What is left of the neck draws back.
+    if since < 0.2 { s.neck(w, s.y + s.r * 2.9 * (1.0 - since / 0.2), s.r * 0.2 * (1.0 - since / 0.2) + 0.3, mut cells) }
+    if since < air {
+        let fallen = from + 0.5 * FALL * since * since
+        // It trembles from the break, and stretches as it gets faster.
+        let tall = 1.12 + 0.2 * swing(since * 5.4 + 0.25) * fade(since * 9.0) + (since * 0.35).min(0.5)
+        blob(mut cells, w, s.x, fallen, s.r / tall.sqrt(), tall, s.r * 1.3, 3.0)
+        let late = since - 0.055
+        if late > 0.0 && since < air * 0.93 { blob(mut cells, w, s.x + 0.6, from - s.r * 1.6 + 0.5 * FALL * late * late, s.r * 0.36, 1.2, s.r * 0.6, 1.5) }
+        return
+    }
+    let after = since - air
+    if after > 0.7 { return }
+    // It bursts into droplets. In a pool, a jet rises where it went in.
+    let seed = mix(s.seed, k)
+    for i in 0..7u32 {
+        let side = pick(seed, i * 4, -1.0, 1.0)
+        let up = pick(seed, i * 4 + 1, 90.0, 250.0) * (1.25 - side.abs() * 0.6)
+        let y = s.land - up * after + 0.5 * FALL * 0.8 * after * after
+        if y > s.land + 2.0 { continue }
+        blob(mut cells, w, s.x + side * after * 190.0, y, s.r * pick(seed, i * 4 + 2, 0.2, 0.42), 1.1, s.r * 0.6, 2.5)
+    }
+    if s.wet {
+        let jet = (after - 0.1) / 0.45
+        if jet > 0.0 && jet < 1.0 {
+            let tall = s.r * 3.6 * jet * (1.0 - jet) * 4.0
+            blob(mut cells, w, s.x, s.land - tall * 0.5, s.r * 0.45, (tall / s.r).max(1.0), s.r * 0.8, 4.0)
+            blob(mut cells, w, s.x, s.land - tall, s.r * 0.5, 1.0, s.r * 0.8, 3.0)
+        }
+    } else { blob(mut cells, w, s.x, s.land, s.r * (1.2 + after * 2.4), 0.55, s.r * (1.0 - after), 5.0) }
+}
+
+/// The thin part between a hanging drop at `to` and its site.
+@inline(never)
+fn Site.neck(s: Site, w: Window, to: f32, half: f32, mut cells: [f32]) {
+    let (first, last) = w.rows_between(s.y - 2.0, to)
+    for row in first..last {
+        let y = w.top + (row.to_f32() + 0.5) * w.cell
+        let from = row * w.cols * 2
+        cross(mut cells[from..from + w.cols * 2], w, s.x, half + s.r * 0.9 * fade((y - s.y).max(0.0) * 0.3), 1.0, s.r * 0.9, 3.0)
+    }
+}
+
+/// Blood thrown by the pointer. It bursts `wide` at `top`, then a drop runs down from there, and it dries.
+@derive(Copy)
+struct Splat { x: f32, y: f32, top: f32, wide: f32, r: f32, fall: f32, age: f32, hold: f32, seed: u32 }
+
+const DRIES: f32 = 13.0
+
+/// Moves a splat by `dt`. Returns whether anything is left of it.
+@inline(never)
+fn Splat.step(mut s: Splat, dt: f32) -> bool {
+    s.age += dt
+    s.hold -= dt
+    if s.hold < 0.0 && s.r > 2.4 {
+        // Heavy drops run far. What stays on the wall is taken from them.
+        s.fall += ((s.r - 2.2) * 42.0 - s.fall * 1.7) * dt
+        s.y += s.fall * dt
+        s.r -= s.fall * dt * 0.013
+        if roll(s.seed, (s.age * 60.0).max(0.0).to_u32()) < dt * 0.7 {
+            s.hold = pick(s.seed, (s.age * 60.0).max(0.0).to_u32() + 9000, 0.1, 1.1)
+            s.fall = 0.0
+        }
+    } else { s.fall = 0.0 }
+    s.age < DRIES
+}
+
+@inline(never)
+fn Splat.draw(s: Splat, w: Window, mut cells: [f32]) {
+    let left = ((DRIES - s.age) / 4.0).min(1.0) * (s.age / 0.05).min(1.0)
+    if left <= 0.0 || s.y + 60.0 < w.top || s.top - 60.0 > w.bottom() { return }
+    let r = s.r * left.sqrt()
+    // Where it hit, it is flat and ragged.
+    let flat = 0.8 + r * 0.24
+    let drained = 1.0 - 0.35 * ((s.y - s.top) / 60.0).min(1.0)
+    blob(mut cells, w, s.x, s.top, s.wide * drained * left.sqrt(), pick(s.seed, 20, 0.75, 1.15), flat, 5.0)
+    for i in 0..5u32 {
+        let turn = roll(s.seed, i * 3 + 21)
+        let far = s.wide * pick(s.seed, i * 3 + 22, 0.7, 1.7)
+        blob(mut cells, w, s.x + swing(turn + 0.25) * far, s.top + swing(turn) * far * 0.9, s.wide * pick(s.seed, i * 3 + 23, 0.12, 0.42) * left.sqrt(), 1.0, flat * 0.8, 4.0)
+    }
+    if s.y - s.top < 1.0 { return }
+    blob(mut cells, w, s.x, s.y, r, 1.1 + (s.fall * 0.004).min(0.5), r * (0.55 + 0.6 * left), 4.0)
+    let (first, last) = w.rows_between(s.top, s.y)
+    for row in first..last {
+        let y = w.top + (row.to_f32() + 0.5) * w.cell
+        let from = row * w.cols * 2
+        let half = r * (0.4 + 0.1 * drift(s.seed, y / 9.0) + 0.5 * fade((s.y - y) / (r * 2.0)))
+        cross(mut cells[from..from + w.cols * 2], w, s.x + drift(s.seed, y / 40.0) - drift(s.seed, s.y / 40.0), half.max(0.5), 1.0, r * 0.62, 4.0)
+    }
+}

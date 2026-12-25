@@ -1,0 +1,61 @@
+/// Paints the blood without a graphics card, for browsers without WebGL 2. It is plainer than what `blood.js` lights.
+namespace llama_blood_drip
+
+fn byte(x: f32) -> u8 { x.max(0.0).min(255.0).to_u8() }
+
+/// Puts a color over a pixel. `a` is how much it covers, from 0 to 1.
+@inline(never)
+fn over(mut out: [u8], at: u64, r: f32, g: f32, b: f32, a: f32) {
+    let under = out[at + 3].to_f32() / 255.0 * (1.0 - a)
+    let all = a + under
+    if all <= 0.0 { return }
+    out[at] = byte((r * a + out[at].to_f32() * under) / all)
+    out[at + 1] = byte((g * a + out[at + 1].to_f32() * under) / all)
+    out[at + 2] = byte((b * a + out[at + 2].to_f32() * under) / all)
+    out[at + 3] = byte(all * 255.0)
+}
+
+/// How high the blood stands at a cell, in px.
+@inline
+fn stands(cells: [f32], at: u64) -> f32 {
+    let inside = cells[at] - OUT
+    if inside > 0.0 { cells[at + 1] * (inside * 2.0 / (inside * 2.0 + cells[at + 1] + 0.1)).sqrt() } else { 0.0 }
+}
+
+/// Paints `cells` and the dry tracks in `still` as RGBA, one pixel per cell, lit from the upper left.
+fn paint(w: Window, pools: [Pool], cells: [f32], still: [f32], mut out: [u8]) {
+    let (cols, rows) = (w.cols, w.rows)
+    for j in 0..rows {
+        let y = w.top + (j.to_f32() + 0.5) * w.cell
+        let (deep, bends): (f32, f32) = (-1.0, 1.0)
+        for p in pools {
+            if y < p.y || y >= p.y + p.h { continue }
+            deep = y - p.y
+            // The pool bends over its lip.
+            if p.lip { bends = ((y - p.y - p.h) / 12.0 + 1.0).max(0.0) }
+        }
+        for i in 0..cols {
+            let (at, pixel) = ((j * cols + i) * 2, (j * cols + i) * 4)
+            for k in 0..4 { out[pixel + k] = 0 }
+            let quiet = still[at + 1]
+            if deep >= 0.0 {
+                // The pool mirrors the wall, darker the further down.
+                let near = fade(deep / 130.0)
+                let back = ((deep * 2.0) / w.cell).to_u64()
+                let seen = if back < j && cells[at - back * cols * 2] > OUT { near * 90.0 * (1.0 - 0.8 * quiet) } else { 0.0 }
+                over(mut out, pixel, 34.0 + 46.0 * near + seen, 3.0 + 3.0 * near, 6.0 + 4.0 * near, 1.0)
+            } else if still[at] > OUT { over(mut out, pixel, 42.0, 5.0, 8.0, 0.75) }
+            let inside = cells[at] - OUT
+            if inside <= -1.0 { continue }
+            let (l, r) = (stands(cells, if i > 0 { at - 2 } else { at }), stands(cells, if i + 1 < cols { at + 2 } else { at }))
+            let (u, d) = (stands(cells, if j > 0 { at - cols * 2 } else { at }), stands(cells, if j + 1 < rows { at + cols * 2 } else { at }))
+            let (nx, ny) = ((l - r) / (2.0 * w.cell), (u - d) / (2.0 * w.cell))
+            let bend = 1.0 / (1.0 + nx * nx + ny * ny).sqrt()
+            let day = ((nx * -0.45 + ny * -0.55 + 0.7) * bend).max(0.0)
+            let day = day * day
+            let glint = (day * day * day * day * (1.0 - bend) * 1500.0).min(170.0) * (1.0 - 0.9 * quiet)
+            let red = (70.0 + 190.0 * day - 5.0 * stands(cells, at)) * (1.0 - 0.45 * quiet)
+            over(mut out, pixel, red + glint, 6.0 + glint * 0.75, 11.0 + glint * 0.72, (inside + 1.0).min(1.0) * bends)
+        }
+    }
+}

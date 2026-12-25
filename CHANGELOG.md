@@ -6,11 +6,13 @@ What changed in `llama.blood`, newest first. There are no numbered releases yet,
 
 ### Added
 
-- A website, written by a Blood program from this repository's documentation: a landing page, a demo in the browser that lets you hand the engine a rigged file, documentation, and a search of the supported models. Its dripping blood is simulated in Blood too. Build it with `bash tools/site/build.sh`. It is at <https://traves-theberge.github.io/llama.blood/>.
+- A website, written by a Blood program from this repository's documentation: a landing page, a demo in the browser that can also show a malicious file being blocked, documentation, a search of the supported models, and comparisons with llama.cpp, Ollama and LM Studio. Its blood is simulated in Blood too: it runs from the top of every page around the text, down to a pool in the footer. Build it with `bash tools/site/build.sh`. It is at <https://traves-theberge.github.io/llama.blood/>.
+- A [getting started guide](docs/GETTING_STARTED.md) for Linux and Windows.
 
 ### Changed
 
-- Shortened the README, which now has the same sections as llama.cpp's. The benchmarks moved to `docs/PERFORMANCE.md`, and the code map and plans to `docs/DEVELOPMENT.md`.
+- Shortened the README, which now has the same sections as llama.cpp's. The benchmarks moved to `docs/PERFORMANCE.md`, the speed plan to `docs/SPEED_PLAN.md`, and the code map and plans to `docs/DEVELOPMENT.md`.
+- Rewrote the `--help` texts and the pages of the command line and the server, in llama.cpp's terms.
 
 ## 2026-12-24
 

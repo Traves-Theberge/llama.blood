@@ -1,6 +1,17 @@
 # llama-blood-server
 
-An HTTP server that answers the same requests as llama.cpp's `llama-server`.
+HTTP server with OpenAI, Anthropic and llama.cpp compatible APIs.
+
+**Features:**
+
+- Chat completions, responses, embeddings, reranking and transcriptions
+- Streaming, tool calls, reasoning and log probabilities
+- GBNF grammars and JSON schemas
+- Images and audio, with `--mmproj`
+- Parallel requests, prompt caching and saved slots
+- Prometheus metrics
+
+## Usage
 
 ```sh
 ./blood.sh build llama_blood_server.main --release -o "$HOME/llama-blood-server"
@@ -15,11 +26,11 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 > [!IMPORTANT]
-> The server only listens on 127.0.0.1, without encryption or keys. To share it, put a proxy such as Caddy or nginx in front, and add a login there.
+> The server only listens on 127.0.0.1, and has no TLS or API keys. To expose it, put a reverse proxy such as Caddy or nginx in front, with authentication.
 
 ## Endpoints
 
-| Endpoints | For |
+| Endpoint | Description |
 | :--- | :--- |
 | `/v1/chat/completions`, `/v1/completions`, `/v1/responses` | OpenAI clients |
 | `/v1/messages` | Anthropic clients |
@@ -32,41 +43,38 @@ Errors are JSON: `{"error": {"code": 400, "message": "...", "type": "invalid_req
 
 ## Options
 
-| Option | Default (– is empty) | Meaning |
+| Argument | Default | Explanation |
 | :--- | :--- | :--- |
-| `-m, --model` | required | Path to a GGUF model |
-| `--mmproj` | – | Path to the vision or audio model that belongs to it (mmproj) |
-| `--port` | `8080` | Port on 127.0.0.1; 0 picks a free one |
-| `-c, --ctx` | `0` | Context size of each request in tokens, rounded up to a multiple of 256; 0 uses the model's own |
-| `--context-shift` | off | Drop old tokens when the context is full, instead of ending the reply |
-| `-a, --alias` | – | Name of the model in replies; the file name if empty |
-| `-t, --threads` | `0` | Threads that do the maths; 0 uses half of the CPUs, and some CPUs always stay free |
-| `--gpu-layers` | `0` | Most layers to run on an NVIDIA GPU, which gives the same results; as many as fit, or 0 for none |
-| `--parallel` | `1` | How many requests to generate at once |
-| `--cache-ram` | `8192` | Most memory in MiB for conversations whose slot another took; 0 keeps none, and -1 keeps as many tokens as one context |
-| `--slot-prompt-similarity` | `0.1` | How much of a prompt a slot must already have to be picked for that, from 0 to 1; 0 picks by age alone |
-| `--slot-save-path` | – | Directory for conversations that clients save with POST /slots/ID?action=save; off if empty |
-| `--metrics` | off | Tell at /metrics what the server has done, for Prometheus |
-| `--embeddings` | off | Make embeddings at /embeddings; for models that were trained for that |
-| `--reranking` | off | Rank documents by how well they fit a query at /rerank; for models that were trained for that |
-| `--pooling` | – | Which token's state an embedding is: none for every token's own, mean, cls for the first, last, or rank; the model's choice if empty |
-| `--embd-normalize` | `2` | How embeddings are normalized: -1 not at all, 0 to 16-bit numbers, 1 taxicab, 2 Euclidean, or a p-norm |
-| `--queue` | `16` | How many more requests may wait |
-| `--timeout` | `600` | Seconds until a request is given up |
-| `--max-body` | `0` | Largest request body in bytes; 0 is 1 MiB, or 64 MiB with --mmproj |
-| `--no-jinja` | off | Use one of llama.cpp's built-in chat formats instead of running the model's chat template; without tool calls |
-| `--chat-template` | – | Chat template to use instead of the model's |
-| `--chat-template-file` | – | File with a chat template to use instead of the model's |
-| `--chat-template-kwargs` | – | JSON object with more variables for the chat template |
-| `--reasoning-format` | `deepseek` | Where thoughts go: none leaves them in the text; auto, deepseek and deepseek-legacy put them in reasoning_content |
-| `--reasoning` | `auto` | Whether the model may think: on, off, or auto to follow the template |
-| `--reasoning-budget` | `-1` | Most tokens to think for; -1 is no limit |
-| `--reasoning-budget-message` | – | What the model says when it has to stop thinking |
-| `--no-prefill-assistant` | off | Always start a new message, also if the last one is the assistant's |
+| `-m, --model` | required | path to a GGUF model |
+| `--mmproj` | – | path to a multimodal projector file (mmproj) |
+| `--port` | `8080` | port to listen on, on 127.0.0.1 (0 = any free port) |
+| `-c, --ctx` | `0` | size of the context of each request, rounded up to a multiple of 256 (0 = loaded from model) |
+| `--context-shift` | off | drop the oldest tokens when the context is full, instead of stopping |
+| `-a, --alias` | – | model name used by the API (empty = file name) |
+| `-t, --threads` | `0` | number of CPU threads (0 = half of the CPUs); some CPUs always stay free |
+| `--gpu-layers` | `0` | maximum number of layers to run on an NVIDIA GPU; stops at what fits |
+| `--parallel` | `1` | number of server slots |
+| `--cache-ram` | `8192` | maximum prompt cache size in MiB (0 = disabled, -1 = as many tokens as one context) |
+| `--slot-prompt-similarity` | `0.1` | how much of a prompt a slot must already hold to be reused, from 0 to 1 (0 = disabled) |
+| `--slot-save-path` | – | directory for saved slots (empty = disabled) |
+| `--metrics` | off | enable the Prometheus endpoint /metrics |
+| `--embeddings` | off | enable the embedding endpoints; for embedding models |
+| `--reranking` | off | enable the reranking endpoint; for reranking models |
+| `--pooling` | – | pooling type for embeddings: none, mean, cls, last or rank (empty = loaded from model) |
+| `--embd-normalize` | `2` | normalization for embeddings (-1 = none, 0 = max absolute int16, 1 = taxicab, 2 = Euclidean, >2 = p-norm) |
+| `--queue` | `16` | number of requests that may wait for a slot |
+| `--timeout` | `600` | request timeout in seconds |
+| `--max-body` | `0` | maximum request body in bytes (0 = 1 MiB, or 64 MiB with --mmproj) |
+| `--no-jinja` | off | use a built-in chat format instead of the model's Jinja template; disables tool calls |
+| `--chat-template` | – | custom Jinja chat template |
+| `--chat-template-file` | – | file containing a custom Jinja chat template |
+| `--chat-template-kwargs` | – | additional chat template variables, as a JSON object |
+| `--reasoning-format` | `deepseek` | none leaves thoughts in the text; auto, deepseek and deepseek-legacy put them in reasoning_content |
+| `--reasoning` | `auto` | use reasoning: on, off, or auto (detect from template) |
+| `--reasoning-budget` | `-1` | token budget for thinking (-1 = unlimited) |
+| `--reasoning-budget-message` | – | message inserted when the budget runs out |
+| `--no-prefill-assistant` | off | don't continue the last message if it is the assistant's |
 
-## Features
+## Images and audio
 
-- **Replies:** streaming, tool calls, reasoning in `reasoning_content`, log probabilities, several replies at once, grammars and JSON schemas.
-- **Many users:** `--parallel 4` generates four replies at once. Prompts reuse what the server has already read, and `--cache-ram` limits the memory for that.
-- **Saved conversations:** `--slot-save-path DIR` lets clients save, restore and erase them.
-- **Images and audio:** start with `--mmproj FILE`, then send PNG and JPEG images as `data:` URLs, and WAV, FLAC or MP3 as `input_audio`. The server never downloads images.
+Start with `--mmproj FILE`. Send PNG or JPEG images as `data:` URLs, and WAV, FLAC or MP3 as `input_audio`. The server doesn't fetch image URLs.

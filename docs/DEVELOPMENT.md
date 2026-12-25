@@ -25,7 +25,7 @@ bash parity/run_parity.sh      # checks the harness and its fixtures; needs only
 | `tools/` | The programs: command line, server, diffusion, GPU, browser, and tools for the harness |
 | `tests/` | Blood tests |
 | `parity/` | Python harness, reference data and malformed files |
-| `docs/` | [Design and parity plan](HANDOFF_AND_PARITY.md), [checklist](CHECKLIST.md), [speed plan](PERFORMANCE.md), [references](UPSTREAM_REFERENCES.md) |
+| `docs/` | [Design and parity plan](HANDOFF_AND_PARITY.md), [checklist](CHECKLIST.md), [benchmarks](PERFORMANCE.md), [speed plan](SPEED_PLAN.md), [references](UPSTREAM_REFERENCES.md) |
 | `AGENTS.md` | Rules for coding agents working here |
 
 The model only sees a `ComputeBackend` service, so a new backend doesn't touch the model code. A change must keep the logits bit-identical, and `bench-suite --record` fails if speed relative to llama.cpp falls by more than 15%.
@@ -84,7 +84,8 @@ bash tools/site/build.sh
 python3 -m http.server 8080 --bind 127.0.0.1 -d out/site    # then open http://127.0.0.1:8080
 ```
 
-- **`tools/site/`** is a Blood program that writes the pages. The words of the landing page are in `pages.blood`. The other pages, the install commands and the counts come from `README.md`, `docs/`, `tools/*/README.md` and `CHANGELOG.md`, so rebuild after changing those.
-- **`tools/drip/`** simulates the blood, as WebAssembly.
-- **The demo** is the engine from `tools/web/`. It refuses a rigged file from `parity/fixtures/malformed/`, and downloads stories15M (19 MB) from Hugging Face when someone starts it.
+- **`tools/site/`** is a Blood program that writes the pages. The words of the landing and download pages are in `pages.blood`, and those of the comparisons, privacy and disclaimer pages in `content/`. The other pages and the counts come from `docs/`, `tools/*/README.md`, `CHANGELOG.md` and `LICENSE`, so rebuild after changing those.
+- **`tools/drip/`** simulates the blood, as WebAssembly: one body of it per page, from the top down to the pool in the footer. `route.blood` finds the way around the text, `flow.blood` draws the part in view, `water.blood` moves the pools, and `paint.blood` colors it without WebGL 2.
+- **`tools/site/assets/blood.js`** measures where the text is, and lights the blood on the GPU. A new kind of text or card has to match its `TEXT` or `LEDGES`, or blood runs over it. Without JavaScript, the page shows the drawing from `tools/site/drips.blood`.
+- **The demo** is the engine from `tools/web/`. It refuses a malicious file from `parity/fixtures/malformed/`, and downloads stories15M (19 MB) from Hugging Face when someone starts it.
 - `out/site` holds only static files with relative links, so it works under any path, such as on GitHub Pages.

@@ -8,8 +8,8 @@ project="$(cd "$here/../.." && pwd)"
 out="$project/out/site"
 mkdir -p "$out/run"
 bash "$project/tools/web/build.sh"
-cp "$project"/out/web/{index.html,page.js,worker.js,engine.js,llama.blood.wasm} "$out/run/"
-BLOOD_WASM_LD="$project/tools/web/wasm-ld.sh" bash "$project/blood.sh" build llama_blood_drip --release \
+cp "$project"/out/web/{page.js,worker.js,engine.js,llama.blood.wasm} "$out/run/"
+BLOOD_WASM_LD="$project/tools/web/wasm-ld.sh" bash "$project/blood.sh" build llama_blood_drip --release --opt s \
     --target wasm32-unknown-unknown --emit cdylib -o "$out/drip.wasm"
 bash "$project/blood.sh" build llama_blood_site.main -o "$HOME/.cache/llama-blood-site"
 "$HOME/.cache/llama-blood-site" "$project" "$out"

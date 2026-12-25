@@ -1,52 +1,233 @@
 namespace llama_blood_drip.drip_tests
 
-/// How many pixels of a frame have blood on them.
-fn covered(out: [u8]) -> u64 {
+const COLS: u32 = 225
+const ROWS: u32 = 650
+const CELLS: u64 = 146250
+
+/// A page of 900 by 2600 px: two headings, a card with text, and a pool at the end.
+const PAGE: [f32; 25] = [
+    60.0, 300.0, 420.0, 90.0, 0.0,
+    250.0, 800.0, 400.0, 300.0, 1.0,
+    280.0, 840.0, 340.0, 220.0, 0.0,
+    300.0, 1500.0, 540.0, 120.0, 0.0,
+    0.0, 2200.0, 900.0, 400.0, 2.0,
+]
+
+/// A scene that shows the whole page, 4 px per cell.
+fn show(seed: u32) -> llama_blood_drip.Scene {
+    let scene = llama_blood_drip.Scene.new(seed)
+    assert scene.layout(900.0, 2600.0, PAGE)
+    look(mut scene)
+    scene
+}
+
+fn look(mut scene: llama_blood_drip.Scene) {
+    let still: Vec<f32> = Vec.filled(CELLS * 2, 0.0)
+    assert scene.look(0.0, 4.0, COLS, ROWS, mut still)
+}
+
+fn run(mut scene: llama_blood_drip.Scene, dt: f32, steps: u32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(CELLS * 2, 0.0)
+    assert scene.frame(dt, steps, mut out)
+    out
+}
+
+/// Whether there is blood in a cell.
+fn wet(out: [f32], col: u64, row: u64) -> bool { out[(row * COLS.to_u64() + col) * 2] > llama_blood_drip.OUT }
+
+/// How many cells between two rows have blood.
+fn covered(out: [f32], top: u64, bottom: u64) -> u64 {
     let n: u64 = 0
-    for i in 0..out.len() / 4 { if out[i * 4 + 3] > 0 { n += 1 } }
+    for row in top..bottom { for col in 0..COLS.to_u64() { if wet(out, col, row) { n += 1 } } }
     n
 }
 
-test "blood hangs from the top, and most of the canvas stays clear" {
-    let out: [u8; 48000] = [0; 48000]
-    let scene = llama_blood_drip.open(120, 100, 7)
-    defer llama_blood_drip.free(scene)
-    assert llama_blood_drip.frame(scene, 0.033, 1, mut out) == 1
-    for x in 0..120u64 { assert out[x * 4 + 3] > 0 }
-    let n = covered(out)
-    assert n > 120 && n < 9000
+/// The lowest row that is joined to the blood along the top.
+fn reaches(out: [f32]) -> u64 {
+    let cols = COLS.to_u64()
+    let seen: Vec<bool> = Vec.filled(CELLS, false)
+    let open: Vec<u64> = []
+    for col in 0..cols { if wet(out, col, 0) { open.push(col) } }
+    let low: u64 = 0
+    while open.len() > 0 {
+        let at = open.pop() ?? 0
+        if seen[at] { continue }
+        seen[at] = true
+        let (row, col) = (at / cols, at % cols)
+        low = std.num.max(low, row)
+        for r in std.num.max(row, 1) - 1..std.num.min(row + 2, ROWS.to_u64()) {
+            for c in std.num.max(col, 1) - 1..std.num.min(col + 2, cols) { if wet(out, c, r) { open.push(r * cols + c) } }
+        }
+    }
+    low
 }
 
-test "a splat adds blood, and it dries" {
-    let out: [u8; 48000] = [0; 48000]
-    let scene = llama_blood_drip.open(120, 100, 7)
-    defer llama_blood_drip.free(scene)
-    let _ = llama_blood_drip.frame(scene, 0.0, 1, mut out)
-    let before = covered(out)
-    llama_blood_drip.splat(scene, 60.0, 70.0, 0.0, 0.0, 12)
-    let _ = llama_blood_drip.frame(scene, 0.033, 1, mut out)
-    assert covered(out) > before + 20
+test "one body of blood reaches from the top of the page to the pool" {
+    for seed in 1..9u32 {
+        let scene = show(seed)
+        // The pool starts in row 550.
+        assert reaches(run(mut scene, 0.016, 1)) >= 550
+        assert reaches(run(mut scene, 0.05, 60)) >= 550
+    }
 }
 
-test "the same seed bleeds the same way" {
-    let a: [u8; 48000] = [0; 48000]
-    let b: [u8; 48000] = [0; 48000]
-    let one = llama_blood_drip.open(120, 100, 9)
-    let two = llama_blood_drip.open(120, 100, 9)
-    let _ = llama_blood_drip.frame(one, 0.033, 200, mut a)
-    let _ = llama_blood_drip.frame(two, 0.033, 200, mut b)
-    llama_blood_drip.free(one)
-    llama_blood_drip.free(two)
-    for i in 0..a.len() { assert a[i] == b[i] }
+test "text stays clear" {
+    for seed in 1..9u32 {
+        let scene = show(seed)
+        let out = run(mut scene, 0.03, 10)
+        for b in 0..PAGE.len() / 5 {
+            if PAGE[b * 5 + 4] != 0.0 { continue }
+            let (x, y, w, h) = (PAGE[b * 5], PAGE[b * 5 + 1], PAGE[b * 5 + 2], PAGE[b * 5 + 3])
+            for row in (y / 4.0).to_u64()..((y + h) / 4.0).to_u64() {
+                for col in (x / 4.0).to_u64()..((x + w) / 4.0).to_u64() { assert !wet(out, col, row) }
+            }
+        }
+    }
 }
 
-test "blood thrown far outside, and bad sizes, do no harm" {
-    let out: [u8; 48000] = [0; 48000]
-    assert llama_blood_drip.open(0, 10, 1) == 0
-    assert llama_blood_drip.open(10, 100000, 1) == 0
-    let scene = llama_blood_drip.open(120, 100, 3)
+test "there is more blood towards the footer" {
+    let (above, below): (u64, u64) = (0, 0)
+    for seed in 1..9u32 {
+        let scene = show(seed)
+        let out = run(mut scene, 0.016, 1)
+        above += covered(out, 120, 240)
+        below += covered(out, 420, 540)
+    }
+    assert below > above * 5 / 4
+}
+
+test "every view of the page fits onto the others" {
+    let scene = show(5)
+    let whole = run(mut scene, 0.03, 30)
+    let still: Vec<f32> = Vec.filled(CELLS * 2, 0.0)
+    assert scene.look(0.0, 4.0, COLS, ROWS, mut still)
+    let part: Vec<f32> = Vec.filled(COLS.to_u64() * 160 * 2, 0.0)
+    for first in [0u64, 80, 160, 240, 320, 400, 480] {
+        let from = first * COLS.to_u64() * 2
+        assert scene.look(first.to_f32() * 4.0, 4.0, COLS, 160, mut part)
+        for i in 0..part.len() { assert (part[i] - still[from + i]).abs() < 0.01 }
+        assert scene.frame(0.0, 0, mut part)
+        // Outlines agree to a small part of a pixel, also where the view ends.
+        for i in 0..part.len() / 2 {
+            let (a, b) = (part[i * 2], whole[from + i * 2])
+            if a > 6.0 || b > 6.0 { assert (a - b).abs() < 0.2 }
+        }
+    }
+    // Scrolling away and back changes nothing.
+    look(mut scene)
+    let back = run(mut scene, 0.0, 0)
+    for i in 0..back.len() { assert back[i] == whole[i] }
+}
+
+test "blood never jumps from one frame to the next" {
+    let scene = show(9)
+    let before = run(mut scene, 0.016, 1)
+    for _i in 0..90u64 {
+        let after = run(mut scene, 0.016, 1)
+        let lost: u64 = 0
+        for i in 0..CELLS { if before[i * 2] > llama_blood_drip.OUT + 2.5 && after[i * 2] < llama_blood_drip.OUT - 1.0 { lost += 1 } }
+        // Only falling drops move that far.
+        assert lost < 30
+        before = move after
+    }
+}
+
+test "the same seed bleeds the same way, and another seed doesn't" {
+    let (one, two, other) = (show(9), show(9), show(10))
+    let (a, b, c) = (run(mut one, 0.033, 50), run(mut two, 0.033, 50), run(mut other, 0.033, 50))
+    assert a == b && a != c
+}
+
+test "poured blood runs down the page from the top" {
+    let scene = show(4)
+    scene.moment.front = 0.0
+    let early = reaches(run(mut scene, 0.05, 4))
+    let later = reaches(run(mut scene, 0.05, 16))
+    assert early < 150 && later > early + 50
+    assert reaches(run(mut scene, 0.05, 200)) >= 550
+}
+
+test "when the page changes, blood melts from one way into the other" {
+    let (scene, new) = (show(6), llama_blood_drip.Scene.new(6))
+    let page = PAGE
+    // A paragraph opens, and everything below moves down.
+    for i in [16u64, 21] { page[i] += 120.0 }
+    let before = run(mut scene, 0.0, 0)
+    assert scene.layout(900.0, 2720.0, page)
+    assert new.layout(900.0, 2720.0, page)
+    look(mut new)
+    let first = run(mut scene, 0.0, 0)
+    for i in 0..first.len() { assert (first[i] - before[i]).abs() < 0.01 }
+    assert run(mut scene, 0.05, 20) == run(mut new, 0.05, 20)
+}
+
+test "thrown blood lands, runs down and dries" {
+    let scene = show(7)
+    let before = covered(run(mut scene, 0.0, 0), 150, 200)
+    scene.throw(700.0, 660.0, 0.0, 0.0, 12)
+    assert covered(run(mut scene, 0.03, 2), 150, 200) > before + 20
+    let drop = llama_blood_drip.Splat { x: 5.0, y: 9.0, top: 9.0, wide: 12.0, r: 7.0, fall: 0.0, age: 0.0, hold: 0.2, seed: 3 }
+    let (y, steps): (f32, u64) = (9.0, 0)
+    while drop.step(0.016) {
+        // Only ever down.
+        assert drop.y >= y
+        y = drop.y
+        steps += 1
+    }
+    assert y > 40.0 && steps < 1000
+}
+
+test "ripples spread over a pool, then it calms down" {
+    let water = llama_blood_drip.Water.new(900.0)
+    water.push(450.0, 100.0, 12.0, 5.0)
+    let at = 25 * llama_blood_drip.WAVE_COLS + 140
+    assert water.now[at] == 0.0
+    let most: f32 = 0.0
+    for _i in 0..60u64 {
+        water.step(0.016)
+        most = most.max(water.now[at].abs())
+    }
+    assert most > 0.01
+    for _i in 0..1200u64 { water.step(0.016) }
+    for z in water.now { assert z.abs() < 0.05 }
+}
+
+test "without a graphics card, Blood paints it" {
+    let scene = show(2)
+    let out: Vec<u8> = Vec.filled(CELLS * 4, 0)
+    assert scene.paint(0.016, 1, mut out)
+    let cells = run(mut scene, 0.0, 0)
+    for i in 0..CELLS {
+        // Blood is opaque and red, and so is all of the pool.
+        if cells[i * 2] > llama_blood_drip.OUT + 0.5 || i / COLS.to_u64() >= 551 { assert out[i * 4 + 3] > 200 && out[i * 4] >= out[i * 4 + 1] }
+    }
+    assert !scene.paint(0.0, 1, mut out[0..64])
+}
+
+test "bad numbers do no harm" {
+    let nan: f32 = 0.0 / 0.0
+    let scene = llama_blood_drip.open(3)
     defer llama_blood_drip.free(scene)
-    llama_blood_drip.splat(scene, -9000.0, 1000000.0, 5.0, -5.0, 1000)
+    let out: Vec<f32> = Vec.filled(CELLS * 2, 0.0)
+    // Nothing to draw yet.
+    assert llama_blood_drip.frame(scene, 0.016, 1, mut out) == 0
+    assert llama_blood_drip.layout(scene, 0.0, 100.0, []) == 0
+    assert llama_blood_drip.layout(scene, nan, 100.0, []) == 0
+    assert llama_blood_drip.layout(scene, 900.0, 1.0e9, []) == 0
+    assert llama_blood_drip.layout(scene, 900.0, 900.0, [1.0, 2.0, 3.0]) == 0
+    assert llama_blood_drip.layout(scene, 900.0, 900.0, [1.0, 2.0, nan, 4.0, 0.0]) == 0
+    assert llama_blood_drip.layout(scene, 900.0, 900.0, [1.0, 2.0, 3.0, 4.0, 9.0]) == 0
+    // Pages without anything on them, without room, and with boxes outside them.
+    assert llama_blood_drip.layout(scene, 1.0, 1.0, []) == 1
+    assert llama_blood_drip.layout(scene, 900.0, 2600.0, [-500.0, -90.0, 5000.0, 90000.0, 0.0, 20.0, 99000.0, 5.0, 5.0, 2.0]) == 1
+    assert llama_blood_drip.window(scene, 0.0, 0.0, COLS, ROWS, mut out) == 0
+    assert llama_blood_drip.window(scene, nan, 4.0, COLS, ROWS, mut out) == 0
+    assert llama_blood_drip.window(scene, 0.0, 4.0, COLS, ROWS + 1, mut out) == 0
+    assert llama_blood_drip.window(scene, -300.0, 4.0, COLS, ROWS, mut out) == 1
+    llama_blood_drip.splat(scene, -9000.0, 200000.0, 5.0, -5.0, 1000)
+    llama_blood_drip.splat(scene, nan, 1.0, 5.0, -5.0, 1)
     assert llama_blood_drip.frame(scene, 9.0, 50, mut out) == 1
+    assert llama_blood_drip.frame(scene, nan, 2, mut out) == 1
     assert llama_blood_drip.frame(scene, 0.0, 1, mut out[0..16]) == 0
+    for x in out { assert x.is_finite() }
 }

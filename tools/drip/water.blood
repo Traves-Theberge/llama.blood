@@ -1,0 +1,61 @@
+/// The waves on a pool of blood, as a sheet of heights that swing back and spread.
+namespace llama_blood_drip
+
+/// Size of the sheet. Rows go from the wall towards the viewer.
+const WAVE_COLS: u64 = 224
+const WAVE_ROWS: u64 = 96
+
+/// How fast ripples spread, in px/s.
+const RIPPLE: f32 = 150.0
+
+struct Water { cell: f32, now: Vec<f32>, old: Vec<f32>, spare: f32 }
+
+fn Water.new(w: f32) -> Water {
+    let sheet: Vec<f32> = []
+    for _i in 0..WAVE_COLS * WAVE_ROWS { sheet.push(0.0) }
+    Water { cell: (w / WAVE_COLS.to_f32()).max(3.2), now: sheet.clone(), old: move sheet, spare: 0.0 }
+}
+
+/// Pushes the surface down by `depth` px around a point that is `z` px from the wall.
+fn Water.push(mut s: Water, x: f32, z: f32, r: f32, depth: f32) {
+    let (cx, cz, reach) = (x / s.cell, z / s.cell, (r / s.cell).max(1.3))
+    let first = (cx - reach).max(1.0).to_u64()
+    let top = (cz - reach).max(0.0).to_u64()
+    for j in top..std.num.min((cz + reach).max(0.0).to_u64() + 2, WAVE_ROWS - 1) {
+        for i in first..std.num.min((cx + reach).max(0.0).to_u64() + 2, WAVE_COLS - 1) {
+            let (dx, dz) = (i.to_f32() + 0.5 - cx, j.to_f32() + 0.5 - cz)
+            let q = 1.0 - (dx * dx + dz * dz) / (reach * reach)
+            if q > 0.0 { s.now[j * WAVE_COLS + i] -= depth * q * q }
+        }
+    }
+}
+
+/// Moves the waves by `dt` seconds.
+fn Water.step(mut s: Water, dt: f32) {
+    // Small steps, or the waves would grow.
+    let small = (s.cell * 0.6 / RIPPLE).min(1.0 / 60.0)
+    s.spare = (s.spare + dt).min(small * 6.0)
+    let pull = RIPPLE * small / s.cell
+    let pull = pull * pull
+    let keep = 1.0 - small * 1.15
+    while s.spare >= small {
+        s.spare -= small
+        for j in 0..WAVE_ROWS {
+            let from = j * WAVE_COLS
+            // The wall throws waves back, and far from it they die down.
+            let above = if j > 0 { from - WAVE_COLS } else { from }
+            let below = if j + 1 < WAVE_ROWS { from + WAVE_COLS } else { from }
+            let calm = keep - 0.05 * ((j.to_f32() - WAVE_ROWS.to_f32() * 0.75) / (WAVE_ROWS.to_f32() * 0.25)).max(0.0)
+            sway(mut s.old[from..from + WAVE_COLS], s.now[from..from + WAVE_COLS], s.now[above..above + WAVE_COLS], s.now[below..below + WAVE_COLS], calm, pull)
+        }
+        std.mem.swap(mut s.now, mut s.old)
+    }
+}
+
+/// Moves one row of the sheet. `old` holds the step before, and gets the one after.
+fn sway(mut old: [f32], mid: [f32], up: [f32], down: [f32], calm: f32, pull: f32) {
+    for i in 1..WAVE_COLS - 1 {
+        let c = mid[i]
+        old[i] = c + (c - old[i]) * calm + pull * (mid[i - 1] + mid[i + 1] + up[i] + down[i] - 4.0 * c)
+    }
+}

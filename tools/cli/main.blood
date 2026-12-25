@@ -4,89 +4,89 @@ namespace llama_blood_cli
 /// Generates text from a GGUF model.
 @derive(cli.Command)
 struct Args {
-    @cli.Command(short: "m", help: "Path to a GGUF model")
+    @cli.Command(short: "m", help: "path to a GGUF model")
     model: str,
-    @cli.Command(short: "p", help: "Text to continue")
+    @cli.Command(short: "p", help: "prompt to start generation with")
     prompt: str,
-    @cli.Command(help: "Path to the vision or audio model that belongs to the model (mmproj), for --image or --audio", default: "")
+    @cli.Command(help: "path to a multimodal projector file (mmproj), for --image and --audio", default: "")
     mmproj: str,
-    @cli.Command(help: "PNG or JPEG files, separated by commas. They go where the prompt says <__media__>, or else before it", default: "")
+    @cli.Command(help: "comma-separated PNG or JPEG files, placed at <__media__> in the prompt or before it", default: "")
     image: str,
-    @cli.Command(help: "WAV, FLAC or MP3 files for an audio model, given like --image", default: "")
+    @cli.Command(help: "comma-separated WAV, FLAC or MP3 files, placed like --image", default: "")
     audio: str,
-    @cli.Command(help: "Send the prompt as a chat message, in the model's own chat format")
+    @cli.Command(help: "send the prompt as a chat message, using the model's chat template")
     chat: bool,
-    @cli.Command(help: "System message to start the chat with", default: "")
+    @cli.Command(help: "system message", default: "")
     system: str,
-    @cli.Command(help: "Use one of llama.cpp's built-in chat formats instead of running the model's chat template")
+    @cli.Command(help: "use a built-in chat format instead of the model's Jinja template")
     no_jinja: bool,
-    @cli.Command(help: "File with a chat template to use instead of the model's", default: "")
+    @cli.Command(help: "file containing a custom Jinja chat template", default: "")
     chat_template_file: str,
-    @cli.Command(help: "Grammar in GBNF that the text must follow", default: "")
+    @cli.Command(help: "GBNF grammar to constrain generation", default: "")
     grammar: str,
-    @cli.Command(help: "File with such a grammar", default: "")
+    @cli.Command(help: "file containing a GBNF grammar", default: "")
     grammar_file: str,
-    @cli.Command(help: "JSON schema that the text must follow", default: "")
+    @cli.Command(help: "JSON schema to constrain generation", default: "")
     json_schema: str,
-    @cli.Command(short: "n", help: "Most tokens to generate", default: "32")
+    @cli.Command(short: "n", help: "number of tokens to predict", default: "32")
     max_tokens: u64,
-    @cli.Command(short: "c", help: "Context size in tokens, rounded up to a multiple of 256; 0 uses the model's own", default: "0")
+    @cli.Command(short: "c", help: "size of the context, rounded up to a multiple of 256 (0 = loaded from model)", default: "0")
     ctx: u64,
-    @cli.Command(short: "t", help: "Threads that do the maths; 0 uses half of the CPUs, and some CPUs always stay free", default: "0")
+    @cli.Command(short: "t", help: "number of CPU threads (0 = half of the CPUs); some CPUs always stay free", default: "0")
     threads: u64,
-    @cli.Command(help: "Most layers to run on an NVIDIA GPU, which gives the same results; as many as fit, or 0 for none", default: "0")
+    @cli.Command(help: "maximum number of layers to run on an NVIDIA GPU; stops at what fits", default: "0")
     gpu_layers: u64,
-    @cli.Command(help: "When the context is full, drop older tokens instead of stopping")
+    @cli.Command(help: "drop the oldest tokens when the context is full, instead of stopping")
     context_shift: bool,
-    @cli.Command(help: "How many prompt tokens a context shift keeps; -1 keeps them all", default: "0")
+    @cli.Command(help: "number of prompt tokens to keep on a context shift (-1 = all)", default: "0")
     keep: i64,
-    @cli.Command(short: "s", help: "Random seed; -1 picks one", default: "-1")
+    @cli.Command(short: "s", help: "RNG seed (-1 = random)", default: "-1")
     seed: i64,
-    @cli.Command(help: "Temperature; 0 always takes the likeliest token", default: "0.8")
+    @cli.Command(help: "temperature (0 = greedy)", default: "0.8")
     temp: f32,
-    @cli.Command(help: "Choose among this many tokens; 0 means all", default: "40")
+    @cli.Command(help: "top-k sampling (0 = disabled)", default: "40")
     top_k: i64,
-    @cli.Command(help: "Choose among the likeliest tokens that reach this probability; 1 means all", default: "0.95")
+    @cli.Command(help: "top-p sampling (1 = disabled)", default: "0.95")
     top_p: f32,
-    @cli.Command(help: "Drop tokens below this fraction of the best probability; 0 keeps all", default: "0.05")
+    @cli.Command(help: "min-p sampling (0 = disabled)", default: "0.05")
     min_p: f32,
-    @cli.Command(help: "Locally typical sampling; 1 turns it off", default: "1")
+    @cli.Command(help: "locally typical sampling (1 = disabled)", default: "1")
     typical: f32,
-    @cli.Command(help: "Drop logits this many deviations below the best; -1 turns it off", default: "-1")
+    @cli.Command(help: "top-n-sigma sampling (-1 = disabled)", default: "-1")
     top_nsigma: f32,
-    @cli.Command(help: "Chance of dropping the likeliest tokens (XTC)", default: "0")
+    @cli.Command(help: "XTC probability (0 = disabled)", default: "0")
     xtc_probability: f32,
-    @cli.Command(help: "Probability that makes a token likely for XTC", default: "0.1")
+    @cli.Command(help: "XTC threshold", default: "0.1")
     xtc_threshold: f32,
-    @cli.Command(help: "How many recent tokens the penalties look at; -1 means the whole context", default: "64")
+    @cli.Command(help: "last n tokens to consider for penalties (-1 = context size)", default: "64")
     repeat_last_n: i64,
-    @cli.Command(help: "Penalty for repeated tokens; 1 turns it off", default: "1")
+    @cli.Command(help: "repeat penalty (1 = disabled)", default: "1")
     repeat_penalty: f32,
-    @cli.Command(help: "Penalty for each time a token was used", default: "0")
+    @cli.Command(help: "frequency penalty (0 = disabled)", default: "0")
     frequency_penalty: f32,
-    @cli.Command(help: "Penalty for tokens already used", default: "0")
+    @cli.Command(help: "presence penalty (0 = disabled)", default: "0")
     presence_penalty: f32,
-    @cli.Command(help: "Penalty for repeated sequences (DRY); 0 turns it off", default: "0")
+    @cli.Command(help: "DRY multiplier (0 = disabled)", default: "0")
     dry_multiplier: f32,
-    @cli.Command(help: "How fast the DRY penalty grows with length", default: "1.75")
+    @cli.Command(help: "DRY base", default: "1.75")
     dry_base: f32,
-    @cli.Command(help: "Longest repeat DRY allows", default: "2")
+    @cli.Command(help: "longest repeat that DRY allows", default: "2")
     dry_allowed_length: u64,
-    @cli.Command(help: "How many recent tokens DRY looks at; -1 means the whole context", default: "64")
+    @cli.Command(help: "last n tokens to consider for DRY (-1 = context size)", default: "64")
     dry_penalty_last_n: i64,
-    @cli.Command(help: "Range of the dynamic temperature; 0 turns it off", default: "0")
+    @cli.Command(help: "dynamic temperature range (0 = disabled)", default: "0")
     dynatemp_range: f32,
-    @cli.Command(help: "Exponent of the dynamic temperature", default: "1")
+    @cli.Command(help: "dynamic temperature exponent", default: "1")
     dynatemp_exp: f32,
-    @cli.Command(help: "Mirostat version, 1 or 2, instead of the filters above; 0 turns it off", default: "0")
+    @cli.Command(help: "Mirostat version, 1 or 2; replaces the filters above (0 = disabled)", default: "0")
     mirostat: u64,
-    @cli.Command(help: "Mirostat's target surprise", default: "5")
+    @cli.Command(help: "Mirostat target entropy (tau)", default: "5")
     mirostat_ent: f32,
-    @cli.Command(help: "Mirostat's learning rate", default: "0.1")
+    @cli.Command(help: "Mirostat learning rate (eta)", default: "0.1")
     mirostat_lr: f32,
-    @cli.Command(help: "Write every step's logits here as little-endian F32", default: "")
+    @cli.Command(help: "write the logits of every step to this file, as little-endian F32", default: "")
     logits_out: str,
-    @cli.Command(help: "Write prompt and generated token IDs here as JSON", default: "")
+    @cli.Command(help: "write prompt and generated token IDs to this file, as JSON", default: "")
     tokens_out: str,
 }
 

@@ -4,39 +4,39 @@ namespace llama_blood_diffusion
 /// Generates text with a diffusion language model such as Dream or LLaDA. Use either --diffusion-eps or --diffusion-block-length.
 @derive(cli.Command)
 struct Args {
-    @cli.Command(short: "m", help: "Path to a GGUF model")
+    @cli.Command(short: "m", help: "path to a GGUF model")
     model: str,
-    @cli.Command(short: "p", help: "What the model answers")
+    @cli.Command(short: "p", help: "prompt to answer")
     prompt: str,
-    @cli.Command(help: "System message to start the chat with", default: "")
+    @cli.Command(help: "system message", default: "")
     system: str,
-    @cli.Command(help: "Continue the prompt as it is, without the model's chat template")
+    @cli.Command(help: "don't apply the model's chat template to the prompt")
     no_chat: bool,
-    @cli.Command(help: "Tokens of the whole text, with the prompt", default: "512")
+    @cli.Command(help: "length of the whole text in tokens, including the prompt", default: "512")
     length: u64,
-    @cli.Command(short: "t", help: "Threads that do the maths; 0 uses half of the CPUs, and some CPUs always stay free", default: "0")
+    @cli.Command(short: "t", help: "number of CPU threads (0 = half of the CPUs); some CPUs always stay free", default: "0")
     threads: u64,
-    @cli.Command(short: "s", help: "Random seed; -1 picks one", default: "-1")
+    @cli.Command(short: "s", help: "RNG seed (-1 = random)", default: "-1")
     seed: i64,
-    @cli.Command(help: "Temperature", default: "0.8")
+    @cli.Command(help: "temperature", default: "0.8")
     temp: f32,
-    @cli.Command(help: "Choose among this many tokens; 0 means all", default: "40")
+    @cli.Command(help: "top-k sampling (0 = disabled)", default: "40")
     top_k: i64,
-    @cli.Command(help: "Choose among the likeliest tokens that reach this probability; 1 means all", default: "0.95")
+    @cli.Command(help: "top-p sampling (1 = disabled)", default: "0.95")
     top_p: f32,
-    @cli.Command(help: "How many times the model reads the text", default: "128")
+    @cli.Command(help: "number of diffusion steps", default: "128")
     diffusion_steps: u64,
-    @cli.Command(help: "Fill in tokens anywhere, as Dream does; 0.001 is usual", default: "0")
+    @cli.Command(help: "epsilon for timestep schedules such as Dream's (usually 0.001)", default: "0")
     diffusion_eps: f32,
-    @cli.Command(help: "Fill in this many tokens after another, as LLaDA does; 32 is usual", default: "0")
+    @cli.Command(help: "block length for block schedules such as LLaDA's (usually 32)", default: "0")
     diffusion_block_length: u64,
-    @cli.Command(help: "Which guesses to keep first: 0 any, by chance; 1 by entropy; 2 by lead; 3 random; 4 the likeliest", default: "4")
+    @cli.Command(help: "which tokens to keep first (0 = original, 1 = entropy, 2 = margin, 3 = random, 4 = confidence)", default: "4")
     diffusion_algorithm: u64,
-    @cli.Command(help: "Add noise to the logits")
+    @cli.Command(help: "add Gumbel noise to the logits")
     diffusion_add_gumbel_noise: bool,
-    @cli.Command(help: "Show the text after every step")
+    @cli.Command(help: "show the text after every step")
     diffusion_visual: bool,
-    @cli.Command(help: "Write the IDs of all tokens here as JSON", default: "")
+    @cli.Command(help: "write all token IDs to this file, as JSON", default: "")
     tokens_out: str,
 }
 

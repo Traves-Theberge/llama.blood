@@ -1,0 +1,507 @@
+/// Finds the way of the blood down the page.
+///
+/// Runs start at the brim along the top and only ever go down. They bend around text, land on ledges such as the
+/// top of a card, leave them at a corner, join, and fork, until they pour into a pool. A pool with a lip runs over,
+/// and the way goes on below it. All of it depends only on the page and the seed, never on what is in view.
+/// Lengths are in px, and times in seconds.
+namespace llama_blood_drip
+
+/// The distance between two points of a run.
+const STEP: f32 = 4.0
+
+/// How far ahead a run sees what is in its way.
+const LOOK: f32 = 300.0
+
+/// Runs that never end up anywhere are cut off here.
+const MOST_RUNS: u64 = 160
+
+/// Beads that merge into another run go on as a train of it, up to this many.
+const MOST_TRAINS: u64 = 3
+
+@derive(Copy, Eq)
+enum Kind {
+    /// Must stay readable: blood goes around it.
+    Text,
+    /// Blood goes around it too, but may be seen behind it.
+    Picture,
+    /// Blood lands on its top edge and runs over its face.
+    Ledge,
+    /// Blood stands in it. Its top is where the wall meets the floor.
+    Pool,
+    /// Drops fall from here.
+    Tip,
+}
+
+@derive(Copy)
+struct Box { x: f32, y: f32, w: f32, h: f32, kind: Kind }
+
+/// One point of a run: its middle, half its width, and when blood that left the brim at 0 gets here.
+@derive(Copy)
+struct Point { x: f32, r: f32, due: f32 }
+
+/// Beads that follow each other down a run.
+@derive(Copy)
+struct Train { from: f32, due: f32, every: f32, seed: u32 }
+
+/// `edge` is whether it hangs from an edge, and not from another run.
+struct Run { top: f32, edge: bool, seed: u32, points: Vec<Point>, trains: Vec<Train> }
+
+/// A short run that dries before it gets anywhere. A new one follows on its track from time to time.
+@derive(Copy)
+struct Strand { x: f32, y: f32, len: f32, r: f32, every: f32, due: f32, seed: u32 }
+
+/// Blood that has gathered on a ledge. It arrived at `from`.
+@derive(Copy)
+struct Shelf { y: f32, left: f32, right: f32, from: f32, up: f32, down: f32, due: f32, seed: u32 }
+
+/// Blood along a whole edge, from which runs start.
+@derive(Copy)
+struct Brim { y: f32, depth: f32, due: f32, seed: u32, lip: bool }
+
+/// A place where drops swell, let go and fall to `land`.
+@derive(Copy)
+struct Site { x: f32, y: f32, land: f32, r: f32, every: f32, due: f32, seed: u32, wet: bool }
+
+@derive(Copy)
+struct Pool { y: f32, h: f32, lip: bool }
+
+/// Where a run ends in a pool.
+@derive(Copy)
+struct Pour { pool: u64, x: f32, r: f32, due: f32 }
+
+struct Net {
+    w: f32, h: f32, seed: u32,
+    boxes: Vec<Box>,
+    runs: Vec<Run>, strands: Vec<Strand>, shelves: Vec<Shelf>, brims: Vec<Brim>, sites: Vec<Site>,
+    pools: Vec<Pool>, pours: Vec<Pour>,
+}
+
+/// The lower end of a run while its way is being found.
+@derive(Copy)
+struct Walker {
+    run: u64,
+    x: f32, slope: f32, r: f32, volume: f32, due: f32,
+    /// The side on which it goes around what is in its way: -1, 1, or 0 for none yet.
+    side: f32,
+    /// How far it still has to get away from the run it forked from, and to which side.
+    away: f32,
+    /// Where it may fork again.
+    rest: f32,
+    /// The run it is joining, and how many steps are left.
+    into: u64, left: u64,
+    stuck: bool, done: bool,
+}
+
+const NOWHERE: u64 = 1000000
+
+/// A drop on its way down.
+@derive(Copy)
+struct Faller { x: f32, y: f32, r: f32, due: f32, seed: u32, done: bool }
+
+/// Room between text and the middle of a run of half width `r`: enough for all but its largest beads.
+fn Net.room(n: Net, r: f32) -> f32 { r + (1.8 + r * 0.36).min(5.2) * 1.2 + (n.w * 0.0065).max(3.0).min(10.0) }
+
+/// How heavy the blood is at `y`: it grows towards the footer.
+@inline(never)
+fn Net.weight(n: Net, y: f32) -> f32 {
+    let p = (y / n.h).min(1.0)
+    (3.3 + 9.2 * p * (0.35 + 0.65 * p)) * (n.w / 1300.0).max(0.62).min(1.2)
+}
+
+/// How many runs there should be at `y`.
+@inline(never)
+fn Net.crowd(n: Net, y: f32) -> u64 {
+    let p = (y / n.h).min(1.0)
+    let (few, more): (f32, f32) = if n.w >= 1000.0 { (4.0, 7.0) } else if n.w >= 600.0 { (3.0, 4.0) } else { (2.0, 2.5) }
+    (few + more * p).to_u64()
+}
+
+/// Speed of blood in a run of half width `r`.
+fn pace(r: f32) -> f32 { 62.0 + 4.6 * r }
+
+/// How far blood at `x` can go down from `y` before it meets text. A ledge catches it, which is as good as a long way.
+@inline(never)
+fn Net.clear(n: Net, x: f32, y: f32, room: f32) -> f32 {
+    for b in n.boxes {
+        if b.y + b.h <= y || b.kind == Kind.Tip { continue }
+        if b.kind == Kind.Text || b.kind == Kind.Picture {
+            if b.x - room < x && x < b.x + b.w + room { return (b.y - y).max(0.0) }
+        } else if b.y > y && b.x - room < x && x < b.x + b.w + room { return b.y - y + 300.0 }
+    }
+    n.h - y
+}
+
+/// Adds short runs that hang from an edge at `y` between `left` and `right`.
+@inline(never)
+fn Net.fringe(mut n: Net, y: f32, left: f32, right: f32, r: f32, most: f32, gap: f32, floor: f32, due: f32, seed: u32) {
+    let x = left + pick(seed, 1, 0.2, 1.0) * gap
+    let i: u32 = 2
+    while x < right {
+        let half = r * pick(seed, i, 0.6, 1.35)
+        let share = roll(seed, i + 1)
+        let len = (8.0 + most * share * share).min(floor - y - half * 3.0)
+        let len = len.min(n.clear(x, y + 1.0, half * 2.0 + 5.0) - half * 2.6 - 7.0)
+        if len > half * 1.2 {
+            n.strands.push(Strand { x, y, len, r: half, every: pick(seed, i + 2, 13.0, 34.0), due, seed: mix(seed, i + 3) })
+        }
+        x += half * 2.0 + gap * pick(seed, i + 4, 0.25, 1.5)
+        i += 5
+    }
+}
+
+/// Starts a run at `x`.
+@inline(never)
+fn Net.begin(mut n: Net, mut walkers: Vec<Walker>, x: f32, y: f32, volume: f32, due: f32, away: f32) {
+    if n.runs.len() >= MOST_RUNS { return }
+    let seed = mix(n.seed, 100 + n.runs.len().to_u32())
+    let r = n.weight(y) * volume
+    n.runs.push(Run {
+        top: y, edge: away == 0.0, seed, points: [Point { x, r, due }],
+        trains: [Train { from: y - 60.0, due: 0.0, every: pick(seed, 1, 4.2, 8.5), seed: mix(seed, 2) }],
+    })
+    let side = if away > 0.0 { 1.0 } else if away < 0.0 { -1.0 } else { 0.0 }
+    walkers.push(Walker {
+        run: n.runs.len() - 1, x, slope: side * 0.4, r, volume, due, side, away: away.abs(), rest: y + 240.0,
+        into: NOWHERE, left: 0, stuck: false, done: false,
+    })
+}
+
+/// Starts runs along an edge, where the way below is clear and no other run is near.
+@inline(never)
+fn Net.spring(mut n: Net, mut walkers: Vec<Walker>, y: f32, count: u64, volume: f32, due: f32, seed: u32) {
+    for i in 0..count.to_u32() {
+        let (best, at): (f32, f32) = (-1.0e9, -1.0)
+        for k in 0..40u32 {
+            let x = pick(seed, i * 64 + k, 0.006, 0.994) * n.w
+            let far: f32 = 1.0e9
+            for a in walkers { if !a.done { far = far.min((a.x - x).abs()) } }
+            let spread = n.w / (count.to_f32() + 1.0)
+            let good = n.clear(x, y + 1.0, n.room(n.weight(y))).min(1100.0) + 700.0 * (far / spread).min(1.0)
+            if good > best {
+                best = good
+                at = x
+            }
+        }
+        n.begin(mut walkers, at, y, volume * (0.5 + 1.0 * roll(seed, 5000 + i)), due, 0.0)
+    }
+}
+
+/// What is in the way of blood at `x` within its sight, joined up: its left and right, and where it starts.
+@inline(never)
+fn in_the_way(near: [Box], x: f32, y: f32, r: f32, room: f32) -> (f32, f32, f32) {
+    // It will land on the next ledge below, so what is further down doesn't matter.
+    let floor = y + LOOK
+    for b in near {
+        if b.kind == Kind.Ledge && b.y >= y && b.x - r * 0.4 < x && x < b.x + b.w + r * 0.4 { floor = floor.min(b.y) }
+        if b.kind == Kind.Pool { floor = floor.min(b.y) }
+    }
+    let (lo, hi, top) = (x, x, floor)
+    let grew = true
+    while grew {
+        grew = false
+        for b in near {
+            if b.y >= floor || b.y + b.h < y - 6.0 || b.kind == Kind.Pool || b.kind == Kind.Tip { continue }
+            // Blood clings to the side of a box, but leaves room beside text.
+            let keep = if b.kind == Kind.Text || b.kind == Kind.Picture { room } else if b.y < y { r * 0.55 } else { continue }
+            let (left, right) = (b.x - keep, b.x + b.w + keep)
+            if left < hi.max(x + 0.01) && right > lo.min(x - 0.01) && (left < lo || right > hi) {
+                lo = lo.min(left)
+                hi = hi.max(right)
+                top = top.min(b.y)
+                grew = true
+            }
+        }
+    }
+    (lo, hi, top)
+}
+
+/// Moves a walker down by one step. Returns whether it could go around what is in its way on both sides.
+@inline(never)
+fn Net.walk(n: Net, near: [Box], y: f32, push: f32, mut a: Walker, seed: u32) -> bool {
+    // Blood runs nearly straight down, and snags now and then.
+    let snag = drift(mix(seed, 5), y / 43.0)
+    let want = 0.05 * drift(mix(seed, 6), y / 190.0) + 0.62 * snag * snag * snag + push.max(-0.3).min(0.3)
+    if a.away > 0.0 {
+        want = a.side * 0.5
+        a.away -= STEP
+        if a.away <= 0.0 { a.side = 0.0 }
+    }
+    let both = false
+    let most: f32 = 1.0e9
+    // If it doesn't fit through a gap, it tries again as a thin run.
+    for r in [a.r, a.r.min(4.5), a.r.min(2.6)] {
+        let (lo, hi, top) = in_the_way(near, a.x, y, r, n.room(r))
+        a.stuck = false
+        if hi <= lo {
+            if a.away <= 0.0 { a.side = 0.0 }
+            break
+        }
+        let ahead = (top - y).max(18.0)
+        let reach = ahead * 1.1 + 60.0
+        let (left, right) = (lo > r * 0.5 + 1.0 && a.x - lo < reach, hi < n.w - r * 0.5 - 1.0 && hi - a.x < reach)
+        // Too wide to get around: it stops above the text, and drips from there.
+        a.stuck = !left && !right && ahead < 34.0 + r
+        if !left && !right { continue }
+        if a.side == 0.0 || (a.side < 0.0 && !left) || (a.side > 0.0 && !right) { a.side = if left && (!right || a.x - lo < hi - a.x) { -1.0 } else { 1.0 } }
+        want = ((if a.side < 0.0 { lo - a.x } else { hi - a.x }) / ahead * 1.25).max(-1.0).min(1.0)
+        both = left && right && hi - lo < n.w * 0.6
+        if r < a.r { most = r }
+        break
+    }
+    a.slope += (want - a.slope) * 0.15
+    let (min, max) = (a.r * 0.5 + 1.0, n.w - a.r * 0.5 - 1.0)
+    a.x = (a.x + a.slope * STEP).max(min).min(max)
+    if a.x <= min || a.x >= max { a.slope = 0.0 }
+    a.r += ((n.weight(y) * a.volume).min(most) - a.r) * if most < 1.0e8 { 0.09 } else { 0.05 }
+    a.due += STEP * (1.0 + a.slope * a.slope).sqrt() / pace(a.r)
+    both
+}
+
+/// The way of the blood down a page of `w` by `h` px.
+fn Net.new(w: f32, h: f32, boxes: Vec<Box>, seed: u32) -> Net {
+    // From the top down. They come nearly in this order already.
+    let sorted: Vec<Box> = []
+    for b in boxes {
+        sorted.push(b)
+        let i = sorted.len() - 1
+        while i > 0 && sorted[i - 1].y > b.y {
+            sorted[i] = sorted[i - 1]
+            sorted[i - 1] = b
+            i -= 1
+        }
+    }
+    let n = Net {
+        w, h, seed, boxes: move sorted, runs: [], strands: [], shelves: [], brims: [], sites: [], pools: [], pours: [],
+    }
+    let walkers: Vec<Walker> = []
+    let fallers: Vec<Faller> = []
+    let near: Vec<Box> = []
+    n.brims.push(Brim { y: 0.0, depth: (w * 0.011).max(8.0).min(19.0), due: 0.0, seed: mix(seed, 11), lip: false })
+    n.fringe(0.0, 0.0, w, (w / 230.0).max(3.0).min(6.2), (w * 0.3).min(330.0), (w * 0.035).max(19.0).min(44.0), h, 0.0, mix(seed, 12))
+    n.spring(mut walkers, 0.0, n.crowd(0.0), 1.0, 0.0, mix(seed, 13))
+
+    let y: f32 = 0.0
+    let next: u64 = 0
+    let tick: u32 = 0
+    while y < h {
+        if tick % 16 == 0 {
+            near.clear()
+            for b in n.boxes { if b.y < y + LOOK + 80.0 && b.y + b.h > y - 80.0 { near.push(b) } }
+        }
+        tick += 1
+        while next < n.boxes.len() && n.boxes[next].y < y + STEP {
+            let b = n.boxes[next]
+            next += 1
+            if b.y < y - STEP { continue }
+            match b.kind {
+                .Text | .Picture => {}
+                .Tip => fallers.push(Faller { x: b.x, y: b.y, r: b.w, due: b.y / 120.0, seed: mix(seed, 9000 + next.to_u32()), done: false }),
+                .Ledge => n.land(mut walkers, mut fallers, b, next.to_u32()),
+                .Pool => {
+                    n.pour(mut walkers, mut fallers, b)
+                    if b.y + b.h < h - 8.0 { n.run_over(mut walkers, b, next.to_u32()) }
+                    y = b.y + b.h - STEP
+                }
+            }
+        }
+        y += STEP
+        n.descend(mut walkers, mut fallers, near, y)
+        walkers.retain { a => !a.done }
+        fallers.retain { f => !f.done && y - f.y < 5200.0 }
+    }
+    n
+}
+
+/// Moves every run down to `y`, and lets them join and fork.
+@inline(never)
+fn Net.descend(mut n: Net, mut walkers: Vec<Walker>, mut fallers: Vec<Faller>, near: Vec<Box>, y: f32) {
+    let alive: u64 = 0
+    for a in walkers { if !a.done && a.into == NOWHERE { alive += 1 } }
+    for i in 0..walkers.len() {
+        let a = walkers[i]
+        if a.done || y <= n.runs[a.run].top { continue }
+        if a.into != NOWHERE {
+            // Lean over into the other run, and end in the middle of it.
+            for o in walkers {
+                if o.run != a.into || o.done { continue }
+                a.x += (o.x - a.x) / a.left.to_f32()
+                a.due += STEP / pace(a.r)
+                a.left -= 1
+                n.runs[a.run].points.push(Point { x: a.x, r: a.r, due: a.due })
+                if a.left == 0 {
+                    a.done = true
+                    for k in 0..n.runs[a.run].trains.len() {
+                        let t = n.runs[a.run].trains[k]
+                        if n.runs[a.into].trains.len() < MOST_TRAINS {
+                            n.runs[a.into].trains.push(Train { from: y, due: t.due + a.due - o.due, every: t.every, seed: t.seed })
+                        }
+                    }
+                }
+            }
+            // The other one may have landed first.
+            if a.left > 0 && !walkers_have(walkers, a.into) { a.into = NOWHERE }
+            walkers[i] = a
+            continue
+        }
+        let seed = n.runs[a.run].seed
+        // Runs keep some distance while there is room, so that they don't all become one.
+        let push: f32 = 0.0
+        for o in walkers {
+            if o.done || o.run == a.run || o.into != NOWHERE { continue }
+            let (gap, wide) = (a.x - o.x, (a.r + o.r) * 1.6 + 16.0)
+            if gap.abs() < wide { push += (1.0 - gap.abs() / wide) * 0.3 * if gap < 0.0 { -1.0 } else { 1.0 } }
+        }
+        let both = n.walk(near, y, push, mut a, seed)
+        n.runs[a.run].points.push(Point { x: a.x, r: a.r, due: a.due })
+        if a.stuck {
+            fallers.push(Faller { x: a.x, y, r: (a.r * 0.95).max(3.0).min(9.0), due: a.due, seed: mix(seed, 31), done: false })
+            a.done = true
+            walkers[i] = a
+            continue
+        }
+        for b in near {
+            // Some of what clings to the side of a box drips off its lower corner.
+            let low = b.y + b.h
+            if b.kind != Kind.Ledge || low >= y || low < y - STEP || roll(seed, low.to_u32()) < 0.25 { continue }
+            let left = (a.x - b.x).abs() < a.r + 5.0
+            if !left && (a.x - b.x - b.w).abs() > a.r + 5.0 { continue }
+            let x = if left { b.x + a.r * 0.5 + 3.0 } else { b.x + b.w - a.r * 0.5 - 3.0 }
+            fallers.push(Faller { x, y: low + 1.0, r: (a.r * 0.6).max(2.6).min(6.0), due: a.due + 0.5, seed: mix(seed, low.to_u32() + 2), done: false })
+        }
+        if alive < n.crowd(y) && y > a.rest {
+            // Text in the middle of its way splits it. Without any, it forks where there is room.
+            let side = if both { -a.side } else if roll(mix(seed, 21), (y / STEP).to_u32()) < 0.05 {
+                let (l, r) = (n.clear((a.x - 90.0).max(4.0), y, n.room(a.r)), n.clear((a.x + 90.0).min(n.w - 4.0), y, n.room(a.r)))
+                let side = if l > r { -1.0 } else { 1.0 }
+                let beside = false
+                for o in walkers { if !o.done && (o.x - a.x) * side > 0.0 && (o.x - a.x).abs() < 80.0 { beside = true } }
+                if beside || l.max(r) < 420.0 { 0.0 } else { side }
+            } else { 0.0 }
+            if side != 0.0 {
+                a.rest = y + 420.0
+                alive += 1
+                walkers[i] = a
+                n.begin(mut walkers, a.x, y, a.volume * pick(seed, y.to_u32() + 3, 0.55, 0.85), a.due, side * if both { 24.0 } else { pick(seed, y.to_u32(), 50.0, 120.0) })
+                continue
+            }
+        }
+        walkers[i] = a
+    }
+    for i in 0..walkers.len() {
+        for j in 0..walkers.len() {
+            let (a, b) = (walkers[i], walkers[j])
+            if i == j || a.done || b.done || a.into != NOWHERE || b.into != NOWHERE || b.away > 0.0 || a.away > 0.0 { continue }
+            if b.volume > a.volume || (b.volume == a.volume && j < i) || (a.x - b.x).abs() > (a.r + b.r) * 0.85 + 2.0 { continue }
+            a.volume = (a.volume * a.volume + b.volume * b.volume * 0.6).sqrt().min(1.9)
+            b.into = a.run
+            b.left = 14
+            walkers[i] = a
+            walkers[j] = b
+        }
+    }
+}
+
+fn walkers_have(walkers: [Walker], run: u64) -> bool {
+    for a in walkers { if a.run == run && !a.done { return true } }
+    false
+}
+
+/// Lands blood on the top of `b`. It gathers there, hangs over the edge, and leaves at a corner.
+@inline(never)
+fn Net.land(mut n: Net, mut walkers: Vec<Walker>, mut fallers: Vec<Faller>, b: Box, id: u32) {
+    let seed = mix(n.seed, 40000 + id)
+    let (right, wide) = (b.x + b.w, b.w)
+    let first: f32 = 1.0e9
+    let from = b.x + wide * 0.5
+    let volume: f32 = 0.0
+    for i in 0..walkers.len() {
+        let a = walkers[i]
+        if a.done || a.x < b.x - a.r * 0.4 || a.x > right + a.r * 0.4 { continue }
+        if a.due < first {
+            first = a.due
+            from = a.x
+        }
+        volume += a.volume * a.volume
+        a.done = true
+        walkers[i] = a
+    }
+    for i in 0..fallers.len() {
+        let f = fallers[i]
+        if f.done || f.x < b.x || f.x > right { continue }
+        n.sites.push(Site { x: f.x, y: f.y, land: b.y - 2.0, r: f.r, every: pick(f.seed, 1, 2.6, 6.0), due: f.due, seed: f.seed, wet: false })
+        f.done = true
+        fallers[i] = f
+        if first > 1.0e8 {
+            first = f.due + 1.5
+            from = f.x
+        }
+        volume += 0.25
+    }
+    if first > 1.0e8 { return }
+
+    let r = n.weight(b.y)
+    let volume = volume.sqrt().max(0.75).min(1.7)
+    let (up, down) = ((2.0 + r * 0.62).min(9.5) * volume.min(1.3), (1.6 + r * 0.34).min(5.5))
+    // A wide ledge is wet only around where the blood lands, and on the way to the corner.
+    let reach = if wide < 460.0 { wide } else { 90.0 + 26.0 * r }
+    let nearer = from - b.x < right - from
+    let free = n.w - right
+    let (go_left, go_right) = (b.x > r * 1.1, free > r * 1.1)
+    let alive: u64 = 0
+    for a in walkers { if !a.done { alive += 1 } }
+    let two = alive < n.crowd(b.y) || wide < 460.0 && alive < n.crowd(b.y) + 2
+    let left_exit = go_left && (nearer || !go_right || two && wide < 900.0)
+    let right_exit = go_right && (!nearer || !go_left || two && wide < 900.0)
+    let shelf = Shelf {
+        y: b.y, left: if left_exit { b.x - r * 0.3 } else { (from - reach).max(b.x + 3.0) },
+        right: if right_exit { right + r * 0.3 } else { (from + reach).min(right - 3.0) },
+        from, up, down, due: first, seed,
+    }
+    n.shelves.push(shelf)
+    n.fringe(b.y, shelf.left + 7.0, shelf.right - 7.0, (r * 0.62).min(5.0).max(2.4), (b.h * 0.8).min(170.0), 26.0, b.y + b.h, first, mix(seed, 1))
+    for side in [-1.0f32, 1.0f32] {
+        if !(if side < 0.0 { left_exit } else { right_exit }) { continue }
+        let part = volume * if left_exit && right_exit { 0.85 } else { 1.0 }
+        let corner = if side < 0.0 { b.x - r * part * 0.5 } else { right + r * part * 0.5 }
+        let due = first + (corner - from).abs() / 85.0
+        // If another run already comes down there, the blood on the ledge flows into it.
+        let taken = false
+        for a in walkers { if !a.done && (a.x - corner).abs() < (a.r + r) * 1.1 { taken = true } }
+        if !taken { n.begin(mut walkers, corner.max(2.0).min(n.w - 2.0), b.y - 2.0, part, due, 0.0) }
+    }
+}
+
+/// Ends all runs in the pool `b`.
+@inline(never)
+fn Net.pour(mut n: Net, mut walkers: Vec<Walker>, mut fallers: Vec<Faller>, b: Box) {
+    let pool = n.pools.len()
+    n.pools.push(Pool { y: b.y, h: b.h, lip: b.y + b.h < n.h - 8.0 })
+    for i in 0..walkers.len() {
+        let a = walkers[i]
+        if a.done { continue }
+        n.pours.push(Pour { pool, x: a.x, r: a.r, due: a.due })
+        a.done = true
+        walkers[i] = a
+    }
+    for i in 0..fallers.len() {
+        let f = fallers[i]
+        if f.done { continue }
+        n.sites.push(Site { x: f.x, y: f.y, land: b.y + pick(f.seed, 3, 5.0, 18.0), r: f.r, every: pick(f.seed, 1, 2.6, 6.0), due: f.due, seed: f.seed, wet: true })
+        f.done = true
+        fallers[i] = f
+    }
+}
+
+/// A pool that isn't the last runs over its lower edge.
+@inline(never)
+fn Net.run_over(mut n: Net, mut walkers: Vec<Walker>, b: Box, id: u32) {
+    let y = b.y + b.h
+    let seed = mix(n.seed, 70000 + id)
+    let due: f32 = 1.0e9
+    for p in n.pours { due = due.min(p.due) }
+    let due = if due > 1.0e8 { 0.0 } else { due + 1.0 }
+    let r = n.weight(y)
+    n.brims.push(Brim { y, depth: (8.0 + r * 1.1).min(24.0), due, seed: mix(seed, 1), lip: true })
+    n.fringe(y, 0.0, n.w, (r * 0.72).max(3.2), (n.w * 0.4).min(420.0), (n.w * 0.04).max(17.0).min(48.0), n.h, due, mix(seed, 2))
+    n.spring(mut walkers, y, n.crowd(y), 1.05, due, mix(seed, 3))
+}

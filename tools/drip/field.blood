@@ -1,0 +1,141 @@
+/// The field of blood that is drawn, and chance.
+///
+/// A field has two numbers per cell. The first is how far the cell lies inside the outline of the blood, in px,
+/// plus `OUT`, so 0 means that no blood is near. The second is how thick the blood stands on the wall, in px.
+namespace llama_blood_drip
+
+/// How far outside its outline blood is still felt, in px. Contact shadows and joints need it.
+const OUT: f32 = 9.0
+
+/// The part of the page that is drawn. `top` and `cell` are in px.
+@derive(Copy)
+struct Window { top: f32, cell: f32, cols: u64, rows: u64 }
+
+fn Window.bottom(w: Window) -> f32 { w.top + w.rows.to_f32() * w.cell }
+
+/// The rows from `top` to `bottom`, cut to the window.
+@inline(never)
+fn Window.rows_between(w: Window, top: f32, bottom: f32) -> (u64, u64) {
+    let first = ((top - w.top) / w.cell - 0.5).ceil().max(0.0).to_u64()
+    let last = ((bottom - w.top) / w.cell + 0.5).max(0.0).to_u64()
+    (first, std.num.min(last, w.rows))
+}
+
+/// The columns from `left` to `right`, cut to the window.
+@inline(never)
+fn Window.cols_between(w: Window, left: f32, right: f32) -> (u64, u64) {
+    let first = (left / w.cell - 0.5).ceil().max(0.0).to_u64()
+    let last = (right / w.cell + 0.5).max(0.0).to_u64()
+    (first, std.num.min(last, w.cols))
+}
+
+/// A number that `a` and `b` always give.
+@overflow(wrap)
+fn mix(a: u32, b: u32) -> u32 {
+    let x = a ^ (b * 0x9E3779B9)
+    x = (x ^ (x >> 16)) * 0x7FEB352D
+    x = (x ^ (x >> 15)) * 0x846CA68B
+    x ^ (x >> 16)
+}
+
+/// Chance from 0 up to 1. The same `a` and `b` always give the same.
+@inline(never)
+fn roll(a: u32, b: u32) -> f32 { (mix(a, b) >> 8).to_f32() / 16777216.0 }
+
+/// From `lo` up to `hi`.
+@inline(never)
+fn pick(a: u32, b: u32, lo: f32, hi: f32) -> f32 { lo + (hi - lo) * roll(a, b) }
+
+/// From 0 to 1, slowly at both ends.
+@inline
+fn ease(x: f32) -> f32 {
+    let t = x.max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// A smooth random curve from -1 to 1, with one roll per unit of `x`.
+@inline(never)
+fn drift(seed: u32, x: f32) -> f32 {
+    let at = x.max(0.0)
+    let n = at.to_u32()
+    let a = roll(seed, n)
+    (a + (roll(seed, n + 1) - a) * ease(at - n.to_f32())) * 2.0 - 1.0
+}
+
+/// Swings between -1 and 1 like a sine, once per unit of `x`. Close enough for waves, and small.
+fn swing(x: f32) -> f32 {
+    let t = x - x.floor() - 0.5
+    t * (16.0 * t.abs() - 8.0)
+}
+
+/// Falls from 1 towards 0 as `x` grows from 0, much like `exp(-x)`.
+@inline
+fn fade(x: f32) -> f32 {
+    let t = x.max(0.0)
+    1.0 / (1.0 + t + t * t * 0.6)
+}
+
+/// Joins blood to one cell. Surface tension rounds the corner between the two, over about `melt` px.
+@inline(always)
+fn join(mut row: [f32], at: u64, inside: f32, thick: f32, melt: f32) {
+    let new = inside + OUT
+    if new <= 0.0 { return }
+    let old = row[at]
+    if old <= 0.0 {
+        row[at] = new
+        row[at + 1] = thick
+        return
+    }
+    // Far from the outline nothing is added, or many thin edges would add up to blood.
+    let k = melt.min(old.max(new) * 0.55)
+    let t = (0.5 + 0.5 * (new - old) / k).max(0.0).min(1.0)
+    row[at] = old + (new - old) * t + k * t * (1.0 - t)
+    row[at + 1] += (thick - row[at + 1]) * t
+}
+
+/// One row through a strand of half width `r` around `x`. `lean` is 1 where it hangs straight, and less where it slants.
+@inline(never)
+fn cross(mut row: [f32], w: Window, x: f32, r: f32, lean: f32, thick: f32, melt: f32) {
+    let (first, last) = w.cols_between(x - r - OUT, x + r + OUT)
+    let per = 1.0 / r
+    for i in first..last {
+        let u = ((i.to_f32() + 0.5) * w.cell - x).abs()
+        // Round in the middle, and with a slope of 1 at the outline.
+        let inside = if u < r { (r - u * u * per) * 0.5 } else { r - u }
+        join(mut row, i * 2, inside * lean, thick, melt)
+    }
+}
+
+/// A drop of radius `r`, `tall` times as high as it is wide.
+@inline(never)
+fn blob(mut cells: [f32], w: Window, x: f32, y: f32, r: f32, tall: f32, thick: f32, melt: f32) {
+    if r < 0.4 { return }
+    let (top, bottom) = w.rows_between(y - r * tall - OUT, y + r * tall + OUT)
+    let (first, last) = w.cols_between(x - r - OUT, x + r + OUT)
+    let per = 1.0 / r
+    for j in top..bottom {
+        let dy = (w.top + (j.to_f32() + 0.5) * w.cell - y) / tall
+        let from = j * w.cols * 2
+        for i in first..last {
+            let dx = (i.to_f32() + 0.5) * w.cell - x
+            let q = dx * dx + dy * dy
+            let inside = if q < r * r { (r - q * per) * 0.5 } else { r - q.sqrt() }
+            join(mut cells, from + i * 2, inside, thick, melt)
+        }
+    }
+}
+
+/// Blood that lies along a level edge at `x`, from `up` px above `y` to `down` px below it.
+@inline(never)
+fn band(mut cells: [f32], w: Window, col: u64, y: f32, up: f32, down: f32, thick: f32, melt: f32) {
+    let half = (up + down) * 0.5
+    if half < 0.4 { return }
+    let mid = y + (down - up) * 0.5
+    let (top, bottom) = w.rows_between(mid - half - OUT, mid + half + OUT)
+    let per = 1.0 / half
+    for j in top..bottom {
+        let u = (w.top + (j.to_f32() + 0.5) * w.cell - mid).abs()
+        let inside = if u < half { (half - u * u * per) * 0.5 } else { half - u }
+        join(mut cells, (j * w.cols + col) * 2, inside, thick, melt)
+    }
+}

@@ -4,7 +4,7 @@
 
 <div align="center">
 
-<b>LLM inference in Blood</b>
+<b>LLM inference written in Blood</b>
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -14,19 +14,19 @@
 
 ## Description
 
-The main goal of `llama.blood` is to run language models on your own computer, safely, whoever made the file. It checks every length and offset in a model file before using it, and refuses files that don't add up.
+The main goal of `llama.blood` is to run LLMs locally, with safe loading of untrusted model files.
 
-The project is written from scratch in [Blood](https://github.com/anomalyco/blood), a memory-safe language, with no C or C++ in the engine. It runs [175 model architectures](docs/MODELS.md) in the GGUF format, on x86-64 CPUs, NVIDIA GPUs and in the browser.
+It is written in [Blood](https://github.com/anomalyco/blood), a memory-safe language, and runs [175 model architectures](docs/MODELS.md) in the GGUF format, on x86-64 CPUs, NVIDIA GPUs and in the browser.
 
 > [!WARNING]
-> Both `llama.blood` and Blood are at an early stage. Expect breaking changes, and don't use it in production.
+> `llama.blood` and Blood are both at an early stage. Expect breaking changes, and don't use it in production.
 
 ## Quick start
 
-You need Linux or WSL on x86-64, Clang, lld, rsync, and [Blood](https://github.com/anomalyco/blood) 0.0.21 in `~/.blood/bin`. There are no ready-made downloads yet.
+You need Linux or WSL on x86-64, Clang, lld, rsync, and [Blood](https://github.com/anomalyco/blood) 0.0.21 in `~/.blood/bin`. There are no pre-built binaries yet.
 
 ```sh
-# Get the code and a small chat model (105 MB)
+# Get the code and a small model (105 MB)
 git clone https://github.com/Traves-Theberge/llama.blood
 cd llama.blood
 mkdir -p models
@@ -38,20 +38,22 @@ curl -fL -o models/SmolLM2-135M-Instruct-Q4_K_M.gguf \
 ./blood.sh build llama_blood_server.main --release -o "$HOME/llama-blood-server"
 ```
 
-Ask a question:
+Run a model:
 
 ```sh
 ~/llama-blood-cli -m models/SmolLM2-135M-Instruct-Q4_K_M.gguf --chat -p "What is the capital of France?" --temp 0
 # The capital of France is Paris.
 ```
 
-Or start a server, then point any OpenAI client at `http://127.0.0.1:8080/v1`:
+Launch an OpenAI-compatible API server at `http://127.0.0.1:8080/v1`:
 
 ```sh
 ~/llama-blood-server -m models/SmolLM2-135M-Instruct-Q4_K_M.gguf --port 8080
 ```
 
-To use an NVIDIA GPU, add `--gpu-layers 99` to either program. You only need NVIDIA's driver.
+To use an NVIDIA GPU, add `--gpu-layers 99` to either program.
+
+The [getting started guide](docs/GETTING_STARTED.md) explains each step, for Linux and Windows.
 
 ## Documentation
 
@@ -66,7 +68,7 @@ To use an NVIDIA GPU, add `--gpu-layers 99` to either program. You only need NVI
 
 - [How to build and test](docs/DEVELOPMENT.md)
 - [Models and limits](docs/MODELS.md)
-- [Performance and benchmarks](docs/PERFORMANCE.md)
+- [Benchmarks](docs/PERFORMANCE.md)
 - [Checklist](docs/CHECKLIST.md)
 - [Rules for coding agents](AGENTS.md)
 

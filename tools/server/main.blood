@@ -4,63 +4,63 @@ namespace llama_blood_server
 /// Serves a GGUF model over an OpenAI-compatible HTTP API on 127.0.0.1.
 @derive(cli.Command)
 struct Args {
-    @cli.Command(short: "m", help: "Path to a GGUF model")
+    @cli.Command(short: "m", help: "path to a GGUF model")
     model: str,
-    @cli.Command(help: "Path to the vision or audio model that belongs to it (mmproj)", default: "")
+    @cli.Command(help: "path to a multimodal projector file (mmproj)", default: "")
     mmproj: str,
-    @cli.Command(help: "Port on 127.0.0.1; 0 picks a free one", default: "8080")
+    @cli.Command(help: "port to listen on, on 127.0.0.1 (0 = any free port)", default: "8080")
     port: u16,
-    @cli.Command(short: "c", help: "Context size of each request in tokens, rounded up to a multiple of 256; 0 uses the model's own", default: "0")
+    @cli.Command(short: "c", help: "size of the context of each request, rounded up to a multiple of 256 (0 = loaded from model)", default: "0")
     ctx: u64,
-    @cli.Command(help: "Drop old tokens when the context is full, instead of ending the reply")
+    @cli.Command(help: "drop the oldest tokens when the context is full, instead of stopping")
     context_shift: bool,
-    @cli.Command(short: "a", help: "Name of the model in replies; the file name if empty", default: "")
+    @cli.Command(short: "a", help: "model name used by the API (empty = file name)", default: "")
     alias: str,
-    @cli.Command(short: "t", help: "Threads that do the maths; 0 uses half of the CPUs, and some CPUs always stay free", default: "0")
+    @cli.Command(short: "t", help: "number of CPU threads (0 = half of the CPUs); some CPUs always stay free", default: "0")
     threads: u64,
-    @cli.Command(help: "Most layers to run on an NVIDIA GPU, which gives the same results; as many as fit, or 0 for none", default: "0")
+    @cli.Command(help: "maximum number of layers to run on an NVIDIA GPU; stops at what fits", default: "0")
     gpu_layers: u64,
-    @cli.Command(help: "How many requests to generate at once", default: "1")
+    @cli.Command(help: "number of server slots", default: "1")
     parallel: u64,
-    @cli.Command(help: "Most memory in MiB for conversations whose slot another took; 0 keeps none, and -1 keeps as many tokens as one context", default: "8192")
+    @cli.Command(help: "maximum prompt cache size in MiB (0 = disabled, -1 = as many tokens as one context)", default: "8192")
     cache_ram: i64,
-    @cli.Command(help: "How much of a prompt a slot must already have to be picked for that, from 0 to 1; 0 picks by age alone", default: "0.1")
+    @cli.Command(help: "how much of a prompt a slot must already hold to be reused, from 0 to 1 (0 = disabled)", default: "0.1")
     slot_prompt_similarity: f64,
-    @cli.Command(help: "Directory for conversations that clients save with POST /slots/ID?action=save; off if empty", default: "")
+    @cli.Command(help: "directory for saved slots (empty = disabled)", default: "")
     slot_save_path: str,
-    @cli.Command(help: "Tell at /metrics what the server has done, for Prometheus")
+    @cli.Command(help: "enable the Prometheus endpoint /metrics")
     metrics: bool,
-    @cli.Command(help: "Make embeddings at /embeddings; for models that were trained for that")
+    @cli.Command(help: "enable the embedding endpoints; for embedding models")
     embeddings: bool,
-    @cli.Command(help: "Rank documents by how well they fit a query at /rerank; for models that were trained for that")
+    @cli.Command(help: "enable the reranking endpoint; for reranking models")
     reranking: bool,
-    @cli.Command(help: "Which token's state an embedding is: none for every token's own, mean, cls for the first, last, or rank; the model's choice if empty", default: "")
+    @cli.Command(help: "pooling type for embeddings: none, mean, cls, last or rank (empty = loaded from model)", default: "")
     pooling: str,
-    @cli.Command(help: "How embeddings are normalized: -1 not at all, 0 to 16-bit numbers, 1 taxicab, 2 Euclidean, or a p-norm", default: "2")
+    @cli.Command(help: "normalization for embeddings (-1 = none, 0 = max absolute int16, 1 = taxicab, 2 = Euclidean, >2 = p-norm)", default: "2")
     embd_normalize: i64,
-    @cli.Command(help: "How many more requests may wait", default: "16")
+    @cli.Command(help: "number of requests that may wait for a slot", default: "16")
     queue: u64,
-    @cli.Command(help: "Seconds until a request is given up", default: "600")
+    @cli.Command(help: "request timeout in seconds", default: "600")
     timeout: u64,
-    @cli.Command(help: "Largest request body in bytes; 0 is 1 MiB, or 64 MiB with --mmproj", default: "0")
+    @cli.Command(help: "maximum request body in bytes (0 = 1 MiB, or 64 MiB with --mmproj)", default: "0")
     max_body: u64,
-    @cli.Command(help: "Use one of llama.cpp's built-in chat formats instead of running the model's chat template; without tool calls")
+    @cli.Command(help: "use a built-in chat format instead of the model's Jinja template; disables tool calls")
     no_jinja: bool,
-    @cli.Command(help: "Chat template to use instead of the model's", default: "")
+    @cli.Command(help: "custom Jinja chat template", default: "")
     chat_template: str,
-    @cli.Command(help: "File with a chat template to use instead of the model's", default: "")
+    @cli.Command(help: "file containing a custom Jinja chat template", default: "")
     chat_template_file: str,
-    @cli.Command(help: "JSON object with more variables for the chat template", default: "")
+    @cli.Command(help: "additional chat template variables, as a JSON object", default: "")
     chat_template_kwargs: str,
-    @cli.Command(help: "Where thoughts go: none leaves them in the text; auto, deepseek and deepseek-legacy put them in reasoning_content", default: "deepseek")
+    @cli.Command(help: "none leaves thoughts in the text; auto, deepseek and deepseek-legacy put them in reasoning_content", default: "deepseek")
     reasoning_format: str,
-    @cli.Command(help: "Whether the model may think: on, off, or auto to follow the template", default: "auto")
+    @cli.Command(help: "use reasoning: on, off, or auto (detect from template)", default: "auto")
     reasoning: str,
-    @cli.Command(help: "Most tokens to think for; -1 is no limit", default: "-1")
+    @cli.Command(help: "token budget for thinking (-1 = unlimited)", default: "-1")
     reasoning_budget: i64,
-    @cli.Command(help: "What the model says when it has to stop thinking", default: "")
+    @cli.Command(help: "message inserted when the budget runs out", default: "")
     reasoning_budget_message: str,
-    @cli.Command(help: "Always start a new message, also if the last one is the assistant's")
+    @cli.Command(help: "don't continue the last message if it is the assistant's")
     no_prefill_assistant: bool,
 }
 

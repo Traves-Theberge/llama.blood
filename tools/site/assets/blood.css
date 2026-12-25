@@ -1,0 +1,29 @@
+/* The blood: one body of it behind the whole page. `tools/drip` moves it, and `blood.js` lights it. */
+body { position: relative }
+.blood { position: absolute; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; contain: strict;
+  /* The wall gets redder on the way down. */
+  background: linear-gradient(#0000 20%, #1a030680 70%, #26050a) }
+.blood canvas { position: absolute; left: 0; top: 0; width: 100% }
+
+/* The blood runs over these, so their backgrounds go below it. Their text stays above. */
+.hero::before { z-index: -2 }
+.flood, .start, footer, .quick .cards > div, .systems > div, .tabs ul, pre, blockquote { position: relative; background: none }
+.quick .cards > div, .systems > div, .tabs ul { border-top-color: transparent }
+.quick .cards > div::before, .systems > div::before, .tabs ul::before, pre::before, blockquote::before, .flood::before, footer::before { content: ""; position: absolute; z-index: -2; inset: 0; background: var(--clot) }
+
+.start details { position: relative; border-bottom-color: transparent }
+.start summary::before { content: ""; position: absolute; z-index: -2; inset: auto 0 -1px; height: 1px; background: var(--deep) }
+
+pre::before { background: #0d0304 } blockquote::before { background: var(--deep) }
+
+/* A drawing, for browsers without JavaScript. The pools go over it. */
+.drips, .veins { position: absolute; z-index: -1; left: 0; top: 0; fill: #7d090f }
+.drips { display: block; width: 100% }
+.veins { width: min(110px, calc(var(--edge) - 10px)) }
+.veins.right { left: auto; right: 0; transform: scaleX(-1) }
+.blood:has(.veins) ~ footer::before, .blood:has(.veins) ~ main .flood::before { z-index: -1 }
+
+/* The pools, in case nothing draws them. */
+.flood::before { top: 2.5rem } footer::before { top: 4.5rem }
+.flood::before, footer::before { background: linear-gradient(#5d060b, #2b0306 30%, #190204) }
+@media print { .blood, .flood::before, footer::before { display: none } }

@@ -28,80 +28,218 @@ fn page(root: str, title: str, about: str, kind: str, body: str) -> str {
 <link rel="icon" href="{{root}}icon.png">
 <link rel="preload" href="{{root}}gothic.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="{{root}}site.css">
+<link rel="stylesheet" href="{{root}}blood.css">
 <script type="module" src="{{root}}site.js"></script>
+<script type="module" src="{{root}}blood.js"></script>
 <body class="{{kind}}">
 <a class="skip" href="#main">Skip to the content</a>
-<div class="vein" aria-hidden="true"></div>
-{{band}}<header class="top">
-  <a class="name" href="{{root}}"><img src="{{root}}drop.webp" width="20" height="36" alt="">llama.blood</a>
-  <nav aria-label="Site"><a href="{{root}}#demo">Wake it</a><a href="{{root}}models/">Models</a><a href="{{root}}docs/getting-started/">Docs</a><a href="{{repo}}">GitHub</a></nav>
+<div class="blood" aria-hidden="true"><noscript>{{drips}}</noscript></div>
+<header class="top">
+  <a class="name" href="{{root}}">llama.blood</a>
+  <nav aria-label="Site">
+    <a class="wide" href="{{root}}#about">About</a><a class="wide" href="{{root}}getting-started/">Get started</a><a class="wide" href="{{root}}#features">Features</a><a class="wide" href="{{root}}#requirements">Requirements</a><a class="wide" href="{{root}}#faq">FAQ</a>
+    <details class="more"><summary>More</summary><div>
+      <a class="slim" href="{{root}}#about">About</a><a class="slim" href="{{root}}getting-started/">Get started</a><a class="slim" href="{{root}}#features">Features</a><a class="slim" href="{{root}}#requirements">Requirements</a><a class="slim" href="{{root}}#faq">FAQ</a>
+      <a href="{{root}}models/">Models</a><a href="{{root}}docs/cli/">Command line</a><a href="{{root}}docs/server/">Server</a><a href="{{root}}vs-llama-cpp/">vs llama.cpp</a><a href="{{root}}vs-ollama/">vs Ollama</a><a href="{{root}}vs-lm-studio/">vs LM Studio</a><a href="{{repo}}">GitHub</a>
+    </div></details>
+    <a class="button" href="{{root}}download/">Download</a>
+  </nav>
 </header>
 <main id="main">
 {{body}}
 </main>
 <footer>
-{{drips}}
   <div class="pool">
-    <p class="last">Written in Blood.</p>
-    <p>The engine, this page, and what is running down it.</p>
-    <p><a href="{{repo}}">Source</a> <a href="{{root}}docs/changelog/">Changelog</a> <a href="{{repo}}/blob/main/LICENSE">MIT License</a> <a href="{{repo}}/issues">Report a problem</a></p>
-    <p class="small">llama.blood is an independent project, not part of llama.cpp.</p>
+    <div>
+      <p class="last">Written in Blood.</p>
+      <p>Run GGUF models on your own computer. Free and open source, under the MIT License.</p>
+      <p class="small">An independent project, not part of llama.cpp.</p>
+    </div>
+    <nav aria-label="llama.blood"><h2>llama.blood</h2><ul>
+      <li><a href="{{root}}#about">About</a></li><li><a href="{{root}}download/">Download</a></li><li><a href="{{root}}getting-started/">Get started</a></li><li><a href="{{root}}#features">Features</a></li><li><a href="{{root}}#why">Why llama.blood</a></li><li><a href="{{root}}#faq">FAQ</a></li><li><a href="{{root}}models/">Models</a></li><li><a href="{{root}}docs/changelog/">Changelog</a></li>
+    </ul></nav>
+    <nav aria-label="More"><h2>More</h2><ul>
+      <li><a href="{{root}}vs-llama-cpp/">vs llama.cpp</a></li><li><a href="{{root}}vs-ollama/">vs Ollama</a></li><li><a href="{{root}}vs-lm-studio/">vs LM Studio</a></li><li><a href="{{repo}}">GitHub</a></li><li><a href="{{repo}}/issues">Contact</a></li><li><a href="{{root}}licensing/">Licensing</a></li><li><a href="{{root}}privacy/">Privacy</a></li><li><a href="{{root}}disclaimer/">Disclaimer</a></li>
+    </ul></nav>
   </div>
 </footer>
 </html>
-"##, [("body", "$body"), ("band", if kind == "home" { "" } else { "<canvas id=\"blood\" class=\"band\" aria-hidden=\"true\"></canvas>\n" }), ("title", escape(title)), ("about", escape(about)), ("kind", "$kind"), ("drips", drips(99, 110)), ("repo", "$REPO"), ("root", "$root")])
+"##, [("body", "$body"), ("drips", "${drips(3, 150)}${veins("left", 1)}${veins("right", 7)}"), ("title", escape(title)), ("about", escape(about)), ("kind", "$kind"), ("repo", "$REPO"), ("root", "$root")])
 }
 
-/// The landing page: what it is, what it won't swallow, and how to get it. `start` is the quick start as HTML,
-/// and `count` is how many architectures work.
-fn landing(start: str, count: u64) -> str {
+/// A drawing for a feature: `paths` are lines on a grid of 24.
+fn icon(paths: str) -> str { "<svg class=\"icon\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"$paths\"/></svg>" }
+
+/// A heading, a line of text and a drawing.
+fn card(paths: str, title: str, text: str) -> str { "<div>${icon(paths)}<h3>$title</h3><p>$text</p></div>\n" }
+
+const DROP: str = "M12 3C12 3 5.5 11 5.5 15.5a6.5 6.5 0 0 0 13 0C18.5 11 12 3 12 3ZM9 16a3 3 0 0 0 3 3"
+const SHIELD: str = "M12 3l8 3v6c0 5-3.5 8-8 9.5C7.5 20 4 17 4 12V6ZM8.5 12l2.5 2.5 4.5-5"
+const CHIP: str = "M7 7h10v10H7ZM10 10h4v4h-4ZM9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"
+const LAYERS: str = "M12 3l9 5-9 5-9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"
+const PLUG: str = "M8 3v5M16 3v5M5 8h14v3a7 7 0 0 1-14 0ZM12 18v3"
+const TERMINAL: str = "M3 4h18v16H3ZM7 9l3 3-3 3M12 15h5"
+const GRID: str = "M4 4h6v6H4ZM14 4h6v6h-6ZM4 14h6v6H4ZM14 14h6v6h-6Z"
+const LOCK: str = "M5 11h14v10H5ZM8 11V7a4 4 0 0 1 8 0v4M12 15v2"
+const SLIDERS: str = "M4 7h9M17 7h3M4 17h3M11 17h9M13 5v4h4V5ZM7 15v4h4v-4Z"
+const FILE: str = "M6 3h8l4 4v14H6ZM14 3v4h4M9 12h6M9 16h6"
+const BOLT: str = "M13 2L5 14h6l-1 8 8-12h-6Z"
+
+/// The landing page. `count` is how many architectures work.
+fn landing(count: u64) -> str {
+    let quick = "${card(DROP, "Written in Blood", "A memory-safe language")}${card(GRID, "$count architectures", "Llama, Qwen, Gemma, Mistral, DeepSeek and more")}${card(CHIP, "CPU, GPU and browser", "x86-64, NVIDIA and WebAssembly")}"
+    let features = ""
+    features.push(card(DROP, "Written in Blood", "The engine is written in <a href=\"https://github.com/anomalyco/blood\">Blood</a>, a memory-safe language. The command line and the server are one file each, of about 6 MB."))
+    features.push(card(SHIELD, "Checked model files", "Every length and offset in a file is checked before it is used. A damaged or malicious file is refused with an error."))
+    features.push(card(CHIP, "Hardware acceleration", "Uses AVX2 on the CPU, on as many threads as you like. NVIDIA GPUs need only the driver, not the CUDA toolkit."))
+    features.push(card(LAYERS, "Quantization support", "Runs weights of 2 to 8 bits, such as <code>Q4_K_M</code>, <code>Q6_K</code> and <code>IQ4_XS</code>, as well as 16 and 32 bits."))
+    features.push(card(PLUG, "Compatible APIs", "<a href=\"docs/server/\">The server</a> answers requests made for OpenAI, Anthropic or llama.cpp, with streaming and tool calls."))
+    features.push(card(TERMINAL, "Three ways to run", "Use <a href=\"docs/cli/\">the command line</a>, the HTTP server, or <a href=\"run/\">a browser tab</a>. All three are the same engine."))
+    features.push(card(GRID, "Many models", "Runs <a href=\"models/\">$count architectures</a> in the GGUF format: chat models, mixtures of experts, embeddings, and some for images and audio."))
+    features.push(card(LOCK, "Private", "Models run on your own computer. Prompts and replies aren't sent anywhere, and there is no telemetry."))
+    features.push(card(SLIDERS, "Sampling and structure", "Temperature, top-k, top-p, min-p, DRY, XTC and Mirostat. GBNF grammars and JSON schemas control the form of a reply."))
+    let why = "${card(DROP, "Free and open source", "MIT licensed. Use it, change it and share it, also commercially.")}${card(SHIELD, "Made for files you don't trust", "Models come from strangers. The loader was tested with 20 million generated files, without a crash.")}${card(BOLT, "Fast", "Generates about as fast as llama.cpp on a CPU. Long prompts are slower. See <a href=\"https://github.com/Traves-Theberge/llama.blood/blob/main/docs/PERFORMANCE.md\">the benchmarks</a>.")}"
+    let parts = "${card(FILE, "GGUF loader", "Reads the settings, the vocabulary and the weights from one file, and checks them all.")}${card(BOLT, "CPU kernels", "Work on 8 numbers at once with AVX2, directly on the compressed weights.")}${card(CHIP, "GPU programs", "Written by the engine itself while it starts, for the model that you load.")}${card(LAYERS, "KV cache", "Remembers what the model has read, so that a conversation doesn't start over with every message.")}${card(SHIELD, "Tests", "Every supported architecture is compared with llama.cpp, number by number.")}"
     let body = fill(r##"<section class="hero">
-  <canvas id="blood" aria-hidden="true"></canvas>
-  <noscript>{{curtain}}</noscript>
   <h1><img src="wordmark.webp" width="1000" height="327" alt="llama.blood" fetchpriority="high"></h1>
-  <p class="lead">Something is alive in your computer.</p>
-  <p class="under">llama.blood is a new engine for running AI at home. No account, no cloud, and nobody else listening.</p>
-  <p class="actions"><a class="button" href="#start">Let it in</a><a class="button quiet" href="#demo">Wake it here first</a></p>
+  <p class="lead">LLM inference written in Blood</p>
+  <p class="under">Run Llama, Qwen, Gemma, Mistral, DeepSeek and other models on your own computer. Free and open source.</p>
+  <p class="actions"><a class="button" href="download/">Download</a><a class="button quiet" href="getting-started/">Get started</a></p>
 </section>
-<section class="tale">
-  <h2>It lives with you</h2>
-  <p>Talk to most AI, and your words travel to a building you will never see. Someone else owns the machine that reads them.</p>
-  <p>This one is a file on your own disk, and it thinks with your own processor. Ask it what you wouldn't ask in public.</p>
-  <p class="turn">Pull out the network cable. It keeps talking.</p>
-  <p>Chat with it, or have it finish what you started writing. With the right model it can look at a picture or listen to a recording. Your own programs can talk to it too, through a server that only your computer can reach.</p>
+<section class="part quick"><div class="cards">{{quick}}</div></section>
+<section class="part">
+  <h2>Navigation</h2>
+  <ul class="drops two">
+    <li><a href="#about">About llama.blood</a></li>
+    <li><a href="#features">Features</a></li>
+    <li><a href="#why">Why choose llama.blood?</a></li>
+    <li><a href="#how">How it works</a></li>
+    <li><a href="#architecture">Technologies and architecture</a></li>
+    <li><a href="#requirements">System requirements</a></li>
+    <li><a href="#dependencies">Core dependencies</a></li>
+    <li><a href="#see">See it run</a></li>
+    <li><a href="#demo">Try it in your browser</a></li>
+    <li><a href="#faq">Frequently asked questions</a></li>
+  </ul>
 </section>
-<section class="tale second">
-  <h2>It is careful what it eats</h2>
-  <p>Every AI model is a huge file, usually made by a stranger. In 2024, security researchers built some that lied about their own size. A widely used library believed them, and wrote past the end of its own memory. A file like that <a href="https://www.databricks.com/blog/ggml-gguf-file-format-vulnerabilities">could let an attacker run code on your computer</a>.</p>
-  <p>That library was fixed within a week. We wanted an engine that expects the lie. So we wrote one in <a href="https://github.com/anomalyco/blood">Blood</a>, a new language that checks every sum and every read. When a file doesn't add up, llama.blood spits it out.</p>
+<section class="part" id="about">
+  <h2>About llama.blood</h2>
+  <p>llama.blood is an engine that runs large language models on your own computer. It reads the same GGUF model files as <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a>, whose algorithms it follows.</p>
+  <p>It exists because model files come from strangers. A file with false sizes can make a loader write past the end of its memory: <a href="https://www.databricks.com/blog/ggml-gguf-file-format-vulnerabilities">such bugs were found in ggml in 2024</a>, and have been fixed. llama.blood is written in a memory-safe language, and checks a file before using it.</p>
+  <p>The project started in December 2026 and is at an early stage. Expect breaking changes, and don't use it in production.</p>
 </section>
-<section class="flood" id="demo">
-  {{drips1}}
-  <div class="inner">
-    <h2>Wake it</h2>
-    <p>The engine runs right here, in this tab. Start a story, and a very small model will carry it on. It only knows children's tales, so be gentle.</p>
-    <form id="feed">
-      <label for="words">Start of the story</label>
-      <textarea id="words" rows="2" maxlength="600" required>Once upon a time, in a dark castle,</textarea>
-      <p class="actions"><button class="button" id="go">Wake it</button><button class="button quiet" id="poison" type="button">Poison it</button><button class="button quiet" id="stop" type="button" hidden>Stop</button></p>
-    </form>
-    <progress id="filling" max="1" value="0" hidden aria-label="Downloading the model"></progress>
-    <p id="state" role="status">Waking it downloads 21 MB, most of it from Hugging Face. Poisoning it hands the engine a file that lies about its size.</p>
-    <div id="story" role="region" aria-label="The story" hidden></div>
-    <p class="small">What you type stays on this computer. <a href="run/">Try a model of your own</a>.</p>
+<section class="part" id="features">
+  <h2>Features</h2>
+  <div class="cards">{{features}}</div>
+</section>
+<section class="part" id="why">
+  <h2>Why choose llama.blood?</h2>
+  <div class="cards">{{why}}</div>
+  <p>Compare it with <a href="vs-llama-cpp/">llama.cpp</a>, <a href="vs-ollama/">Ollama</a> or <a href="vs-lm-studio/">LM Studio</a>.</p>
+</section>
+<section class="part" id="how">
+  <h2>How it works</h2>
+  <ol class="steps">
+    <li><h3>Load a model</h3><p>Download a model in the GGUF format, for example from Hugging Face. One file holds everything: settings, vocabulary and weights. llama.blood checks it, then reads it into memory.</p></li>
+    <li><h3>Prepare the hardware</h3><p>By default, it uses half of your CPU's threads. With <code>--gpu-layers 99</code>, it moves as many layers as fit onto an NVIDIA GPU.</p></li>
+    <li><h3>Generate text</h3><p>The model reads your prompt, then writes one token at a time, and you see each as soon as it is ready. Settings such as the temperature decide how freely it picks.</p></li>
+  </ol>
+</section>
+<section class="part" id="architecture">
+  <h2>Technologies and architecture</h2>
+  <div class="cards">{{parts}}</div>
+</section>
+<section class="part" id="requirements">
+  <h2>System requirements</h2>
+  <div class="tabs" role="group" aria-label="System requirements">
+    <input type="radio" name="needs" id="n1" checked><label for="n1">Minimum</label>
+    <input type="radio" name="needs" id="n2"><label for="n2">Recommended</label>
+    <input type="radio" name="needs" id="n3"><label for="n3">Platforms</label>
+    <input type="radio" name="needs" id="n4"><label for="n4">GPU</label>
+    <ul class="drops"><li>x86-64 CPU with AVX2: Intel Haswell, AMD Zen, or newer</li><li>Linux, or Windows with WSL</li><li>Free memory for the whole model file, plus its context</li></ul>
+    <ul class="drops"><li>16 GB of memory, for 4-bit models with 7 to 8 billion parameters</li><li>An SSD, because a model is read in full when it starts</li><li>An NVIDIA GPU, for long prompts and larger models</li></ul>
+    <ul class="drops"><li>Linux on x86-64</li><li>Windows 10 and 11, through WSL</li><li>Browsers with WebAssembly, for small models</li><li>Not yet: macOS, ARM and native Windows</li></ul>
+    <ul class="drops"><li>NVIDIA Volta or newer, such as GTX 16 and RTX cards</li><li>NVIDIA's driver, on 64-bit Linux or WSL</li><li>Not yet: AMD, Intel and Apple GPUs</li></ul>
   </div>
 </section>
-<section class="start" id="start">
-  {{drips2}}
-  <h2>Let it in</h2>
-  <p>It is newborn. There is no installer yet, so you build it yourself, on Linux or in WSL on Windows. Long prompts still take it a while. And the language it is written in changes from week to week, so don't trust it with anything important yet.</p>
-  <p>You need an x86-64 processor, Clang, lld, rsync and <a href="https://github.com/anomalyco/blood">Blood</a> 0.0.21.</p>
-  {{start}}
-  <p>Then feed it something bigger. It takes {{count}} kinds of model, among them Llama, Qwen, Gemma, Mistral and DeepSeek. <a href="models/">Look up yours</a>, or read <a href="docs/getting-started/">the full guide</a>.</p>
-</section>"##, [
-        ("curtain", drips(3, 150)), ("drips1", drips(11, 120)), ("drips2", drips(23, 90)), ("start", "$start"), ("count", "$count"),
-    ])
-    page("", "llama.blood: something is alive in your computer", "A new engine for running AI on your own computer. No account, no cloud, and nobody else listening. Written in Blood.", "home", body)
+<section class="part" id="dependencies">
+  <h2>Core dependencies</h2>
+  <div class="tabs" role="group" aria-label="Core dependencies">
+    <input type="radio" name="parts" id="d1" checked><label for="d1">To run</label>
+    <input type="radio" name="parts" id="d2"><label for="d2">To build</label>
+    <input type="radio" name="parts" id="d3"><label for="d3">Optional</label>
+    <ul class="drops"><li>The C library that comes with Linux</li><li>No Python, and nothing else to install</li></ul>
+    <ul class="drops"><li>Blood 0.0.21</li><li>Clang 16 or newer, and lld</li><li>Git and rsync</li></ul>
+    <ul class="drops"><li>NVIDIA's driver, to use a GPU</li><li>Python 3.10 or newer, for the comparison with llama.cpp</li></ul>
+  </div>
+</section>
+<section class="part" id="see">
+  <h2>See it run</h2>
+  <p>On the command line:</p>
+  <pre><code>$ ~/llama-blood-cli -m SmolLM2-135M-Instruct-Q4_K_M.gguf --chat \
+    -p "What is the capital of France?" --temp 0
+The capital of France is Paris.</code></pre>
+  <p>As a server, for any app that can talk to OpenAI:</p>
+  <pre><code>$ ~/llama-blood-server -m SmolLM2-135M-Instruct-Q4_K_M.gguf --port 8080
+$ curl http://127.0.0.1:8080/health
+{"status":"ok"}</code></pre>
+</section>
+<section class="flood" id="demo">
+  <div class="inner">
+    <h2>Try it</h2>
+    <p>llama.blood compiled to WebAssembly, running stories15M, a tiny model trained on children's stories.</p>
+    <form id="feed">
+      <label for="words">Prompt</label>
+      <textarea id="words" rows="2" maxlength="600" required>Once upon a time, in a dark castle,</textarea>
+      <p class="actions"><button class="button" id="go">Generate</button><button class="button quiet" id="rigged" type="button">Test a malicious file</button><button class="button quiet" id="stop" type="button" hidden>Stop</button></p>
+    </form>
+    <progress id="filling" max="1" value="0" hidden aria-label="Downloading the model"></progress>
+    <p id="state" role="status">Downloads 21 MB on the first run, mostly from Hugging Face. The malicious file is a harmless sample with false sizes, which llama.blood should block.</p>
+    <div id="story" role="region" aria-label="Generated text" hidden></div>
+    <p class="small">Your prompt stays on this computer. You can also <a href="run/">run your own model</a> here.</p>
+  </div>
+</section>
+<section class="start" id="faq">
+  <noscript>{{drips}}</noscript>
+  <h2>Frequently asked questions</h2>
+  <details open><summary>What is llama.blood?</summary><p>A program that runs large language models on your own computer, from the command line or as a server. It is written in Blood, a memory-safe programming language.</p></details>
+  <details><summary>Is it free?</summary><p>Yes. It is open source under the <a href="licensing/">MIT License</a>, also for commercial use. Models have their own licenses.</p></details>
+  <details><summary>Which models can I run?</summary><p>GGUF models with one of <a href="models/">{{count}} architectures</a>, including Llama, Qwen, Gemma, Mistral, Phi and DeepSeek.</p></details>
+  <details><summary>How much memory do I need?</summary><p>A bit more than the size of the model file. With 4-bit weights, a model with 7 billion parameters takes about 4 GB. The context comes on top: limit it with <code>-c 4096</code>.</p></details>
+  <details><summary>What is quantization?</summary><p>Storing a model's weights with fewer bits. 4 bits instead of 16 make a file less than a third of the size, and it runs faster, for a small loss in quality. <code>Q4_K_M</code> is a good first choice.</p></details>
+  <details><summary>Do I need a GPU?</summary><p>No. Small models run well on a CPU. An NVIDIA GPU helps with long prompts and larger models.</p></details>
+  <details><summary>Can I convert my own models?</summary><p>Not with llama.blood. Use llama.cpp's <code>convert_hf_to_gguf.py</code>, or download a model that is already in the GGUF format.</p></details>
+  <details><summary>Can a model file harm my computer?</summary><p>The loader checks every size in a file, and Blood prevents most memory errors. But neither is a guarantee: Blood is new, its checks have known gaps, and llama.blood hasn't had a security audit.</p></details>
+  <details><summary>Is it ready for production?</summary><p>No. llama.blood and Blood are both at an early stage. For production, use <a href="vs-llama-cpp/">llama.cpp</a>.</p></details>
+  <details><summary>Is it faster than llama.cpp?</summary><p>Not in general. Generation is about as fast on a CPU, and reading long prompts is usually slower.</p></details>
+  <details><summary>Does it run on Windows?</summary><p>Yes, <a href="getting-started/#install-on-windows">through WSL</a>. There is no native version yet.</p></details>
+  <details><summary>Does it run on a Mac?</summary><p>Not yet, except for small models <a href="run/">in the browser</a>.</p></details>
+  <details><summary>Can I train or fine-tune models?</summary><p>No, llama.blood only runs them. PyTorch is the usual choice for training.</p></details>
+</section>"##, [("drips", drips(23, 90)), ("quick", quick.replace("h3>", "h2>")), ("features", features), ("why", why), ("parts", parts), ("count", "$count")])
+    page("", "llama.blood: LLM inference written in Blood", "Run GGUF models on your own computer, with an inference engine written in Blood, a memory-safe language.", "home", body)
+}
+
+/// Where to get the programs, for each system.
+fn download_page() -> str {
+    let body = r##"<section class="plain">
+  <h1>Download llama.blood</h1>
+  <p>There are no pre-built binaries yet. You download the source code and build it, which takes four steps on Linux and in WSL.</p>
+  <div class="cards systems">
+    <div><h2>Linux</h2><p>x86-64, on the CPU or an NVIDIA GPU.</p><p class="actions"><a class="button" href="https://github.com/Traves-Theberge/llama.blood/archive/refs/heads/main.zip">Source code</a><a class="button quiet" href="../getting-started/#install-on-linux">Linux guide</a></p></div>
+    <div><h2>Windows</h2><p>Windows 10 and 11, through WSL.</p><p class="actions"><a class="button" href="https://github.com/Traves-Theberge/llama.blood/archive/refs/heads/main.zip">Source code</a><a class="button quiet" href="../getting-started/#install-on-windows">Windows guide</a></p></div>
+    <div><h2>Browser</h2><p>Nothing to install. For models of up to 1 GiB, on one thread.</p><p class="actions"><a class="button" href="../run/">Run a model</a><a class="button quiet" href="../#demo">Try the demo</a></p></div>
+  </div>
+  <p>Not available for macOS or ARM yet. You also need <a href="../models/">a model</a>.</p>
+</section>"##
+    page("../", "Download llama.blood", "Get llama.blood for Linux or Windows, or run a model in your browser.", "download", body)
+}
+
+/// A page made from Markdown, without a list of chapters.
+fn guide_page(this: Doc, html: str) -> str {
+    let body = fill(r##"<div class="plain"><article>
+{{html}}
+</article></div>"##, [("html", "$html")])
+    page("../", "${this.title} · llama.blood", this.about, "guide", body)
 }
 
 /// The searchable list of architectures. `kinds` is the table of examples, as HTML.
@@ -111,28 +249,52 @@ fn models_page(names: Vec<str>, formats: Vec<str>, kinds: str) -> str {
     let weights = ""
     for f in formats { weights.push("<li>$f</li>") }
     let body = fill(r##"<section class="plain">
-  <h1>Will it run your model?</h1>
-  <p>Type its name. If it isn't here, look for "architecture" on the model's Hugging Face page, and try that.</p>
+  <h1>Models</h1>
+  <p>llama.blood runs {{count}} architectures. A model's Hugging Face page names its architecture.</p>
   <label for="find">Find an architecture</label>
   <input id="find" type="search" placeholder="qwen3" autocomplete="off" spellcheck="false">
   <p id="found" role="status">{{count}} architectures</p>
   <ul class="names" id="names">{{items}}</ul>
   <h2>By kind</h2>
   {{kinds}}
-  <h2>Shrunken models</h2>
-  <p>The letters at the end of a model's file name, such as <code>Q4_K_M</code>, say how it was shrunk. These all work, also mixed in one file.</p>
+  <h2>Weight formats</h2>
+  <p>These can be mixed in one file, as in <code>Q4_K_M</code>.</p>
   <ul class="names">{{weights}}</ul>
   <p><a href="../docs/models/">Limits and GPU support</a></p>
 </section>"##, [("count", "${names.len()}"), ("items", items), ("kinds", "$kinds"), ("weights", weights)])
     page("../", "Models that llama.blood runs", "Search the ${names.len()} model architectures and the weight formats that llama.blood runs.", "models", body)
 }
 
+/// Runs a model from the visitor's disk. `tools/web/page.js` finds the parts by their ids.
+fn run_page() -> str {
+    let body = r##"<section class="plain">
+  <h1>Run your own model</h1>
+  <p>Choose a GGUF file of up to 1 GiB. The file and your prompt stay on this computer. It uses one thread, so small models work best.</p>
+  <form id="form">
+    <label>Model file <input id="file" type="file" accept=".gguf"></label>
+    <label>Prompt <textarea id="prompt" rows="3" required>Once upon a time</textarea></label>
+    <label class="check"><input id="chat" type="checkbox"> Send as a chat message, for models trained to chat</label>
+    <div class="pair">
+      <label>Tokens to predict <input id="max" type="number" min="1" max="1024" value="128" required></label>
+      <label>Temperature, from 0 to 5 <input id="temp" type="number" min="0" max="5" step="0.1" value="0.8" required></label>
+    </div>
+    <div class="actions"><button class="button" id="go" disabled>Generate</button><button class="button quiet" id="stop" type="button" disabled>Stop</button></div>
+  </form>
+  <progress id="bar" max="1" hidden aria-label="Reading the model"></progress>
+  <p id="status" role="status"></p>
+  <div id="output" role="region" aria-label="Reply"></div>
+</section>
+<script type="module" src="page.js"></script>"##
+    page("../", "Run your own model · llama.blood", "Run a GGUF model from your disk in this browser tab. Nothing is uploaded.", "run", body)
+}
+
 /// A page of documentation, with the list of all of them beside it.
 fn doc_page(docs: Vec<Doc>, this: Doc, html: str) -> str {
     let links = ""
     for d in docs {
+        if !d.slug.starts_with("docs/") { continue }
         let here = if d.slug == this.slug { " aria-current=\"page\"" } else { "" }
-        links.push("<li><a href=\"../${d.slug}/\"$here>${d.title}</a></li>")
+        links.push("<li><a href=\"../../${d.slug}/\"$here>${d.title}</a></li>")
     }
     let body = fill(r##"<div class="book">
 <nav class="chapters" aria-label="Documentation"><ul>{{links}}</ul></nav>

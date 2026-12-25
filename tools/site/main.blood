@@ -6,35 +6,42 @@ struct Doc { slug: str, title: str, source: str, about: str }
 
 fn doc(slug: str, title: str, source: str, about: str) -> Doc { Doc { slug: slug.clone(), title: title.clone(), source: source.clone(), about: about.clone() } }
 
+/// `slug` is the page's address. Those under `docs/` have a list of chapters beside them.
 fn all_docs() -> Vec<Doc> {
     [
-        doc("getting-started", "Getting started", "README.md", "Build llama.blood, ask a model a question, and start a server."),
-        doc("cli", "Command line", "tools/cli/README.md", "Chat, continue text, write JSON, and read images and audio from the command line."),
-        doc("server", "Server", "tools/server/README.md", "Let your own programs talk to a model on your computer."),
-        doc("models", "Models and limits", "docs/MODELS.md", "Which models llama.blood runs, on which hardware, and its limits."),
-        doc("changelog", "Changelog", "CHANGELOG.md", "What changed in llama.blood."),
+        doc("getting-started", "Getting started", "docs/GETTING_STARTED.md", "Install llama.blood on Linux or Windows, run a first model, and start a server."),
+        doc("docs/cli", "Command line", "tools/cli/README.md", "Usage and options of llama-blood-cli."),
+        doc("docs/server", "Server", "tools/server/README.md", "Usage, endpoints and options of llama-blood-server."),
+        doc("docs/models", "Models and limits", "docs/MODELS.md", "Supported models, weight formats, GPU support and limits."),
+        doc("docs/changelog", "Changelog", "CHANGELOG.md", "What changed in llama.blood."),
+        doc("vs-llama-cpp", "llama.blood vs llama.cpp", "tools/site/content/vs-llama-cpp.md", "How llama.blood and llama.cpp differ, and which to choose."),
+        doc("vs-ollama", "llama.blood vs Ollama", "tools/site/content/vs-ollama.md", "How llama.blood and Ollama differ, and which to choose."),
+        doc("vs-lm-studio", "llama.blood vs LM Studio", "tools/site/content/vs-lm-studio.md", "How llama.blood and LM Studio differ, and which to choose."),
+        doc("licensing", "Licensing", "LICENSE", "The MIT License of llama.blood."),
+        doc("privacy", "Privacy", "tools/site/content/privacy.md", "What llama.blood and this website do with your data."),
+        doc("disclaimer", "Disclaimer", "tools/site/content/disclaimer.md", "What llama.blood does and doesn't promise."),
     ]
 }
 
-/// Where a link in the Markdown file `source` leads on the site.
-fn link(docs: Vec<Doc>, source: str, target: str) -> str {
+/// Where a link in the Markdown file `source` leads on the site. `root` leads to the top of the site.
+fn link(docs: Vec<Doc>, root: str, source: str, target: str) -> str {
     if target.starts_with("#") || target.contains("://") || target.starts_with("mailto:") { return target.clone() }
     let cut = target.find("#") catch { _ => target.len() }
     let path: str = target[..cut].clone()
     let part: str = target[cut..].clone()
     let folder = std.path.parent(source) catch { _ => "" }
     let full = std.path.normalize(std.path.join(folder, path))
-    for d in docs { if d.source == full { return "../${d.slug}/$part" } }
+    for d in docs { if d.source == full { return "$root${d.slug}/$part" } }
     "$REPO/blob/main/$full$part"
 }
 
 /// Points every relative link in `html` somewhere that exists on the site.
-fn relink(docs: Vec<Doc>, source: str, html: str) -> str {
+fn relink(docs: Vec<Doc>, root: str, source: str, html: str) -> str {
     let parts = html.split("href=\"")
     let out = parts[0].clone()
     for i in 1..parts.len() {
         let end = parts[i].find("\"") catch { _ => 0 }
-        out.push("href=\"${link(docs, source, parts[i][..end].clone())}")
+        out.push("href=\"${link(docs, root, source, parts[i][..end].clone())}")
         out.push(parts[i][end..])
     }
     out
@@ -59,17 +66,19 @@ fn save(folder: str, html: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 fn write_site(repo: str, out: str) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
     let docs = all_docs()
-    let readme = std.sys.Fs.read_text("$repo/README.md")?
     let models = std.sys.Fs.read_text("$repo/docs/MODELS.md")?
     let names = quoted(between(models, "by their names in GGUF files</summary>", "</details>")?)
-    let steps = between(readme, "\n## Quick start\n", "\n## Documentation\n")?
-    let start = render(between(steps, "yet.\n", "\nTo use an NVIDIA GPU")?)
-    save(out, landing(start, names.len()))?
+    save(out, landing(names.len()))?
+    save("$out/download", download_page())?
+    save("$out/run", run_page())?
     let kinds = render(between(models, "can run.\n", "\n- **Weights:**")?)
     save("$out/models", models_page(names, quoted(between(models, "- **Weights:** ", "\n")?), kinds))?
     for d in docs {
-        let text = if d.slug == "getting-started" { "# Getting started\n$steps" } else { std.sys.Fs.read_text("$repo/${d.source}")? }
-        save("$out/docs/${d.slug}", doc_page(docs, d, relink(docs, d.source, render(text))))?
+        let raw = std.sys.Fs.read_text("$repo/${d.source}")?
+        let text = if d.slug == "licensing" { "# Licensing\n\nllama.blood is free software, under the MIT License. The parts that come from others are in the [third-party notices](THIRD_PARTY_NOTICES.md).\n\n```text\n$raw\n```\n" } else { raw.replace("{{count}}", "${names.len()}") }
+        let chapter = d.slug.starts_with("docs/")
+        let html = relink(docs, if chapter { "../../" } else { "../" }, d.source, render(text))
+        save("$out/${d.slug}", if chapter { doc_page(docs, d, html) } else { guide_page(d, html) })?
     }
 }
 

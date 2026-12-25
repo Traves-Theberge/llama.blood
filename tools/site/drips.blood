@@ -1,7 +1,8 @@
-/// Draws the blood that hangs from the edges of the page, as SVG. Every seed bleeds differently.
+/// The blood for browsers that don't run JavaScript: a still drawing as SVG, from the top of the page to the footer.
 namespace llama_blood_site
 
 /// A small random number generator, so that the same site is written every time.
+@derive(Copy)
 struct Dice { state: u64 }
 
 fn Dice.next(mut d: Dice, below: u64) -> u64 {
@@ -38,4 +39,36 @@ fn drips(seed: u64, most: u64) -> str {
     let height = most + 48
     let path = drip_path(seed, 2400, most)
     "<svg class=\"drips\" viewBox=\"0 0 2400 $height\" height=\"$height\" preserveAspectRatio=\"xMidYMin slice\" aria-hidden=\"true\"><path d=\"$path\"/></svg>"
+}
+
+/// How tall the pattern of `veins` is, and how much of it lies between two bends.
+const TILE: u64 = 1200
+const BEND: u64 = 150
+
+/// The outline of a run of blood around `x` that ends as it starts, so that copies of it join up.
+fn vein_path(seed: u64, x: u64, wide: u64) -> str {
+    let dice = Dice { state: seed * 6101 + 5 }
+    let bends: Vec<(u64, u64)> = []
+    for _i in 0..TILE / BEND { bends.push((x + dice.next(9), wide + dice.next(wide))) }
+    bends.push(bends[0])
+    let (first, half) = bends[0]
+    let d = "M${first - half} 0"
+    for i in 1..bends.len() {
+        let ((a, m), (b, n), y) = (bends[i - 1], bends[i], i * BEND)
+        d.push("C${a - m} ${y - 90} ${b - n} ${y - 60} ${b - n} $y")
+    }
+    d.push("H${first + half}")
+    for back in 1..bends.len() {
+        let i = bends.len() - back
+        let ((a, m), (b, n), y) = (bends[i - 1], bends[i], i * BEND)
+        d.push("C${b + n} ${y - 60} ${a + m} ${y - 90} ${a + m} ${y - BEND}")
+    }
+    d.push("Z")
+    d
+}
+
+/// Blood that runs down one side of the page, however long that is. The widest run is at the edge.
+fn veins(side: str, seed: u64) -> str {
+    let runs = "${vein_path(seed, 12, 3)}${vein_path(seed + 1, 50, 2)}${vein_path(seed + 2, 84, 4)}"
+    "<svg class=\"veins $side\" width=\"110\" height=\"100%\" aria-hidden=\"true\"><pattern id=\"$side\" width=\"110\" height=\"$TILE\" patternUnits=\"userSpaceOnUse\"><path d=\"$runs\"/></pattern><rect width=\"110\" height=\"100%\" fill=\"url(#$side)\"/></svg>"
 }

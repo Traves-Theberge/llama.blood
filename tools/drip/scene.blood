@@ -1,0 +1,187 @@
+/// A page with blood on it: its net, the time, and what has been thrown at it.
+namespace llama_blood_drip
+
+/// Largest size of a page in px, and of the drawn part of it in cells.
+const MOST_PAGE: f32 = 400000.0
+const MOST_CELLS: u64 = 2000000
+const MOST_BOXES: u64 = 4000
+const MOST_SPLATS: u64 = 120
+
+/// Time in the scene when it opens. It starts late, so that no train of beads has a beginning.
+const BEGIN: f32 = 2000.0
+
+/// How long it takes to melt from one way into another when the page changes, in seconds.
+const MELT: f32 = 0.7
+
+struct Scene {
+    seed: u32,
+    moment: Moment,
+    net: Net,
+    /// The way before the page changed, while it is melting away.
+    last: Net, melting: f32,
+    window: Window,
+    splats: Vec<Splat>, thrown: u32,
+    waters: Vec<Water>,
+    /// For the old way.
+    spare: Vec<f32>,
+}
+
+fn Scene.new(seed: u32) -> Scene {
+    Scene {
+        seed, moment: Moment { now: BEGIN, front: 1.0e9 }, net: blank(1.0, 1.0), last: blank(1.0, 1.0), melting: 0.0,
+        window: Window { top: 0.0, cell: 1.0, cols: 0, rows: 0 }, splats: [], thrown: 0, waters: [], spare: [],
+    }
+}
+
+fn blank(w: f32, h: f32) -> Net { Net { w, h, seed: 0, boxes: [], runs: [], strands: [], shelves: [], brims: [], sites: [], pools: [], pours: [] } }
+
+fn Net.draw(n: Net, w: Window, m: Moment, mut cells: [f32]) {
+    for cell in mut cells { cell = 0.0 }
+    for b in n.brims { b.draw(w, m, mut cells) }
+    let beads: [Vec<Bead>; 3] = [[], [], []]
+    for r in n.runs { r.draw(w, m, n.pools, mut beads, mut cells) }
+    for s in n.strands { s.draw(w, m, mut cells) }
+    for s in n.shelves { s.draw(w, m, mut cells) }
+    for s in n.sites { s.draw(w, m, mut cells) }
+}
+
+/// Moves the scene by `dt` seconds.
+fn Scene.step(mut s: Scene, dt: f32) {
+    let before = s.moment.now
+    s.moment.now += dt
+    if s.moment.front < 1.0e6 { s.moment.front += dt * (9.0 + 0.6 * s.moment.front) }
+    s.melting = (s.melting - dt / MELT).max(0.0)
+    let left: Vec<Splat> = []
+    for i in 0..s.splats.len() {
+        let one = s.splats[i]
+        if one.step(dt) { left.push(one) }
+    }
+    s.splats = move left
+
+    let now = s.moment.now
+    for i in 0..s.waters.len() {
+        let pool = s.net.pools[i]
+        if pool.y > s.window.bottom() || pool.y + pool.h < s.window.top { continue }
+        for p in s.net.pours {
+            if p.pool != i || p.due > s.moment.front { continue }
+            // It never pours in evenly.
+            let push = 0.5 + 0.5 * drift(mix(s.seed, p.x.to_u32()), now * 2.7)
+            s.waters[i].push(p.x, 5.0, p.r * 1.3, push * push * p.r * dt * 11.0)
+        }
+        for d in s.net.sites {
+            if d.wet && d.land >= pool.y && d.land < pool.y + pool.h && d.due < s.moment.front && d.hit(now, now - before) {
+                s.waters[i].push(d.x, (d.land - pool.y) * 5.0, d.r * 1.9, d.r * 0.95)
+            }
+        }
+        s.waters[i].step(dt)
+    }
+}
+
+fn Scene.draw(mut s: Scene, mut cells: [f32]) {
+    let (w, m) = (s.window, s.moment)
+    s.net.draw(w, m, mut cells)
+    if s.melting > 0.0 && s.spare.len() == cells.len() {
+        s.last.draw(w, m, mut s.spare)
+        let part = ease(s.melting)
+        for i in 0..cells.len() { cells[i] += (s.spare[i] - cells[i]) * part }
+    }
+    for p in s.splats { p.draw(w, mut cells) }
+}
+
+/// What doesn't move: dry tracks in the first number, and how much text is near in the second, from 0 to 1.
+fn Scene.draw_still(s: Scene, mut cells: [f32]) {
+    let w = s.window
+    for cell in mut cells { cell = 0.0 }
+    for r in s.net.runs { r.stain(w, mut cells) }
+    for t in s.net.strands { t.stain(w, mut cells) }
+    for p in s.net.pools {
+        // Pools have stood a little higher before.
+        for i in 0..w.cols {
+            let x = (i.to_f32() + 0.5) * w.cell
+            band(mut cells, w, i, p.y, 6.0 + 3.5 * drift(s.seed, x / 61.0) + 2.0 * drift(s.seed, x / 13.0 + 800.0), 4.0, 0.0, 5.0)
+        }
+    }
+    for b in s.net.boxes {
+        if b.kind != Kind.Text { continue }
+        let (top, bottom) = w.rows_between(b.y - 14.0, b.y + b.h + 14.0)
+        let (left, right) = w.cols_between(b.x - 16.0, b.x + b.w + 16.0)
+        for j in top..bottom {
+            let y = w.top + (j.to_f32() + 0.5) * w.cell
+            let down = (b.y - y).max(y - b.y - b.h).max(0.0)
+            for i in left..right {
+                let x = (i.to_f32() + 0.5) * w.cell
+                let across = (b.x - x).max(x - b.x - b.w).max(0.0)
+                let near = 1.0 - ((down * down + across * across).sqrt() - 3.0) / 11.0
+                let at = (j * w.cols + i) * 2 + 1
+                cells[at] = cells[at].max(near.max(0.0).min(1.0))
+            }
+        }
+    }
+}
+
+/// Finds the way of the blood down a page of `w` by `h` px, as `layout` in `drip.blood` explains.
+/// Returns whether the numbers made sense.
+fn Scene.layout(mut s: Scene, w: f32, h: f32, boxes: [f32]) -> bool {
+    if !(w >= 1.0 && h >= 1.0 && w <= MOST_PAGE && h <= MOST_PAGE) || boxes.len() % 5 != 0 || boxes.len() / 5 > MOST_BOXES { return false }
+    let list: Vec<Box> = []
+    for i in 0..boxes.len() / 5 {
+        let kind = match boxes[i * 5 + 4].to_u32() { 0 => Kind.Text, 1 => Kind.Ledge, 2 => Kind.Pool, 3 => Kind.Tip, 4 => Kind.Picture, _ => { return false } }
+        for k in 0..4 { if !(boxes[i * 5 + k].abs() <= MOST_PAGE) { return false } }
+        list.push(Box { x: boxes[i * 5], y: boxes[i * 5 + 1], w: boxes[i * 5 + 2].max(0.0), h: boxes[i * 5 + 3].max(0.0), kind })
+    }
+    let net = Net.new(w, h, list, s.seed)
+    let old = std.mem.replace(mut s.net, move net)
+    if old.runs.len() > 0 && old.w == w {
+        s.last = move old
+        s.melting = 1.0
+    } else { s.waters.clear() }
+    s.waters.truncate(s.net.pools.len())
+    while s.waters.len() < s.net.pools.len() { s.waters.push(Water.new(w)) }
+    true
+}
+
+/// Chooses the part of the page to draw, and fills `out` with what doesn't move in it.
+fn Scene.look(mut s: Scene, top: f32, cell: f32, cols: u32, rows: u32, mut out: [f32]) -> bool {
+    let cells = cols.to_u64() * rows.to_u64()
+    if !(cell >= 1.0 && cell <= 64.0 && top.abs() <= MOST_PAGE) || cells == 0 || cells > MOST_CELLS || out.len() != cells * 2 { return false }
+    s.window = Window { top, cell, cols: cols.to_u64(), rows: rows.to_u64() }
+    if s.spare.len() != out.len() { s.spare = Vec.filled(out.len(), 0.0) }
+    s.draw_still(mut out)
+    true
+}
+
+/// Throws blood at a point: one large drop, and smaller ones that fly the way of (`vx`, `vy`).
+fn Scene.throw(mut s: Scene, x: f32, y: f32, vx: f32, vy: f32, count: u32) {
+    if !(x.abs() <= MOST_PAGE && y.abs() <= MOST_PAGE && vx.abs() <= MOST_PAGE && vy.abs() <= MOST_PAGE) { return }
+    for i in 0..std.num.min(count, 24) {
+        s.thrown = (s.thrown + 1) % 1000000
+        let seed = mix(mix(s.seed, 77), s.thrown)
+        let (turn, reach) = (roll(seed, 1), roll(seed, 2))
+        let far = reach * reach * 90.0
+        let heavy = if count > 9 { 1.7 } else { 1.0 }
+        let wide = if i == 0 { pick(seed, 3, 6.0, 11.0) * heavy } else { pick(seed, 3, 1.4, 5.4) * (1.2 - reach) }
+        let (to_x, to_y) = (x + swing(turn + 0.25) * far + vx * reach, y + swing(turn) * far + vy * reach)
+        if s.splats.len() >= MOST_SPLATS { s.splats.drop_front(1) }
+        s.splats.push(Splat { x: to_x, y: to_y, top: to_y, wide, r: wide * 0.62, fall: 0.0, age: 0.0, hold: pick(seed, 4, 0.15, 2.0), seed })
+    }
+}
+
+/// Moves the scene by `steps` times `dt` seconds, then fills `out` with the blood in the window.
+fn Scene.frame(mut s: Scene, dt: f32, steps: u32, mut out: [f32]) -> bool {
+    if out.len() == 0 || out.len() != s.window.cols * s.window.rows * 2 { return false }
+    for _i in 0..steps { s.step(dt.max(0.0).min(0.05)) }
+    s.draw(mut out)
+    true
+}
+
+/// Moves the scene, then paints the window as RGBA.
+fn Scene.paint(mut s: Scene, dt: f32, steps: u32, mut out: [u8]) -> bool {
+    let count = s.window.cols * s.window.rows
+    if count == 0 || out.len() != count * 4 { return false }
+    let cells: Vec<f32> = Vec.filled(count * 2, 0.0)
+    let still: Vec<f32> = Vec.filled(count * 2, 0.0)
+    let _ = s.frame(dt, steps, mut cells)
+    s.draw_still(mut still)
+    paint(s.window, s.net.pools, cells, still, mut out)
+    true
+}

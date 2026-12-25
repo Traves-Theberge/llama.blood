@@ -29,16 +29,16 @@ Other architectures and weight formats are refused with an error.
 
 ## Limits
 
-- Most architectures were checked with tiny random models, which run the same code as the real ones. The full-size models that were checked are in the [table below](#checked-against-llamacpp).
-- Of most models that read pictures, only the language part works. Video isn't supported.
-- Models that speak give the same numbers as llama.cpp, but nothing here turns them into sound files yet.
-- There is no speculative decoding yet.
+- Most architectures have only been tested with tiny random models. See [which full-size models were tested](#checked-against-llamacpp).
+- Most vision models run as text only. Video isn't supported.
+- Text-to-speech models run, but can't write sound files yet.
+- No speculative decoding yet.
 
 ## On a GPU
 
-Add `--gpu-layers 99` to the command line or the server. It runs as many layers as fit in the GPU's memory, and gives the same bits as the CPU. You only need NVIDIA's driver, on 64-bit Linux or WSL: `llama.blood` writes the GPU programs itself.
+Add `--gpu-layers 99` to the command line or the server. It runs as many layers as fit in the GPU's memory. You need an NVIDIA GPU and driver, on 64-bit Linux or WSL. The CUDA toolkit isn't needed.
 
-It helps with long prompts and larger models. On a laptop RTX 5070 limited to 30 W, Llama 3.2 1B (`Q4_K_M`) read prompts about 7 times as fast as on 8 CPU threads, and generated about twice as fast. SmolLM2 135M generated faster on the CPU.
+On a laptop RTX 5070 limited to 30 W, Llama 3.2 1B (`Q4_K_M`) read prompts about 7 times as fast as on 8 CPU threads, and generated about twice as fast. SmolLM2 135M generated faster on the CPU.
 
 Every weight format works. Most ordinary transformers do too, as do the layers of image and audio models. Models with recurrent layers, encoders, text diffusion and many of the newest architectures run on the CPU only.
 
