@@ -1,6 +1,6 @@
-/// The sparse attention of DeepSeek 3.2, GLM 5, dots 3 and Mistral Large 4: a small index of its own finds the tokens that a layer looks at.
+/// The sparse attention of DeepSeek 3.2, GLM 5, dots 3, Mistral Large 4 and Kimi K3.1: a small index of its own finds the tokens that a layer looks at.
 ///
-/// Follows llama.cpp's `src/models/deepseek32.cpp`, `glm-dsa.cpp`, `dots3note.cpp` and `mistral-large4.cpp`.
+/// Follows llama.cpp's `src/models/deepseek32.cpp`, `glm-dsa.cpp`, `dots3note.cpp`, `mistral-large4.cpp` and `kimi-k31.cpp`.
 namespace bllama.model
 
 /// The sizes of the index.
@@ -17,7 +17,7 @@ pub struct Index {
     divides: bool,
     /// What keeps the norm of keys from dividing by 0.
     eps: f32,
-    /// A Hadamard matrix, which queries and keys are multiplied by. That spreads out what is in a few numbers of a vector.
+    /// Empty, or a Hadamard matrix, which queries and keys are multiplied by. That spreads out what is in a few numbers of a vector.
     spread: Vec<f32>,
 }
 
@@ -56,9 +56,11 @@ struct Asked { queries: Vec<f32>, keys: Vec<f32>, shares: Vec<f32> }
 fn read_index(file: [u8], k: Keys, layers: u64, train_ctx: u64, turned: u64) -> Index fails { ModelError } {
     let (heads, size, most) = (k.size(file, "attention.indexer.head_count")?, k.size(file, "attention.indexer.key_length")?, k.size(file, "attention.indexer.top_k")?)
     // llama.cpp crashes with other sizes.
-    if size < 64 || size & (size - 1) != 0 || size > 4096 || turned > size || heads * size > MAX_SIZE { fail .Unsupported }
+    let plain = k.kind == "kimi-k31"
+    if plain { if heads * size > MAX_SIZE { fail .Unsupported } }
+    else if size < 64 || size & (size - 1) != 0 || size > 4096 || turned > size || heads * size > MAX_SIZE { fail .Unsupported }
     let owns: Vec<bool> = Vec.filled(layers, true)
-    if k.kind == "glm-dsa" || k.kind == "mistral-large4" || k.kind == "dots3note" {
+    if k.kind == "glm-dsa" || k.kind == "mistral-large4" || k.kind == "dots3note" || plain {
         if k.has(file, "attention.indexer.types") {
             let unused = (gguf.get_u32(file, k.name("nextn_predict_layers")) ?? 0).to_u64()
             let .Some(list) = gguf.get_array_info(file, k.name("attention.indexer.types")) else { fail .Unsupported }
@@ -68,12 +70,16 @@ fn read_index(file: [u8], k: Keys, layers: u64, train_ctx: u64, turned: u64) -> 
         // The first files of GLM 5.2 don't say it.
         else if k.kind == "dots3note" { fail .MissingKey }
         else if k.kind == "glm-dsa" && train_ctx >= 1048576 { for l in 0..layers { owns[l] = l < 78 && (l < 2 || (l - 2) % 4 == 0) } }
-        if !owns[0] && k.kind != "dots3note" { fail .Unsupported }
+        if !owns[0] && k.kind != "dots3note" && !plain { fail .Unsupported }
     }
     let eps = if k.kind == "glm-dsa" { 0.0f32 } else { 1.0e-6 }
     if k.kind == "mistral-large4" {
         if !k.has(file, "attention.layer_norm_epsilon") { fail .MissingKey }
         eps = k.float(file, "attention.layer_norm_epsilon", 0.0)
+    }
+    if plain {
+        eps = k.float(file, "attention.layer_norm_epsilon", 0.00001)
+        return Index { heads, size, most, owns, split: false, divides: false, eps, spread: [] }
     }
     let spread = zeros(size * size)
     spread[0] = (1.0f64 / std.f32.sqrt(size.to_f32()).to_f64()).to_f32()
@@ -127,6 +133,7 @@ fn Index.kept(x: Index, l: u64) -> u64 { if x.owns[l] { x.size } else { 0 } }
 
 /// Multiplies each vector in `v` by the Hadamard matrix. See `product` for `many`.
 fn Index.spread_all(x: Index, mut v: [f32], many: bool) {
+    if x.spread.is_empty() { return }
     let out = zeros(x.size)
     for i in 0..v.len() / x.size {
         for r in 0..x.size { out[r] = product(x.spread[r * x.size..(r + 1) * x.size], v[i * x.size..(i + 1) * x.size], x.size, many) }

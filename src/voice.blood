@@ -1,0 +1,266 @@
+/// The decoder of WavTokenizer, which turns the codes that a speaking model writes into what a sound is made from. It has convolutions
+/// instead of attention, but for one layer, and reads all codes at once.
+///
+/// Follows llama.cpp's `src/models/wavtokenizer-dec.cpp`, and `ggml_conv_1d`, `ggml_conv_1d_dw` and `ggml_compute_forward_group_norm_f32`.
+namespace bllama.model
+
+/// Codes that the first convolution and those of single channels read for each one.
+const VOICE_KERNEL: u64 = 7
+
+/// A convolution over a token and its neighbours, for all channels together.
+struct Reader {
+    kernel: u64,
+    width: u64,
+    weights: Vec<f32>,
+    bias: Vec<f32>,
+}
+
+/// Weights and what is added, for each channel.
+struct Level { weights: Vec<f32>, bias: Vec<f32> }
+
+/// Two convolutions, each after a norm.
+struct Resnet { first: (Level, Reader), second: (Level, Reader) }
+
+/// One layer after those: a convolution for each channel and a network.
+struct Sweep {
+    taps: Reader,
+    norm: Norm,
+    up: bllama.weights.Matrix,
+    up_bias: gguf.Span,
+    down: bllama.weights.Matrix,
+    down_bias: gguf.Span,
+    gamma: Vec<f32>,
+}
+
+pub struct Voice {
+    width: u64,
+    groups: u64,
+    group_eps: f32,
+    first: Reader,
+    /// In the order of the file's layers 0, 1, 3 and 4.
+    resnets: Vec<Resnet>,
+    /// The norm of layer 2, and what makes queries, keys, values and its result.
+    looks: Option<(Level, [Reader; 4])>,
+    last: Option<Level>,
+    norm: Norm,
+    sweeps: Vec<Sweep>,
+    end_norm: Norm,
+    output: bllama.weights.Matrix,
+    output_bias: gguf.Span,
+}
+
+/// A row of `width` numbers whose tensor has a first dimension of 1.
+fn read_channels(file: [u8], info: gguf.Info, name: str, width: u64) -> Vec<f32> fails { ModelError } {
+    read_numbers(file, .Some(bllama.weights.norms(file, info, name, 1, width)?))
+}
+
+fn read_group_norm(file: [u8], info: gguf.Info, name: str, width: u64) -> Level fails { ModelError } {
+    Level { weights: read_channels(file, info, "$name.weight", width)?, bias: read_channels(file, info, "$name.bias", width)? }
+}
+
+fn read_reader(file: [u8], info: gguf.Info, name: str, kernel: u64, from: u64, to: u64) -> Reader fails { ModelError } {
+    let .Some(t) = gguf.find_tensor(file, info, "$name.weight") else { fail .MissingTensor }
+    if t.dims[0] != kernel || t.dims[1] != from || t.dims[2] != to || t.dims[3] != 1 { fail .BadShape }
+    if t.elem_type != bllama.quant.F32 && t.elem_type != bllama.quant.F16 { fail .Unsupported }
+    let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
+    let weights = zeros(kernel * from * to)
+    bllama.quant.decode_row(t.elem_type, bllama.weights.bytes(file, span), mut weights)
+    Reader { kernel, width: to, weights, bias: read_channels(file, info, "$name.bias", to)? }
+}
+
+fn read_voice(file: [u8], info: gguf.Info, k: Keys, c: Config) -> Voice fails { ModelError } {
+    let (width, parts, sweeps) = (k.size(file, "posnet.embedding_length")?, k.numbers(file, "posnet.block_count", 1)?[0], k.numbers(file, "convnext.block_count", 1)?[0])
+    let (groups, blocks) = (k.size(file, "attention.group_norm_groups")?, k.size(file, "block_count")?)
+    let .Some(group_eps) = gguf.get_f32(file, k.name("attention.group_norm_epsilon")) else { fail .MissingKey }
+    // llama.cpp ends with a failed assertion otherwise.
+    if k.size(file, "convnext.embedding_length")? != width || parts > 6 || parts > blocks || sweeps > blocks || sweeps > info.tensor_count { fail .Unsupported }
+    let hidden = k.size(file, "feed_forward_length")?
+    let resnets: Vec<Resnet> = []
+    for p in [0u64, 1, 3, 4] {
+        if p >= parts { continue }
+        resnets.push(Resnet {
+            first: (read_group_norm(file, info, "posnet.$p.norm1", width)?, read_reader(file, info, "posnet.$p.conv1", 3, width, width)?),
+            second: (read_group_norm(file, info, "posnet.$p.norm2", width)?, read_reader(file, info, "posnet.$p.conv2", 3, width, width)?),
+        })
+    }
+    let looks: Option<(Level, [Reader; 4])> = .None
+    if parts > 2 {
+        looks = .Some((read_group_norm(file, info, "posnet.2.attn_norm", width)?, [
+            read_reader(file, info, "posnet.2.attn_q", 1, width, width)?, read_reader(file, info, "posnet.2.attn_k", 1, width, width)?,
+            read_reader(file, info, "posnet.2.attn_v", 1, width, width)?, read_reader(file, info, "posnet.2.attn_output", 1, width, width)?,
+        ]))
+    }
+    let last: Option<Level> = .None
+    if parts > 5 { last = .Some(read_group_norm(file, info, "posnet.5.attn_norm", width)?) }
+    let layers: Vec<Sweep> = []
+    for l in 0..sweeps {
+        let b = "convnext.$l"
+        layers.push(Sweep {
+            taps: read_reader(file, info, "$b.dw", VOICE_KERNEL, 1, width)?,
+            norm: read_both(file, info, c, "$b.norm", width)?,
+            up: bllama.weights.matrix(file, info, "$b.pw1.weight", width, hidden)?,
+            up_bias: bllama.weights.norm(file, info, "$b.pw1.bias", hidden)?,
+            down: bllama.weights.matrix(file, info, "$b.pw2.weight", hidden, width)?,
+            down_bias: bllama.weights.norm(file, info, "$b.pw2.bias", width)?,
+            gamma: read_numbers(file, .Some(bllama.weights.norm(file, info, "$b.gamma.weight", width)?)),
+        })
+    }
+    Voice {
+        width, groups, group_eps,
+        first: read_reader(file, info, "conv1d", VOICE_KERNEL, c.dim, width)?,
+        resnets, looks, last,
+        norm: read_both(file, info, c, "token_embd_norm", width)?,
+        sweeps: layers,
+        end_norm: read_both(file, info, c, "output_norm", width)?,
+        output: bllama.weights.matrix(file, info, "output.weight", width, c.out_dim)?,
+        output_bias: bllama.weights.norm(file, info, "output.bias", c.out_dim)?,
+    }
+}
+
+/// A norm whose bias can't be left out.
+fn read_both(file: [u8], info: gguf.Info, c: Config, name: str, len: u64) -> Norm fails { ModelError } {
+    Norm { bias: .Some(bllama.weights.norm(file, info, "$name.bias", len)?), ..read_norm(file, info, c, name, len)? }
+}
+
+/// Runs the convolution over all `n` vectors of `x`.
+fn Reader.read(r: Reader, x: [f32], n: u64) -> Vec<f32> {
+    let (from, side) = (x.len() / n, r.kernel / 2)
+    let cols = from * r.kernel
+    let out = zeros(n * r.width)
+    let near = zeros(cols)
+    // ggml rounds what the convolution reads to F16, but not the weights.
+    let halves = Vec.filled(cols * 2, 0u8)
+    for i in 0..n {
+        for k in 0..r.kernel {
+            let at = i + k
+            let beyond = at < side || at - side >= n
+            for d in 0..from {
+                let half = if beyond { 0.0f32.to_f16() } else { x[(at - side) * from + d].to_f16() }
+                let (bits, own) = (half.to_bits(), d * r.kernel + k)
+                halves[own * 2] = (bits & 255).to_u8()
+                halves[own * 2 + 1] = (bits >> 8).to_u8()
+                near[own] = half.to_f32()
+            }
+        }
+        let to = i * r.width
+        // Tokens are the rows of ggml's product, and it only takes its faster way for groups of 4.
+        for w in 0..r.width {
+            let row = r.weights[w * cols..(w + 1) * cols]
+            out[to + w] = (if n % 4 == 0 && r.width > 1 { bllama.vision.dot_single(row, near) } else { bllama.quant.dot_f16(halves, row) }) + r.bias[w]
+        }
+    }
+    out
+}
+
+/// Normalizes groups of channels, each over all tokens.
+fn Voice.level(v: Voice, l: Level, mut x: [f32], n: u64) {
+    let each = (v.width + v.groups - 1) / v.groups
+    let start: u64 = 0
+    while start < v.width {
+        let end = std.num.min(start + each, v.width)
+        let count = (n * (end - start)).to_f64()
+        let sum: f64 = 0.0
+        for d in start..end {
+            let part: f64 = 0.0
+            for i in 0..n { part += x[i * v.width + d].to_f64() }
+            sum += part
+        }
+        let mean = (sum / count).to_f32()
+        let squares: f64 = 0.0
+        for d in start..end {
+            let part: f64 = 0.0
+            for i in 0..n {
+                let at = i * v.width + d
+                x[at] -= mean
+                part += (x[at] * x[at]).to_f64()
+            }
+            squares += part
+        }
+        let by = 1.0f32 / std.f32.sqrt((squares / count).to_f32() + v.group_eps)
+        for i in 0..n { for d in start..end { x[i * v.width + d] = x[i * v.width + d] * by * l.weights[d] + l.bias[d] } }
+        start = end
+    }
+}
+
+/// Runs a norm, SiLU and a convolution.
+fn Voice.step(v: Voice, l: Level, r: Reader, move x: Vec<f32>, n: u64) -> Vec<f32> {
+    v.level(l, mut x, n)
+    for value in mut x { value = 1.0f32 / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - value)) * value }
+    r.read(x, n)
+}
+
+/// Adds what every token finds in all of them.
+fn Voice.look(v: Voice, l: Level, readers: [Reader], mut x: Vec<f32>, n: u64) {
+    let wide = v.width
+    let read = x.clone()
+    v.level(l, mut read, n)
+    let (q, k, seen) = (readers[0].read(read, n), readers[1].read(read, n), readers[2].read(read, n))
+    // The values of each channel, one token after another.
+    let values = zeros(n * wide)
+    for i in 0..n { for d in 0..wide { values[d * n + i] = seen[i * wide + d] } }
+    let (single, by) = (n % 4 == 0 && n > 1, 1.0f32 / std.f32.sqrt(wide.to_f32()))
+    let found = zeros(n * wide)
+    let scores = zeros(n)
+    for i in 0..n {
+        let query = q[i * wide..(i + 1) * wide]
+        for j in 0..n {
+            let key = k[j * wide..(j + 1) * wide]
+            scores[j] = (if single { bllama.vision.dot_single(key, query) } else { bllama.backend.dot(key, query) }) * by
+        }
+        bllama.backend.softmax(mut scores, false)
+        for d in 0..wide {
+            let row = values[d * n..(d + 1) * n]
+            found[i * wide + d] = if single && wide > 1 { bllama.vision.dot_single(scores, row) } else { bllama.backend.dot(scores, row) }
+        }
+    }
+    let said = readers[3].read(found, n)
+    for i in 0..x.len() { x[i] = said[i] + x[i] }
+}
+
+/// Adds the results of one of the last layers.
+fn Sweep.run(s: Sweep, file: [u8], mut x: Vec<f32>, n: u64, c: Config) needs { bllama.backend.ComputeBackend } {
+    let (wide, side) = (x.len() / n, VOICE_KERNEL / 2)
+    let mixed = zeros(n * wide)
+    for i in 0..n {
+        for d in 0..wide {
+            let sum: f64 = 0.0
+            for k in 0..VOICE_KERNEL {
+                let at = i + k
+                if at < side || at - side >= n { continue }
+                sum += (x[(at - side) * wide + d].to_f16().to_f32() * s.taps.weights[d * VOICE_KERNEL + k]).to_f64()
+            }
+            mixed[i * wide + d] = sum.to_f32() + s.taps.bias[d]
+        }
+    }
+    normalize_all(mut mixed, file, .Some(s.norm), c, wide)
+    let up = times(file, s.up, mixed, n, n > 1)
+    let hidden = up.len() / n
+    for i in 0..n { add_bias(mut up.slice_mut(i * hidden, (i + 1) * hidden), file, .Some(s.up_bias)) }
+    bllama.backend.gelu(mut up, c.gelu)
+    let said = times(file, s.down, up, n, n > 1)
+    for i in 0..n {
+        add_bias(mut said.slice_mut(i * wide, (i + 1) * wide), file, .Some(s.down_bias))
+        for d in 0..wide { x[i * wide + d] = said[i * wide + d] * s.gamma[d] + x[i * wide + d] }
+    }
+}
+
+/// What the sound is made from, for each of the vectors of all codes.
+fn Voice.speak(v: Voice, file: [u8], codes: [f32], c: Config) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+    let n = codes.len() / c.dim
+    let x = v.first.read(codes, n)
+    for p in 0..=v.resnets.len() {
+        if p == 2 && v.looks is .Some(looks) { v.look(looks.0, looks.1, mut x, n) }
+        if p == v.resnets.len() { break }
+        let r = v.resnets[p]
+        let once = v.step(r.first.0, r.first.1, x.clone(), n)
+        let twice = v.step(r.second.0, r.second.1, once, n)
+        for i in 0..x.len() { x[i] = twice[i] + x[i] }
+    }
+    if v.last is .Some(l) { v.level(l, mut x, n) }
+    normalize_all(mut x, file, .Some(v.norm), c, v.width)
+    for s in v.sweeps { s.run(file, mut x, n, c) }
+    normalize_all(mut x, file, .Some(v.end_norm), c, v.width)
+    let out = times(file, v.output, x, n, n > 1)
+    for i in 0..n { add_bias(mut out.slice_mut(i * c.out_dim, (i + 1) * c.out_dim), file, .Some(v.output_bias)) }
+    out
+}

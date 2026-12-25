@@ -1,0 +1,134 @@
+/// Models with many small adapters inside. Some tokens each stand for an adapter, which changes every matrix product from there on.
+///
+/// Follows llama.cpp's `src/models/granite-switch.cpp`. An attention head that only looks for those tokens finds which adapter a token uses.
+/// Its keys and values have one number each and are in the cache after those of the layers, so that they move with the tokens.
+namespace bllama.model
+
+/// Most adapters, and most numbers between the two matrices of one: as in llama.cpp.
+const MOST: u64 = 4096
+
+pub struct Switches {
+    /// Adapters, with number 0 for none.
+    count: u64,
+    rank: u64,
+    /// How strongly the head looks at the tokens that stand for adapters.
+    gain: f32,
+    /// Those tokens, and the ones whose vectors they have. The number of an adapter is its place here and 1 more.
+    tokens: Vec<u32>,
+    instead: Vec<u32>,
+}
+
+fn read_ids(file: [u8], k: Keys, name: str, count: u64) -> Vec<u32> fails { ModelError } {
+    let ids: Vec<u32> = []
+    for id in k.numbers(file, name, count)? {
+        if id > std.u32.MAX.to_u64() { fail .Unsupported }
+        ids.push(id.to_u32())
+    }
+    ids
+}
+
+fn read_switches(file: [u8], k: Keys, vocab: u64) -> Switches fails { ModelError } {
+    let (count, rank) = (k.size(file, "adapters.count")?, k.size(file, "adapters.lora_rank")?)
+    if count == 0 || count > MOST || rank == 0 || rank > MOST { fail .Unsupported }
+    let gain = k.float(file, "adapters.router_gain", 15.0)
+    if !gain.is_finite() { fail .Unsupported }
+    let instead = read_ids(file, k, "adapters.token_ids_substitute", count)?
+    for id in instead { if id.to_u64() >= vocab { fail .UnknownToken } }
+    Switches { count: count + 1, rank, gain, tokens: read_ids(file, k, "adapters.token_ids_activate", count)?, instead }
+}
+
+/// The number of the adapter that `token` stands for, or 0. If there are several, llama.cpp takes the last.
+fn Switches.find(s: Switches, token: u32) -> u64 {
+    for i in 0..s.tokens.len() {
+        let at = s.tokens.len() - 1 - i
+        if s.tokens[at] == token { return at + 1 }
+    }
+    0
+}
+
+/// The token whose vector `token` has.
+fn Switches.stand_in(s: Switches, token: u32) -> u32 {
+    let at = s.find(token)
+    if at == 0 { token } else { s.instead[at - 1] }
+}
+
+/// The two small matrices that change what a large one gives, for all adapters.
+pub struct Pair { shrink: bllama.weights.Matrix, grow: bllama.weights.Matrix, cols: u64, rows: u64 }
+
+fn read_pair(file: [u8], info: gguf.Info, s: Switches, name: str, cols: u64, rows: u64) -> Pair fails { ModelError } {
+    Pair {
+        shrink: bllama.weights.stack(file, info, "$name.lora_a", cols, s.rank, s.count)?,
+        grow: bllama.weights.stack(file, info, "$name.lora_b", s.rank, rows, s.count)?,
+        cols, rows,
+    }
+}
+
+/// The pairs of a layer.
+pub struct Adapters { q: Pair, k: Pair, v: Pair, out: Pair, gate: Pair, up: Pair, down: Pair }
+
+fn read_adapters(file: [u8], info: gguf.Info, c: Config, s: Switches, size: Sizes, l: u64) -> Adapters fails { ModelError } {
+    let (inner, kv_dim) = (size.heads * size.head_dim, size.kv_heads * size.head_dim)
+    Adapters {
+        q: read_pair(file, info, s, "blk.$l.attn_q", c.dim, inner)?,
+        k: read_pair(file, info, s, "blk.$l.attn_k", c.dim, kv_dim)?,
+        v: read_pair(file, info, s, "blk.$l.attn_v", c.dim, kv_dim)?,
+        out: read_pair(file, info, s, "blk.$l.attn_output", inner, c.dim)?,
+        gate: read_pair(file, info, s, "blk.$l.ffn_gate", c.dim, size.hidden)?,
+        up: read_pair(file, info, s, "blk.$l.ffn_up", c.dim, size.hidden)?,
+        down: read_pair(file, info, s, "blk.$l.ffn_down", size.hidden, c.dim)?,
+    }
+}
+
+/// What the adapter of each token in `slots` adds to the product of a large matrix with `x`.
+fn Pair.changes(
+    p: Pair, slots: [u64], rank: u64, x: [f32], mut scratch: Vec<bllama.quant.Activations>,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) -> Vec<f32> {
+    let all = zeros(slots.len() * p.rows)
+    let short = zeros(rank)
+    for i in 0..slots.len() {
+        multiply(mut short, mut scratch, p.shrink.rows(slots[i] * rank, rank), x[i * p.cols..(i + 1) * p.cols], 1)
+        multiply(mut all.slice_mut(i * p.rows, (i + 1) * p.rows), mut scratch, p.grow.rows(slots[i] * p.rows, p.rows), short, 1)
+    }
+    all
+}
+
+/// Finds the adapter of each token in the groups.
+fn Switches.choose(s: Switches, mut groups: [Group], mut cache: bllama.backend.HeadCache, tokens: [u32], sight: Sight) {
+    for i in 0..tokens.len() {
+        let slot = s.find(tokens[i])
+        cache.keys[sight.places[i]] = if slot == 0 { -s.gain } else { s.gain }
+        cache.values[sight.places[i]] = slot.to_f32()
+    }
+    let heads = bllama.backend.Heads { count: 1, kv_count: 1, dim: 1, value_dim: 1, scale: 1.0, cap: 0.0, squeeze: 0.0, tilt: 0.0 }
+    for g in mut groups {
+        g.slots.clear()
+        for i in 0..g.count {
+            let found = zeros(1)
+            let scores: Vec<f32> = []
+            bllama.backend.attend_shared(mut found, mut scores, [1.0f32], cache, heads, [], 0, sight.reach[g.first + i])
+            // Halves are rounded up, away from 0.
+            let near = std.f32.min(std.f32.max(found[0], 0.0), (s.count - 1).to_f32())
+            let whole = std.f32.floor(near)
+            g.slots.push(whole.to_u64() + (if near - whole >= 0.5 { 1 } else { 0 }))
+        }
+    }
+}
+
+/// `Group.feed` with adapters.
+fn Group.feed_changed(
+    mut g: Group, w: Network, a: Adapters, rank: u64, c: Config,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let n = g.count
+    let .Some(gate) = w.gate else { return }
+    resize(mut g.gate, n * w.hidden)
+    resize(mut g.up, n * w.hidden)
+    multiply(mut g.gate, mut g.scratch, gate, g.normed, n)
+    multiply(mut g.up, mut g.scratch, w.up, g.normed, n)
+    add_all(mut g.gate, a.gate.changes(g.slots, rank, g.normed, mut g.scratch, multiply))
+    add_all(mut g.up, a.up.changes(g.slots, rank, g.normed, mut g.scratch, multiply))
+    g.open_gates(n, w.hidden, c, 0.0)
+    multiply(mut g.projected, mut g.scratch, w.down, g.gate, n)
+    add_all(mut g.projected, a.down.changes(g.slots, rank, g.gate, mut g.scratch, multiply))
+}

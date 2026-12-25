@@ -1,0 +1,56 @@
+/// Layers that don't add their results to a token's vector. Every result is kept, and each part of a layer reads a mixture of them all,
+/// weighed by how well they fit a vector of that part.
+///
+/// Follows `attn_res_route` in llama.cpp's `src/models/zonos3.cpp`.
+namespace bllama.model
+
+/// What the results are compared with for a layer's first and second part.
+pub struct Route { first: gguf.Span, second: gguf.Span }
+
+fn read_route(file: [u8], info: gguf.Info, c: Config, l: u64) -> Route fails { ModelError } {
+    Route { first: bllama.weights.norm(file, info, "blk.$l.attn_res_score.weight", c.dim)?, second: bllama.weights.norm(file, info, "blk.$l.ffn_res_score.weight", c.dim)? }
+}
+
+/// Mixes what is in `past` into `x`.
+fn Group.gather(mut g: Group, file: [u8], score: gguf.Span, c: Config) {
+    let (dim, count) = (c.dim, g.past.len())
+    let wanted = bllama.weights.bytes(file, score)
+    for i in 0..g.count {
+        let odds = zeros(count)
+        for s in 0..count {
+            let row = g.past[s][i * dim..(i + 1) * dim].to_vec()
+            bllama.backend.normalize_in_place(mut row, wanted, c.eps)
+            let sum: f64 = 0.0
+            for v in row { sum += v.to_f64() }
+            odds[s] = sum.to_f32()
+        }
+        bllama.backend.softmax(mut odds, false)
+        for d in i * dim..(i + 1) * dim {
+            let sum: f32 = 0.0
+            for s in 0..count { sum = std.f32.fma(g.past[s][d], odds[s], sum) }
+            g.x[d] = sum
+        }
+    }
+}
+
+/// The rest of such a layer, once the result of its first part is in `projected`.
+fn Group.end_route(
+    mut g: Group, file: [u8], w: Layer, r: Route, c: Config,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let n = g.count
+    g.past.push(g.projected.clone())
+    g.gather(file, r.second, c)
+    g.norm(file, w.ffn_norm, c)
+    if w.network is .Some(network) { g.feed(file, network, c, multiply) }
+    if w.experts is .Some(experts) {
+        // The router reads these once more normalized, but the experts don't.
+        let seen = g.normed.clone()
+        for i in 0..n { bllama.backend.normalize_in_place(mut seen.slice_mut(i * c.dim, (i + 1) * c.dim), c.ones[0..c.dim * 4], c.eps) }
+        resize(mut g.mixture.odds, n * c.experts)
+        multiply(mut g.mixture.odds, mut g.scratch, experts.router, seen, n)
+        choose_experts(c, experts.leaning, mut g.mixture.odds, mut g.mixture.picks, mut g.mixture.weights)
+        g.mix(file, experts, c, c.experts, experts.hidden, multiply)
+    }
+    g.past.push(g.projected.clone())
+}

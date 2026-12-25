@@ -52,6 +52,11 @@ pub struct Layer {
     helpers: Option<Experts>,
     scanner: Option<Scanner>,
     delays: Option<Delays>,
+    passing: Option<Passing>,
+    route: Option<Route>,
+    recall: Option<Recall>,
+    adapters: Option<Adapters>,
+    taps: Option<Taps>,
     /// See `Config.index`.
     indexer: Option<Indexer>,
     /// See `Config.squeeze_at`.
@@ -238,6 +243,8 @@ pub struct Experts {
     aside: Option<Aside>,
     /// For what the experts read if that is a shorter vector, and what each of their results is multiplied by before it is normalized.
     narrow_norm: Option<Norm>,
+    /// For the sum of what the experts say, before `grow`.
+    sum_norm: Option<Norm>,
     result_scales: Vec<f32>,
     /// Make the shorter vectors that the experts read, and the usual ones from what they add up to.
     shrink: Option<bllama.weights.Matrix>,
@@ -259,10 +266,21 @@ pub struct Model {
     /// What a Limite may add to the values of each token, and what an HRM starts with instead of what its first stack said.
     priv values: Option<bllama.weights.Matrix>,
     priv first_low: Vec<f32>,
+    /// Added to a token's vector for each stream. See `Config.passes`.
+    priv offsets: Vec<f32>,
+    /// How many of the first tokens have no logits.
+    priv mute: u64,
+    /// See `Front`, and `Route` for what comes after the last layer.
+    priv front: Option<Front>,
+    priv last_score: Option<gguf.Span>,
     /// What layers read besides their vectors. See `Config.extra`.
     priv extras: Option<Extras>,
     priv strands: Option<Strands>,
     priv talk: Option<Talk>,
+    /// Instead of layers, for models that turn codes into sound.
+    priv voice: Option<Voice>,
+    /// Instead of layers, for Inkling 2.
+    priv ink: Option<Ink>,
     /// What scores options, for those that do. See `Model.decide`.
     priv head: Option<Head>,
     /// A vector for each position, which is added to what the first layer reads, and a norm for the sum.
@@ -283,16 +301,19 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
     let config = read_config(file, info)?
     let dim = config.dim
     let layers: Vec<Layer> = Vec.with_capacity(config.layers)
-    for l in 0..(if config.distances != 0 { 0 } else { config.layers }) { layers.push(read_layer(file, info, config, l)?) }
-    let embedding = bllama.weights.matrix(file, info, embedding_name(file, info), dim, config.vocab)?
+    for l in 0..(if config.distances != 0 || config.voices || config.inkling.is_some() { 0 } else { config.layers }) { layers.push(read_layer(file, info, config, l)?) }
+    // Inkling's files have more rows than there are tokens.
+    let padded = if config.inkling.is_some() { (gguf.find_tensor(file, info, "token_embd.weight") ?? fail .MissingTensor).dims[1] } else { config.vocab }
+    let embedding = bllama.weights.matrix(file, info, embedding_name(file, info), dim, padded)?.rows(0, config.vocab)
     let arch = (gguf.get_str(file, "general.architecture") ?? "")
     let positions: Option<bllama.weights.Matrix> = .None
     if is_in(["gpt2", "starcoder", "bert"], arch) || arch == "mpt" && gguf.find_tensor(file, info, "position_embd.weight").is_some() {
         positions = .Some(bllama.weights.matrix(file, info, "position_embd.weight", dim, config.train_ctx)?)
     }
     let tied = gguf.find_tensor(file, info, "output.weight").is_none()
+    if tied && config.situ.is_some() { fail .MissingTensor }
     let kinds: Option<gguf.Span> = .None
-    if config.norms_sums {
+    if config.norms_sums && arch != "kokoro" {
         let .Some(count) = gguf.get_u32(file, "tokenizer.ggml.token_type_count") else { fail .MissingKey }
         if count == 0 || count.to_u64() > MAX_SIZE { fail .Unsupported }
         if gguf.find_tensor(file, info, "token_types.weight").is_some() {
@@ -309,27 +330,44 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
     if config.braids { strands = .Some(read_strands(file, info, dim)?) }
     let extras: Option<Extras> = .None
     if config.extra is .Some(e) { extras = .Some(read_extras(file, info, config, e)?) }
+    let voice: Option<Voice> = if config.voices { .Some(read_voice(file, info, Keys { arch: arch.clone(), kind: arch.clone() }, config)?) } else { .None }
+    let ink: Option<Ink> = if config.inkling is .Some(x) { .Some(read_ink(file, info, config, x)?) } else { .None }
     let talk: Option<Talk> = .None
     if config.distances != 0 { talk = .Some(read_talk(file, info, config)?) }
     let head: Option<Head> = .None
     if config.decides { head = .Some(read_head(file, info, config)?) }
+    let front: Option<Front> = if arch == "kokoro" { .Some(read_front(file, info, config)?) } else { .None }
+    if front is .Some(f) { positions = .Some(bllama.weights.matrix(file, info, "position_embd.weight", f.short, config.train_ctx)?) }
+    let last_score: Option<gguf.Span> = if config.routes || config.banks != 0 { .Some(bllama.weights.norm(file, info, "output_res_score.weight", dim)?) } else { .None }
+    // Moshi has no logits for its last tokens, which are only for reading, and Qwen3-VL none for its first.
+    let known = config.vocab
+    if is_in(["moshi", "qwen3vl", "qwen3tts"], arch) && gguf.find_tensor(file, info, "output.weight") is .Some(t) && t.dims[1] < known { known = t.dims[1] }
+    // llama.cpp expects 3,072 rows then.
+    if arch == "qwen3tts" && tied && known < 3072 { fail .BadShape }
+    let offsets = read_numbers(file, if config.passes is .Some(p) { .Some(bllama.weights.norms(file, info, "stream_embd.weight", p.streams, dim)?) } else { .None })
     Model {
         head,
         talk,
+        voice,
+        ink,
         config,
         id: std.sync.next_unique_id(),
         layers,
         embedding,
         values: if config.links.is_some() { .Some(bllama.weights.matrix(file, info, "value_embd.weight", config.kv_heads * config.value_dim, config.vocab)?) } else { .None },
         first_low: read_numbers(file, if config.stacks.is_some() { .Some(bllama.weights.norm(file, info, "hrm.z_l_init", dim)?) } else { .None }),
+        offsets,
+        front,
+        last_score,
+        mute: if arch == "moshi" { 0 } else { config.vocab - known },
         extras,
         strands,
         positions,
-        embedding_norm: if arch.starts_with("muse-") { .Some(Norm { weights: .None, bias: .None, centers: false, eps: config.eps }) } else if is_in(["bloom", "rwkv6", "rwkv7"], arch) || arch == "talkie" || arch == "limite" || arch == "modern-bert" || config.norms_sums { .Some(read_norm(file, info, config, "token_embd_norm", dim)?) } else { .None },
+        embedding_norm: if arch == "kokoro" { .None } else if config.routes || arch.starts_with("muse-") { .Some(Norm { weights: .None, bias: .None, centers: false, eps: config.eps }) } else if is_in(["bloom", "rwkv6", "rwkv7"], arch) || arch == "talkie" || arch == "limite" || arch == "modern-bert" || arch.starts_with("inkling2") || config.norms_sums { .Some(read_norm(file, info, config, "token_embd_norm", dim)?) } else { .None },
         embedding_bias: kinds,
         embedding_scales: scales,
-        output_norm: if config.norms_sums || config.stacks.is_some() { .None } else { .Some(read_norm(file, info, config, if arch == "neo-bert" || arch == "t5encoder" { "enc.output_norm" } else if arch == "t5" { "dec.output_norm" } else if arch.starts_with("lfm2") { "token_embd_norm" } else { "output_norm" }, dim)?) },
-        output: if arch == "gemma-embedding2" { bllama.weights.matrix(file, info, "output.weight", dim, config.out_dim)? } else if !config.guesses { bllama.weights.NOTHING } else if tied { embedding } else { bllama.weights.matrix(file, info, "output.weight", dim, config.vocab)? },
+        output_norm: if config.voices || config.norms_sums || config.stacks.is_some() { .None } else { .Some(read_norm(file, info, config, if arch == "neo-bert" || arch == "t5encoder" { "enc.output_norm" } else if arch == "t5" { "dec.output_norm" } else if arch.starts_with("lfm2") { "token_embd_norm" } else { "output_norm" }, dim)?) },
+        output: if arch == "gemma-embedding2" { bllama.weights.matrix(file, info, "output.weight", dim, config.out_dim)? } else if !config.guesses { bllama.weights.NOTHING } else if tied { embedding } else if config.inkling.is_some() { bllama.weights.matrix(file, info, "output.weight", dim, padded)?.rows(0, known) } else { bllama.weights.matrix(file, info, "output.weight", dim, known)? },
         output_bias: if config.adds_all { bllama.weights.optional(file, info, "output.bias", config.vocab)? } else { .None },
         refiner: Refiner.load(file, info, config)?,
     }
@@ -477,10 +515,11 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         if span.is_none() && !c.delays { span = bllama.weights.optional(file, info, "blk.$l.exp_probs_b", c.experts)? }
         let leaning = read_numbers(file, span)
         let wide = if c.narrow == 0 { dim } else { c.narrow }
+        if (c.passes.is_some() || c.situ.is_some()) && leaning.is_empty() { fail .MissingTensor }
         let (shrink, grow): (Option<bllama.weights.Matrix>, Option<bllama.weights.Matrix>) = if c.narrow == 0 { (.None, .None) } else {
             (
-                .Some(bllama.weights.matrix(file, info, "blk.$l.ffn_latent_down.weight", dim, c.narrow)?),
-                .Some(bllama.weights.matrix(file, info, "blk.$l.ffn_latent_up.weight", c.narrow, dim)?),
+                .Some(bllama.weights.matrix(file, info, if c.situ.is_some() { "blk.$l.ffn_routed_down.weight" } else { "blk.$l.ffn_latent_down.weight" }, dim, c.narrow)?),
+                .Some(bllama.weights.matrix(file, info, if c.situ.is_some() { "blk.$l.ffn_routed_up.weight" } else { "blk.$l.ffn_latent_up.weight" }, c.narrow, dim)?),
             )
         }
         let merged = c.joins_experts && gguf.find_tensor(file, info, "blk.$l.ffn_gate_up_exps.weight").is_some()
@@ -494,18 +533,19 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
             )
         }
         experts = .Some(Experts {
-            router: if c.delays { bllama.weights.NOTHING } else { bllama.weights.matrix(file, info, "blk.$l.ffn_gate_inp.weight", dim, c.experts)? },
+            router: if c.delays || c.passes.is_some() { bllama.weights.NOTHING } else { bllama.weights.matrix(file, info, "blk.$l.ffn_gate_inp.weight", dim, c.experts)? },
             hidden: expert_hidden,
             gate, up, merged,
             down: bllama.weights.stack(file, info, "blk.$l.ffn_down_exps.weight", expert_hidden, wide, c.experts)?,
             shared_router: if c.has_shared_router { .Some(bllama.weights.matrix(file, info, "blk.$l.ffn_gate_inp_shexp.weight", dim, 1)?) }
                 else { .None },
-            router_bias: if c.delays { .None } else { bllama.weights.optional(file, info, "blk.$l.ffn_gate_inp.bias", c.experts)? },
+            router_bias: if c.delays || c.passes.is_some() { .None } else { bllama.weights.optional(file, info, "blk.$l.ffn_gate_inp.bias", c.experts)? },
             gate_bias: read_stack(file, info, c, "blk.$l.ffn_gate_exps.bias", expert_hidden)?,
             up_bias: read_stack(file, info, c, "blk.$l.ffn_up_exps.bias", expert_hidden)?,
             down_bias: read_stack(file, info, c, "blk.$l.ffn_down_exps.bias", dim)?,
             leaning,
             norm: if c.consults_early { .Some(read_norm(file, info, c, "blk.$l.ffn_norm_exps", dim)?) } else { .None },
+            sum_norm: if c.situ.is_some() && c.narrow != 0 && gguf.find_tensor(file, info, "blk.$l.ffn_routed_norm.weight").is_some() { .Some(read_norm(file, info, c, "blk.$l.ffn_routed_norm", c.narrow)?) } else { .None },
             narrow_norm: if c.norms_found { .Some(read_norm(file, info, c, "blk.$l.ffn_pre_exp_norm", c.narrow)?) } else { .None },
             result_scales: read_numbers(file, if c.norms_found { .Some(bllama.weights.norm(file, info, "blk.$l.ffn_post_exp_norm.weight", c.narrow)?) } else { .None }),
             aside: if c.sets_experts_apart { .Some(read_aside(file, info, c, l)?) } else { .None },
@@ -521,10 +561,13 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
                 up: bllama.weights.stack(file, info, "blk.$l.ffn_up_chexps.weight", dim, c.helper_hidden, count)?,
                 down: bllama.weights.stack(file, info, "blk.$l.ffn_down_chexps.weight", c.helper_hidden, dim, count)?,
                 merged: false, shared_router: .None, router_bias: .None, gate_bias: .None, up_bias: .None, down_bias: .None, leaning: [],
-                norm: .None, aside: .None, narrow_norm: .None, result_scales: [], shrink: .None, grow: .None, limit: 0.0,
+                norm: .None, aside: .None, narrow_norm: .None, sum_norm: .None, result_scales: [], shrink: .None, grow: .None, limit: 0.0,
             })
         }
-        let shared_hidden = if c.expert_sizes.is_empty() { c.shared_hidden } else { c.shared_sizes[at] }
+        // Kimi K3's files may have none.
+        let shared_hidden = if c.situ.is_some() && gguf.find_tensor(file, info, "blk.$l.ffn_gate_shexp.weight").is_none() { 0 } else if c.expert_sizes.is_empty() { c.shared_hidden } else { c.shared_sizes[at] }
+        // Metis' network reads what its experts do.
+        let dim = if c.passes.is_some() { c.narrow } else { dim }
         if shared_hidden != 0 {
             // Granite's newer files have the gate and what it lets through in one matrix.
             let (gate, up): (Option<bllama.weights.Matrix>, bllama.weights.Matrix) = if !c.gated {
@@ -554,10 +597,15 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         attn_out: if look == .Skips { bllama.weights.NOTHING } else {
             bllama.weights.matrix(file, info, "blk.$l.attn_output.weight", if squeeze is .Some(s) { size.heads * s.value_dim } else if look == .Multiplies { dim } else { size.heads * size.value_dim }, dim)?
         },
-        attn_gate: if c.gates_attention && look == .Attends && !(c.links.is_some() && gguf.find_tensor(file, info, "blk.$l.attn_gate.weight").is_none()) { .Some(read_gate(file, info, c, l, size.heads, inner)?) } else { .None },
+        attn_gate: if c.gates_attention && look == .Attends && !((c.links.is_some() || c.situ.is_some()) && gguf.find_tensor(file, info, "blk.$l.attn_gate.weight").is_none()) { .Some(read_gate(file, info, c, l, size.heads, if c.situ.is_some() && squeeze is .Some(s) { size.heads * s.value_dim } else { inner })?) } else { .None },
         network, experts, helpers,
         scanner: if size.scans && c.scan is .Some(s) { .Some(read_scanner(file, info, c, s, l)?) } else { .None },
         delays: if c.delays { .Some(read_delays(file, info, c, l)?) } else { .None },
+        adapters: if c.switches is .Some(s) { .Some(read_adapters(file, info, c, s, size, l)?) } else { .None },
+        recall: if c.banks != 0 { .Some(read_recall(file, info, c, l)?) } else { .None },
+        route: if c.routes { .Some(read_route(file, info, c, l)?) } else { .None },
+        taps: if c.taps { .Some(read_taps(file, info, c, l)?) } else { .None },
+        passing: if c.passes is .Some(p) { .Some(read_passing(file, info, c, p, at)?) } else { .None },
         indexer, value_experts, squeeze,
         sharpness: if c.sharpens { .Some(read_sharpness(file, info, "blk.$l.attn_ssmax", size.heads)?) } else { .None },
         echoing: if c.echo is .Some(e) { .Some(read_echoing(file, info, c, e, size.part, l)?) } else { .None },
@@ -601,7 +649,7 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
             layer.ffn_norm = .Some(read_norm(file, info, c, "blk.$l.${c.ffn_norm_name}", dim)?)
         }
         // The larger Falcons have a norm of its own for attention.
-        if gguf.find_tensor(file, info, "blk.$l.attn_norm_2.weight").is_some() {
+        if c.goes_on_from.is_none() && gguf.find_tensor(file, info, "blk.$l.attn_norm_2.weight").is_some() {
             layer.ffn_norm = layer.attn_norm
             layer.attn_norm = .Some(read_norm(file, info, c, "blk.$l.attn_norm_2", dim)?)
         }
@@ -614,6 +662,11 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         let plain = Norm { weights: .None, bias: .None, centers: false, eps: c.eps }
         layer.q_norm = .Some(plain)
         layer.k_norm = .Some(plain)
+    }
+    if c.routes && look == .Attends {
+        // llama.cpp doesn't ask the file how much to add.
+        layer.q_norm = .Some(Norm { weights: .Some(bllama.weights.norms(file, info, "blk.$l.attn_q_norm.weight", size.head_dim, size.heads)?), bias: .None, centers: false, eps: 0.000001 })
+        layer.k_norm = .Some(Norm { weights: .None, bias: .None, centers: false, eps: 0.000001 })
     }
     if c.turns_apart {
         layer.q_norm = .Some(Norm { weights: .None, bias: .None, centers: false, eps: c.eps })
@@ -769,6 +822,10 @@ pub struct Group {
     thoughts: Vec<f32>,
     asked: Asked,
     mixture: Mixture,
+    /// See `Config.passes`.
+    trail: Option<Trail>,
+    /// The adapter of each token. See `Switches`.
+    slots: Vec<u64>,
 }
 
 /// Scratch space for a mixture of experts.
@@ -798,6 +855,7 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
         }
     }
     if c.index is .Some(x) { for l in 0..c.layers { cache.push(bllama.backend.HeadCache { keys: zeros(ctx * x.kept(l)), values: [] }) } }
+    if c.switches.is_some() { cache.push(bllama.backend.HeadCache { keys: zeros(ctx), values: zeros(ctx) }) }
     let carried: Vec<Carried> = []
     if c.carries() {
         for s in c.sizes {
@@ -928,6 +986,8 @@ fn Session.divide(mut s: Session, c: Config, n: u64) {
         s.groups.push(Group {
             first: 0, count: 0, x: [], start: [], past: [], extras: [], strands: [], low: [], high: [], normed: [], q: [], k: [], v: [], attn: [], projected: [], mixed: [], aside: [], gate: [], up: [], scratch: [], thoughts: [], asked: Asked { queries: [], keys: [], shares: [] },
             mixture: Mixture { odds: [], picks: [], weights: [], inputs: [], outputs: [], results: [], shared: [], narrowed: [] },
+            trail: .None,
+            slots: [],
         })
     }
     for i in 0..groups {
@@ -964,11 +1024,16 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
 fn Model.judge(m: Model, file: [u8], mut s: Session) needs { bllama.backend.ComputeBackend } {
     s.groups[0].norm(file, m.output_norm, m.config)
     scale(mut s.groups[0].normed, m.config.state_scale)
-    bllama.backend.ComputeBackend.matmul(mut s.logits, mut s.groups[0].scratch, file, m.output, s.groups[0].normed, 1)
+    bllama.backend.ComputeBackend.matmul(mut s.logits.slice_mut(m.mute, m.mute + m.known()), mut s.groups[0].scratch, file, m.output, s.groups[0].normed, 1)
 }
+
+/// How many tokens have logits.
+fn Model.known(m: Model) -> u64 { m.output.span.len / m.output.stride }
 
 /// What comes after the last matrix.
 fn Model.finish(m: Model, file: [u8], mut logits: [f32]) {
+    for i in 0..m.mute { logits[i] = -std.f32.INFINITY }
+    for i in m.mute + m.known()..logits.len() { logits[i] = -std.f32.INFINITY }
     add_bias(mut logits, file, m.output_bias)
     scale(mut logits, m.config.logit_scale)
     if m.config.logit_curve is .Some(cap) { cap_logits(mut logits, cap) }
@@ -1028,12 +1093,12 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     let c: view Config = m.config
     let count = tokens.len() + vectors.len() / c.dim
     // Only tokens have values of their own.
-    if m.values.is_some() && !vectors.is_empty() { fail .Unsupported }
+    if (m.values.is_some() || c.switches.is_some()) && !vectors.is_empty() { fail .Unsupported }
     if c.listens != 0 && s.heard.is_none() { fail .HeardNothing }
     let turns = s.cells.settle(s.rope.stretches())
     let window_turns = s.window_cells.settle(c.window_rope.stretches())
     if !turns.is_empty() || !window_turns.is_empty() { s.edits += 1 }
-    for h in 0..(if m.talk.is_some() { 0 } else { c.layers * c.kv_heads }) {
+    for h in 0..(if m.talk.is_some() || m.ink.is_some() || c.voices { 0 } else { c.layers * c.kv_heads }) {
         let windowed = c.windowed[h / c.kv_heads]
         let w: view Layer = m.layers[h / c.kv_heads]
         if !w.rotated || h % c.kv_heads >= w.kept() { continue }
@@ -1088,33 +1153,44 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
             if c.scales_vectors { scale(mut g.x, c.embedding_scale) }
         } else {
             for i in 0..g.count {
-                let row = m.embedding.span.offset + tokens[g.first + i].to_u64() * row_bytes
+                let token = if c.switches is .Some(w) { w.stand_in(tokens[g.first + i]) } else { tokens[g.first + i] }
+                let row = m.embedding.span.offset + token.to_u64() * row_bytes
                 bllama.quant.decode_row(m.embedding.kind, file[row..row + row_bytes], mut g.x.slice_mut(i * c.dim, (i + 1) * c.dim))
             }
             scale(mut g.x, c.embedding_scale)
         }
         if m.embedding_bias.is_some() { for i in 0..g.count { add_bias(mut g.x.slice_mut(i * c.dim, (i + 1) * c.dim), file, m.embedding_bias) } }
         if m.positions is .Some(table) {
-            let place: Vec<f32> = Vec.filled(c.dim, 0.0f32)
+            let size = if m.front is .Some(f) { f.short } else { c.dim }
+            let place: Vec<f32> = Vec.filled(size, 0.0f32)
             for i in 0..g.count {
                 let row = table.span.offset + (start + g.first + i) * table.stride
                 bllama.quant.decode_row(table.kind, file[row..row + table.stride], mut place)
-                for d in 0..c.dim { g.x[i * c.dim + d] += place[d] }
+                for d in 0..size { g.x[i * c.dim + d] += place[d] }
             }
         }
+        if m.front is .Some(f) { g.lengthen_tokens(file, f, c, count > 1) }
         if m.extras is .Some(e) { g.read_extras(file, e, c, tokens, c.sees_all && count > 1) }
         if m.strands is .Some(t) { g.split(file, t, c) }
         if m.embedding_scales is .Some(span) {
             let w = bllama.weights.bytes(file, span)
             for i in 0..g.count * c.dim { g.x[i] *= bllama.quant.f32_le(w, i % c.dim * 4) }
         }
-        normalize_all(mut g.x, file, m.embedding_norm, c, c.dim)
+        // Inkling's vectors of pictures stay as they are.
+        if m.ink.is_none() || !tokens.is_empty() { normalize_all(mut g.x, file, m.embedding_norm, c, c.dim) }
         if c.remembers_start || c.mixes_start { g.start = g.x.clone() }
+        if c.routes { g.past = [g.x.clone()] } else if c.banks != 0 { g.past = [] }
+        if c.passes is .Some(p) { g.start_trail(p, m.offsets) }
     }
 
     let batch = Batch {
         session: s.id, edits: s.edits, ctx: s.ctx, start,
         sights: [Sight { places: move places, reach: move reach }, Sight { places: move window_places, reach: move window_reach }],
+    }
+    if c.voices {
+        // See `states`.
+        s.pos = s.cells.len()
+        return false
     }
     if m.talk is .Some(t) {
         s.pos = s.cells.len()
@@ -1128,6 +1204,19 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         t.listen(file, mut all, c)
         for g in mut s.groups { for i in 0..g.count * c.dim { g.x[i] = all[g.first * c.dim + i] } }
         return false
+    }
+    if m.ink is .Some(w) && c.inkling is .Some(x) {
+        // Its states go from one token to the next.
+        let all: Vec<f32> = []
+        for g in s.groups { for i in 0..g.count * c.dim { all.push(g.x[i]) } }
+        w.write(file, mut all, mut s, batch.sights, start, x, c)
+        for g in mut s.groups { for i in 0..g.count * c.dim { g.x[i] = all[g.first * c.dim + i] } }
+        s.pos = s.cells.len()
+        return false
+    }
+    if c.switches is .Some(w) {
+        let last = s.cache.len() - 1
+        w.choose(mut s.groups, mut s.cache[last], tokens, batch.sights[0])
     }
     let room = if judges { s.logits.len() } else { 0 }
     let done = bllama.backend.ComputeBackend.layers(m, file, mut s.groups, mut s.cache, s.rope, batch, mut s.logits.slice_mut(0, room))
@@ -1186,7 +1275,9 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         let from = (w.source ?? l) * c.kv_heads
         if found.is_empty() || w.windowed { bllama.backend.ComputeBackend.finish(mut s.groups, file, w, c, mut s.cache.slice_mut(from, from + w.kv_heads), sight.reach) }
         else { bllama.backend.ComputeBackend.finish(mut s.groups, file, w, c, mut s.cache.slice_mut(from, from + w.kv_heads), found) }
+        if w.taps is .Some(t) { tap_batch(mut s.groups, file, w, t, c) }
     }
+    if m.last_score is .Some(span) { for g in mut s.groups { if c.banks != 0 { g.mix_bank(file, span, c) } else { g.gather(file, span, c) } } }
     if m.strands is .Some(t) { for g in mut s.groups { g.merge(file, t, c) } }
     s.pos = s.cells.len()
     done > c.layers
@@ -1224,7 +1315,9 @@ pub fn Group.project(
     let (kv_dim, kv_values) = (w.kept() * w.head_dim, w.kept() * w.value_dim)
     let inner = w.inner()
     if w.braid is .Some(b) { g.predict(file, b, c, multiply) }
-    g.norm(file, w.attn_norm, c)
+    if w.route is .Some(r) { g.gather(file, r.first, c) }
+    if w.passing is .Some(own) && c.passes is .Some(p) { g.begin_pass(file, own, c, p, multiply) }
+    g.norm_recalled(file, w.attn_norm, if w.recall is .Some(r) { .Some(r.first) } else { .None }, c)
     if w.braid is .Some(b) { g.detour(file, b, c, multiply) }
     if w.scanner is .Some(scanner) && c.scan is .Some(scan) {
         if scanner.deltas is .Some(d) { g.read_deltas(d, scan, multiply) }
@@ -1260,6 +1353,12 @@ pub fn Group.project(
             else { multiply(mut g.v, mut g.scratch, w.v, g.normed, n) }
         }
     }
+    if w.adapters is .Some(a) && c.switches is .Some(s) {
+        add_all(mut g.q, a.q.changes(g.slots, s.rank, g.normed, mut g.scratch, multiply))
+        add_all(mut g.k, a.k.changes(g.slots, s.rank, g.normed, mut g.scratch, multiply))
+        add_all(mut g.v, a.v.changes(g.slots, s.rank, g.normed, mut g.scratch, multiply))
+    }
+    if w.passing is .Some(own) && c.passes is .Some(p) { g.add_shares(own, p.rank, (inner, kv_dim), multiply) }
     for i in 0..n {
         add_bias(mut g.q.slice_mut(i * inner, (i + 1) * inner), file, w.q_bias)
         add_bias(mut g.k.slice_mut(i * kv_dim, (i + 1) * kv_dim), file, w.k_bias)
@@ -1463,13 +1562,15 @@ pub fn Group.finish(
     if absorbed && w.squeeze is .Some(s) {
         g.lengthen(w, s, c, multiply)
         if w.attn_gate is .Some(gate) {
-            let opens = zeros(n * w.heads)
+            let rows = gate.span.len / gate.stride
+            let opens = zeros(n * rows)
             multiply(mut opens, mut g.scratch, gate, g.normed, n)
-            bllama.backend.let_through(mut g.gate, opens, s.value_dim, false)
+            bllama.backend.let_through(mut g.gate, opens, w.heads * s.value_dim / rows, false)
         }
         multiply(mut g.projected, mut g.scratch, w.attn_out, g.gate, n)
     } else if w.look == .Attends {
         multiply(mut g.projected, mut g.scratch, w.attn_out, g.attn, n)
+        if w.adapters is .Some(a) && c.switches is .Some(s) { add_all(mut g.projected, a.out.changes(g.slots, s.rank, g.attn, mut g.scratch, multiply)) }
     } else if w.look == .Multiplies {
         multiply(mut g.projected, mut g.scratch, w.attn_out, g.normed, n)
     } else if w.scanner is .Some(scanner) {
@@ -1489,6 +1590,14 @@ pub fn Group.finish(
     normalize_all(mut g.projected, file, w.attn_post_norm, c, c.dim)
     scale(mut g.projected, c.result_scale)
     scale(mut g.projected, c.attn_scale)
+    if w.passing is .Some(own) && c.passes is .Some(p) {
+        g.end_pass(file, own, w, c, p, multiply)
+        return
+    }
+    if w.route is .Some(r) {
+        g.end_route(file, w, r, c, multiply)
+        return
+    }
     if c.consults_early {
         resize(mut g.aside, n * c.dim)
         for i in 0..n * c.dim { g.aside[i] = g.x[i] }
@@ -1497,8 +1606,9 @@ pub fn Group.finish(
         resize(mut g.aside, n * c.dim)
         for i in 0..n * c.dim { g.aside[i] = g.x[i] }
     }
+    if c.goes_on_from is .Some(by) { for i in 0..n * c.dim { g.x[i] = g.normed[i] * by } }
     if c.flow == .InTurn {
-        g.blend(w.blends[0])
+        if w.recall is .Some(r) && r.banks { g.start_sum(c) } else { g.blend(w.blends[0]) }
         if w.braid.is_some() {
             for i in 0..n * c.dim { g.x[i] += g.aside[i] }
             scale(mut g.x, 1.0f32 / std.f32.sqrt(2.0))
@@ -1515,11 +1625,12 @@ pub fn Group.finish(
     }
 
     if w.halves { scale(mut g.x, 0.5) }
-    if w.network.is_none() && w.experts.is_none() { return }
+    if w.network.is_none() && w.experts.is_none() || w.taps.is_some() { return }
     // Otherwise `normed` still has what attention read.
     if c.reads_result { for i in 0..n * c.dim { g.normed[i] = g.projected[i] } }
-    else if c.flow == .InTurn || w.ffn_norm.is_some() { g.norm(file, w.ffn_norm, c) }
-    if w.network is .Some(network) { g.feed(file, network, c, multiply) }
+    else if c.flow == .InTurn || w.ffn_norm.is_some() { g.norm_recalled(file, w.ffn_norm, if w.recall is .Some(r) { .Some(r.second) } else { .None }, c) }
+    if w.adapters is .Some(a) && c.switches is .Some(s) && w.network is .Some(network) { g.feed_changed(network, a, s.rank, c, multiply) }
+    else if w.network is .Some(network) { g.feed(file, network, c, multiply) }
     if w.experts is .Some(experts) {
         if c.consults_early {
             for i in 0..n * c.dim {
@@ -1563,6 +1674,7 @@ pub fn Group.finish(
     normalize_all(mut g.projected, file, w.ffn_post_norm, c, c.dim)
     scale(mut g.projected, c.result_scale)
     if w.linked is .Some(linked) { scale(mut g.x, linked.scales[1]) }
+    if c.goes_on_from is .Some(by) { for i in 0..n * c.dim { g.x[i] = g.normed[i] * by } }
     match c.flow {
         .InTurn => g.blend(w.blends[1]),
         .Together => for i in 0..n * c.dim { g.x[i] += g.projected[i] + g.aside[i] },
@@ -1613,7 +1725,8 @@ fn Group.open_gates(mut g: Group, n: u64, hidden: u64, c: Config, limit: f32) {
     for i in 0..n {
         let from = i * hidden
         // One vector at a time, because the last few values of each are rounded differently.
-        if limit != 0.0 && c.limits_early { bllama.backend.gate_limited_early(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden], limit) }
+        if c.situ is .Some(s) { s.open(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden]) }
+        else if limit != 0.0 && c.limits_early { bllama.backend.gate_limited_early(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden], limit) }
         else if limit != 0.0 {
             bllama.backend.gate_limited(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden], limit)
         } else if c.exact_gelu { bllama.backend.gate_exact_gelu(mut g.gate.slice_mut(from, from + hidden), g.up[from..from + hidden]) }
@@ -1707,7 +1820,8 @@ fn Group.mix(
             if c.narrow == 0 { g.projected[i * wide + d] = sum } else { sums[i * wide + d] = sum }
         }
     }
-    if w.grow is .Some(grow) { multiply(mut g.projected, mut g.scratch, grow, sums, n) }
+    if c.narrow != 0 { normalize_all(mut sums, file, w.sum_norm, c, wide) }
+    if w.grow is .Some(grow) { multiply(mut g.projected, mut g.scratch, grow, sums, n) } else if c.narrow != 0 { g.mixture.narrowed = sums }
 }
 
 /// The sigmoid of a number.

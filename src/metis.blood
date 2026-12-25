@@ -1,0 +1,429 @@
+/// Metis runs its layers in several passes, keeps several streams of vectors for each token and remembers what earlier layers made of the
+/// token. That memory also helps to choose experts.
+///
+/// Follows llama.cpp's `src/models/metis16.cpp`. Streams are stored with the numbers of all streams for one place next to each other.
+namespace bllama.model
+
+/// The sizes of all that.
+@derive(Copy)
+pub struct Passes {
+    pub count: u64,
+    /// Layers in the file, which every pass goes through.
+    pub each: u64,
+    pub streams: u64,
+    /// Numbers in an entry of the memory, and in what helps to choose experts.
+    pub memory: u64,
+    pub route: u64,
+    rank: u64,
+    /// The furthest from 0 that the score for going on can be.
+    limit: f32,
+}
+
+/// Matrices that all layers share. The first ones have a bias too.
+struct Depths {
+    query: bllama.weights.Matrix, query_bias: Vec<f32>,
+    key: bllama.weights.Matrix, key_bias: Vec<f32>,
+    value: bllama.weights.Matrix, value_bias: Vec<f32>,
+    out: bllama.weights.Matrix, out_bias: Vec<f32>,
+    state_write: bllama.weights.Matrix, meta_write: bllama.weights.Matrix, entries: gguf.Span,
+    route_state: bllama.weights.Matrix, route_found: bllama.weights.Matrix, route_change: bllama.weights.Matrix, route_past: bllama.weights.Matrix, route_bias: Vec<f32>,
+    gates: gguf.Span, gates_bias: Vec<f32>,
+    on_state: bllama.weights.Matrix, on_found: bllama.weights.Matrix, on_change: bllama.weights.Matrix, on_route: bllama.weights.Matrix, on_bias: Vec<f32>,
+    on_out: bllama.weights.Matrix, on_out_bias: f32,
+}
+
+/// How a part of a layer reads the streams and writes to them.
+struct Crossing { mix: Vec<f32>, read: Vec<f32>, write: Vec<f32> }
+
+/// What only Metis' layers have.
+pub struct Passing {
+    /// Whether it is the first or last layer of a pass, and whether it leaves something in the memory. Then this is the entry's number.
+    first: bool,
+    last: bool,
+    entry: Option<u64>,
+    /// The number of the last entry of the pass.
+    end: u64,
+    depths: Depths,
+    crossings: [Crossing; 2],
+    /// Added to queries, keys and values, multiplied by `share`.
+    shrink: bllama.weights.Matrix,
+    grow: bllama.weights.Matrix,
+    share: f32,
+    router: bllama.weights.Matrix,
+    router_bias: Vec<f32>,
+    /// A vector for each expert.
+    names: bllama.weights.Matrix,
+}
+
+/// What a group knows about its tokens between layers.
+struct Trail {
+    streams: Vec<f32>,
+    mixed: Vec<f32>,
+    /// The mean of the streams at the end of the last pass.
+    before: Vec<f32>,
+    past: Vec<f32>,
+    going: Vec<f32>,
+    keys: Vec<Vec<f32>>,
+    values: Vec<Vec<f32>>,
+    hints: Vec<f32>,
+}
+
+fn read_passes(file: [u8], k: Keys, layers: u64) -> Passes fails { ModelError } {
+    let count = k.size(file, "metis.pass_count")?
+    if layers % count != 0 { fail .Unsupported }
+    let p = Passes {
+        count, each: layers / count, streams: k.size(file, "hyper_connection.count")?, memory: k.size(file, "metis.memory_length")?, route: k.size(file, "metis.route_length")?,
+        rank: k.size(file, "attention.pass_lora_rank")?, limit: k.float(file, "metis.continuation_logit_limit", 0.0),
+    }
+    if !k.has(file, "metis.continuation_logit_limit") { fail .MissingKey }
+    // One stream would be rounded in another way.
+    if p.streams < 2 || p.streams > 64 || !(p.limit >= 0.0) { fail .Unsupported }
+    p
+}
+
+/// A matrix whose products llama.cpp rounds as for several vectors.
+fn wide(m: bllama.weights.Matrix) -> bllama.weights.Matrix { bllama.weights.Matrix { batched: true, ..m } }
+
+fn read_bias(file: [u8], info: gguf.Info, name: str, len: u64) -> Vec<f32> fails { ModelError } { read_numbers(file, .Some(bllama.weights.norm(file, info, "$name.bias", len)?)) }
+
+fn read_depths(file: [u8], info: gguf.Info, p: Passes, dim: u64, attends: u64) -> Depths fails { ModelError } {
+    let (m, r) = (p.memory, p.route)
+    Depths {
+        query: wide(bllama.weights.matrix(file, info, "depth_mem_query.weight", dim, m)?), query_bias: read_bias(file, info, "depth_mem_query", m)?,
+        key: bllama.weights.matrix(file, info, "depth_mem_key.weight", m, m)?, key_bias: read_bias(file, info, "depth_mem_key", m)?,
+        value: bllama.weights.matrix(file, info, "depth_mem_value.weight", m, m)?, value_bias: read_bias(file, info, "depth_mem_value", m)?,
+        out: wide(bllama.weights.matrix(file, info, "depth_mem_out.weight", m, dim)?), out_bias: read_bias(file, info, "depth_mem_out", dim)?,
+        state_write: bllama.weights.matrix(file, info, "depth_mem_state_write.weight", dim, m)?,
+        meta_write: bllama.weights.matrix(file, info, "depth_mem_meta_write.weight", r + 3, m)?,
+        entries: bllama.weights.norms(file, info, "depth_mem_entry_bias.weight", m, p.count * (attends + 1))?,
+        route_state: bllama.weights.matrix(file, info, "depth_mem_route_state.weight", dim, r)?,
+        route_found: bllama.weights.matrix(file, info, "depth_mem_route_retr.weight", dim, r)?,
+        route_change: bllama.weights.matrix(file, info, "depth_mem_route_diff.weight", dim, r)?,
+        route_past: bllama.weights.matrix(file, info, "depth_mem_route_hist.weight", r, r)?, route_bias: read_bias(file, info, "depth_mem_route", r)?,
+        gates: bllama.weights.norms(file, info, "depth_mem_stream_gate.weight", dim, p.streams)?, gates_bias: read_bias(file, info, "depth_mem_stream_gate", p.streams)?,
+        on_state: bllama.weights.matrix(file, info, "cont_hidden_state.weight", dim, r)?,
+        on_found: bllama.weights.matrix(file, info, "cont_hidden_retr.weight", dim, r)?,
+        on_change: bllama.weights.matrix(file, info, "cont_hidden_diff.weight", dim, r)?,
+        on_route: bllama.weights.matrix(file, info, "cont_hidden_route.weight", r, r)?, on_bias: read_bias(file, info, "cont_hidden", r)?,
+        on_out: bllama.weights.matrix(file, info, "cont_output.weight", r, 1)?, on_out_bias: read_bias(file, info, "cont_output", 1)?[0],
+    }
+}
+
+fn read_crossing(file: [u8], info: gguf.Info, p: Passes, name: str, pass: u64) -> Crossing fails { ModelError } {
+    let s = p.streams
+    let mix = read_numbers(file, .Some(bllama.weights.cube(file, info, "${name}_mix.weight", s, s, p.count)?))
+    let read = read_numbers(file, .Some(bllama.weights.norms(file, info, "${name}_read.weight", s, p.count)?))
+    let write = read_numbers(file, .Some(bllama.weights.norms(file, info, "${name}_write.weight", s, p.count)?))
+    Crossing { mix: mix[pass * s * s..(pass + 1) * s * s].to_vec(), read: read[pass * s..(pass + 1) * s].to_vec(), write: write[pass * s..(pass + 1) * s].to_vec() }
+}
+
+fn read_passing(file: [u8], info: gguf.Info, c: Config, p: Passes, at: u64) -> Passing fails { ModelError } {
+    let (l, pass) = (at % p.each, at / p.each)
+    let attends: u64 = 0
+    let before: u64 = 0
+    for i in 0..p.each {
+        if c.sizes[i].kv_heads == 0 { continue }
+        attends += 1
+        if i < l { before += 1 }
+    }
+    let size = c.sizes[at]
+    let is_attention = size.kv_heads != 0
+    let rows = size.head_dim * (size.heads + 2 * size.kv_heads)
+    let shares: Vec<f32> = if is_attention { read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$l.attn_pass_gate.weight", p.count)?)) } else { [] }
+    Passing {
+        first: l == 0, last: l + 1 == p.each,
+        entry: if is_attention { .Some(pass * (attends + 1) + before) } else { .None },
+        end: pass * (attends + 1) + attends,
+        depths: read_depths(file, info, p, c.dim, attends)?,
+        crossings: [read_crossing(file, info, p, "blk.$l.hc_attn", pass)?, read_crossing(file, info, p, "blk.$l.hc_ffn", pass)?],
+        shrink: if is_attention { bllama.weights.matrix(file, info, "blk.$l.attn_pass_lora_down.weight", c.dim, p.rank)? } else { bllama.weights.NOTHING },
+        grow: if is_attention { bllama.weights.matrix(file, info, "blk.$l.attn_pass_lora_up.weight", p.rank, rows)? } else { bllama.weights.NOTHING },
+        share: if is_attention { shares[pass] } else { 0.0 },
+        router: bllama.weights.matrix(file, info, "blk.$l.ffn_gate_inp.weight", c.narrow + p.route, c.experts)?,
+        router_bias: read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$l.ffn_gate_inp.bias", c.experts)?)),
+        names: bllama.weights.matrix(file, info, "blk.$l.ffn_exp_embd.weight", p.route, c.experts)?,
+    }
+}
+
+/// The mean of the streams of each token.
+fn stream_means(streams: [f32], count: u64) -> Vec<f32> {
+    let out = zeros(streams.len() / count)
+    for i in 0..out.len() {
+        let sum: f64 = 0.0
+        for v in streams[i * count..(i + 1) * count] { sum += v.to_f64() }
+        out[i] = sum.to_f32() / count.to_f32()
+    }
+    out
+}
+
+fn add_all(mut x: [f32], y: [f32]) { for i in 0..x.len() { x[i] += y[i % y.len()] } }
+
+/// The root of the mean of squares.
+fn root_mean(x: [f32]) -> f32 {
+    let sum: f64 = 0.0
+    for v in x { sum += (v * v).to_f64() }
+    std.f32.sqrt(sum.to_f32() / x.len().to_f32())
+}
+
+/// Fills the streams of every token with its vector in `x`, once that is there.
+fn Group.start_trail(mut g: Group, p: Passes, offsets: [f32]) {
+    let s = p.streams
+    let streams = zeros(g.x.len() * s)
+    let dim = offsets.len() / s
+    for i in 0..g.x.len() { for a in 0..s { streams[i * s + a] = g.x[i] + offsets[i % dim * s + a] } }
+    let before = stream_means(streams, s)
+    g.trail = .Some(Trail { streams, mixed: [], before, past: [], going: [], keys: [], values: [], hints: [] })
+}
+
+/// Mixes the streams, and leaves what a part of a layer reads in `x`.
+fn Group.enter(mut g: Group, mut t: Trail, w: Crossing) {
+    let s = w.read.len()
+    t.mixed = zeros(t.streams.len())
+    for i in 0..t.streams.len() / s {
+        let old = t.streams[i * s..(i + 1) * s]
+        for a in 0..s { t.mixed[i * s + a] = product(w.mix[a * s..(a + 1) * s], old, s, true) }
+        g.x[i] = bllama.backend.dot(w.read, old)
+    }
+}
+
+/// Adds the result of a part, `made`, to the mixed streams.
+fn Trail.leave(mut t: Trail, w: Crossing, made: [f32]) {
+    let s = w.write.len()
+    for i in 0..t.mixed.len() { t.streams[i] = t.mixed[i] + w.write[i % s] * made[i / s] }
+}
+
+/// Looks for what the streams ask for in the memory and adds it to them. Returns the mean of what each token found.
+fn Group.recall(
+    mut g: Group, file: [u8], mut t: Trail, d: Depths, c: Config, p: Passes,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) -> Vec<f32> {
+    let (n, s, m, dim, entries) = (g.count, p.streams, p.memory, c.dim, t.keys.len())
+    let apart = zeros(n * s * dim)
+    for i in 0..n { for a in 0..s { for e in 0..dim { apart[(i * s + a) * dim + e] = t.streams[(i * dim + e) * s + a] } } }
+    let asked = zeros(n * s * m)
+    multiply(mut asked, mut g.scratch, d.query, apart, n * s)
+    add_all(mut asked, d.query_bias)
+    let found = zeros(n * s * m)
+    let scores = zeros(entries)
+    let column = zeros(entries)
+    for i in 0..n {
+        for a in 0..s {
+            let from = (i * s + a) * m
+            for e in 0..entries { scores[e] = product(t.keys[e][i * m..(i + 1) * m], asked[from..from + m], entries, true) }
+            scale(mut scores, 1.0f32 / std.f32.sqrt(m.to_f32()))
+            bllama.backend.softmax(mut scores, false)
+            for r in 0..m {
+                for e in 0..entries { column[e] = t.values[e][i * m + r] }
+                found[from + r] = product(column, scores, m, true)
+            }
+        }
+    }
+    let made = zeros(n * s * dim)
+    multiply(mut made, mut g.scratch, d.out, found, n * s)
+    add_all(mut made, d.out_bias)
+    let turned = zeros(n * s * dim)
+    let gates = read_numbers(file, .Some(d.gates))
+    for i in 0..n {
+        for a in 0..s {
+            let row = (i * s + a) * dim
+            let gate = open_by(sum_products(apart[row..row + dim], gates[a * dim..(a + 1) * dim]) + d.gates_bias[a])
+            for e in 0..dim {
+                let at = (i * dim + e) * s + a
+                turned[at] = made[row + e]
+                t.streams[at] += made[row + e] * gate
+            }
+        }
+    }
+    stream_means(turned, s)
+}
+
+/// What helps to choose experts, given the mean of the streams and what else there is.
+fn Group.hint(
+    mut g: Group, d: Depths, p: Passes, state: [f32], found: [f32], change: [f32], past: [f32],
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) -> Vec<f32> {
+    let sum = zeros(g.count * p.route)
+    let part = zeros(g.count * p.route)
+    multiply(mut sum, mut g.scratch, d.route_state, state, g.count)
+    for (matrix, x) in [(d.route_found, found), (d.route_change, change), (d.route_past, past)] {
+        if x.is_empty() { continue }
+        multiply(mut part, mut g.scratch, matrix, x, g.count)
+        add_all(mut sum, part)
+    }
+    add_all(mut sum, d.route_bias)
+    for v in mut sum { v = bllama.mathf.tanh(v) }
+    sum
+}
+
+/// Before a layer normalizes `x`: looks into the memory, and reads the streams.
+fn Group.begin_pass(
+    mut g: Group, file: [u8], w: Passing, c: Config, p: Passes,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let .Some(t) = std.mem.replace(mut g.trail, .None) else { return }
+    let found: Vec<f32> = if t.keys.is_empty() { [] } else { g.recall(file, mut t, w.depths, c, p, multiply) }
+    t.hints = g.hint(w.depths, p, stream_means(t.streams, p.streams), found, [], t.past, multiply)
+    g.enter(mut t, w.crossings[0])
+    g.trail = .Some(t)
+}
+
+/// Adds what a pass has of its own to queries, keys and values.
+fn Group.add_shares(
+    mut g: Group, w: Passing, rank: u64, sizes: (u64, u64),
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let (n, (queries, keys)) = (g.count, sizes)
+    let all = queries + 2 * keys
+    let short = zeros(n * rank)
+    multiply(mut short, mut g.scratch, w.shrink, g.normed, n)
+    let more = zeros(n * all)
+    multiply(mut more, mut g.scratch, w.grow, short, n)
+    for i in 0..n {
+        for d in 0..queries { g.q[i * queries + d] += more[i * all + d] * w.share }
+        for d in 0..keys {
+            g.k[i * keys + d] += more[i * all + queries + d] * w.share
+            g.v[i * keys + d] += more[i * all + queries + keys + d] * w.share
+        }
+    }
+}
+
+/// Leaves an entry about each token in the memory. `said` has what the router said: how unsure it was, and how sure of the best expert.
+fn Group.remember(
+    mut g: Group, file: [u8], mut t: Trail, d: Depths, p: Passes, entry: u64, chosen: [f32], said: [(f32, f32)],
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let (n, m, r) = (g.count, p.memory, p.route)
+    let about: Vec<f32> = []
+    for i in 0..n {
+        for v in chosen[i * r..(i + 1) * r] { about.push(v) }
+        about.push(said[i].0)
+        about.push(said[i].1)
+        about.push(if t.going.is_empty() { said[i].1 * 0.0f32 } else { t.going[i] })
+    }
+    let (made, part) = (zeros(n * m), zeros(n * m))
+    multiply(mut made, mut g.scratch, d.state_write, stream_means(t.streams, p.streams), n)
+    multiply(mut part, mut g.scratch, d.meta_write, about, n)
+    add_all(mut made, part)
+    add_all(mut made, read_numbers(file, .Some(gguf.Span { offset: d.entries.offset + entry * m * 4, len: m * 4 })))
+    let (key, value) = (zeros(n * m), zeros(n * m))
+    multiply(mut key, mut g.scratch, d.key, made, n)
+    add_all(mut key, d.key_bias)
+    multiply(mut value, mut g.scratch, d.value, made, n)
+    add_all(mut value, d.value_bias)
+    t.keys.push(key)
+    t.values.push(value)
+}
+
+/// The rest of a layer, once the result of its first part is in `projected`.
+fn Group.end_pass(
+    mut g: Group, file: [u8], w: Passing, layer: Layer, c: Config, p: Passes,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let .Some(t) = std.mem.replace(mut g.trail, .None) else { return }
+    let .Some(experts) = layer.experts else { return }
+    let .Some(shared) = layer.network else { return }
+    let n = g.count
+    t.leave(w.crossings[0], g.projected)
+    g.enter(mut t, w.crossings[1])
+    g.norm(file, layer.ffn_norm, c)
+
+    let short = zeros(n * c.narrow)
+    if experts.shrink is .Some(shrink) { multiply(mut short, mut g.scratch, shrink, g.normed, n) }
+    let seen: Vec<f32> = []
+    for i in 0..n {
+        for v in short[i * c.narrow..(i + 1) * c.narrow] { seen.push(v) }
+        for v in t.hints[i * p.route..(i + 1) * p.route] { seen.push(v) }
+    }
+    let scores = zeros(n * c.experts)
+    multiply(mut scores, mut g.scratch, w.router, seen, n)
+    add_all(mut scores, w.router_bias)
+    let given = scores.clone()
+    choose_experts(c, experts.leaning, mut given, mut g.mixture.picks, mut g.mixture.weights)
+    let (picks, weights) = (g.mixture.picks.clone(), g.mixture.weights.clone())
+    g.mixture.narrowed = short.clone()
+    // This leaves the sum of the experts' results in `narrowed`.
+    g.mix(file, Experts { shrink: .None, grow: .None, ..experts.clone() }, c, c.experts, experts.hidden, multiply)
+    let sums = g.mixture.narrowed.clone()
+
+    let (gate, up, extra) = (zeros(n * shared.hidden), zeros(n * shared.hidden), zeros(n * c.narrow))
+    if shared.gate is .Some(m) { multiply(mut gate, mut g.scratch, m, short, n) }
+    multiply(mut up, mut g.scratch, shared.up, short, n)
+    for i in 0..n { bllama.backend.gate_silu(mut gate.slice_mut(i * shared.hidden, (i + 1) * shared.hidden), up[i * shared.hidden..(i + 1) * shared.hidden]) }
+    multiply(mut extra, mut g.scratch, shared.down, gate, n)
+    add_all(mut sums, extra)
+    if experts.grow is .Some(grow) { multiply(mut g.projected, mut g.scratch, grow, sums, n) }
+
+    // What the chosen experts are like.
+    let (used, chosen) = (c.experts_used, zeros(n * p.route))
+    let names: Vec<f32> = zeros(used * p.route)
+    let column = zeros(used)
+    for i in 0..n {
+        for u in 0..used {
+            let row = w.names.span.offset + picks[i * used + u] * w.names.stride
+            bllama.quant.decode_row(w.names.kind, file[row..row + w.names.stride], mut names.slice_mut(u * p.route, (u + 1) * p.route))
+        }
+        for r in 0..p.route {
+            for u in 0..used { column[u] = names[u * p.route + r] }
+            chosen[i * p.route + r] = bllama.backend.dot(column, weights[i * used..(i + 1) * used])
+        }
+    }
+    let said: Vec<(f32, f32)> = []
+    if w.entry.is_some() || w.last {
+        for i in 0..n {
+            let odds = scores.slice_mut(i * c.experts, (i + 1) * c.experts)
+            bllama.backend.softmax(mut odds, false)
+            let sum: f64 = 0.0
+            let best: f32 = 0.0
+            for v in odds {
+                sum += (v * bllama.mathf.log(std.f32.min(std.f32.max(v, 1.0e-9), 1.0))).to_f64()
+                best = std.f32.max(best, v)
+            }
+            said.push((0.0f32 - sum.to_f32(), best))
+        }
+    }
+    t.leave(w.crossings[1], g.projected)
+    if t.past.is_empty() { t.past = zeros(chosen.len()) }
+    for i in 0..chosen.len() { t.past[i] = t.past[i] * 0.5 + chosen[i] * 0.5 }
+    if w.entry is .Some(entry) { g.remember(file, mut t, w.depths, p, entry, chosen, said, multiply) }
+    if w.last {
+        g.go_on(file, mut t, w.depths, c, p, multiply)
+        g.remember(file, mut t, w.depths, p, w.end, chosen, said, multiply)
+    }
+    let means = stream_means(t.streams, p.streams)
+    for i in 0..means.len() { g.x[i] = means[i] }
+    g.trail = .Some(t)
+}
+
+/// At the end of a pass: looks into the memory once more, and says how much another pass would help.
+fn Group.go_on(
+    mut g: Group, file: [u8], mut t: Trail, d: Depths, c: Config, p: Passes,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let n = g.count
+    let found = g.recall(file, mut t, d, c, p, multiply)
+    let state = stream_means(t.streams, p.streams)
+    let change = zeros(state.len())
+    for i in 0..state.len() { change[i] = state[i] - t.before[i] }
+    let hints = g.hint(d, p, state, found, change, t.past, multiply)
+    let (sum, part) = (zeros(n * p.route), zeros(n * p.route))
+    multiply(mut sum, mut g.scratch, d.on_state, state, n)
+    multiply(mut part, mut g.scratch, d.on_found, found, n)
+    add_all(mut sum, part)
+    multiply(mut part, mut g.scratch, d.on_change, change, n)
+    add_all(mut sum, part)
+    multiply(mut part, mut g.scratch, d.on_route, hints, n)
+    add_all(mut sum, part)
+    add_all(mut sum, d.on_bias)
+    let plain: Vec<f32> = Vec.filled(p.route, 1.0f32)
+    for i in 0..n { bllama.backend.gate_silu(mut sum.slice_mut(i * p.route, (i + 1) * p.route), plain) }
+    let scores = zeros(n)
+    multiply(mut scores, mut g.scratch, d.on_out, sum, n)
+    t.going.clear()
+    for i in 0..n {
+        let size = std.f32.max(root_mean(state[i * c.dim..(i + 1) * c.dim]), 0.000001)
+        let news = bllama.mathf.tanh(root_mean(change[i * c.dim..(i + 1) * c.dim]) / size) - 0.5f32
+        let score = scores[i] + d.on_out_bias + news
+        t.going.push(open_by(std.f32.min(std.f32.max(score, 0.0f32 - p.limit), p.limit)))
+    }
+    t.before = state
+}

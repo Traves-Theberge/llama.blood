@@ -211,7 +211,7 @@ fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, b
         let file = bllama.testing_tests.model(run.model)?
         let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
         // llama.cpp refuses to shift only these and those that keep a state.
-        let parts = ["arch/qwen2vl", "arch/qwen3vl", "arch/paddleocr", "arch/hunyuan-vl", "arch/glm4-vision"]
+        let parts = ["arch/qwen2vl", "arch/qwen3vl", "arch/qwen3tts", "arch/paddleocr", "arch/hunyuan-vl", "arch/glm4-vision"]
         let still = name.starts_with("arch/step35") || name.starts_with("arch/sensenova") || model.config.sees_all || model.config.carries()
         for part in parts { if name.starts_with(part) && name != "arch/hunyuan-vl-plain.gguf" { still = true } }
         assert model.config.shifts != still
@@ -323,6 +323,34 @@ test "Muse, Ricursive, Beam and Domyn Edge" {
 test "models that look only at the tokens an index finds" {
     provide { std.sys.Host, bllama.backend.SingleThread } {
         for name in ["deepseek32", "deepseek32-one", "glm-dsa", "glm-dsa-older", "dots3note", "mistral-large4", "mistral-large4-plain"] { arch(name)? }
+    }
+}
+
+test "Metis goes through its layers several times" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["metis16", "metis16-varied", "metis16-q8"] { arch(name)? } }
+}
+
+test "Granite with adapters that tokens choose" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["graniteswitch", "graniteswitch-many", "graniteswitch-q8"] { arch(name)? } }
+}
+
+test "Kimi K3 and K3.1, whose layers read what earlier ones did" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["kimi-k3", "kimi-k3-plain", "kimi-k3-q8", "kimi-k31", "kimi-k31-listed"] { arch(name)? } }
+}
+
+test "Inkling 2, whose scores depend on distances, and which may go through some layers several times" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["inkling2", "inkling2-few", "inkling2-q8", "inkling2-loop", "inkling2-loop-long", "inkling2-loop-once"] { arch(name)? }
+    }
+}
+
+test "MiniMax-01 with a matrix for each head" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["minimax-01", "minimax-01-six", "minimax-01-q8"] { arch(name)? } }
+}
+
+test "models that speak, and those that read phonemes for them" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["qwen3tts", "qwen3vl-few", "moshi", "moshi-plain", "pockettts", "pockettts-q8", "kokoro", "kokoro-q8", "tiny-voca", "tiny-voca-short", "wavtokenizer-dec", "wavtokenizer-dec-few", "wavtokenizer-dec-q8", "zonos3", "zonos3-listed", "clover-eps"] { arch(name)? }
     }
 }
 

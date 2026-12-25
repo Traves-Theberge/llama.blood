@@ -154,7 +154,7 @@ Each model gets 8 prompts (7 for SmolLM2 and Qwen, which can't take an empty one
 | Qwen3-0.6B | Q8_0 | 0.0 | 100% |
 | Gemma-3-270m-it | Q8_0 | 0.0 | 100% |
 | SmolLM2-135M-Instruct | Q2_K, Q3_K_S, Q3_K_M, Q3_K_L, Q5_K_S, Q5_K_M, IQ3_XS, IQ3_M, IQ4_XS | 0.0 | 100% |
-| 267 tiny random models, covering all 155 architectures and every RoPE scaling | F32 | 0.0 | 100% |
+| 303 tiny random models, covering all 169 architectures and every RoPE scaling | F32 | 0.0 | 100% |
 | 24 tiny random models, one for each tensor type | all but F32 | 0.0 | 100% |
 
 What "the same as llama.cpp" means here:
@@ -209,7 +209,7 @@ It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in
 | :--- | :--- |
 | GGUF v3 loader | Done |
 | Tokenizers | Done; 30 vocabularies match llama.cpp on every token and thousands of random texts |
-| Transformer for 155 architectures, KV cache, multithreaded CPU backend | Done |
+| Transformer for 169 architectures, KV cache, multithreaded CPU backend | Done |
 | Streaming CLI | Done |
 | Quantized models | Done; 22 formats |
 | Chat templates | Done; Jinja, and all 55 of llama.cpp's built-in formats |

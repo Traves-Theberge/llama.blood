@@ -16,6 +16,12 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         let most = if m.config.sees_all { tokens.len() } else { std.num.min(BATCH, tokens.len() - start) }
         let end = start + (if m.config.window == 0 { most } else { s.window_cells.free_run(most) })
         m.run(file, mut s, tokens[start..end], [], false)?
+        if m.voice is .Some(v) {
+            let codes: Vec<f32> = Vec.with_capacity(tokens.len() * m.config.dim)
+            for g in s.groups { for i in 0..g.count * m.config.dim { codes.push(g.x[i]) } }
+            let sound = v.speak(file, codes, m.config)
+            return if all { sound } else { sound[(tokens.len() - 1) * dim..].to_vec() }
+        }
         for g in mut s.groups {
             if !all && start + g.first + g.count < tokens.len() { continue }
             g.norm(file, m.output_norm, m.config)

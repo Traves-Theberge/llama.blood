@@ -20,6 +20,8 @@ pub enum Blend {
     Delta,
     /// Kimi Linear and Bailing 3: the same, but each number of a head is forgotten at its own speed. Every head of values has its own keys.
     Kimi, Bailing,
+    /// MiniMax-01: a matrix for each head that only fades. See `lightning.blood`.
+    Lightning,
 }
 
 /// The sizes of these layers.
@@ -55,6 +57,7 @@ fn Scan.rows(s: Scan) -> u64 {
         .Convolution => 3 * s.inner,
         .Delta => s.wide() + s.inner + 2 * s.heads,
         .Kimi | .Bailing => s.wide() + 2 * s.inner + s.heads,
+        .Lightning => 4 * s.inner,
     }
 }
 
@@ -117,12 +120,15 @@ fn read_scan(file: [u8], k: Keys, arch: str, dim: u64, head_counts: [u64]) -> Op
         if kernel < 2 || kernel * dim > MAX_SIZE * 64 { fail .Unsupported }
         return .Some(Scan { kind: .Convolution, kernel, inner: dim, state: 0, rank: 0, heads: 1, groups: 0, levels: false, floor: 0.0 })
     }
+    if arch == "minimax-01" { return .Some(read_lightning(file, k, dim, head_counts)?) }
     if is_in(FORGETS_EACH, arch) {
         let (kernel, state, heads) = (k.size(file, "ssm.conv_kernel")?, k.size(file, "kda.head_dim")?, head_counts[0])
         if kernel < 2 || heads == 0 || state * heads > MAX_SIZE || state * state * heads > MAX_SIZE * 16 || 3 * kernel * state * heads > MAX_SIZE * 64 { fail .Unsupported }
-        let bailing = arch == "bailingmoe3"
+        // Kimi K3's files may say that it forgets like Bailing.
+        let third = arch.starts_with("kimi-k3") && k.has(file, "kda.gate_lower_bound") && k.float(file, "kda.gate_lower_bound", 0.0) != std.f32.NEG_INFINITY
+        let bailing = arch == "bailingmoe3" || third
         let floor = if bailing { k.float(file, "kda.gate_lower_bound", 0.0) } else { 0.0 }
-        if bailing && (!(floor < 0.0) || !(gguf.get_bool(file, k.name("kda.safe_gate")) ?? true)) { fail .Unsupported }
+        if bailing && !third && (!(floor < 0.0) || !(gguf.get_bool(file, k.name("kda.safe_gate")) ?? true)) { fail .Unsupported }
         return .Some(Scan { kind: if bailing { .Bailing } else { .Kimi }, kernel, inner: state * heads, state, rank: 0, heads, groups: heads, levels: false, floor })
     }
     let kind: Blend = if arch == "mamba" || arch == "jamba" { .Mamba } else if arch == "plamo2" { .Plamo } else if is_in(DELTAS, arch) { .Delta } else { .Mamba2 }
@@ -154,6 +160,7 @@ fn read_scan(file: [u8], k: Keys, arch: str, dim: u64, head_counts: [u64]) -> Op
 fn read_scanner(file: [u8], info: gguf.Info, c: Config, s: Scan, l: u64) -> Scanner fails { ModelError } {
     let wide = s.wide()
     let short = s.kind == .Convolution
+    if s.kind == .Lightning { return read_bolt(file, info, c, s, l)? }
     if s.kind == .Kimi || s.kind == .Bailing {
         // Finds all three before making room for them, since the sizes are only what the file says.
         let parts: Vec<gguf.Span> = []
@@ -163,12 +170,15 @@ fn read_scanner(file: [u8], info: gguf.Info, c: Config, s: Scan, l: u64) -> Scan
             let rows = read_numbers(file, .Some(parts[p]))
             for t in 0..s.kernel { for i in 0..s.inner { kernel[t * wide + p * s.inner + i] = rows[i * s.kernel + t] } }
         }
+        let fade = read_numbers(file, .Some(if c.situ.is_some() { bllama.weights.norm(file, info, "blk.$l.ssm_a", s.heads)? } else { bllama.weights.norms(file, info, "blk.$l.ssm_a", 1, s.heads)? }))
+        // Kimi's files have it with the other sign.
+        if c.situ.is_some() && s.kind == .Bailing { for v in mut fade { v = -v } }
         return Scanner {
             input: bllama.weights.NOTHING,
             output: bllama.weights.matrix(file, info, "blk.$l.attn_output.weight", s.inner, c.dim)?,
             kernel, kernel_bias: [], mixer: .None, steps: .None, pass: [], levels: .None,
             step_bias: read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$l.ssm_dt.bias", s.inner)?)),
-            fade: read_numbers(file, .Some(bllama.weights.norms(file, info, "blk.$l.ssm_a", 1, s.heads)?)),
+            fade,
             norm: .Some(bllama.weights.norm(file, info, "blk.$l.ssm_norm.weight", s.state)?),
             deltas: .Some(read_forgetting(file, info, c, s, l)?),
         }
@@ -316,6 +326,10 @@ needs { bllama.backend.ComputeBackend } {
         blend_batch(mut groups, mut carried, w, s)
         return
     }
+    if s.kind == .Lightning {
+        lightning_batch(mut groups, mut carried, file, w, s, c)
+        return
+    }
     if w.deltas is .Some(deltas) {
         delta_batch(mut groups, mut carried, file, w, deltas, s, c)
         return
@@ -420,7 +434,7 @@ needs { bllama.backend.ComputeBackend } {
             let len = s.inner / s.groups
             for p in 0..s.groups {
                 let a = i * s.inner + p * len
-                bllama.backend.normalize_in_place(mut gate.slice_mut(a, a + len), all[p * len * 4..(p + 1) * len * 4], c.eps)
+                bllama.backend.normalize_in_place(mut gate.slice_mut(a, a + len), all[p * len * 4..(p + 1) * len * 4], c.scan_eps)
             }
         }
     }

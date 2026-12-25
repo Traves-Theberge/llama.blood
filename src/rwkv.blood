@@ -107,13 +107,14 @@ fn Echo.carried(e: Echo, part: Part, dim: u64) -> (u64, u64) {
 /// How many values layer `s` carries, in `Carried.recent` and `Carried.state`.
 pub fn Config.carried(c: Config, s: Sizes) -> (u64, u64) {
     if c.echo is .Some(e) { return e.carried(s.part, c.dim) }
+    if c.inkling is .Some(x) { return (x.kept(s, c.dim), 0) }
     if c.delays { return (2 * (s.heads + s.kv_heads) * s.head_dim, s.head_dim) }
     if c.scan is .Some(scan) && s.scans { return (scan.recent(), scan.inner * scan.state) }
     (0, 0)
 }
 
 /// Whether the model has layers that keep a state.
-pub fn Config.carries(c: Config) -> bool { c.scan.is_some() || c.echo.is_some() || c.delays }
+pub fn Config.carries(c: Config) -> bool { c.scan.is_some() || c.echo.is_some() || c.delays || c.inkling.is_some() }
 
 /// Reads the sizes from the file, if it is an RWKV.
 fn read_echo(file: [u8], k: Keys, arch: str, dim: u64) -> Option<Echo> fails { ModelError } {

@@ -68,6 +68,15 @@ pub fn kernels(file: [u8], info: gguf.Info, name: str, len: u64, count: u64) -> 
     span
 }
 
+/// `norms` for `depth` matrices of `count` vectors.
+pub fn cube(file: [u8], info: gguf.Info, name: str, len: u64, count: u64, depth: u64) -> gguf.Span fails { bllama.model.ModelError } {
+    let .Some(t) = gguf.find_tensor(file, info, name) else { fail .MissingTensor }
+    if t.elem_type != bllama.quant.F32 { fail .Unsupported }
+    if t.dims[0] != len || t.dims[1] != count || t.dims[2] != depth || t.dims[3] != 1 { fail .BadShape }
+    let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
+    span
+}
+
 /// How many vectors a tensor of vectors that are each a matrix has, or 0 if it isn't there.
 pub fn fused_count(info: gguf.Info, file: [u8], name: str) -> u64 { if gguf.find_tensor(file, info, name) is .Some(t) { t.dims[3] } else { 0 } }
 

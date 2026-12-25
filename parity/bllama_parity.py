@@ -1983,11 +1983,11 @@ def cache_script(rng: random.Random, n_ctx: int, full: bool, short: bool) -> lis
 SEES_ALL = {"dream", "llada", "llada-moe", "rnd1"}
 
 # Architectures without logits, for which the vector of each token takes their place.
-ENCODES = {"t5encoder", "bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3", "neo-bert", "modern-bert", "eurobert", "gemma-embedding", "gemma-embedding2", "llama-embed"}
+ENCODES = {"wavtokenizer-dec", "kokoro", "tiny-voca", "t5encoder", "bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3", "neo-bert", "modern-bert", "eurobert", "gemma-embedding", "gemma-embedding2", "llama-embed"}
 
 
 # Architectures with layers that keep a state instead of keys and values. It can't go back, so that all tokens must be forgotten instead.
-CARRIES = {"zaya1", "clover_moe", "lfm3", "kimi-linear", "bailingmoe3", "qwen3next", "qwen35", "qwen35moe", "mamba", "mamba2", "jamba", "falcon-h1", "granitehybrid", "nemotron_h", "nemotron_h_moe", "plamo2", "lfm2", "lfm2moe", "rwkv6", "rwkv6qwen2", "rwkv7", "arwkv7"}
+CARRIES = {"inkling2", "inkling2_loop", "kimi-k3", "kimi-k31", "minimax-01", "zonos3", "metis16", "zaya1", "clover_moe", "lfm3", "kimi-linear", "bailingmoe3", "qwen3next", "qwen35", "qwen35moe", "mamba", "mamba2", "jamba", "falcon-h1", "granitehybrid", "nemotron_h", "nemotron_h_moe", "plamo2", "lfm2", "lfm2moe", "rwkv6", "rwkv6qwen2", "rwkv7", "arwkv7"}
 
 
 def architecture(model: str) -> str:
@@ -2312,6 +2312,11 @@ def cmd_parity_suite(args: argparse.Namespace) -> int:
     if cand.size != ref.size:
         raise ValueError(f"Expected {ref.size} logits, got {cand.size}")
     cand = cand.reshape(ref.shape)
+    # Some models have no logits for tokens that they only read.
+    mute = np.isneginf(ref).all(axis=0)
+    if not np.isneginf(cand[:, mute]).all():
+        raise ValueError("Logits for tokens without any in llama.cpp")
+    ref, cand = ref[:, ~mute], cand[:, ~mute]
     if not (np.isfinite(ref).all() and np.isfinite(cand).all()):
         raise ValueError("Non-finite logits (NaN/Inf)")
 

@@ -803,7 +803,7 @@ pub fn Card.run(
     rope: bllama.backend.Rope, batch: bllama.model.Batch, mut logits: [f32],
 ) -> u64 needs { Accelerator } {
     // The kernels round like llama.cpp does for one token at a time.
-    if m.config.sees_all || m.config.carries() || m.config.stacks.is_some() || m.config.links.is_some() || m.config.norms_values || m.config.runs_on_cpu() { return 0 }
+    if m.config.sees_all || m.config.carries() || m.config.stacks.is_some() || m.config.links.is_some() || m.config.norms_values || m.config.runs_on_cpu() || m.known() < m.config.vocab { return 0 }
     let b = card.take()
     let ctx = groups_of_32(batch.ctx)
     if b.model == 0 { b.model = m.id }

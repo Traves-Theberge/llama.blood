@@ -1,5 +1,5 @@
 /// Layers that keep a matrix for each head and correct it with every token, the gated delta nets of Qwen3-Next, Qwen 3.5,
-/// Kimi Linear and Bailing 3.
+/// Kimi Linear, K3 and Bailing 3.
 ///
 /// Follows `build_layer_attn_linear` in llama.cpp's `src/models/qwen3next.cpp` and `qwen35.cpp`, `kimi-linear.cpp`, `bailingmoe3.cpp` and
 /// `ggml_compute_forward_gated_delta_net_one_chunk` in its `ops.cpp`.
@@ -33,9 +33,10 @@ fn read_forgetting(file: [u8], info: gguf.Info, c: Config, s: Scan, l: u64) -> D
     } else {
         for part in ["q", "k", "v"] { sources.push(source(file, info, "$b.attn_$part.weight", c.dim, s.inner)?) }
     }
-    let twice = s.kind == .Kimi
     for part in ["g", "beta", "f"] {
+        let twice = if c.situ.is_some() { part == "f" } else { s.kind == .Kimi }
         if part == "beta" { sources.push(source(file, info, "$b.ssm_beta.weight", c.dim, s.heads)?) }
+        else if part == "g" && c.situ.is_some() { sources.push(source(file, info, "$b.ssm_g.weight", c.dim, s.inner)?) }
         else if twice {
             sources.push(Source {
                 first: .Some(bllama.weights.matrix(file, info, "$b.ssm_${part}_a.weight", c.dim, s.state)?),
@@ -142,7 +143,7 @@ fn delta_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Scanner
         // Queries and keys get a length of 1.
         for h in 0..2 * s.groups {
             let from = i * wide + h * size
-            bllama.backend.normalize_in_place(mut x.slice_mut(from, from + size), c.ones[0..size * 4], c.eps / size.to_f32())
+            bllama.backend.normalize_in_place(mut x.slice_mut(from, from + size), c.ones[0..size * 4], c.link_eps / size.to_f32())
             for j in from..from + size { x[j] *= root }
         }
     }
