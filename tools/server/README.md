@@ -44,9 +44,20 @@ Errors are JSON: `{"error": {"code": 400, "message": "...", "type": "invalid_req
 | `--gpu-layers` | `0` | Most layers to run on an NVIDIA GPU, which gives the same results; as many as fit, or 0 for none |
 | `--model-draft` | – | smaller GGUF model that guesses the next tokens; the output stays the same |
 | `--spec-draft-n-max` | `3` | max tokens that --model-draft or draft-mtp guesses at once |
-| `--spec-type` | `none` | how to guess tokens: none, ngram-simple (from repeats in the text), draft-mtp (with the last layers of the model itself, if it has some for that), or the draft-... type of the model in --model-draft, which implies it |
+| `--spec-type` | `none` | how to guess tokens: none, or any of these, separated by commas: ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache (all from repeats in the text), draft-mtp (with the last layers of the model itself, if it has some for that), or the draft-... type of the model in --model-draft, which implies it |
 | `--spec-ngram-simple-size-n` | `12` | tokens that must match for ngram-simple |
 | `--spec-ngram-simple-size-m` | `48` | max tokens that ngram-simple guesses at once |
+| `--spec-ngram-map-k-size-n` | `12` | tokens that must match for ngram-map-k |
+| `--spec-ngram-map-k-size-m` | `48` | max tokens that ngram-map-k guesses at once |
+| `--spec-ngram-map-k-min-hits` | `1` | how often a match must come up before ngram-map-k guesses; llama.cpp reads it but doesn't use it, and neither does this |
+| `--spec-ngram-map-k4v-size-n` | `12` | tokens that must match for ngram-map-k4v |
+| `--spec-ngram-map-k4v-size-m` | `48` | max tokens that ngram-map-k4v guesses at once |
+| `--spec-ngram-map-k4v-min-hits` | `1` | how often a match must come up before ngram-map-k4v guesses |
+| `--spec-ngram-mod-n-match` | `24` | tokens that must match for ngram-mod |
+| `--spec-ngram-mod-n-min` | `48` | fewest tokens that ngram-mod guesses at once |
+| `--spec-ngram-mod-n-max` | `64` | max tokens that ngram-mod guesses at once |
+| `--lookup-cache-static` | – | File with counts of what followed what in a large collection of texts, for ngram-cache |
+| `--lookup-cache-dynamic` | – | File with such counts of earlier replies, for ngram-cache; the server adds to it when it stops |
 | `--parallel` | `1` | How many requests to generate at once |
 | `--cache-ram` | `8192` | Most memory in MiB for conversations whose slot another took; 0 keeps none, and -1 keeps as many tokens as one context |
 | `--slot-prompt-similarity` | `0.1` | How much of a prompt a slot must already have to be picked for that, from 0 to 1; 0 picks by age alone |

@@ -1,0 +1,117 @@
+/// Guesses from repeats are the same as llama.cpp's, which `parity/ngram_guesses.cpp` wrote to `ngram_guesses.json`.
+namespace llama.blood.ngrams_tests
+
+/// Makes `text` longer, mostly with parts of itself.
+fn grow(mut r: llama.blood.mt19937.Random, mut text: Vec<u32>, len: u64, vocab: u32) {
+    while text.len() < len {
+        if text.len() > 10 && r.next() % 4 != 0 {
+            let at = r.next().to_u64() % text.len()
+            let count = 1 + r.next().to_u64() % 60
+            let k: u64 = 0
+            while k < count && text.len() < len {
+                text.push(text[at + k])
+                k += 1
+            }
+        } else { text.push(r.next() % vocab) }
+    }
+}
+
+fn mix(hash: u64, v: u32) -> u64 { (hash ^ v.to_u64()).wrapping_mul(1099511628211) }
+
+fn hex(v: u64) -> str {
+    let bytes: [u8; 8] = [0; 8]
+    for i in 0..8u64 { bytes[i] = (v >> (56 - i * 8) & 255).to_u8() }
+    std.enc.hex_str(bytes)
+}
+
+struct Tally { drafts: u64, tried: u64, right: u64, hash: u64 }
+
+/// Reads four texts, each of which starts like the one before.
+fn play(mut w: llama.blood.ngrams.Ways, repeats: std.Option<llama.blood.ahead.Repeats>, mut r: llama.blood.mt19937.Random, vocab: u32, mut t: Tally) {
+    let text: Vec<u32> = []
+    for _q in 0..4 {
+        if !text.is_empty() { text.truncate(r.next().to_u64() % text.len()) }
+        let len = text.len() + 20 + r.next().to_u64() % 400
+        grow(mut r, mut text, len, vocab)
+        let pos = 1 + r.next().to_u64() % (len - 1)
+        w.begin(text[..pos])
+        while pos + 2 < len {
+            let found = if repeats is .Some(s) { llama.blood.ahead.repeat(text[..pos], text[pos], s) } else { w.guess(text[..pos], text[pos]) }
+            found.truncate(len - pos - 2)
+            let right: u64 = 0
+            while right < found.len() && found[right] == text[pos + 1 + right] { right += 1 }
+            if !found.is_empty() {
+                w.learn(right)
+                t.drafts += 1
+            }
+            t.tried += found.len()
+            t.right += right
+            for id in found { t.hash = mix(t.hash, id) }
+            t.hash = mix(t.hash, 0xFFFFFFFF)
+            pos += 1 + right
+        }
+    }
+}
+
+@derive(std.Json)
+struct Case { types: str, seed: u32, vocab: u32, drafts: u64, tried: u64, right: u64, hash: str }
+
+test "guesses from repeats are llama.cpp's" { provide { std.sys.Host } {
+    let cases: Vec<Case> = std.json.decode(std.sys.Fs.read_text("parity/fixtures/ngram_guesses.json")?)?
+    assert cases.len() == 108
+    let secret: [u8; 16] = [7; 16]
+    for c in cases {
+        let r = llama.blood.mt19937.Random.new(c.seed)
+        let n = 1 + r.next().to_u64() % 6
+        let m = 1 + r.next().to_u64() % 20
+        let hits = 1 + r.next().to_u64() % 3
+        let least = r.next().to_u64() % 4
+        let lookup = llama.blood.ngrams.Lookup { same: n, most: m, hits }
+        let simple = llama.blood.ahead.Repeats { same: n, most: m }
+        let t = Tally { drafts: 0, tried: 0, right: 0, hash: 1469598103934665603 }
+        // The second round starts with what the first one learned.
+        let learned: Vec<u8> = []
+        for _round in 0..2 {
+            let w = llama.blood.ngrams.Ways.none()
+            if c.types == "ngram-map-k" { w.keys.push(llama.blood.ngrams.Places.new(lookup, false)) }
+            if c.types.contains("ngram-map-k4v") { w.sequels.push(llama.blood.ngrams.Places.new(lookup, true)) }
+            if c.types.contains("ngram-mod") { w.chains.push(llama.blood.ngrams.Chains.new(llama.blood.ngrams.Chain { same: n, least, most: m })) }
+            if c.types.contains("ngram-cache") {
+                let (earlier, fixed) = (llama.blood.ngrams.Counts.read(learned, secret).get()?, llama.blood.ngrams.Counts.read(learned, secret).get()?)
+                w.memory.push(llama.blood.ngrams.Memory.new(move earlier, move fixed, secret))
+            }
+            play(mut w, if c.types == "ngram-simple" { .Some(simple) } else { .None }, mut r, c.vocab, mut t)
+            let all = llama.blood.ngrams.Counts.new(secret)
+            w.recall(mut all)
+            learned = all.to_bytes()
+        }
+        std.test.assert_eq("drafts of ${c.types} ${c.seed}", t.drafts, c.drafts)
+        std.test.assert_eq("right of ${c.types} ${c.seed}", t.right, c.right)
+        std.test.assert_eq("tried of ${c.types} ${c.seed}", t.tried, c.tried)
+        std.test.assert_eq("tokens of ${c.types} ${c.seed}", hex(t.hash), c.hash)
+    }
+} }
+
+test "broken files of counts are refused" {
+    let secret: [u8; 16] = [1; 16]
+    let c = llama.blood.ngrams.Counts.new(secret)
+    let w = llama.blood.ngrams.Ways.none()
+    w.memory.push(llama.blood.ngrams.Memory.new(move c, llama.blood.ngrams.Counts.new(secret), secret))
+    w.begin([])
+    let _none = w.guess([5, 6, 7, 5, 6], 7)
+    let all = llama.blood.ngrams.Counts.new(secret)
+    w.recall(mut all)
+    let good = all.to_bytes()
+    assert good.len() > 100 && llama.blood.ngrams.Counts.read(good, secret).get()?.to_bytes() == good
+    let cuts: u64 = 0
+    for n in 0..good.len() { if llama.blood.ngrams.Counts.read(good[..n], secret).is_some() { cuts += 1 } }
+    // Only a file that ends between two keys is whole.
+    std.test.assert_eq("whole files", cuts, all.len())
+    for at in 0..good.len() {
+        for v in [0u8, 1, 127, 128, 255] {
+            let bad = good.clone()
+            bad[at] = v
+            if llama.blood.ngrams.Counts.read(bad, secret) is .Some(read) { assert read.len() <= all.len() }
+        }
+    }
+}

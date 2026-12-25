@@ -56,6 +56,8 @@ struct Options {
     metrics: bool,
     /// The directory for saved conversations, or empty.
     slot_files: str,
+    /// File for the counts of --lookup-cache-dynamic, if they are in use.
+    counts: str,
 }
 
 /// A request in progress, and the part of its stream that has not been sent.
@@ -603,6 +605,11 @@ fn serve(
     let desk = Desk.new(e, o)
     defer desk.release()
     run_tasks(e, o, move server, handle, signals, desk, pool)?
+    if !o.counts.is_empty() && e.guessing.choice is .Some(c) {
+        let counts = c.earlier.clone()
+        desk.rack.with({ mut rack => rack.recall(mut counts) })
+        std.sys.Fs.write(o.counts, counts.to_bytes())?
+    }
 }
 
 fn run_tasks(

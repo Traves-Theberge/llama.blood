@@ -33,6 +33,16 @@ The reply goes to stdout and errors to stderr. The exit code is 0 for success, 1
 With `--spec-type` or `--model-draft`, the program guesses several tokens and lets the model check them at once (speculative decoding). The text stays the same, down to the last bit of every logit, also with a seed. Only the time changes, and wrong guesses cost some.
 
 - **`--spec-type ngram-simple`** needs no second model. It guesses what followed the same words earlier, so it helps when a reply repeats parts of the prompt, as in edited code or quotes. `--spec-ngram-simple-size-n` (12) sets how many tokens must match, and `--spec-ngram-simple-size-m` (48) the most to guess.
+- **Four more ways to guess from repeats** work like llama.cpp's and make the same guesses:
+
+| `--spec-type` | Guesses | Options |
+| :--- | :--- | :--- |
+| `ngram-map-k` | what followed the same tokens earlier, and only as much of it as was right the last time | `--spec-ngram-map-k-size-n` (12 tokens must match), `-size-m` (at most 48) |
+| `ngram-map-k4v` | the same, but only what came up at least twice as often as everything else there | `--spec-ngram-map-k4v-size-n` (12), `-size-m` (48), `-min-hits` (1) |
+| `ngram-mod` | token by token from a table of 16 MiB, which remembers earlier texts too | `--spec-ngram-mod-n-match` (24), `-n-min` (48), `-n-max` (64) |
+| `ngram-cache` | up to 8 tokens, from counts of what followed the last 1 to 4 tokens | the [server](../server/README.md) can keep the counts in a file |
+
+- **Several at once**, such as `--spec-type ngram-mod,draft-mtp`: each is asked in the order above until one has a guess, and the model for guesses comes last.
 - **`--model-draft FILE`** takes a smaller model with the same vocabulary, or one made for the main model: EAGLE-3, Gemma 4 Assistant or DFlash. `--spec-draft-n-max` (3) sets the most to guess. The second model runs on the CPU, and with one of those three, so does the main model.
 - **`--spec-type draft-mtp`** uses the last layers of the model itself, if its file has some for that (multi-token prediction). [Which architectures](../../docs/MODELS.md#limits). `--spec-draft-n-max` sets the most to guess, and the model runs on the CPU. How much faster it makes a full-size model hasn't been measured.
 

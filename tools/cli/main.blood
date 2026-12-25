@@ -40,12 +40,30 @@ struct Args {
     model_draft: str,
     @cli.Command(help: "max tokens that --model-draft or draft-mtp guesses at once", default: "3")
     spec_draft_n_max: u64,
-    @cli.Command(help: "how to guess tokens: none, ngram-simple (from repeats in the text), draft-mtp (with the last layers of the model itself, if it has some for that), or the draft-... type of the model in --model-draft, which implies it", default: "none")
+    @cli.Command(help: "how to guess tokens: none, or any of these, separated by commas: ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache (all from repeats in the text), draft-mtp (with the last layers of the model itself, if it has some for that), or the draft-... type of the model in --model-draft, which implies it", default: "none")
     spec_type: str,
     @cli.Command(help: "tokens that must match for ngram-simple", default: "12")
     spec_ngram_simple_size_n: u64,
     @cli.Command(help: "max tokens that ngram-simple guesses at once", default: "48")
     spec_ngram_simple_size_m: u64,
+    @cli.Command(help: "tokens that must match for ngram-map-k", default: "12")
+    spec_ngram_map_k_size_n: u64,
+    @cli.Command(help: "max tokens that ngram-map-k guesses at once", default: "48")
+    spec_ngram_map_k_size_m: u64,
+    @cli.Command(help: "how often a match must come up before ngram-map-k guesses; llama.cpp reads it but doesn't use it, and neither does this", default: "1")
+    spec_ngram_map_k_min_hits: u64,
+    @cli.Command(help: "tokens that must match for ngram-map-k4v", default: "12")
+    spec_ngram_map_k4v_size_n: u64,
+    @cli.Command(help: "max tokens that ngram-map-k4v guesses at once", default: "48")
+    spec_ngram_map_k4v_size_m: u64,
+    @cli.Command(help: "how often a match must come up before ngram-map-k4v guesses", default: "1")
+    spec_ngram_map_k4v_min_hits: u64,
+    @cli.Command(help: "tokens that must match for ngram-mod", default: "24")
+    spec_ngram_mod_n_match: u64,
+    @cli.Command(help: "fewest tokens that ngram-mod guesses at once", default: "48")
+    spec_ngram_mod_n_min: u64,
+    @cli.Command(help: "max tokens that ngram-mod guesses at once", default: "64")
+    spec_ngram_mod_n_max: u64,
     @cli.Command(help: "When the context is full, drop older tokens instead of stopping")
     context_shift: bool,
     @cli.Command(help: "How many prompt tokens a context shift keeps; -1 keeps them all", default: "0")
@@ -207,36 +225,44 @@ fn settings(a: Args, ctx: u64) -> llama.blood.sampler.Settings needs { std.sys.R
     }
 }
 
-/// What guesses the next tokens, if anything does. `own` is the file of --model-draft.
-fn guesser(a: Args, model: llama.blood.model.Model, file: [u8], own: [u8], ctx: u64) -> llama.blood.ahead.Ahead fails { Failure } {
-    let repeats = match a.spec_type {
-        "none" => false,
-        "ngram-simple" => true,
-        kind => {
-            if !kind.starts_with("draft-") { fail Failure { message: "--spec-type must be none, ngram-simple or a type that starts with draft-" } }
-            if a.model_draft.is_empty() {
-                if kind != "draft-mtp" { fail Failure { message: "--spec-type $kind needs --model-draft" } }
-                if !llama.blood.ahead.is_kind(kind, own) { fail Failure { message: "the model has no layers for --spec-type draft-mtp" } }
-            }
-            if !llama.blood.ahead.is_kind(kind, own) { fail Failure { message: "--spec-type ${a.spec_type} doesn't fit the model in --model-draft" } }
-            false
-        },
+/// The sizes for all ways to guess from repeats.
+fn sizes(a: Args) -> llama.blood.ahead.Sizes {
+    llama.blood.ahead.Sizes {
+        simple: llama.blood.ahead.Repeats { same: a.spec_ngram_simple_size_n, most: a.spec_ngram_simple_size_m },
+        map_k: llama.blood.ngrams.Lookup { same: a.spec_ngram_map_k_size_n, most: a.spec_ngram_map_k_size_m, hits: a.spec_ngram_map_k_min_hits },
+        map_k4v: llama.blood.ngrams.Lookup { same: a.spec_ngram_map_k4v_size_n, most: a.spec_ngram_map_k4v_size_m, hits: a.spec_ngram_map_k4v_min_hits },
+        chain: llama.blood.ngrams.Chain { same: a.spec_ngram_mod_n_match, least: a.spec_ngram_mod_n_min, most: a.spec_ngram_mod_n_max },
     }
-    if repeats {
-        if !own.is_empty() { fail Failure { message: "use either --model-draft or --spec-type" } }
-        if a.spec_ngram_simple_size_n == 0 || a.spec_ngram_simple_size_n > 1024 || a.spec_ngram_simple_size_m == 0 || a.spec_ngram_simple_size_m > 1024 {
-            fail Failure { message: "the sizes for ngram-simple must be from 1 to 1024" }
-        }
-        return llama.blood.ahead.Ahead.repeats(llama.blood.ahead.Repeats { same: a.spec_ngram_simple_size_n, most: a.spec_ngram_simple_size_m })
+}
+
+/// What --spec-type chooses. `own` is the file of --model-draft.
+fn choice(a: Args, own: [u8]) -> llama.blood.ahead.Choice needs { std.sys.Random } fails { Failure } {
+    let (random, secret) = (std.sys.Random.bytes(16) catch { _ => fail Failure { message: "no random numbers" } }, [0u8; 16])
+    for i in 0..16u64 { secret[i] = random[i] }
+    let c = llama.blood.ahead.Choice.new(a.spec_type, sizes(a), secret) catch { llama.blood.ahead.BadChoice { why } => fail Failure { message: why } }
+    if a.model_draft.is_empty() {
+        if !c.draft.is_empty() && c.draft != "draft-mtp" { fail Failure { message: "--spec-type ${c.draft} needs --model-draft" } }
+    } else if c.draft.is_empty() {
+        if c.names != "none" { fail Failure { message: "--spec-type needs a type that starts with draft- for the model in --model-draft" } }
+    } else if !llama.blood.ahead.is_kind(c.draft, own) { fail Failure { message: "--spec-type ${c.draft} doesn't fit the model in --model-draft" } }
+    if a.spec_draft_n_max == 0 && (!c.draft.is_empty() || !a.model_draft.is_empty()) { fail Failure { message: "--spec-draft-n-max must be at least 1" } }
+    c
+}
+
+/// What guesses the next tokens, if anything does. `own` is the file of --model-draft, or of the model itself for draft-mtp.
+fn guesser(a: Args, chosen: llama.blood.ahead.Choice, model: llama.blood.model.Model, file: [u8], own: [u8], ctx: u64) -> llama.blood.ahead.Ahead fails { Failure } {
+    let guesses = llama.blood.ahead.Ahead.none()
+    if !own.is_empty() {
+        if !llama.blood.ahead.is_kind(chosen.draft, own) && !chosen.draft.is_empty() { fail Failure { message: "the model has no layers for --spec-type draft-mtp" } }
+        if !model.config.guesses() { fail Failure { message: "this model can't check several tokens at once, as guessing needs" } }
+        guesses = llama.blood.ahead.Ahead.with_model(own, model, file, ctx, a.spec_draft_n_max) catch { e => fail Failure { message: "cannot guess tokens with that model: $e" } }
     }
-    if own.is_empty() { return llama.blood.ahead.Ahead.none() }
-    if a.spec_draft_n_max == 0 { fail Failure { message: "--spec-draft-n-max must be at least 1" } }
-    if !model.config.guesses() { fail Failure { message: "this model can't check several tokens at once, as guessing needs" } }
-    llama.blood.ahead.Ahead.with_model(own, model, file, ctx, a.spec_draft_n_max) catch { e => fail Failure { message: "cannot guess tokens with that model: $e" } }
+    chosen.apply(mut guesses)
+    guesses
 }
 
 /// `own` is the file of the model that guesses, or empty.
-fn run(a: Args, file: [u8], own: [u8]) -> ()
+fn run(a: Args, chosen: llama.blood.ahead.Choice, file: [u8], own: [u8]) -> ()
 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend }
 fails { std.sys.IoError, Failure } {
     let info = llama.blood.loader.open(file) catch { e => fail Failure { message: "cannot load the model: $e" } }
@@ -262,7 +288,7 @@ fails { std.sys.IoError, Failure } {
     }
     let cells = llama.blood.kv.context_size(ctx, prompt_len, a.max_tokens)
     let session = llama.blood.model.Session.new(model.config, cells)
-    let ahead = guesser(a, model, file, own, cells)?
+    let ahead = guesser(a, chosen, model, file, own, cells)?
     if given.is_some() && !own.is_empty() { fail Failure { message: "--model-draft and --spec-type draft-mtp don't work with images or sound" } }
     ahead.start(mut session)
     let logits = std.bytes.Bytes.new()
@@ -365,13 +391,14 @@ needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Task
 /// `run` with the crew's helpers working beside it.
 fn run_with(crew: llama.blood.crew.Crew, card: llama.blood.gpu.Card, a: Args, file: [u8], own: [u8]) -> ()
 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks, llama.blood.gpu.Accelerator } fails { std.sys.IoError, Failure } {
+    let chosen = choice(a, own)?
     scope {
         let helpers = fork { crew.help_both(file, own) }
         defer {
             crew.stop()
             move helpers.join_ok()
         }
-        provide { llama.blood.crew.Shared(crew) } { provide { llama.blood.gpu.GpuBackend(card) } { run(a, file, if a.model_draft.is_empty() && a.spec_type == "draft-mtp" { file } else { own })? } }
+        provide { llama.blood.crew.Shared(crew) } { provide { llama.blood.gpu.GpuBackend(card) } { run(a, chosen, file, if a.model_draft.is_empty() && chosen.draft == "draft-mtp" { file } else { own })? } }
     }
 }
 

@@ -35,8 +35,9 @@ pub fn is_kind(kind: str, file: [u8]) -> bool {
 
 /// A text that a session reads, and the guesses after it.
 pub struct Ahead {
-    /// At most one of the first three has something. `known` is what the draft model knows of the text.
+    /// Tried in this order. At most one of `smaller` and `drafts` has something. `known` is what the draft model knows of the text.
     priv repeats: Option<Repeats>,
+    priv ways: llama.blood.ngrams.Ways,
     priv smaller: Vec<Smaller>,
     priv drafts: Vec<llama.blood.model.Draft>,
     priv known: Vec<llama.blood.model.Guesses>,
@@ -49,9 +50,13 @@ pub struct Ahead {
     priv right: u64,
     priv rows: Vec<f32>,
     priv taken: Vec<f32>,
-    /// The most guesses at once, and how many to try next.
+    /// The most guesses at once, how many of them from a model, and how many to try next, except for `ways`.
     priv most: u64,
+    priv modest: u64,
     priv next: u64,
+    /// Whether `ways` don't know yet that a reply began, and whether they made the last guesses.
+    priv fresh: bool,
+    priv by_ways: bool,
     priv on: bool,
     pub tried: u64,
     pub hits: u64,
@@ -61,7 +66,7 @@ pub struct Ahead {
 }
 
 fn Ahead.of(most: u64) -> Ahead {
-    Ahead { repeats: .None, smaller: [], drafts: [], known: [], followed: 0, lost: false, text: [], guessed: [], right: 0, rows: [], taken: [], most, next: std.num.min(most, 4), on: true, tried: 0, hits: 0, rounds: 0, depths: [] }
+    Ahead { repeats: .None, ways: llama.blood.ngrams.Ways.none(), smaller: [], drafts: [], known: [], followed: 0, lost: false, text: [], guessed: [], right: 0, rows: [], taken: [], most, modest: most, next: std.num.min(most, 4), fresh: true, by_ways: false, on: true, tried: 0, hits: 0, rounds: 0, depths: [] }
 }
 
 /// One that never guesses.
@@ -94,6 +99,19 @@ fails { llama.blood.model.ModelError } {
     a
 }
 
+/// Looks at earlier places in the text first, as llama.cpp does if several ways are on.
+pub fn Ahead.first(mut a: Ahead, repeats: Option<Repeats>, move ways: llama.blood.ngrams.Ways) {
+    if repeats is .Some(r) {
+        a.repeats = repeats
+        a.most = std.num.max(a.most, r.most)
+        a.next = std.num.min(a.most, 4)
+    }
+    a.ways = ways
+}
+
+/// Adds what the replies so far taught to `to`.
+pub fn Ahead.recall(a: Ahead, mut to: llama.blood.ngrams.Counts) { a.ways.recall(mut to) }
+
 /// Gets a new session ready.
 pub fn Ahead.start(mut a: Ahead, mut s: llama.blood.model.Session) {
     for d in a.drafts { s.tap(d.reads()) }
@@ -105,13 +123,22 @@ pub fn Ahead.len(a: Ahead, s: llama.blood.model.Session) -> u64 { s.pos - (a.gue
 /// Forgets guesses that weren't used, so that the session has nothing else than the text.
 pub fn Ahead.settle(mut a: Ahead, mut s: llama.blood.model.Session) {
     if a.right < a.guessed.len() { s.take_back(a.len(s)) }
+    a.learn(a.right)
     a.guessed.clear()
     a.right = 0
+}
+
+/// Tells `ways` once how many of their last guesses were right.
+fn Ahead.learn(mut a: Ahead, right: u64) {
+    if a.by_ways { a.ways.learn(right) }
+    a.by_ways = false
 }
 
 /// Starts again after `text`, which the session has already read. Without `guesses`, nothing after it is guessed: that is for texts
 /// with pictures, which have no tokens for them. Not for models that are made for their target, which must read everything.
 pub fn Ahead.begin(mut a: Ahead, text: [u32], guesses: bool) {
+    a.learn(a.right)
+    a.fresh = true
     a.guessed.clear()
     a.right = 0
     a.text = if guesses { text.to_vec() } else { [] }
@@ -123,6 +150,15 @@ pub fn Ahead.begin(mut a: Ahead, text: [u32], guesses: bool) {
     a.depths.clear()
 }
 
+/// Goes on from where `other` is, but keeps what this one learned from earlier texts.
+pub fn Ahead.join(mut a: Ahead, mut other: Ahead) {
+    let (theirs, ours) = (std.mem.replace(mut other.ways, llama.blood.ngrams.Ways.none()), std.mem.replace(mut a.ways, llama.blood.ngrams.Ways.none()))
+    a = other.clone()
+    a.ways = ours
+    a.ways.begin(a.text)
+    other.ways = theirs
+}
+
 /// The score once `id` is the next token of the text, even if it never goes to `forward` because it's the last.
 pub fn Ahead.score(a: Ahead, id: u32) -> Score {
     let right: u64 = if a.right < a.guessed.len() && a.guessed[a.right] == id { 1 } else { 0 }
@@ -130,7 +166,12 @@ pub fn Ahead.score(a: Ahead, id: u32) -> Score {
 }
 
 /// Ends the text with `last`, which doesn't go to `forward`.
-pub fn Ahead.end(mut a: Ahead, last: u32) { if a.right < a.guessed.len() && a.guessed[a.right] == last { a.depths[a.right] += 1 } }
+pub fn Ahead.end(mut a: Ahead, last: u32) {
+    if a.right < a.guessed.len() && a.guessed[a.right] == last {
+        a.depths[a.right] += 1
+        a.learn(a.right + 1)
+    }
+}
 
 /// How often the first guess of a round was right, how often the second was, and so on, since it was last asked. Empty without guesses.
 pub fn Ahead.take_depths(mut a: Ahead) -> Vec<u64> { std.mem.take(mut a.depths) }
@@ -188,6 +229,7 @@ pub fn Ahead.shift(mut a: Ahead, mut s: llama.blood.model.Session, keep: u64, di
     let rest: Vec<u32> = []
     for i in 0..a.text.len() { if i < keep || i >= keep + discard { rest.push(a.text[i]) } }
     a.text = rest
+    a.ways.shift()
     // A draft model can't move what it has read.
     a.followed = std.num.min(a.followed, keep)
     a.lost = true
@@ -226,18 +268,24 @@ needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelErro
         a.arrive(file, own, mut s, id)?
         return
     }
-    if !a.guessed.is_empty() {
+    if !a.guessed.is_empty() && !a.by_ways {
         // Guesses more after good ones, and fewer after bad ones.
         a.next = std.num.clamp(if a.right == a.guessed.len() { a.next * 2 } else { a.right + 1 }, 1, std.num.max(a.most, 1))
     }
     a.settle(mut s)
     if id.to_u64() >= m.config.vocab { fail .UnknownToken }
-    let count = if a.on && m.config.guesses() { std.num.min(std.num.min(a.next, left), s.spare(m)) } else { 0 }
-    let guesses = if count == 0 { [] } else { a.guess(file, own, s, id, count)? }
+    let room = if a.on && m.config.guesses() { std.num.min(left, s.spare(m)) } else { 0 }
+    let guesses = if room == 0 { [] } else { a.guess(file, own, s, id, room)? }
+    if a.fresh && a.on && !a.ways.is_empty() {
+        let text = a.text.clone()
+        text.push(id)
+        a.ways.begin(text)
+    }
+    a.fresh = false
     a.tried += guesses.len()
     if !guesses.is_empty() {
         a.rounds += 1
-        while a.depths.len() < a.most { a.depths.push(0) }
+        while a.depths.len() < std.num.max(a.most, a.ways.most()) { a.depths.push(0) }
     }
     let all = [id].to_vec()
     for g in guesses { all.push(g) }
@@ -257,11 +305,21 @@ fn Ahead.arrive(mut a: Ahead, file: [u8], own: [u8], mut s: llama.blood.model.Se
     a.follow(file, own, s, [id], taken)?
 }
 
-/// Up to `count` tokens that may come after `last`, which isn't in the text yet.
-fn Ahead.guess(mut a: Ahead, file: [u8], own: [u8], s: llama.blood.model.Session, last: u32, count: u64) -> Vec<u32>
+/// Up to `room` tokens that may come after `last`, which isn't in the text yet.
+fn Ahead.guess(mut a: Ahead, file: [u8], own: [u8], s: llama.blood.model.Session, last: u32, room: u64) -> Vec<u32>
 needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } {
     let found: Vec<u32> = []
+    let count = std.num.min(a.next, room)
     if a.repeats is .Some(r) { found = repeat(a.text, last, r) }
+    // llama.cpp guesses nothing before the first token of a reply, and always leaves room for another token.
+    let free = s.ctx - s.pos
+    if found.is_empty() && !a.fresh && free > 2 && !a.ways.is_empty() {
+        found = a.ways.guess(a.text, last)
+        a.by_ways = !found.is_empty()
+    }
+    if a.by_ways { count = std.num.min(room, free - 2) }
+    else if found.is_empty() { count = std.num.min(count, a.modest) }
+    if !found.is_empty() {}
     else if !a.drafts.is_empty() {
         if a.lost || a.followed != s.pos { return [] }
         found = a.drafts[0].guess(own, file, mut a.known[0], s, last, count) catch {

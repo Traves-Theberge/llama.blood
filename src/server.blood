@@ -133,36 +133,43 @@ pub fn Engine.load(move file: Vec<u8>, name: str, ctx: u64, shift: bool, move ch
     let wanted = if ctx == 0 { model.config.train_ctx } else { ctx }
     if wanted > MAX_CTX { fail .Context }
     let shift = shift && model.config.shifts
-    Engine { file, tokenizer, model, templates, built_in, chat, thinks, name: name.clone(), ctx: (wanted + 255) / 256 * 256, shift, embedder, senses: .None, guessing: Guessing { repeats: .None, file: [], own: false, most: 0 }, params, size }
+    Engine { file, tokenizer, model, templates, built_in, chat, thinks, name: name.clone(), ctx: (wanted + 255) / 256 * 256, shift, embedder, senses: .None, guessing: Guessing { choice: .None, file: [], own: false, most: 0 }, params, size }
 }
 
-/// What guesses the next tokens of replies: earlier ones, the model in `file` if that isn't empty, or the last layers of the model itself, if `own`.
-pub struct Guessing { pub repeats: std.Option<llama.blood.ahead.Repeats>, pub file: Vec<u8>, own: bool, pub most: u64 }
+/// What guesses the next tokens of replies: `choice` from earlier ones, and then the model in `file` if that isn't empty, or the last
+/// layers of the model itself, if `own`.
+pub struct Guessing { pub choice: std.Option<llama.blood.ahead.Choice>, pub file: Vec<u8>, own: bool, pub most: u64 }
 
 /// Lets the smaller model in `file` guess up to `most` tokens at once.
 pub fn Engine.add_guesser(mut e: Engine, move file: Vec<u8>, most: u64) -> () fails { llama.blood.model.ModelError } {
     if !e.model.config.guesses() { fail .Unsupported }
     let _tried = llama.blood.ahead.Ahead.with_model(file, e.model, e.file, 1, most)?
-    e.guessing = Guessing { repeats: .None, file, own: false, most }
+    e.guessing.file = file
+    e.guessing.most = most
 }
 
 /// Lets the model's own last layers guess up to `most` tokens at once.
 pub fn Engine.guess_with_own(mut e: Engine, most: u64) -> () fails { llama.blood.model.ModelError } {
     if !e.model.config.guesses() || !llama.blood.ahead.is_kind("draft-mtp", e.file) { fail .Unsupported }
     let _tried = llama.blood.ahead.Ahead.with_model(e.file, e.model, e.file, 256, most)?
-    e.guessing = Guessing { repeats: .None, file: [], own: true, most }
+    e.guessing.own = true
+    e.guessing.most = most
 }
 
 /// The file of what guesses, if it's a model.
 fn Engine.guess_file(e: Engine) -> [u8] { if e.guessing.own { e.file } else { e.guessing.file } }
 
 /// What llama.cpp calls the ways to guess. Its list always starts with `none`.
-pub fn Engine.guess_kind(e: Engine) -> str { if e.guessing.repeats.is_some() { "none,ngram-simple" } else if e.guess_file().is_empty() { "none" } else { "none,${llama.blood.ahead.kind_of(e.guess_file())}" } }
+pub fn Engine.guess_kind(e: Engine) -> str {
+    if e.guessing.choice is .Some(c) { if c.names != "none" { return "none,${c.names}" } }
+    if e.guess_file().is_empty() { "none" } else { "none,${llama.blood.ahead.kind_of(e.guess_file())}" }
+}
 
 fn Engine.guesser(e: Engine) -> llama.blood.ahead.Ahead {
-    if e.guessing.repeats is .Some(r) { return llama.blood.ahead.Ahead.repeats(r) }
-    if e.guess_file().is_empty() { return llama.blood.ahead.Ahead.none() }
-    llama.blood.ahead.Ahead.with_model(e.guess_file(), e.model, e.file, e.ctx, e.guessing.most) catch { _e => llama.blood.ahead.Ahead.none() }
+    let a = if e.guess_file().is_empty() { llama.blood.ahead.Ahead.none() }
+        else { llama.blood.ahead.Ahead.with_model(e.guess_file(), e.model, e.file, e.ctx, e.guessing.most) catch { _e => llama.blood.ahead.Ahead.none() } }
+    if e.guessing.choice is .Some(c) { c.apply(mut a) }
+    a
 }
 
 /// The reply to `GET /v1/models`.
@@ -443,9 +450,11 @@ needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fai
     let voices: Vec<Voice> = []
     for i in 0..r.replies {
         if i > 0 {
-            let (session, ahead, tokens) = (slots[0].session.clone(), slots[0].ahead.clone(), slots[0].tokens.clone())
+            let (session, tokens) = (slots[0].session.clone(), slots[0].tokens.clone())
+            let first = std.mem.replace(mut slots[0].ahead, llama.blood.ahead.Ahead.none())
+            slots[i].ahead.join(mut first)
+            slots[0].ahead = first
             slots[i].session = session
-            slots[i].ahead = ahead
             slots[i].tokens = tokens
             sampler.reseed(std.u32.wrapping_add(r.settings.seed, i.to_u32()))
         }
