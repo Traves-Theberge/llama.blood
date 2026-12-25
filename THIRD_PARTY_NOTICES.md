@@ -92,3 +92,5 @@ LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE
 OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
 PERFORMANCE OF THIS SOFTWARE.
 ```
+
+The website uses the fonts Grenze Gotisch and Grenze by Omnibus-Type, cut down to the characters it needs, under the SIL Open Font License 1.1: see [`tools/site/assets/OFL.txt`](tools/site/assets/OFL.txt).

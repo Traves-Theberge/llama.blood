@@ -1,0 +1,21 @@
+/// Reads facts for the site from the repository's own files, so they can't drift apart.
+namespace llama_blood_site
+
+/// A reason not to write the site.
+struct Failure { message: str }
+
+/// The text between `from` and the next `to`.
+fn between(text: str, from: str, to: str) -> str fails { Failure } {
+    let start = text.find(from) catch { _ => fail Failure { message: "Cannot find \"$from\"" } }
+    let begin = start + from.len()
+    let end = text.find_from(to, begin) catch { _ => fail Failure { message: "Cannot find \"$to\" after \"$from\"" } }
+    text[begin..end].clone()
+}
+
+/// The parts of `text` between backticks.
+fn quoted(text: str) -> Vec<str> {
+    let parts = text.split("`")
+    let out: Vec<str> = []
+    for i in 0..parts.len() { if i % 2 == 1 { out.push(parts[i].clone()) } }
+    out
+}

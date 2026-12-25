@@ -4,29 +4,22 @@
 
 <div align="center">
 
-**LLM inference in [Blood](https://github.com/anomalyco/blood)**
+<b>LLM inference in Blood</b>
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[Quick start](#quick-start) / [Models](docs/MODELS.md) / [Benchmarks](#benchmarks) / [Improvements](#improvements) / [For AI agents](#for-ai-agents) / [Changelog](CHANGELOG.md)
+[website](https://traves-theberge.github.io/llama.blood/) / [models](docs/MODELS.md) / [changelog](CHANGELOG.md)
 
 </div>
 
 ## Description
 
-`llama.blood` runs GGUF language models on your own computer. It does the job of [llama.cpp](https://github.com/ggml-org/llama.cpp), but is written from scratch in Blood, a memory-safe language.
+The main goal of `llama.blood` is to run language models on your own computer, safely, whoever made the file. It checks every length and offset in a model file before using it, and refuses files that don't add up.
 
-It has one rule: **the same numbers as llama.cpp, down to the last bit.**
-
-- **Exact:** 372 test models give the same logits as llama.cpp's CPU backend at every compared step
-- **Safe with untrusted files:** every length and offset in a model file is checked before use
-- **Many models:** [175 architectures and 22 weight formats](docs/MODELS.md), with images, audio, embeddings and reranking
-- **Drop-in server:** works with OpenAI, Anthropic and llama.cpp clients
-- **Runs on** x86-64 CPUs, NVIDIA GPUs and in the browser
-- **All Blood:** no C or C++ in the engine
+The project is written from scratch in [Blood](https://github.com/anomalyco/blood), a memory-safe language, with no C or C++ in the engine. It runs [175 model architectures](docs/MODELS.md) in the GGUF format, on x86-64 CPUs, NVIDIA GPUs and in the browser.
 
 > [!WARNING]
-> Early project, pre-alpha language: expect breaking changes, and don't use it in production.
+> Both `llama.blood` and Blood are at an early stage. Expect breaking changes, and don't use it in production.
 
 ## Quick start
 
@@ -58,133 +51,29 @@ Or start a server, then point any OpenAI client at `http://127.0.0.1:8080/v1`:
 ~/llama-blood-server -m models/SmolLM2-135M-Instruct-Q4_K_M.gguf --port 8080
 ```
 
-To use an NVIDIA GPU, add `--gpu-layers 99` to either program. You only need NVIDIA's driver, and the results have the same bits.
-
-## Tools
-
-| Tool | What it does | Build target |
-| :--- | :--- | :--- |
-| [`llama-blood-cli`](tools/cli/README.md) | Chat, continue text, write JSON, read images and audio | `llama_blood_cli.main` |
-| [`llama-blood-server`](tools/server/README.md) | HTTP server for OpenAI, Anthropic and llama.cpp clients | `llama_blood_server.main` |
-| [`llama-blood-diffusion-cli`](tools/cli/README.md#text-diffusion) | Runs text diffusion models such as Dream and LLaDA | `llama_blood_diffusion.main` |
-| [Browser page](tools/cli/README.md#in-the-browser) | Runs a model in a browser tab; nothing is uploaded | `bash tools/web/build.sh` |
-| `llama-blood-bench` | Measures speed | `llama_blood_bench.main` |
-
-## Benchmarks
-
-Tokens per second on an 8-core laptop CPU (AMD Ryzen AI 7 350, under WSL), with an empty context: reading a 512-token prompt, and generating 128 tokens. **Bold** is the faster one.
-
-| Model | Threads | Prompt: llama.blood | Prompt: llama.cpp | Generation: llama.blood | Generation: llama.cpp |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| stories15M F32 | 1 | 3,850 | **4,559** | **570** | 559 |
-| stories15M F32 | 8 | 12,101 | **16,080** | 605 | **607** |
-| stories15M Q8_0 | 1 | **4,880** | 4,787 | **1,500** | 1,379 |
-| stories15M Q8_0 | 8 | 15,123 | **16,192** | 2,343 | **2,658** |
-| stories110M Q8_0 | 1 | 503 | **575** | **252** | 209 |
-| stories110M Q8_0 | 8 | 1,637 | **1,733** | 235 | **254** |
-| stories110M Q4_K_M | 1 | 572 | **636** | 196 | **202** |
-| stories110M Q4_K_M | 8 | 1,767 | **2,217** | 312 | **346** |
-
-- **Generation** is about level: 97% to 120% of llama.cpp's speed on 1 thread, and 88% to 100% on 8.
-- **Prompts** are usually slower: 84% to 102% on 1 thread, and 75% to 94% on 8. llama.cpp has special kernels for reading many tokens at once, whose results differ slightly from its own one-token results. `llama.blood` keeps the exact bits.
-
-**How it was measured:** by `bench-suite` at commit `8763b36`, with llama.cpp's own `llama-bench`. The two programs took turns, and each number is the median of 18 runs. `llama-bench` used its default `F16` KV cache. Laptop timings are noisy, so treat differences of a few percent as a tie. Larger models haven't been measured. Every measurement, also with 512 tokens already in the context, is in [`parity/bench_history.jsonl`](parity/bench_history.jsonl).
-
-[Measure your own computer](docs/DEVELOPMENT.md#measuring-speed).
-
-## Improvements
-
-### Since the first benchmark
-
-Share of llama.cpp's speed on 1 thread, from the first record (`b169430`) to the latest (`8763b36`):
-
-| Model | Prompts: first | Prompts: latest | Generation: first | Generation: latest |
-| :--- | ---: | ---: | ---: | ---: |
-| stories15M F32 | 11% | 84% | 102% | 102% |
-| stories15M Q8_0 | 11% | 102% | 43% | 109% |
-| stories110M Q8_0 | 14% | 88% | 42% | 120% |
-| stories110M Q4_K_M | 14% | 90% | 49% | 97% |
-
-These steps brought the latest gains in reading prompts. Each was kept only because it changed no bit of the results:
-
-| Step | Speedup on 1 thread | On 8 threads |
-| :--- | :--- | :--- |
-| Attention for 8 queries at once | F32 1.28× | F32 1.10× |
-| A few rows at a time, unpacked once | F32 1.20×, Q8_0 1.08×, Q4_K_M 1.21×, Q6_K 1.23× | Q4_K_M 1.15×, Q6_K 1.14× |
-| Three rows multiplied at once | F32 1.16×, F16 1.19× | F32 1.13×, F16 1.22× |
-| A better layout for Q8_0 | 1.10× to 1.13× | 1.04× to 1.12× |
-
-[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) has the rules, every result, and the ideas that didn't work.
-
-### What's next
-
-- **The remaining architectures** that llama.cpp can run: 3 of 178.
-- **Faster `Q4_K_M` and `Q6_K` prompts:** an 8-bit multiply-add made them 1.30 to 1.36 times as fast in a test, with the same bits. It needs a new instruction in Blood, [proposed here](https://github.com/anomalyco/blood/issues/3545).
-- **Better use of 8 threads** for prompts.
-- **Speculative decoding**, with draft models.
-- **More kinds of image and audio models.**
-
-[`docs/CHECKLIST.md`](docs/CHECKLIST.md) lists what is done, with the recorded test results.
+To use an NVIDIA GPU, add `--gpu-layers 99` to either program. You only need NVIDIA's driver.
 
 ## Documentation
 
-#### Using it
+#### Tools
 
-- [Command line](tools/cli/README.md)
-- [Server](tools/server/README.md)
-- [Supported models and limits](docs/MODELS.md)
-- [Changelog](CHANGELOG.md)
+- [cli](tools/cli/README.md)
+- [server](tools/server/README.md)
+- [Text diffusion](tools/cli/README.md#text-diffusion)
+- [In the browser](tools/cli/README.md#in-the-browser)
 
 #### Development
 
-- [Building, testing and checking parity](docs/DEVELOPMENT.md)
-- [Design and parity plan](docs/HANDOFF_AND_PARITY.md)
-- [Checklist, with recorded results](docs/CHECKLIST.md)
-- [Speed work](docs/PERFORMANCE.md)
-- [References](docs/UPSTREAM_REFERENCES.md)
-
-## For AI agents
-
-**Running it.** Facts you can rely on:
-
-| Fact | Value |
-| :--- | :--- |
-| Platform | Linux or WSL, x86-64. On Windows, run every command inside WSL |
-| Build | `./blood.sh build <target> --release -o <output path>`, from the repository root |
-| Model | Any local GGUF file; nothing is downloaded for you |
-| CLI output | The reply on stdout, errors on stderr |
-| CLI exit codes | `0` success, `1` failure such as an unreadable model, `2` wrong arguments |
-| Same answer every time | `--temp 0`, or a fixed `--seed` |
-| Machine-readable reply | `--json-schema '<schema>'`; allow enough tokens with `-n`, or the JSON is cut off |
-| Reply length | 32 tokens unless you pass `-n` |
-| Server address | `127.0.0.1` only, port 8080 unless you pass `--port` |
-| Server is ready when | `GET /health` returns `200` and `{"status":"ok"}` |
-| Server errors | JSON: `{"error": {"code", "message", "type"}}` |
-| Endpoint returns `501` | It needs a flag, which the message names: `--embeddings`, `--reranking` or `--metrics` |
-
-**Changing it.** Read [`AGENTS.md`](AGENTS.md) first; its rules are binding. In short:
-
-1. Check Blood's syntax with `blood guide` before writing any: the language changes often.
-2. Never change a bit of the logits. Never use `unsafe`, or C in the engine.
-3. Run `./blood.sh check` and `./blood.sh test`, and `parity-suite --tier exact` after touching the maths.
-4. Update this README, `CHANGELOG.md` and the docs in the same change.
-
-| To change | Look in |
-| :--- | :--- |
-| Reading model files | `src/gguf.blood`, `src/weights.blood`, `src/config.blood` |
-| Running models | `src/model.blood`, `src/kv.blood` |
-| CPU maths | `src/backend.blood`, `src/quant.blood`, `src/mathf.blood` |
-| GPU | `src/gpu.blood`, `src/ptx*.blood`, `tools/cuda/` |
-| Tokenizers and sampling | `src/tokenizer.blood`, `src/bpe.blood`, `src/sampler.blood` |
-| Chat templates | `src/jinja*.blood`, `src/template.blood`, `src/chat.blood` |
-| Server | `src/server.blood`, `src/request.blood`, `tools/server/` |
-| Comparing with llama.cpp | `parity/llama_blood_parity.py` |
+- [How to build and test](docs/DEVELOPMENT.md)
+- [Models and limits](docs/MODELS.md)
+- [Performance and benchmarks](docs/PERFORMANCE.md)
+- [Checklist](docs/CHECKLIST.md)
+- [Rules for coding agents](AGENTS.md)
 
 ## Contributing
 
 - Issues and pull requests are welcome
-- Keep the logits bit-identical, and include the results of the checks
-- [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) explains how to build and test
+- Include the results of the checks in [How to build and test](docs/DEVELOPMENT.md)
 
 ## Acknowledgements
 
@@ -192,4 +81,4 @@ These steps brought the latest gains in reading prompts. Each was kept only beca
 - [Arm Optimized Routines](https://github.com/ARM-software/optimized-routines) - The `sinf` and `cosf` algorithm also used by glibc - MIT License
 - [llama2.c](https://github.com/karpathy/llama2.c) - The TinyStories models - MIT License
 
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) has the full notices. `llama.blood` itself is under the [MIT License](LICENSE).
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) has the full notices.

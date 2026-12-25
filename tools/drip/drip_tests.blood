@@ -1,0 +1,52 @@
+namespace llama_blood_drip.drip_tests
+
+/// How many pixels of a frame have blood on them.
+fn covered(out: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..out.len() / 4 { if out[i * 4 + 3] > 0 { n += 1 } }
+    n
+}
+
+test "blood hangs from the top, and most of the canvas stays clear" {
+    let out: [u8; 48000] = [0; 48000]
+    let scene = llama_blood_drip.open(120, 100, 7)
+    defer llama_blood_drip.free(scene)
+    assert llama_blood_drip.frame(scene, 0.033, 1, mut out) == 1
+    for x in 0..120u64 { assert out[x * 4 + 3] > 0 }
+    let n = covered(out)
+    assert n > 120 && n < 9000
+}
+
+test "a splat adds blood, and it dries" {
+    let out: [u8; 48000] = [0; 48000]
+    let scene = llama_blood_drip.open(120, 100, 7)
+    defer llama_blood_drip.free(scene)
+    let _ = llama_blood_drip.frame(scene, 0.0, 1, mut out)
+    let before = covered(out)
+    llama_blood_drip.splat(scene, 60.0, 70.0, 0.0, 0.0, 12)
+    let _ = llama_blood_drip.frame(scene, 0.033, 1, mut out)
+    assert covered(out) > before + 20
+}
+
+test "the same seed bleeds the same way" {
+    let a: [u8; 48000] = [0; 48000]
+    let b: [u8; 48000] = [0; 48000]
+    let one = llama_blood_drip.open(120, 100, 9)
+    let two = llama_blood_drip.open(120, 100, 9)
+    let _ = llama_blood_drip.frame(one, 0.033, 200, mut a)
+    let _ = llama_blood_drip.frame(two, 0.033, 200, mut b)
+    llama_blood_drip.free(one)
+    llama_blood_drip.free(two)
+    for i in 0..a.len() { assert a[i] == b[i] }
+}
+
+test "blood thrown far outside, and bad sizes, do no harm" {
+    let out: [u8; 48000] = [0; 48000]
+    assert llama_blood_drip.open(0, 10, 1) == 0
+    assert llama_blood_drip.open(10, 100000, 1) == 0
+    let scene = llama_blood_drip.open(120, 100, 3)
+    defer llama_blood_drip.free(scene)
+    llama_blood_drip.splat(scene, -9000.0, 1000000.0, 5.0, -5.0, 1000)
+    assert llama_blood_drip.frame(scene, 9.0, 50, mut out) == 1
+    assert llama_blood_drip.frame(scene, 0.0, 1, mut out[0..16]) == 0
+}

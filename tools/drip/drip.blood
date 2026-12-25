@@ -1,0 +1,275 @@
+/// The blood on the website, simulated and drawn in Blood. `site.js` calls it from a canvas.
+///
+/// Drops stick, swell, let go, speed up, lose themselves to their trails, and merge when they touch.
+/// Everything adds to one height field, which is then lit as a single wet surface. Lengths are in cells.
+namespace llama_blood_drip
+
+/// Where the surface starts in the height field.
+const EDGE: f32 = 0.3
+
+/// Most drops at once.
+const MOST_DROPS: u64 = 140
+
+/// Largest width and height in cells.
+const MOST_CELLS: u32 = 2048
+
+@derive(Copy)
+struct Drop { x: f32, y: f32, r: f32, vx: f32, vy: f32, hold: f32 }
+
+/// Blood that hangs from the top edge, and lets go of a drop when it is full.
+@derive(Copy)
+struct Finger { x: f32, half: f32, len: f32, most: f32, speed: f32 }
+
+struct Scene {
+    w: u64,
+    h: u64,
+    /// What drops leave behind. It dries slowly.
+    film: Vec<f32>,
+    /// Height of the blood in this frame.
+    field: Vec<f32>,
+    drops: Vec<Drop>,
+    fingers: Vec<Finger>,
+    /// Depth of the blood along the top edge.
+    brim: Vec<f32>,
+    seed: u32,
+}
+
+/// The next number of a xorshift generator, from 0 up to 1.
+fn Scene.chance(mut s: Scene) -> f32 {
+    let x = s.seed
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    s.seed = x
+    (x >> 8).to_f32() / 16777216.0
+}
+
+fn Scene.between(mut s: Scene, lo: f32, hi: f32) -> f32 { lo + (hi - lo) * s.chance() }
+
+fn Scene.new(w: u64, h: u64, seed: u32) -> Scene {
+    let s = Scene { w, h, film: [], field: [], drops: [], fingers: [], brim: [], seed: if seed == 0 { 1 } else { seed } }
+    for _i in 0..w * h {
+        s.film.push(0.0)
+        s.field.push(0.0)
+    }
+    let phase = s.between(0.0, 6.0)
+    for i in 0..w {
+        let t = i.to_f32()
+        s.brim.push(7.0 + 3.0 * (t * 0.021 + phase).sin() + 2.0 * (t * 0.057 + phase * 2.0).sin())
+    }
+    let x = s.between(4.0, 20.0)
+    while x < w.to_f32() {
+        let most = h.to_f32() * s.between(0.05, 0.34) * s.between(0.4, 1.0)
+        let half = s.between(2.4, 6.0)
+        let len = most * s.between(0.1, 0.9)
+        let speed = s.between(1.0, 6.0)
+        s.fingers.push(Finger { x, half, len, most, speed })
+        x += half * 2.0 + s.between(5.0, 46.0)
+    }
+    s
+}
+
+fn Scene.add(mut s: Scene, d: Drop) { if s.drops.len() < MOST_DROPS { s.drops.push(d) } }
+
+/// Throws blood at a point: one large drop, and smaller ones that fly the way of (`vx`, `vy`).
+fn Scene.splat(mut s: Scene, x: f32, y: f32, vx: f32, vy: f32, count: u64) {
+    for i in 0..count {
+        let angle = s.between(0.0, 6.2832)
+        let reach = s.chance()
+        let far = reach * reach * 26.0
+        let r = if i == 0 { s.between(2.6, 4.6) } else { s.between(0.7, 2.6) * (1.2 - reach) }
+        let hold = s.between(0.2, 3.0)
+        let at = Drop {
+            x: x + angle.cos() * far + vx * reach, y: y + angle.sin() * far + vy * reach,
+            r, vx: 0.0, vy: 0.0, hold,
+        }
+        s.add(at)
+    }
+}
+
+/// Raises `field` by a round bump with a visible radius of about `r`.
+fn stamp(mut field: [f32], w: u64, h: u64, x: f32, y: f32, r: f32, height: f32, keep_highest: bool) {
+    let reach = r * 1.5
+    if x + reach < 0.0 || y + reach < 0.0 || x - reach >= w.to_f32() || y - reach >= h.to_f32() { return }
+    let (left, top) = ((x - reach).max(0.0).to_u64(), (y - reach).max(0.0).to_u64())
+    let (right, bottom) = (std.num.min((x + reach).to_u64() + 2, w), std.num.min((y + reach).to_u64() + 2, h))
+    let scale = 1.0 / (reach * reach)
+    for j in top..bottom {
+        let dy = j.to_f32() - y
+        for i in left..right {
+            let dx = i.to_f32() - x
+            let q = 1.0 - (dx * dx + dy * dy) * scale
+            if q <= 0.0 { continue }
+            let bump = height * q * q
+            let at = j * w + i
+            field[at] = if keep_highest { field[at].max(bump) } else { field[at] + bump }
+        }
+    }
+}
+
+/// Moves everything by `dt` seconds.
+fn Scene.step(mut s: Scene, dt: f32) {
+    let bottom = s.h.to_f32()
+    for i in 0..s.film.len() { s.film[i] = (s.film[i] - dt * 0.022).max(0.0) }
+
+    for i in 0..s.fingers.len() {
+        let f = s.fingers[i]
+        // The fuller it is, the slower it grows.
+        f.len += dt * f.speed * (1.15 - f.len / f.most)
+        if f.len >= f.most {
+            let tip = s.brim[std.num.min(f.x.to_u64(), s.w - 1)] + f.len
+            s.add(Drop { x: f.x, y: tip, r: f.half * 0.95, vx: 0.0, vy: 6.0, hold: 0.0 })
+            f.len = f.most * s.between(0.45, 0.8)
+            f.speed = s.between(1.0, 6.0)
+        }
+        s.fingers[i] = f
+    }
+
+    let left: Vec<Drop> = []
+    for i in 0..s.drops.len() {
+        let d = s.drops[i]
+        if d.hold > 0.0 {
+            d.hold -= dt
+            stamp(mut s.film, s.w, s.h, d.x, d.y, d.r * 0.9, 0.62, true)
+            // Small drops never let go. They stay as film and dry.
+            if d.hold <= 0.0 && d.r < 1.9 { continue }
+        } else {
+            // Heavy drops pull harder than they drag.
+            d.vy += (d.r * 26.0 - d.vy * 1.9) * dt
+            let fall = d.vy * dt
+            d.vx = d.vx * 0.9 + s.between(-1.0, 1.0) * 0.9
+            // A fast drop covers several cells per frame, so its trail is laid in steps.
+            let steps = (fall / 1.5).to_u64() + 1
+            for k in 0..steps {
+                let part = (k + 1).to_f32() / steps.to_f32()
+                stamp(mut s.film, s.w, s.h, d.x + d.vx * dt * part, d.y + fall * part, d.r * 0.62, 0.56, true)
+            }
+            d.x += d.vx * dt
+            d.y += fall
+            d.r -= fall * 0.0085
+            if s.chance() < dt * 0.55 {
+                d.hold = s.between(0.15, 1.6)
+                d.vy = 0.0
+            }
+            if d.r < 1.1 || d.y - d.r > bottom { continue }
+        }
+        left.push(d)
+    }
+
+    // A drop swallows the smaller ones it touches.
+    for i in 0..left.len() {
+        for j in 0..left.len() {
+            let (a, b) = (left[i], left[j])
+            if i == j || a.r <= 0.0 || b.r <= 0.0 || b.r > a.r { continue }
+            let (dx, dy, near) = (a.x - b.x, a.y - b.y, (a.r + b.r) * 0.75)
+            if dx * dx + dy * dy > near * near { continue }
+            a.r = (a.r * a.r + b.r * b.r * 0.7).sqrt().min(8.0)
+            a.hold = 0.0
+            b.r = 0.0
+            left[i] = a
+            left[j] = b
+        }
+    }
+    s.drops.clear()
+    for d in left { if d.r > 0.0 { s.drops.push(d) } }
+}
+
+/// Raises `field` by a round strand that is wide at the edge and narrows on its way down to the tip.
+fn hang(mut field: [f32], w: u64, h: u64, f: Finger, brim: f32) {
+    let end = brim + f.len
+    for y in 0..std.num.min(end.max(0.0).to_u64() + 1, h) {
+        let below = (y.to_f32() - brim).max(0.0)
+        // Surface tension pulls the edge down into the strand.
+        let flare = 1.0 / (1.0 + below * 0.16)
+        let reach = f.half * (0.78 + 1.7 * flare * flare)
+        let left = (f.x - reach).max(0.0).to_u64()
+        let right = std.num.min((f.x + reach).max(0.0).to_u64() + 2, w)
+        for x in left..right {
+            let u = (x.to_f32() - f.x) / reach
+            let q = 1.0 - u * u
+            if q > 0.0 { field[y * w + x] = field[y * w + x].max(q) }
+        }
+    }
+}
+
+/// Adds up the height of all the blood.
+fn Scene.gather(mut s: Scene) {
+    for i in 0..s.film.len() { s.field[i] = s.film[i] }
+    for x in 0..s.w {
+        let depth = s.brim[x]
+        for y in 0..std.num.min(depth.max(0.0).to_u64() + 1, s.h) {
+            let at = y * s.w + x
+            s.field[at] = s.field[at].max(((depth - y.to_f32()) * 0.14 + 0.1).min(1.0))
+        }
+    }
+    for f in s.fingers { hang(mut s.field, s.w, s.h, f, s.brim[std.num.min(f.x.to_u64(), s.w - 1)]) }
+    for f in s.fingers {
+        let tip = s.brim[std.num.min(f.x.to_u64(), s.w - 1)] + f.len
+        stamp(mut s.field, s.w, s.h, f.x, tip - f.half * 0.4, f.half * 1.15, 0.7, false)
+    }
+    for d in s.drops { stamp(mut s.field, s.w, s.h, d.x, d.y, d.r, 1.0, false) }
+}
+
+fn byte(x: f32) -> u8 { x.max(0.0).min(255.0).to_u8() }
+
+/// Lights the surface from the upper left. Thin blood is brighter; deep blood is almost black.
+fn Scene.draw(s: Scene, mut out: [u8]) {
+    let (w, h) = (s.w, s.h)
+    for y in 0..h {
+        for x in 0..w {
+            let at = y * w + x
+            let pixel = at * 4
+            let v = s.field[at]
+            if v <= EDGE {
+                out[pixel + 3] = 0
+                continue
+            }
+            let (l, r) = (s.field[if x > 0 { at - 1 } else { at }], s.field[if x + 1 < w { at + 1 } else { at }])
+            let (u, d) = (s.field[if y > 0 { at - w } else { at }], s.field[if y + 1 < h { at + w } else { at }])
+            let (nx, ny) = ((l.min(1.2) - r.min(1.2)) * 3.0, (u.min(1.2) - d.min(1.2)) * 3.0)
+            let bend = 1.0 / (1.0 + nx * nx + ny * ny).sqrt()
+            // Halfway between the light and the viewer.
+            let shine = ((nx * -0.42 + ny * -0.5 + 0.757) * bend).max(0.0)
+            let s2 = shine * shine
+            let s8 = s2 * s2 * s2 * s2
+            let glint = s8 * s8 * s8 * (1.0 - bend) * 3.4
+            let deep = ((v - EDGE) * 1.5).min(1.0)
+            let lit = 0.35 + 0.95 * shine * shine
+            out[pixel] = byte((196.0 - 74.0 * deep) * lit + 215.0 * glint)
+            out[pixel + 1] = byte((12.0 - 9.0 * deep) * lit + 170.0 * glint)
+            out[pixel + 2] = byte((17.0 - 11.0 * deep) * lit + 165.0 * glint)
+            out[pixel + 3] = byte((v - EDGE) * 1700.0)
+        }
+    }
+}
+
+/// Makes a scene of `w` by `h` cells and returns its handle, or 0 if the size is not allowed.
+@export("llama_blood_drip_new")
+pub fn open(w: u32, h: u32, seed: u32) -> u64 {
+    if w == 0 || h == 0 || w > MOST_CELLS || h > MOST_CELLS { return 0 }
+    std.hot.box_new<Scene>(Scene.new(w.to_u64(), h.to_u64(), seed))
+}
+
+@export("llama_blood_drip_free")
+pub fn free(scene: u64) -> () { let _ = std.hot.try_box_drop<Scene>(scene) }
+
+@export("llama_blood_drip_splat")
+pub fn splat(scene: u64, x: f32, y: f32, vx: f32, vy: f32, count: u32) -> () {
+    let s = std.hot.box_take<Scene>(scene)
+    s.splat(x, y, vx, vy, std.num.min(count.to_u64(), 24))
+    std.hot.box_put<Scene>(scene, move s)
+}
+
+/// Moves the scene by `steps` times `dt` seconds, then draws it as RGBA. Returns 0 if `out` has the wrong size.
+@export("llama_blood_drip_frame")
+pub fn frame(scene: u64, dt: f32, steps: u32, mut out: [u8]) -> u32 {
+    let s = std.hot.box_take<Scene>(scene)
+    let fits = out.len() == s.w * s.h * 4
+    if fits {
+        for _i in 0..steps { s.step(dt.max(0.0).min(0.05)) }
+        s.gather()
+        s.draw(mut out)
+    }
+    std.hot.box_put<Scene>(scene, move s)
+    if fits { 1 } else { 0 }
+}

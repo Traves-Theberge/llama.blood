@@ -1,0 +1,17 @@
+namespace llama_blood_site.site_tests
+
+test "links lead to pages of the site, or to GitHub" {
+    let docs = llama_blood_site.all_docs()
+    assert llama_blood_site.link(docs, "docs/MODELS.md", "../tools/cli/README.md#sampling") == "../cli/#sampling"
+    assert llama_blood_site.link(docs, "tools/cli/README.md", "../server/README.md") == "../server/"
+    assert llama_blood_site.link(docs, "docs/DEVELOPMENT.md", "CHECKLIST.md").ends_with("/blob/main/docs/CHECKLIST.md")
+    assert llama_blood_site.link(docs, "README.md", "#tools") == "#tools"
+    assert llama_blood_site.link(docs, "README.md", "https://example.com/a") == "https://example.com/a"
+}
+
+test "text is escaped, and facts are found or the site isn't written" {
+    assert llama_blood_site.escape("<a href=\"x\">&") == "&lt;a href=&quot;x&quot;&gt;&amp;"
+    assert llama_blood_site.between("runs 175 of the 178 kinds", "of the ", " kinds")? == "178"
+    let missing = try { llama_blood_site.between("runs", "of the ", " kinds")? } catch { llama_blood_site.Failure { message } => message }
+    assert missing == "Cannot find \"of the \""
+}

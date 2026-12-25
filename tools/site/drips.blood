@@ -1,0 +1,41 @@
+/// Draws the blood that hangs from the edges of the page, as SVG. Every seed bleeds differently.
+namespace llama_blood_site
+
+/// A small random number generator, so that the same site is written every time.
+struct Dice { state: u64 }
+
+fn Dice.next(mut d: Dice, below: u64) -> u64 {
+    d.state = (d.state * 1103515245 + 12345) % 2147483648
+    (d.state / 65536) % below
+}
+
+/// The outline of an edge `width` wide with drips up to `most` long.
+fn drip_path(seed: u64, width: u64, most: u64) -> str {
+    let dice = Dice { state: seed * 7919 + 17 }
+    let d = "M0 0V8"
+    let x: u64 = 30 + dice.next(40)
+    while x + 60 < width {
+        let bulb = 5 + dice.next(8)
+        // Most drips are short; a few run far.
+        let share = dice.next(100)
+        let len = 12 + most * share * share / 10000
+        // The strand is thinner than the drop at its end, and long ones are the thinnest.
+        let neck = std.num.max(bulb * 60 / (100 + len / 2), 2)
+        let (root, end) = (bulb + 12 + dice.next(10), 16 + len)
+        let sag = 7 + dice.next(6)
+        d.push("Q${x - root - 6} $sag ${x - root} ${sag + 1}C${x - neck - 2} ${sag + 3} ${x - neck} ${sag + 8} ${x - neck} ${end - len / 3}")
+        d.push("C${x - neck} ${end - 4} ${x - bulb} $end ${x - bulb} ${end + bulb}A$bulb $bulb 0 0 0 ${x + bulb} ${end + bulb}")
+        d.push("C${x + bulb} $end ${x + neck} ${end - 4} ${x + neck} ${end - len / 3}C${x + neck} ${sag + 8} ${x + neck + 2} ${sag + 3} ${x + root} ${sag + 1}")
+        x += root * 2 + 14 + dice.next(80)
+    }
+    d.push("L$width 8")
+    d.push("V0Z")
+    d
+}
+
+/// A strip of dripping blood that hangs below whatever comes before it.
+fn drips(seed: u64, most: u64) -> str {
+    let height = most + 48
+    let path = drip_path(seed, 2400, most)
+    "<svg class=\"drips\" viewBox=\"0 0 2400 $height\" height=\"$height\" preserveAspectRatio=\"xMidYMin slice\" aria-hidden=\"true\"><path d=\"$path\"/></svg>"
+}

@@ -11,18 +11,25 @@ const breathe = () => new Promise(resolve => {
   wake.port2.postMessage(null)
 })
 
-async function load({ file, ctx }) {
+/** Loads a `file` that the user chose, or the model at `url`, which must be `size` bytes long. */
+async function load({ file, url, size = file?.size, ctx }) {
   const response = await fetch('llama.blood.wasm')
   if (!response.ok) throw new Error(`Cannot fetch llama.blood.wasm (${response.status})`)
   engine = await Engine.create(await response.arrayBuffer())
-  engine.reserve(file.size)
+  engine.reserve(size)
+  let stream = file?.stream()
+  if (url) {
+    const answer = await fetch(url)
+    if (!answer.ok) throw new Error(`Cannot fetch the model (${answer.status})`)
+    stream = answer.body
+  }
   let read = 0
-  for (const reader = file.stream().getReader(); ;) {
+  for (const reader = stream.getReader(); ;) {
     const { done, value } = await reader.read()
     if (done) break
     engine.write(value)
     read += value.length
-    postMessage({ type: 'loading', read, size: file.size })
+    postMessage({ type: 'loading', read, size })
   }
   engine.load(ctx)
   postMessage({ type: 'loaded', memory: engine.memoryBytes })

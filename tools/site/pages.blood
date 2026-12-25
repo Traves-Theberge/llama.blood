@@ -1,0 +1,145 @@
+/// The words and structure of the site. Raw strings hold the HTML, and `fill` puts values into them.
+namespace llama_blood_site
+
+const REPO: str = "https://github.com/Traves-Theberge/llama.blood"
+
+/// Replaces each `{{name}}` in `template` with its value.
+fn fill(template: str, values: [(str, str)]) -> str {
+    let out = template.clone()
+    for i in 0..values.len() { out = out.replace("{{${values[i].0}}}", values[i].1) }
+    out
+}
+
+/// Text that is safe between tags and inside attributes.
+fn escape(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+/// A whole page. `root` leads from the page to the top of the site, such as `../`.
+fn page(root: str, title: str, about: str, kind: str, body: str) -> str {
+    fill(r##"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https://huggingface.co https://*.hf.co; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<title>{{title}}</title>
+<meta name="description" content="{{about}}">
+<meta name="theme-color" content="#070203">
+<meta property="og:title" content="{{title}}">
+<meta property="og:description" content="{{about}}">
+<link rel="icon" href="{{root}}icon.png">
+<link rel="preload" href="{{root}}gothic.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="{{root}}site.css">
+<script type="module" src="{{root}}site.js"></script>
+<body class="{{kind}}">
+<a class="skip" href="#main">Skip to the content</a>
+<div class="vein" aria-hidden="true"></div>
+{{band}}<header class="top">
+  <a class="name" href="{{root}}"><img src="{{root}}drop.webp" width="20" height="36" alt="">llama.blood</a>
+  <nav aria-label="Site"><a href="{{root}}#demo">Wake it</a><a href="{{root}}models/">Models</a><a href="{{root}}docs/getting-started/">Docs</a><a href="{{repo}}">GitHub</a></nav>
+</header>
+<main id="main">
+{{body}}
+</main>
+<footer>
+{{drips}}
+  <div class="pool">
+    <p class="last">Written in Blood.</p>
+    <p>The engine, this page, and what is running down it.</p>
+    <p><a href="{{repo}}">Source</a> <a href="{{root}}docs/changelog/">Changelog</a> <a href="{{repo}}/blob/main/LICENSE">MIT License</a> <a href="{{repo}}/issues">Report a problem</a></p>
+    <p class="small">llama.blood is an independent project, not part of llama.cpp.</p>
+  </div>
+</footer>
+</html>
+"##, [("body", "$body"), ("band", if kind == "home" { "" } else { "<canvas id=\"blood\" class=\"band\" aria-hidden=\"true\"></canvas>\n" }), ("title", escape(title)), ("about", escape(about)), ("kind", "$kind"), ("drips", drips(99, 110)), ("repo", "$REPO"), ("root", "$root")])
+}
+
+/// The landing page: what it is, what it won't swallow, and how to get it. `start` is the quick start as HTML,
+/// and `count` is how many architectures work.
+fn landing(start: str, count: u64) -> str {
+    let body = fill(r##"<section class="hero">
+  <canvas id="blood" aria-hidden="true"></canvas>
+  <noscript>{{curtain}}</noscript>
+  <h1><img src="wordmark.webp" width="1000" height="327" alt="llama.blood" fetchpriority="high"></h1>
+  <p class="lead">Something is alive in your computer.</p>
+  <p class="under">llama.blood is a new engine for running AI at home. No account, no cloud, and nobody else listening.</p>
+  <p class="actions"><a class="button" href="#start">Let it in</a><a class="button quiet" href="#demo">Wake it here first</a></p>
+</section>
+<section class="tale">
+  <h2>It lives with you</h2>
+  <p>Talk to most AI, and your words travel to a building you will never see. Someone else owns the machine that reads them.</p>
+  <p>This one is a file on your own disk, and it thinks with your own processor. Ask it what you wouldn't ask in public.</p>
+  <p class="turn">Pull out the network cable. It keeps talking.</p>
+  <p>Chat with it, or have it finish what you started writing. With the right model it can look at a picture or listen to a recording. Your own programs can talk to it too, through a server that only your computer can reach.</p>
+</section>
+<section class="tale second">
+  <h2>It is careful what it eats</h2>
+  <p>Every AI model is a huge file, usually made by a stranger. In 2024, security researchers built some that lied about their own size. A widely used library believed them, and wrote past the end of its own memory. A file like that <a href="https://www.databricks.com/blog/ggml-gguf-file-format-vulnerabilities">could let an attacker run code on your computer</a>.</p>
+  <p>That library was fixed within a week. We wanted an engine that expects the lie. So we wrote one in <a href="https://github.com/anomalyco/blood">Blood</a>, a new language that checks every sum and every read. When a file doesn't add up, llama.blood spits it out.</p>
+</section>
+<section class="flood" id="demo">
+  {{drips1}}
+  <div class="inner">
+    <h2>Wake it</h2>
+    <p>The engine runs right here, in this tab. Start a story, and a very small model will carry it on. It only knows children's tales, so be gentle.</p>
+    <form id="feed">
+      <label for="words">Start of the story</label>
+      <textarea id="words" rows="2" maxlength="600" required>Once upon a time, in a dark castle,</textarea>
+      <p class="actions"><button class="button" id="go">Wake it</button><button class="button quiet" id="poison" type="button">Poison it</button><button class="button quiet" id="stop" type="button" hidden>Stop</button></p>
+    </form>
+    <progress id="filling" max="1" value="0" hidden aria-label="Downloading the model"></progress>
+    <p id="state" role="status">Waking it downloads 21 MB, most of it from Hugging Face. Poisoning it hands the engine a file that lies about its size.</p>
+    <div id="story" role="region" aria-label="The story" hidden></div>
+    <p class="small">What you type stays on this computer. <a href="run/">Try a model of your own</a>.</p>
+  </div>
+</section>
+<section class="start" id="start">
+  {{drips2}}
+  <h2>Let it in</h2>
+  <p>It is newborn. There is no installer yet, so you build it yourself, on Linux or in WSL on Windows. Long prompts still take it a while. And the language it is written in changes from week to week, so don't trust it with anything important yet.</p>
+  <p>You need an x86-64 processor, Clang, lld, rsync and <a href="https://github.com/anomalyco/blood">Blood</a> 0.0.21.</p>
+  {{start}}
+  <p>Then feed it something bigger. It takes {{count}} kinds of model, among them Llama, Qwen, Gemma, Mistral and DeepSeek. <a href="models/">Look up yours</a>, or read <a href="docs/getting-started/">the full guide</a>.</p>
+</section>"##, [
+        ("curtain", drips(3, 150)), ("drips1", drips(11, 120)), ("drips2", drips(23, 90)), ("start", "$start"), ("count", "$count"),
+    ])
+    page("", "llama.blood: something is alive in your computer", "A new engine for running AI on your own computer. No account, no cloud, and nobody else listening. Written in Blood.", "home", body)
+}
+
+/// The searchable list of architectures. `kinds` is the table of examples, as HTML.
+fn models_page(names: Vec<str>, formats: Vec<str>, kinds: str) -> str {
+    let items = ""
+    for n in names { items.push("<li>$n</li>") }
+    let weights = ""
+    for f in formats { weights.push("<li>$f</li>") }
+    let body = fill(r##"<section class="plain">
+  <h1>Will it run your model?</h1>
+  <p>Type its name. If it isn't here, look for "architecture" on the model's Hugging Face page, and try that.</p>
+  <label for="find">Find an architecture</label>
+  <input id="find" type="search" placeholder="qwen3" autocomplete="off" spellcheck="false">
+  <p id="found" role="status">{{count}} architectures</p>
+  <ul class="names" id="names">{{items}}</ul>
+  <h2>By kind</h2>
+  {{kinds}}
+  <h2>Shrunken models</h2>
+  <p>The letters at the end of a model's file name, such as <code>Q4_K_M</code>, say how it was shrunk. These all work, also mixed in one file.</p>
+  <ul class="names">{{weights}}</ul>
+  <p><a href="../docs/models/">Limits and GPU support</a></p>
+</section>"##, [("count", "${names.len()}"), ("items", items), ("kinds", "$kinds"), ("weights", weights)])
+    page("../", "Models that llama.blood runs", "Search the ${names.len()} model architectures and the weight formats that llama.blood runs.", "models", body)
+}
+
+/// A page of documentation, with the list of all of them beside it.
+fn doc_page(docs: Vec<Doc>, this: Doc, html: str) -> str {
+    let links = ""
+    for d in docs {
+        let here = if d.slug == this.slug { " aria-current=\"page\"" } else { "" }
+        links.push("<li><a href=\"../${d.slug}/\"$here>${d.title}</a></li>")
+    }
+    let body = fill(r##"<div class="book">
+<nav class="chapters" aria-label="Documentation"><ul>{{links}}</ul></nav>
+<article>
+{{html}}
+<p class="small"><a href="{{repo}}/blob/main/{{source}}">Edit this page on GitHub</a></p>
+</article>
+</div>"##, [("links", links), ("repo", "$REPO"), ("source", "${this.source}"), ("html", "$html")])
+    page("../../", "${this.title} · llama.blood", this.about, "docs", body)
+}

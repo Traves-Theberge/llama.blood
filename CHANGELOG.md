@@ -2,6 +2,16 @@
 
 What changed in `llama.blood`, newest first. There are no numbered releases yet, so entries are grouped by date. [`docs/CHECKLIST.md`](docs/CHECKLIST.md) has the test results behind them.
 
+## 2026-12-25
+
+### Added
+
+- A website, written by a Blood program from this repository's documentation: a landing page, a demo in the browser that lets you hand the engine a rigged file, documentation, and a search of the supported models. Its dripping blood is simulated in Blood too. Build it with `bash tools/site/build.sh`. It is at <https://traves-theberge.github.io/llama.blood/>.
+
+### Changed
+
+- Shortened the README, which now has the same sections as llama.cpp's. The benchmarks moved to `docs/PERFORMANCE.md`, and the code map and plans to `docs/DEVELOPMENT.md`.
+
 ## 2026-12-24
 
 ### Changed

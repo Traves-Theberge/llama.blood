@@ -30,6 +30,30 @@ bash parity/run_parity.sh      # checks the harness and its fixtures; needs only
 
 The model only sees a `ComputeBackend` service, so a new backend doesn't touch the model code. A change must keep the logits bit-identical, and `bench-suite --record` fails if speed relative to llama.cpp falls by more than 15%.
 
+## Where things are
+
+| To change | Look in |
+| :--- | :--- |
+| Reading model files | `src/gguf.blood`, `src/weights.blood`, `src/config.blood` |
+| Running models | `src/model.blood`, `src/kv.blood` |
+| CPU maths | `src/backend.blood`, `src/quant.blood`, `src/mathf.blood` |
+| GPU | `src/gpu.blood`, `src/ptx*.blood`, `tools/cuda/` |
+| Tokenizers and sampling | `src/tokenizer.blood`, `src/bpe.blood`, `src/sampler.blood` |
+| Chat templates | `src/jinja*.blood`, `src/template.blood`, `src/chat.blood` |
+| Server | `src/server.blood`, `src/request.blood`, `tools/server/` |
+| Website | `tools/site/`, `tools/drip/` |
+| Comparing with llama.cpp | `parity/llama_blood_parity.py` |
+
+## What's next
+
+- **The remaining architectures** that llama.cpp can run: 3 of 178.
+- **Faster `Q4_K_M` and `Q6_K` prompts:** an 8-bit multiply-add made them 1.30 to 1.36 times as fast in a test, with the same bits. It needs a new instruction in Blood, [proposed here](https://github.com/anomalyco/blood/issues/3545).
+- **Better use of 8 threads** for prompts.
+- **Speculative decoding**, with draft models.
+- **More kinds of image and audio models.**
+
+[The checklist](CHECKLIST.md) has what is done, with the recorded test results.
+
 ## Checking parity
 
 In a Python environment with `llama-cpp-python` and `numpy`:
@@ -52,3 +76,15 @@ python3 parity/llama_blood_parity.py bench-suite -m models/SmolLM2-135M-Instruct
 ```
 
 Add `--record` to append the result to [`parity/bench_history.jsonl`](../parity/bench_history.jsonl).
+
+## The website
+
+```sh
+bash tools/site/build.sh
+python3 -m http.server 8080 --bind 127.0.0.1 -d out/site    # then open http://127.0.0.1:8080
+```
+
+- **`tools/site/`** is a Blood program that writes the pages. The words of the landing page are in `pages.blood`. The other pages, the install commands and the counts come from `README.md`, `docs/`, `tools/*/README.md` and `CHANGELOG.md`, so rebuild after changing those.
+- **`tools/drip/`** simulates the blood, as WebAssembly.
+- **The demo** is the engine from `tools/web/`. It refuses a rigged file from `parity/fixtures/malformed/`, and downloads stories15M (19 MB) from Hugging Face when someone starts it.
+- `out/site` holds only static files with relative links, so it works under any path, such as on GitHub Pages.
