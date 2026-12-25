@@ -1,4 +1,4 @@
-/// Decides which tensors a Llama model's file gets, in llama.cpp's order, and how each is made.
+/// Decides which tensors a model's file gets, in llama.cpp's order, and how each is made.
 namespace llama_blood_convert.plan
 
 pub enum Bad {
@@ -45,8 +45,8 @@ fn is_for_media(full: str) -> bool {
 }
 
 /// The name that a tensor goes by, or none if it is left out.
-fn usual_name(name: str) -> Option<str> {
-    let n = std.text.replace(name, "text_model.", "")
+fn usual_name(arch: str, name: str) -> Option<str> {
+    let n: str = if arch == "llama" { std.text.replace(name, "text_model.", "") } else { name.clone() }
     if is_for_media(n) { return .None }
     if n.ends_with("e_score_correction_bias") { n = std.text.replace(n, "e_score_correction_bias", "e_score_correction.bias") }
     n = std.text.replace(n, "language_model.", "")
@@ -61,7 +61,7 @@ fn is_number(s: str) -> bool {
 }
 
 /// llama.cpp's name for a tensor of a model with this many layers.
-pub fn new_name(name: str, layers: u64) -> Option<str> {
+pub fn new_name(arch: str, name: str, layers: u64) -> Option<str> {
     let suffix = ""
     let key = name.clone()
     for s in [".weight", ".bias"] {
@@ -70,7 +70,7 @@ pub fn new_name(name: str, layers: u64) -> Option<str> {
             key = name[0..name.len() - s.len()].clone()
         }
     }
-    if !key.contains("{bid}") { if llama_blood_convert.llama_names.name(key) is .Some(n) { return .Some("$n$suffix") } }
+    if !key.contains("{bid}") { if llama_blood_convert.names.name(arch, key) is .Some(n) { return .Some("$n$suffix") } }
     let pieces = std.text.split(key, ".")
     for i in 0..pieces.len() {
         if !is_number(pieces[i]) { continue }
@@ -78,7 +78,7 @@ pub fn new_name(name: str, layers: u64) -> Option<str> {
         if layer >= layers || "$layer" != pieces[i] { continue }
         let general = pieces.clone()
         general[i] = "{bid}"
-        if llama_blood_convert.llama_names.name(std.text.join(general, ".")) is .Some(n) { return .Some("${std.text.replace(n, "{bid}", "$layer")}$suffix") }
+        if llama_blood_convert.names.name(arch, std.text.join(general, ".")) is .Some(n) { return .Some("${std.text.replace(n, "{bid}", "$layer")}$suffix") }
     }
     .None
 }
@@ -103,9 +103,9 @@ fn output(name: str, move shape: Vec<u64>, main: llama_blood_convert.store.Forma
 }
 
 /// The format to use when none is asked for: that of the first matrix, if it is one of the short ones.
-pub fn guess(sources: [Source]) -> llama_blood_convert.store.Format {
+pub fn guess(arch: str, sources: [Source]) -> llama_blood_convert.store.Format {
     for s in sources {
-        if usual_name(s.tensor.name).is_none() || s.tensor.shape.len() < 2 { continue }
+        if usual_name(arch, s.tensor.name).is_none() || s.tensor.shape.len() < 2 { continue }
         if s.tensor.kind == .BF16 { return .BF16 }
         if s.tensor.kind == .F16 { return .F16 }
     }
@@ -113,7 +113,7 @@ pub fn guess(sources: [Source]) -> llama_blood_convert.store.Format {
 }
 
 /// Plans the file. The sources are in the order of their files, and by name in each.
-pub fn llama(sources: [Source], c: llama_blood_convert.config.Config, move slowed: Option<Vec<f32>>, main: llama_blood_convert.store.Format) -> Vec<Output> fails { llama_blood_convert.config.Bad, Bad } {
+pub fn plan(arch: str, sources: [Source], c: llama_blood_convert.config.Config, move slowed: Option<Vec<f32>>, main: llama_blood_convert.store.Format) -> Vec<Output> fails { llama_blood_convert.config.Bad, Bad } {
     let layers = c.count(["n_layers", "num_hidden_layers", "n_layer", "num_layers"])?
     let heads = c.count(["n_heads", "num_attention_heads"])?
     let kv_heads = c.count(["n_kv_heads", "num_key_value_heads"])?
@@ -123,8 +123,8 @@ pub fn llama(sources: [Source], c: llama_blood_convert.config.Config, move slowe
     let waiting: Map<u64, Vec<(str, u64)>> = Map.new()
     for i in 0..sources.len() {
         let t: view llama_blood_convert.safetensors.Tensor = sources[i].tensor
-        let .Some(name) = usual_name(t.name) else { continue }
-        if name.contains("block_sparse_moe.experts") {
+        let .Some(name) = usual_name(arch, t.name) else { continue }
+        if arch == "llama" && name.contains("block_sparse_moe.experts") {
             let experts = c.count(["num_local_experts"])?
             let .Some(layer) = layer_of(name) else { fail .Unknown(name) }
             let have: Vec<(str, u64)> = waiting.remove(layer) ?? []
@@ -141,14 +141,14 @@ pub fn llama(sources: [Source], c: llama_blood_convert.config.Config, move slowe
                 for d in sources[from[0]].tensor.shape { shape.push(d) }
                 for k in from { if sources[k].tensor.shape != sources[from[0]].tensor.shape { fail .BadShape(sources[k].tensor.name.clone()) } }
                 let merged = "layers.$layer.feed_forward.experts.$w.weight"
-                let .Some(new) = new_name(merged, layers) else { fail .Unknown(merged) }
+                let .Some(new) = new_name(arch, merged, layers) else { fail .Unknown(merged) }
                 out.push(output(new, shape, main, from, 0))
             }
             continue
         }
-        let turned: u64 = if name.ends_with("q_proj.weight") || name.ends_with("q_proj.bias") { heads } else if name.ends_with("k_proj.weight") || name.ends_with("k_proj.bias") { kv_heads } else { 0 }
+        let turned: u64 = if arch != "llama" { 0 } else if name.ends_with("q_proj.weight") || name.ends_with("q_proj.bias") { heads } else if name.ends_with("k_proj.weight") || name.ends_with("k_proj.bias") { kv_heads } else { 0 }
         if turned > 0 { if t.shape.is_empty() || t.shape.len() > 2 || t.shape[0] % (2 * turned) != 0 { fail .BadShape(t.name.clone()) } }
-        let .Some(new) = new_name(name, layers) else { fail .Unknown(t.name.clone()) }
+        let .Some(new) = new_name(arch, name, layers) else { fail .Unknown(t.name.clone()) }
         out.push(output(new, t.shape.clone(), main, [i], turned))
     }
     for layer in waiting.keys() { fail .MissingExperts(layer) }

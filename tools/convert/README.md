@@ -1,6 +1,6 @@
 # llama-blood-convert
 
-Turns a model from Hugging Face into a GGUF file, without Python. The file has the same bytes as one from llama.cpp's `convert_hf_to_gguf.py`.
+Turns a model from Hugging Face into a GGUF file, without Python. The file is meant to have the same bytes as one from llama.cpp's `convert_hf_to_gguf.py`; [what was checked](#what-works) is below.
 
 ## Usage
 
@@ -19,9 +19,15 @@ The directory needs `config.json`, `tokenizer.json` and the `model*.safetensors`
 
 ## What works
 
-So far, models with the architecture `LlamaForCausalLM` and a byte-level BPE vocabulary that llama.cpp knows. Everything else is refused with a message that says why.
+So far, models with the architecture `LlamaForCausalLM`, `MistralForCausalLM`, `Qwen2ForCausalLM` or `Qwen3ForCausalLM`, and a byte-level BPE vocabulary that llama.cpp knows. Everything else is refused with a message that says why.
 
-Checked byte for byte: [SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) in all five output types.
+| Model | Checked against | Result |
+| :--- | :--- | :--- |
+| [SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) | llama.cpp's converter, in all five output types | The whole file has the same bytes |
+| [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) | [ggml-org's files](https://huggingface.co/ggml-org/Qwen3-0.6B-GGUF) in `bf16`, `f16` and `q8_0` | All 311 tensors have the same bytes |
+| [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct) | [bartowski's file](https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF) in `f16` | All 290 tensors have the same bytes |
+
+The published Qwen files come from older versions of llama.cpp's converter, so a few settings differ: ours also have the ones that newer versions write, such as `tokenizer.ggml.normalizer.nfc`, and some of theirs have another name for the model. No Mistral model has been checked yet.
 
 Not yet: other architectures, SentencePiece vocabularies (`tokenizer.model`), `pytorch_model.bin` files, weights that are quantized already, LoRA adapters, `mmproj` files, and smaller formats such as `Q4_K_M`.
 

@@ -114,7 +114,7 @@ fn bad_setting(e: llama_blood_convert.config.Bad) -> Failure {
 }
 
 /// Adds everything about the tokenizer.
-fn set_vocab(mut h: llama_blood_convert.writer.Header, dir: str, config: llama_blood_convert.config.Config, model: llama.blood.json.Json) needs { std.sys.Fs } fails { Failure } {
+fn set_vocab(mut h: llama_blood_convert.writer.Header, dir: str, family: str, config: llama_blood_convert.config.Config, model: llama.blood.json.Json) needs { std.sys.Fs } fails { Failure } {
     let files = llama_blood_convert.special.Files {
         tokenizer: maybe_json("$dir/tokenizer.json")?, config: maybe_json("$dir/tokenizer_config.json")?, model: model.clone(),
         template: maybe_text("$dir/chat_template.jinja")?, other_template: maybe_json("$dir/chat_template.json")?, merges: maybe_text("$dir/merges.txt")?,
@@ -125,7 +125,7 @@ fn set_vocab(mut h: llama_blood_convert.writer.Header, dir: str, config: llama_b
     if files.config.get("tokenizer_class") is .Some(.Text(name)) { if name == "HybridDNATokenizer" { fail say("this converter can't convert tokenizers for DNA yet") } }
     if std.sys.Fs.exists("$dir/additional_chat_templates") catch { std.sys.IoError { .. } => false } { fail say("this converter can't read additional_chat_templates yet") }
     let size = config.count(["vocab_size"]) catch { e => fail bad_setting(e) }
-    if files.config.get("add_prefix_space") is .Some(.Bool(on)) { h.set("tokenizer.ggml.add_space_prefix", .Bool(on)) }
+    if family == "llama" { if files.config.get("add_prefix_space") is .Some(.Bool(on)) { h.set("tokenizer.ggml.add_space_prefix", .Bool(on)) } }
     let hf = llama_blood_convert.hf.Hf.read(files.tokenizer, files.config) catch {
         llama_blood_convert.hf.Bad.Broken { what } => fail say("tokenizer.json is broken: $what"),
         llama_blood_convert.hf.Bad.Unsupported { what } => fail say("this converter doesn't know tokenizers with $what yet"),
@@ -143,7 +143,7 @@ fn set_vocab(mut h: llama_blood_convert.writer.Header, dir: str, config: llama_b
     }
     special.set(mut h)
     // llama.cpp does this for small Granite models, which it knows by the size.
-    if size == 49152 { h.set("tokenizer.ggml.add_bos_token", .Bool(false)) }
+    if family == "llama" && size == 49152 { h.set("tokenizer.ggml.add_bos_token", .Bool(false)) }
 }
 
 fn run(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
@@ -164,29 +164,39 @@ fn run(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
         _ => "",
     }
     let kind: str = if raw.get("model_type") is .Some(.Text(s)) { s.clone() } else { "" }
-    if arch != "LlamaForCausalLM" || kind != "llama" { fail say("this converter can't convert ${if arch.is_empty() { "models without an architecture" } else { arch }} yet") }
+    let unknown = say("this converter can't convert ${if arch.is_empty() { "models without an architecture" } else { arch }} yet")
+    // llama.cpp's name for the architecture.
+    let family: str = match arch {
+        "LlamaForCausalLM" if kind == "llama" => "llama",
+        "MistralForCausalLM" if kind == "mistral" => "llama",
+        "Qwen2ForCausalLM" if kind == "qwen2" => "qwen2",
+        "Qwen3ForCausalLM" if kind == "qwen3" => "qwen3",
+        _ => fail unknown,
+    }
+    if std.sys.Fs.exists("$dir/modules.json") catch { std.sys.IoError { .. } => false } { fail say("this converter can't convert embedding models yet") }
     if raw.has("draft_vocab_size") || raw.has("text_config") || raw.has("transformer_layer_config") { fail say("this converter can't convert draft models or parts of larger models yet") }
     if raw.has("quantization_config") { fail say("this converter can't convert weights that are quantized already") }
-    let config = llama_blood_convert.config.Config.llama(raw) catch { e => fail bad_setting(e) }
+    let filled = llama_blood_convert.config.Config.read(raw, kind) catch { e => fail bad_setting(e) }
+    let .Some(config) = filled else { fail unknown }
     let parts = part_names(dir)?
     let from = sources(dir, parts)?
-    let main = asked ?? llama_blood_convert.plan.guess(from)
+    let main = asked ?? llama_blood_convert.plan.guess(family, from)
     let slowed = llama_blood_convert.settings.llama3_factors(config) catch { e => fail bad_setting(e) }
-    let all = llama_blood_convert.plan.llama(from, config, slowed, main) catch {
+    let all = llama_blood_convert.plan.plan(family, from, config, slowed, main) catch {
         llama_blood_convert.config.Bad.BadSetting { key } => fail say("config.json has no usable $key"),
         llama_blood_convert.plan.Bad.Unknown { name } => fail say("llama.cpp has no name for the tensor $name"),
         llama_blood_convert.plan.Bad.BadShape { name } => fail say("the shape of $name doesn't fit config.json"),
         llama_blood_convert.plan.Bad.MissingExperts { layer } => fail say("layer $layer has experts that are missing"),
     }
     let h = llama_blood_convert.writer.Header.new()
-    h.set("general.architecture", .Text("llama"))
+    h.set("general.architecture", .Text(family.clone()))
     h.set("general.type", .Text("model"))
     let settings = maybe_json("$dir/generation_config.json") catch { Failure { .. } => .Null }
     let (params, size) = llama_blood_convert.plan.size_label(all)
-    let card = match maybe_text("$dir/README.md")? {
-        .Some(text) => llama_blood_convert.card.Card.read(text),
-        .None => llama_blood_convert.card.Card.empty(),
-    }
+    let readme = maybe_text("$dir/README.md")? ?? ""
+    // llama.cpp recognises these by their names too, and gives them another output.
+    if family == "qwen3" && (llama_blood_convert.words.lower(readme).contains("# qwen3-reranker") || llama_blood_convert.words.lower(folder(dir)).contains("qwen3-reranker")) { fail say("this converter can't convert reranking models yet") }
+    let card = llama_blood_convert.card.Card.read(readme)
     let about = llama_blood_convert.metadata.About.gather(card, raw, folder(dir), a.model_name, params, size) catch {
         llama_blood_convert.metadata.Bad.BadCard { key } => fail say("README.md has a value for \"$key\" that isn't a text or a list of texts"),
         llama_blood_convert.metadata.Bad.BadSetting { key } => fail say("generation_config.json has no usable $key"),
@@ -196,13 +206,13 @@ fn run(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
         llama_blood_convert.metadata.Bad.BadSetting { key } => fail say("generation_config.json has no usable $key"),
     }
     about.set(mut h)
-    llama_blood_convert.settings.set(mut h, "llama", config, file_type(main)) catch {
+    llama_blood_convert.settings.set(mut h, family, config, file_type(main)) catch {
         llama_blood_convert.config.Bad.BadSetting { key } => fail say("config.json has no usable $key"),
         llama_blood_convert.settings.Bad.UnknownRope { kind: what } => fail say("this converter can't convert models whose positions are scaled this way yet: $what"),
     }
-    llama_blood_convert.settings.set_llama(mut h, "llama", config) catch { e => fail bad_setting(e) }
+    if family == "llama" { llama_blood_convert.settings.set_llama(mut h, family, config) catch { e => fail bad_setting(e) } }
     h.set("general.quantization_version", .U32(2))
-    set_vocab(mut h, dir, config, raw)?
+    set_vocab(mut h, dir, family, config, raw)?
     let path: str = if a.outfile.is_empty() { "$dir/${usual_file(about, type_name(main))}" } else { std.text.replace(std.text.replace(a.outfile, "{ftype}", llama_blood_convert.words.lower(type_name(main))), "{FTYPE}", type_name(main)) }
     write(path, dir, parts, from, all, h)?
     std.sys.Stdio.eprintln("Wrote $path: ${all.len()} tensors, mostly ${type_name(main)}")

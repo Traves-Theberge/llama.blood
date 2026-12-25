@@ -24,19 +24,32 @@ pub fn number(v: llama.blood.json.Json) -> Option<f64> {
     }
 }
 
-/// Fills in what Hugging Face's `LlamaConfig` does.
-pub fn Config.llama(all: llama.blood.json.Json) -> Config fails { Bad } {
-    let c = Config { all: all.clone() }
-    for (key, n) in [("vocab_size", 32000i64), ("hidden_size", 4096), ("intermediate_size", 11008), ("num_hidden_layers", 32), ("num_attention_heads", 32), ("max_position_embeddings", 2048)] {
-        if !c.all.has(key) { c.all.set(key, .Int(n)) }
+/// The sizes that Hugging Face's library has for a kind of model when `config.json` leaves them out: vocabulary, width,
+/// width of the feed-forward layer, layers, heads, heads for keys and values, and context.
+fn usual(kind: str) -> Option<[i64; 7]> {
+    match kind {
+        "llama" => .Some([32000, 4096, 11008, 32, 32, 0, 2048]),
+        "mistral" => .Some([32000, 4096, 14336, 32, 32, 8, 131072]),
+        "qwen2" | "qwen3" => .Some([151936, 4096, 22016, 32, 32, 32, 32768]),
+        _ => .None,
     }
+}
+
+/// Fills in what Hugging Face's library does for a kind of model, or gives none if we don't know the kind.
+pub fn Config.read(all: llama.blood.json.Json, kind: str) -> Option<Config> fails { Bad } {
+    let .Some(sizes) = usual(kind) else { return .None }
+    let c = Config { all: all.clone() }
+    let keys: [str; 7] = ["vocab_size", "hidden_size", "intermediate_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads", "max_position_embeddings"]
+    for i in 0..7u64 { if sizes[i] > 0 && !c.all.has(keys[i]) { c.all.set(keys[i], .Int(sizes[i])) } }
     if !c.all.has("rms_norm_eps") { c.all.set("rms_norm_eps", .Float(1e-6)) }
     if !c.all.has("rope_theta") { c.all.set("rope_theta", .Float(10000.0)) }
     let heads = c.count(["num_attention_heads"])?
     if heads == 0 { fail .BadSetting("num_attention_heads") }
     if c.is_missing("num_key_value_heads") { c.all.set("num_key_value_heads", .Int(heads.to_i64())) }
-    if c.is_missing("head_dim") { c.all.set("head_dim", .Int((c.count(["hidden_size"])? / heads).to_i64())) }
-    c
+    // Qwen 2 has no such setting, and Mistral has one only if the file does.
+    if kind == "llama" && c.is_missing("head_dim") { c.all.set("head_dim", .Int((c.count(["hidden_size"])? / heads).to_i64())) }
+    if kind == "qwen3" && !c.all.has("head_dim") { c.all.set("head_dim", .Int(128)) }
+    .Some(c)
 }
 
 /// Whether a setting isn't there or is null.

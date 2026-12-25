@@ -81,8 +81,12 @@ test "tensors get llama.cpp's names" {
         ("model.embed_tokens.weight", "token_embd.weight"), ("lm_head.weight", "output.weight"), ("model.norm.weight", "output_norm.weight"),
         ("model.layers.7.self_attn.q_proj.weight", "blk.7.attn_q.weight"), ("model.layers.7.self_attn.q_proj.bias", "blk.7.attn_q.bias"),
         ("model.layers.7.post_attention_layernorm.weight", "blk.7.ffn_norm.weight"), ("layers.0.feed_forward.experts.w1.weight", "blk.0.ffn_gate_exps.weight"),
-    ] { assert same(llama_blood_convert.plan.new_name(name, 8), want) }
-    for name in ["model.layers.8.self_attn.q_proj.weight", "model.layers.07.self_attn.q_proj.weight", "model.layers.{bid}.self_attn.q_proj.weight", "model.layers.7.nothing.weight", "", ".", ".weight"] { assert llama_blood_convert.plan.new_name(name, 8).is_none() }
+    ] { assert same(llama_blood_convert.plan.new_name("llama", name, 8), want) }
+    for name in ["model.layers.8.self_attn.q_proj.weight", "model.layers.07.self_attn.q_proj.weight", "model.layers.{bid}.self_attn.q_proj.weight", "model.layers.7.nothing.weight", "", ".", ".weight"] { assert llama_blood_convert.plan.new_name("llama", name, 8).is_none() }
+    assert same(llama_blood_convert.plan.new_name("qwen3", "model.layers.7.self_attn.q_norm.weight", 8), "blk.7.attn_q_norm.weight")
+    // Llama has no such tensor, and nobody has this architecture.
+    assert llama_blood_convert.plan.new_name("llama", "model.layers.7.self_attn.q_norm.weight", 8).is_none()
+    assert llama_blood_convert.plan.new_name("", "model.norm.weight", 8).is_none()
 }
 
 test "rows of queries and keys change places" {
@@ -170,11 +174,11 @@ fn damaged(text: str, mut state: u64) -> str {
 }
 
 fn try_all(config: llama.blood.json.Json, tokenizer: llama.blood.json.Json, list: str) fails { llama_blood_convert.config.Bad, llama_blood_convert.safetensors.Bad, llama_blood_convert.plan.Bad, llama_blood_convert.settings.Bad, llama_blood_convert.hf.Bad, llama_blood_convert.vocab.Bad, llama_blood_convert.special.Bad } {
-    let c = llama_blood_convert.config.Config.llama(config)?
+    let .Some(c) = llama_blood_convert.config.Config.read(config, "llama")? else { return }
     let size = list.len() + 8 + 216
     let sources: Vec<llama_blood_convert.plan.Source> = []
     for t in llama_blood_convert.safetensors.read(std.bytes.of_str(list), size)? { sources.push(llama_blood_convert.plan.Source { part: 0, tensor: t.clone() }) }
-    let all = llama_blood_convert.plan.llama(sources, c, llama_blood_convert.settings.llama3_factors(c)?, .Q8_0)?
+    let all = llama_blood_convert.plan.plan("llama", sources, c, llama_blood_convert.settings.llama3_factors(c)?, .Q8_0)?
     let _ = llama_blood_convert.plan.size_label(all)
     for o in all { if !o.shape.is_empty() { let _ = o.format.row_bytes(o.shape[o.shape.len() - 1]) } }
     let h = llama_blood_convert.writer.Header.new()
