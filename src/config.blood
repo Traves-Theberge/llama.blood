@@ -158,7 +158,7 @@ const SIZES_EXPERTS: [str; 31] = ["deepseek32", "glm-dsa", "minimax-m3", "zaya1"
 ]
 
 /// Architectures whose layers may have different numbers of heads, and for some also networks of different sizes.
-const VARIES: [str; 23] = ["glm5-next", "inkling2", "metis16", "dots3note", "gemma4", "kimi-k3", "kimi-k31", "kimi-linear", "bailingmoe3", "lfm3", "nemotron_h", "nemotron_h_moe", "plamo2", "lfm2", "lfm2moe", "openelm", "deci", "laguna", "step35", "spark2_5", "mimo2", "jamba", "granitehybrid"]
+const VARIES: [str; 24] = ["gemma4-assistant", "glm5-next", "inkling2", "metis16", "dots3note", "gemma4", "kimi-k3", "kimi-k31", "kimi-linear", "bailingmoe3", "lfm3", "nemotron_h", "nemotron_h_moe", "plamo2", "lfm2", "lfm2moe", "openelm", "deci", "laguna", "step35", "spark2_5", "mimo2", "jamba", "granitehybrid"]
 
 fn is_in(names: [str], arch: str) -> bool {
     for name in names { if name == arch { return true } }
@@ -518,6 +518,8 @@ pub struct Config {
     /// tokens and by another beyond.
     pub long_factors: Vec<f32>,
     pub long_after: u64,
+    /// Whether the last state that `Session.tap` collects is normalized, for models that show it.
+    pub shows: Option<bool>,
 }
 
 /// Values in all of a token's queries.
@@ -1485,6 +1487,7 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
         window_rope,
         long_factors,
         long_after: k.size_or(file, "rope.scaling.original_context_length", train_ctx)?,
+        shows: if is_in(SHOWS_RAW, arch) { .Some(false) } else if is_in(SHOWS_NORMED, arch) { .Some(true) } else { .None },
     }
 }
 

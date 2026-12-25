@@ -85,6 +85,8 @@ MODELS: dict[str, dict] = {
     # Heads of the layers with a window have another size, and the last layers use the keys and values of earlier ones.
     "gemma4": {**GEMMA4, "layers": 7, "windows": [True, True, True, False, True, False, True], "lends": 3, "reads": 20, "tail": True},
     "gemma4-plain": {**GEMMA4, "layers": 4, "windows": [True, False, True, False], "own_output": True, "skips": ["attn_v"]},
+    # The last two layers are a windowed one and one that sees everything, as the helper of `make_drafts.py` needs, and both read the cache of others.
+    "gemma4-lent": {**GEMMA4, "layers": 6, "windows": [True, False, True, False, True, False], "lends": 2, "own_output": True},
     "gemma4-varied": {**GEMMA4, "windows": [True, False, True], "sizes": [(4, 2, 80), (4, 1, 96), (2, 2, 112)], "fused": True, "tail": True},
     "gemma4-moe": {**GEMMA4, "windows": [True, False, True], "experts": (8, 3), "aside": True, "beside_all": True, "lead": 1, "scales": True, "tail": True,
                    "ints": {**GEMMA4["ints"], "expert_feed_forward_length": 36}},

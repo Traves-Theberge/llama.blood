@@ -31,6 +31,8 @@ pub struct Press {
     /// How many layers choose experts by the token alone.
     hashed: u64,
     newer: Option<Newer>,
+    /// Whether llama.cpp runs several tokens at once, for which it has other kernels.
+    many: bool,
 }
 
 /// What 4.1 has besides.
@@ -177,7 +179,7 @@ fn read_press(file: [u8], k: Keys, layers: u64, unused: u64, heads: u64, head: u
         shared_limits: if k.has(file, "swiglu_clamp_shexp") || gguf.get_array_info(file, k.name("swiglu_clamp_shexp")).is_some() { k.limits(file, "swiglu_clamp_shexp", layers + unused)? } else { limits.clone() },
         limits,
         hashed: (gguf.get_u32(file, k.name("hash_layer_count")) ?? fail .MissingKey).to_u64(),
-        newer: if newer { .Some(read_newer(file, k, ratios, vocab)?) } else { .None },
+        newer: if newer { .Some(read_newer(file, k, ratios, vocab)?) } else { .None }, many: false,
     }
 }
 
@@ -376,7 +378,7 @@ fn Streams.weigh(w: Streams, file: [u8], x: [f32], n: u64, whole: bool, p: Press
     let size = STREAMS * c.dim
     let flat = x.to_vec()
     for i in 0..n { level_off(mut flat.slice_mut(i * size, (i + 1) * size), c.eps) }
-    w.divide(times(file, w.mix, flat, n, false), n, whole, p.eps, p.eps, p.rounds)
+    w.divide(times(file, w.mix, flat, n, p.many && n > 1), n, whole, p.eps, p.eps, p.rounds)
 }
 
 /// Makes the shares of what `mix` said. `least` is added to how much is read of each stream.
@@ -690,13 +692,13 @@ fn open_within(mut gate: [f32], up: [f32], limit: f32) {
 /// What the experts and the network beside them say about each token.
 fn Tight.consult(w: Tight, file: [u8], l: u64, x: [f32], tokens: [u32], p: Press, c: Config) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
     let (n, dim, hidden, used) = (x.len() / c.dim, c.dim, c.expert_hidden, c.experts_used)
-    let old = p.newer.is_none()
-    let odds = times(file, w.router, x, n, false)
+    let (old, many) = (p.newer.is_none(), p.many && n > 1)
+    let odds = times(file, w.router, x, n, many)
     for v in mut odds { v = std.f32.sqrt(llama.blood.mathf.softplus(v)) }
-    let gate = times(file, w.shared[0], x, n, false)
-    let up = times(file, w.shared[1], x, n, false)
+    let gate = times(file, w.shared[0], x, n, many)
+    let up = times(file, w.shared[1], x, n, many)
     for i in 0..n { open_within(mut gate.slice_mut(i * c.shared_hidden, (i + 1) * c.shared_hidden), up[i * c.shared_hidden..(i + 1) * c.shared_hidden], p.shared_limits[l]) }
-    let beside = times(file, w.shared[2], gate, n, false)
+    let beside = times(file, w.shared[2], gate, n, many)
     let out = zeros(x.len())
     for i in 0..n {
         let picks: Vec<u64> = []

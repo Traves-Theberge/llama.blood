@@ -66,6 +66,9 @@ pub struct Crew {
 
     kind: std.sync.Atomic<u32>,
     interleaved: std.sync.Atomic<bool>,
+    /// The sizes of the two files that the helpers have, which tell those apart, and whether the matrix is in the second.
+    sizes: [std.sync.Atomic<u64>; 2],
+    second: std.sync.Atomic<bool>,
     /// Where the first row starts in the file.
     offset: std.sync.Atomic<u64>,
     row_bytes: std.sync.Atomic<u64>,
@@ -98,7 +101,8 @@ pub fn Crew.new(size: u64) -> Crew {
         taken: std.sync.Atomic.new(false),
         work: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
         finished: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
-        kind: std.sync.Atomic.new(0u32), interleaved: std.sync.Atomic.new(false), offset: std.sync.Atomic.new(0u64),
+        kind: std.sync.Atomic.new(0u32), interleaved: std.sync.Atomic.new(false),
+        sizes: [std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)], second: std.sync.Atomic.new(false), offset: std.sync.Atomic.new(0u64),
         row_bytes: std.sync.Atomic.new(0u64), rows: std.sync.Atomic.new(0u64), chunk_rows: std.sync.Atomic.new(0u64),
         x_len: std.sync.Atomic.new(0u64), x: cells(MAX_X), out: cells(MAX_ROWS), parts: move parts,
         stopping: std.sync.Atomic.new(false), asleep: std.sync.Atomic.new(0u64), bell: std.sync.Channel.new(256),
@@ -120,12 +124,23 @@ pub fn Crew.release(move c: Crew) {
     parts.drain_with { move p => let _ = std.sync.Mutex.into_inner(move p) }
 }
 
-/// Runs the helpers until `stop`. `file` must be the model file whose matrices will be multiplied.
-pub fn Crew.help(c: Crew, file: [u8]) needs { std.tasks.Tasks } {
+/// Runs the helpers until `stop`, for matrices in `file`. Those of other files stay on the calling thread.
+pub fn Crew.help(c: Crew, file: [u8]) needs { std.tasks.Tasks } { c.help_both(file, []) }
+
+/// `help` for the files of two models, such as a draft model and its target.
+pub fn Crew.help_both(c: Crew, file: [u8], other: [u8]) needs { std.tasks.Tasks } {
     if c.size == 1 { return }
+    c.sizes[0].store(file.len(), .Release)
+    c.sizes[1].store(other.len(), .Release)
     let helpers: Vec<u64> = []
     for i in 1..c.size { helpers.push(i) }
-    std.tasks.par_for(helpers, { _ => c.watch(file) })
+    std.tasks.par_for(helpers, { _ => c.watch(file, other) })
+}
+
+/// Whether the helpers have `file`, and if so, whether it is their second one.
+fn Crew.has(c: Crew, file: [u8]) -> Option<bool> {
+    let (first, second) = (c.sizes[0].load(.Acquire) == file.len(), c.sizes[1].load(.Acquire) == file.len())
+    if first == second { .None } else { .Some(second) }
 }
 
 /// Lets `help` return.
@@ -134,14 +149,14 @@ pub fn Crew.stop(c: Crew) {
     for _i in 1..c.size { let _ = c.bell.try_send(()) }
 }
 
-fn Crew.watch(c: Crew, file: [u8]) {
+fn Crew.watch(c: Crew, file: [u8], other: [u8]) {
     let scratch = llama.blood.quant.Activations.new()
     let last: u64 = 0
     let since = std.perf.now_ns()
     let idle: u64 = 0
     while !c.stopping.load(.Acquire) {
         if c.work.value.load(.Relaxed) & CHUNK_MASK != 0 {
-            last = c.do_chunks(file, mut scratch, last)
+            last = c.do_chunks(file, other, mut scratch, last)
             idle = 0
             continue
         }
@@ -168,7 +183,7 @@ fn Crew.sleep(c: Crew) {
 
 /// Takes chunks of the current job until none are left. `scratch` holds the rounded vector of job
 /// `last`. Returns the job it holds afterwards.
-fn Crew.do_chunks(c: Crew, file: [u8], mut scratch: llama.blood.quant.Activations, last: u64) -> u64 {
+fn Crew.do_chunks(c: Crew, file: [u8], other: [u8], mut scratch: llama.blood.quant.Activations, last: u64) -> u64 {
     let held = last
     loop {
         let seen = c.work.value.load(.Acquire)
@@ -193,12 +208,13 @@ fn Crew.do_chunks(c: Crew, file: [u8], mut scratch: llama.blood.quant.Activation
             held = job
         }
         let interleaved = c.interleaved.load(.Relaxed)
+        let from: view [u8] = if c.second.load(.Relaxed) { other } else { file }
         let offset = c.offset.load(.Relaxed)
         let row_bytes = c.row_bytes.load(.Relaxed)
         let first = (left - 1) * c.chunk_rows.load(.Relaxed)
         for r in first..std.num.min(first + c.chunk_rows.load(.Relaxed), c.rows.load(.Relaxed)) {
             let at = offset + r * row_bytes
-            let result = scratch.dot(kind, interleaved, file[at..at + row_bytes])
+            let result = scratch.dot(kind, interleaved, from[at..at + row_bytes])
             c.out[r].set(result)
         }
         let _ = c.finished.value.fetch_add(1, .Release)
@@ -217,8 +233,9 @@ pub fn Crew.multiply(
 ) {
     // The helpers only round like llama.cpp does for one vector.
     let alone = c.size == 1 || m.batched || x.len() > MAX_X || out.len() * x.len() < MIN_ELEMENTS
+    let second = c.has(file)
     // Another conversation may be using the crew.
-    if alone || c.taken.swap(true, .Acquire) {
+    if alone || second.is_none() || c.taken.swap(true, .Acquire) {
         llama.blood.backend.multiply(mut out, mut scratch, file, m, x, 1)
         return
     }
@@ -229,6 +246,7 @@ pub fn Crew.multiply(
     c.x_len.store(x.len(), .Relaxed)
     c.kind.store(m.kind, .Relaxed)
     c.interleaved.store(m.interleaved, .Relaxed)
+    c.second.store(second == .Some(true), .Relaxed)
     let row_bytes = m.span.len / out.len()
     c.row_bytes.store(row_bytes, .Relaxed)
     let start: u64 = 0
@@ -301,7 +319,7 @@ fn Crew.start(c: Crew, file: [u8], mut scratch: llama.blood.quant.Activations, u
     c.work.value.store(job << CHUNK_BITS | used, .SeqCst)
     let asleep = c.asleep.load(.SeqCst)
     for _i in 0..asleep { let _ = c.bell.try_send(()) }
-    let _held = c.do_chunks(file, mut scratch, job)
+    let _held = c.do_chunks(file, file, mut scratch, job)
     while c.finished.value.load(.Acquire) != used {}
 }
 

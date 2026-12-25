@@ -10,15 +10,16 @@ fn random_file(mut t: std.Tape, bytes: u64) -> Vec<u8> {
 }
 
 /// Multiplies matrices of many shapes with and without the crew, `rounds` times.
-fn compare(crew: llama.blood.crew.Crew, file: [u8], rounds: u64) needs { std.tasks.Tasks, std.test.Asserts } {
+fn compare(crew: llama.blood.crew.Crew, files: [Vec<u8>; 2], rounds: u64) needs { std.tasks.Tasks, std.test.Asserts } {
     scope {
-        let helpers = fork { crew.help(file) }
+        let helpers = fork { crew.help_both(files[0], files[1]) }
         defer {
             crew.stop()
             move helpers.join_ok()
         }
         let scratch: Vec<llama.blood.quant.Activations> = []
         for round in 0..rounds {
+            let file = files[round % 2][..]
             // Bytes for 256 values of each type.
             for (kind, block) in [
                 (llama.blood.quant.F32, 1024u64), (llama.blood.quant.F16, 512), (llama.blood.quant.Q8_0, 272), (llama.blood.quant.Q4_K, 144),
@@ -52,11 +53,11 @@ fn compare(crew: llama.blood.crew.Crew, file: [u8], rounds: u64) needs { std.tas
 test "a crew gives the same bits as one thread" {
     provide { std.tasks.PoolTasks } {
         let t = std.tape.fresh(1)
-        let file = random_file(mut t, 3 * 1024 * 1000 + 256)
+        let files = [random_file(mut t, 3 * 1024 * 1000 + 256), random_file(mut t, 3 * 1024 * 1000 + 512)]
         for size in [1u64, 2, 5, 16] {
             let crew = llama.blood.crew.Crew.new(size)
             defer crew.release()
-            compare(crew, file, 60)
+            compare(crew, files, 60)
         }
     }
 }

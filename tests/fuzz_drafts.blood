@@ -1,0 +1,80 @@
+/// Checklist Item #16 for draft models: one from an untrusted file either loads or fails with a typed error, and never traps while it guesses.
+///
+///     LLAMA_BLOOD_FUZZ_CASES=100000 ./blood.sh test -k "fuzz: drafts" --release --timeout 3600 --show-output
+namespace llama.blood.fuzz_drafts
+
+fn setting(name: str, default: u64) -> u64 needs { std.sys.Env } fails { std.Malformed, std.Overflow } {
+    match std.sys.Env.var(name) {
+        .Some(v) => std.num.parse_u64(v)?,
+        .None => default,
+    }
+}
+
+/// Runs one case and says how it ended.
+fn run_case(mut t: std.Tape, mistakes: llama.blood.fuzz_files.Mistakes, damages: bool) -> str needs { std.test.Asserts, llama.blood.backend.ComputeBackend } {
+    let helps = t.pick(4) == 3
+    let of = llama.blood.fuzz_files.target(mut t, if helps { "gemma4" } else { "llama" })
+    let kind = "no target"
+    try {
+        let info = llama.blood.loader.open(of) catch { _e => return kind }
+        let model = llama.blood.model.Model.load(of, info)?
+        let (name, file) = llama.blood.fuzz_files.guesser(mut t, mistakes, model.config, helps)
+        kind = name
+        if damages { llama.blood.fuzz_files.damage(mut t, mut file) }
+        let own = llama.blood.loader.open_draft(file) catch { _e => return "$kind: unopened" }
+        let draft = llama.blood.model.Draft.load(file, own, model, of)?
+        let ctx = 1 + t.pick(24)
+        let s = llama.blood.model.Session.new(model.config, ctx)
+        s.tap(draft.reads())
+        let known = llama.blood.model.Guesses.new(draft, ctx)
+        for _i in 0..1 + t.pick(4) {
+            for _k in 0..t.pick(4) {
+                let id = t.pick(model.config.vocab).to_u32()
+                model.forward(of, mut s, id)?
+                draft.follow(file, of, mut known, [id], s.taken)?
+            }
+            let last = if t.pick(16) == 15 { t.draw<u32>() } else { t.pick(model.config.vocab).to_u32() }
+            let count = 1 + t.pick(6)
+            let guesses = draft.guess(file, of, mut known, s, last, count)?
+            assert guesses.len() <= count && known.logits.len() % model.config.vocab == 0
+            for id in guesses { assert id.to_u64() < model.config.vocab }
+        }
+        "$kind: ok"
+    } catch { e => "$kind: $e" }
+}
+
+fn fuzz(what: str, rates: [u64], damages: bool, wanted: [str]) -> () needs { std.sys.Env, std.sys.Stdio, std.test.Asserts, llama.blood.backend.ComputeBackend } fails { std.Malformed, std.Overflow } {
+    let (cases, first, trace) = (setting("LLAMA_BLOOD_FUZZ_CASES", 3000)?, setting("LLAMA_BLOOD_FUZZ_SEED", 0)?, setting("LLAMA_BLOOD_FUZZ_TRACE", 0)? != 0)
+    let seen: Map<str, u64> = Map.new()
+    let block = std.num.max(cases / 32, 1u64)
+    for i in 0..cases {
+        if trace || i % block == 0 { std.sys.Stdio.eprintln("$what seeds from ${first + i}") }
+        let t = std.tape.fresh(first + i)
+        let mistakes = llama.blood.fuzz_files.Mistakes { format: 0, meaning: rates[t.pick(rates.len())] }
+        let result = run_case(mut t, mistakes, damages)
+        seen.insert(result.clone(), (seen.lookup_str(result) ?? 0) + 1)
+    }
+    let names = seen.keys()
+    names.sort_by({ a, b => a.cmp(b) })
+    for name in names { std.sys.Stdio.eprintln("  $name ${seen.lookup_str(name) ?? 0}") }
+    for name in wanted { std.test.assert_eq(name, seen.contains_str(name), true) }
+}
+
+test "fuzz: drafts" {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
+        fuzz("valid drafts", [0], false, [
+            "eagle3: ok", "gemma4-assistant: ok", "dflash: ok", "dflash2: ok", "dspark: ok", "lilicorr: ok", "stages: ok", "stages 4.1: ok", "dense: ok",
+            "dflash: ModelError.ContextFull", "dflash: ModelError.UnknownToken",
+        ])?
+    }
+}
+
+test "fuzz: drafts with mistakes" {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
+        fuzz("drafts with mistakes", [100, 30, 10], false, ["dflash: ok", "dflash: ModelError.MissingTensor", "dflash: ModelError.BadShape", "dflash: ModelError.Unsupported", "eagle3: ModelError.MissingKey"])?
+    }
+}
+
+test "fuzz: damaged drafts" {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { fuzz("damaged drafts", [0], true, ["dflash: ok", "dflash: unopened"])? }
+}

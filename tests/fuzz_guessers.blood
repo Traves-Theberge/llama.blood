@@ -1,0 +1,341 @@
+/// Builds small draft models from random choices, for `fuzz_drafts.blood`.
+namespace llama.blood.fuzz_files
+
+/// A small model of `arch` to guess for, without mistakes.
+pub fn target(mut t: std.Tape, arch: str) -> Vec<u8> {
+    let d = Draft.new(Mistakes { format: 0, meaning: 0 })
+    d.set_str(mut t, "general.architecture", arch)
+    let vocab = 8 + t.pick(24)
+    d.model(mut t, arch, vocab)
+    d.finish(mut t)
+}
+
+fn Draft.vector(mut d: Draft, mut t: std.Tape, name: str, len: u64) { d.tensor(mut t, "$name.weight", len, 1, llama.blood.quant.F32) }
+
+fn Draft.matrix(mut d: Draft, mut t: std.Tape, name: str, cols: u64, rows: u64) {
+    let kinds = if cols % 32 == 0 { [llama.blood.quant.F32, llama.blood.quant.F16, llama.blood.quant.Q8_0].to_vec() } else { [llama.blood.quant.F32, llama.blood.quant.F16].to_vec() }
+    d.weights(mut t, "$name.weight", cols, rows, kinds)
+}
+
+fn Draft.full(mut d: Draft, mut t: std.Tape, name: str, cols: u64, rows: u64) {
+    d.matrix(mut t, name, cols, rows)
+    d.tensor(mut t, "$name.bias", rows, 1, llama.blood.quant.F32)
+}
+
+fn Draft.network(mut d: Draft, mut t: std.Tape, b: str, dim: u64, hidden: u64) {
+    d.vector(mut t, "$b.ffn_norm", dim)
+    d.matrix(mut t, "$b.ffn_gate", dim, hidden)
+    d.matrix(mut t, "$b.ffn_up", dim, hidden)
+    d.matrix(mut t, "$b.ffn_down", hidden, dim)
+}
+
+/// Which tokens the logits are for, as whole numbers of 64 bits.
+fn Draft.names(mut d: Draft, mut t: std.Tape, count: u64, vocab: u64) {
+    d.tensor_count += 1
+    d.infos.push_u64_le(3)
+    d.infos.push_str("d2t")
+    d.infos.push_u32_le(1)
+    d.infos.push_u64_le(count)
+    d.infos.push_u32_le(27)
+    d.infos.push_u64_le(d.data.len())
+    for i in 0..count { d.data.push_u64_le(if d.odd(mut t) { odd(mut t) } else { i * vocab / count }) }
+    while d.data.len() % d.align != 0 { d.data.push_byte(0) }
+}
+
+fn numbers(items: [u64]) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for i in items { all.push(i.to_u32()) }
+    all
+}
+
+/// A draft model for one with the sizes `c`, and what kind it is.
+pub fn guesser(mut t: std.Tape, mistakes: Mistakes, c: llama.blood.model.Config, helps: bool) -> (str, Vec<u8>) {
+    let d = Draft.new(mistakes)
+    let kind = if helps { "gemma4-assistant" } else { ["dflash", "eagle3", "dflash2", "dspark", "lilicorr", "stages", "stages 4.1", "dense"][t.pick(8)] }
+    let arch = if helps || kind == "eagle3" { kind } else { "dflash" }
+    d.set_str(mut t, "general.architecture", arch)
+    let words: Vec<str> = []
+    for i in 0..c.vocab { words.push("w$i") }
+    d.set_strs(mut t, "tokenizer.ggml.tokens", words)
+    d.set_word(mut t, "tokenizer.ggml.mask_token_id", (c.vocab - 1).to_u32())
+    d.set_word(mut t, "$arch.context_length", 256)
+    d.set_float(mut t, "$arch.attention.layer_norm_rms_epsilon", 0.00001)
+    let hidden = 32 * (1 + t.pick(2))
+    if helps { d.helper(mut t, c, hidden) } else if arch == "eagle3" { d.eagle(mut t, c, hidden) } else { d.flash(mut t, c, hidden, kind) }
+    (kind.clone(), d.finish(mut t))
+}
+
+fn Draft.shape(mut d: Draft, mut t: std.Tape, a: str, dim: u64, hidden: u64, heads: u64, kv_heads: u64, size: u64) {
+    d.set_word(mut t, "$a.embedding_length", dim.to_u32())
+    d.set_word(mut t, "$a.feed_forward_length", hidden.to_u32())
+    d.set_word(mut t, "$a.attention.head_count", heads.to_u32())
+    d.set_word(mut t, "$a.attention.head_count_kv", kv_heads.to_u32())
+    d.set_word(mut t, "$a.attention.key_length", size.to_u32())
+    d.set_word(mut t, "$a.attention.value_length", size.to_u32())
+}
+
+fn Draft.eagle(mut d: Draft, mut t: std.Tape, c: llama.blood.model.Config, hidden: u64) {
+    let borrows = t.pick(4) == 3
+    let dim = if borrows { c.dim } else { 32 }
+    let (heads, size) = (2u64, 2 * (1 + t.pick(4)))
+    d.shape(mut t, "eagle3", dim, hidden, heads, 1, size)
+    d.set_word(mut t, "eagle3.block_count", 1)
+    d.set_word(mut t, "eagle3.target_hidden_size", c.dim.to_u32())
+    let reads = numbers([0, t.pick(c.layers), t.pick(c.layers)])
+    d.set_words(mut t, "eagle3.target_layers", INT32, reads)
+    let named = !borrows && t.pick(3) == 2
+    let first = t.bool()
+    d.set_bool(mut t, "eagle3.norm_before_fc", first)
+    if first { d.vector(mut t, "enc.output_norm", 3 * c.dim) }
+    if !borrows {
+        d.matrix(mut t, "token_embd", dim, c.vocab)
+        d.matrix(mut t, "output", dim, if named { c.vocab / 2 } else { c.vocab })
+    }
+    if named { d.names(mut t, c.vocab / 2, c.vocab) }
+    d.matrix(mut t, "fc", 3 * c.dim, dim)
+    d.vector(mut t, "output_norm", dim)
+    d.vector(mut t, "blk.0.attn_norm", dim)
+    d.vector(mut t, "blk.0.attn_norm_2", dim)
+    d.matrix(mut t, "blk.0.attn_q", 2 * dim, heads * size)
+    d.matrix(mut t, "blk.0.attn_k", 2 * dim, size)
+    d.matrix(mut t, "blk.0.attn_v", 2 * dim, size)
+    d.matrix(mut t, "blk.0.attn_output", heads * size, dim)
+    d.network(mut t, "blk.0", dim, hidden)
+}
+
+fn Draft.helper(mut d: Draft, mut t: std.Tape, c: llama.blood.model.Config, hidden: u64) {
+    let (a, dim) = ("gemma4-assistant", if c.dim == 32 { 64u64 } else { 32 })
+    let layers = 1 + t.pick(3)
+    let (windowed, flags): (Vec<bool>, Vec<u8>) = ([], [])
+    let (size, window_size) = (c.sizes[c.layers - 1].head_dim, if c.layers > 1 { c.sizes[c.layers - 2].head_dim } else { 2 })
+    for _l in 0..layers {
+        // Only one of the two is there if the target has a single layer.
+        let one = c.layers > 1 && t.bool()
+        windowed.push(one)
+        flags.push(if one { 1 } else { 0 })
+    }
+    let kv_heads = c.sizes[c.layers - 1].kv_heads
+    let heads = kv_heads * (1 + t.pick(2))
+    d.shape(mut t, a, dim, hidden, heads, kv_heads, size)
+    d.set_word(mut t, "$a.block_count", layers.to_u32())
+    d.set_word(mut t, "$a.nextn_predict_layers", layers.to_u32())
+    d.set_word(mut t, "$a.embedding_length_out", c.dim.to_u32())
+    d.set_word(mut t, "$a.attention.key_length_swa", window_size.to_u32())
+    d.set_word(mut t, "$a.attention.value_length_swa", window_size.to_u32())
+    d.set_word(mut t, "$a.attention.sliding_window", c.window.to_u32())
+    if d.key(mut t, "$a.attention.sliding_window_pattern", ARRAY) {
+        d.kv.push_u32_le(BOOL)
+        d.kv.push_u64_le(flags.len())
+        for f in flags { d.kv.push_byte(f) }
+    }
+    d.vector(mut t, "output_norm", dim)
+    d.vector(mut t, "rope_freqs", size / 2)
+    d.matrix(mut t, "token_embd", dim, c.vocab)
+    d.matrix(mut t, "nextn.pre_projection", 2 * c.dim, dim)
+    d.matrix(mut t, "nextn.post_projection", dim, c.dim)
+    for l in 0..layers {
+        let (b, own) = ("blk.$l", if windowed[l] { window_size } else { size })
+        for name in ["attn_norm", "post_attention_norm", "post_ffw_norm"] { d.vector(mut t, "$b.$name", dim) }
+        d.vector(mut t, "$b.attn_q_norm", own)
+        d.vector(mut t, "$b.layer_output_scale", 1)
+        d.matrix(mut t, "$b.attn_q", dim, heads * own)
+        d.matrix(mut t, "$b.attn_output", heads * own, dim)
+        d.network(mut t, b, dim, hidden)
+    }
+}
+
+fn Draft.flash(mut d: Draft, mut t: std.Tape, c: llama.blood.model.Config, hidden: u64, kind: str) {
+    let (dim, block, layers, a) = (c.dim, 2 + t.pick(6), 1 + t.pick(2), "dflash")
+    let (staged, dense) = (kind.starts_with("stages"), kind == "dense")
+    let other = staged || dense
+    let (heads, kv_heads) = if other { (2u64, 1u64) } else { (2u64, 1 + t.pick(2)) }
+    let turned = 2 * (1 + t.pick(3))
+    let rank = 4 * (1 + t.pick(2))
+    let size = if staged { turned + 2 * t.pick(3) } else if dense { rank + turned } else { turned }
+    d.shape(mut t, a, dim, hidden, heads, kv_heads, size)
+    d.set_word(mut t, "$a.block_count", layers.to_u32())
+    d.set_word(mut t, "$a.block_size", block.to_u32())
+    d.set_word(mut t, "$a.rope.dimension_count", turned.to_u32())
+    let reads: Vec<u64> = [0]
+    for _i in 0..t.pick(3) { reads.push(t.pick(c.layers)) }
+    d.set_words(mut t, "$a.target_layers", INT32, numbers(reads))
+    let windows = other || t.pick(3) == 2
+    if windows {
+        let window = 1 + t.pick(8)
+        d.set_word(mut t, "$a.attention.sliding_window", window.to_u32())
+        if !other && d.key(mut t, "$a.attention.sliding_window_pattern", ARRAY) {
+            d.kv.push_u32_le(BOOL)
+            d.kv.push_u64_le(layers)
+            for _l in 0..layers { d.kv.push_byte(t.pick(2).to_u8()) }
+        }
+    }
+    if t.pick(4) == 3 { d.set_bool(mut t, "$a.attention.causal", true) }
+    let (which, turns) = (t.pick(4), t.pick(2).to_u32())
+    if t.pick(3) == 2 { d.set_str(mut t, "$a.hidden_activation", ["silu", "gelu", "swigluoai", "relu"][which]) }
+    if t.pick(4) == 3 { d.set_float(mut t, "$a.final_logit_softcapping", 3.0) }
+    if t.pick(4) == 3 { d.set_words(mut t, "$a.attention.rope_pattern", INT32, Vec.filled(layers, turns)) }
+    let (borrows, named) = (t.pick(3) == 2, !other && t.pick(4) == 3)
+    if !borrows { d.matrix(mut t, "token_embd", dim, c.vocab) }
+    let some = if named { c.vocab / 2 } else { c.vocab }
+    if !borrows || named { d.matrix(mut t, "output", dim, some) }
+    if named { d.names(mut t, some, c.vocab) }
+    d.matrix(mut t, "fc", reads.len() * dim, dim)
+    d.vector(mut t, "enc.output_norm", dim)
+    d.vector(mut t, "output_norm", dim)
+    if !other { d.beams(mut t, layers, dim, hidden, (heads, kv_heads, size), kind) }
+    if staged { d.stages(mut t, layers, dim, heads, size, kind == "stages 4.1") }
+    if dense { d.dense(mut t, layers, dim, heads, (rank, turned, hidden, block)) }
+    d.extras(mut t, kind, (dim, layers, block, rank), c.vocab, some)
+}
+
+fn Draft.beams(mut d: Draft, mut t: std.Tape, layers: u64, dim: u64, hidden: u64, sizes: (u64, u64, u64), kind: str) {
+    let (heads, kv_heads, size) = sizes
+    let taps = 1 + t.pick(4)
+    let weaves = kind == "dflash2" || kind == "lilicorr" && t.bool()
+    if weaves {
+        d.set_word(mut t, "dflash.conv_kernel_size", taps.to_u32())
+        d.set_word(mut t, "dflash.conv_group_size", 2)
+    }
+    let shares = t.pick(4) == 3
+    for l in 0..layers {
+        let b = "blk.$l"
+        d.vector(mut t, "$b.attn_norm", dim)
+        d.matrix(mut t, "$b.attn_q", dim, heads * size)
+        d.matrix(mut t, "$b.attn_k", dim, kv_heads * size)
+        if !shares { d.matrix(mut t, "$b.attn_v", dim, kv_heads * size) }
+        d.matrix(mut t, "$b.attn_output", heads * size, dim)
+        d.vector(mut t, "$b.attn_q_norm", size)
+        d.vector(mut t, "$b.attn_k_norm", size)
+        if t.pick(4) == 3 { d.vector(mut t, "$b.attn_sinks", heads) }
+        if t.pick(4) == 3 { d.vector(mut t, "$b.post_attention_norm", dim) }
+        d.network(mut t, b, dim, hidden)
+        if weaves {
+            for part in ["attn", "ffn"] {
+                d.stack(mut t, "$b.${part}_conv_base", dim, taps, 2, llama.blood.quant.F32)
+                d.matrix(mut t, "$b.${part}_conv_proj", dim, 2 * taps * (dim / 2))
+            }
+        }
+    }
+}
+
+/// What chooses among the likely tokens.
+fn Draft.extras(mut d: Draft, mut t: std.Tape, kind: str, sizes: (u64, u64, u64, u64), vocab: u64, some: u64) {
+    let (dim, layers, block, rank) = sizes
+    let dense = kind == "dense"
+    // As many as there is room for, and as there are tokens.
+    let top: u64 = 1
+    while (top + 1) * (top + 2) <= dim && top < 5 { top += 1 }
+    top = 1 + t.pick(top)
+    if kind == "dflash2" {
+        d.set_word(mut t, "dflash.selector_top_k", top.to_u32())
+        d.set_word(mut t, "dflash.selector_rank", rank.to_u32())
+        d.matrix(mut t, "selector_predecessor", rank, vocab)
+        d.matrix(mut t, "selector_successor", rank, vocab)
+        d.matrix(mut t, "selector_hidden", dim, rank)
+    }
+    if kind == "dspark" || (dense || kind.starts_with("stages")) && t.bool() {
+        d.matrix(mut t, "markov_w1", rank, vocab)
+        d.matrix(mut t, "markov_w2", rank, some)
+        if t.bool() { d.full(mut t, "conf_proj", dim + rank, 1) }
+        if dense { d.full(mut t, "joint_proj", dim + 2 * rank, 3 * rank) }
+        if t.pick(3) == 2 { d.set_bool(mut t, "dflash.sample_from_anchor", false) }
+    }
+    if kind == "lilicorr" { d.lily(mut t, layers, dim, block, top) }
+}
+
+fn Draft.lily(mut d: Draft, mut t: std.Tape, layers: u64, dim: u64, block: u64, top: u64) {
+    let (wide, heads, deep, factor, net) = (if t.bool() { dim } else { 8 }, 2u64, 1 + t.pick(layers), 1 + t.pick(8), 1 + t.pick(16))
+    let slots = block - 1
+    for (name, value) in [("hidden_size", wide), ("candidate_topk", top), ("num_heads", heads), ("num_layers", deep), ("factor_dim", factor), ("mlp_hidden_size", net)] {
+        d.set_word(mut t, "lilicorr.$name", value.to_u32())
+    }
+    d.set_float(mut t, "lilicorr.vector_eps", 0.000001)
+    d.set_float(mut t, "lilicorr.logit_scale", 7.5)
+    if wide != dim { d.full(mut t, "lilicorr.token_proj", dim, wide) }
+    d.full(mut t, "lilicorr.pass_hidden_proj", dim, wide)
+    d.full(mut t, "lilicorr.context_proj", dim, wide)
+    d.tensor(mut t, "lilicorr.slot_embedding.weight", wide, slots, llama.blood.quant.F32)
+    d.tensor(mut t, "lilicorr.rank_embedding.weight", wide, top, llama.blood.quant.F32)
+    d.stack(mut t, "lilicorr.attention_bias.bias", slots * top, slots * top, heads, llama.blood.quant.F32)
+    for i in 0..deep {
+        let b = "blk.${layers + i}"
+        d.vector(mut t, "$b.attn_norm", wide)
+        d.vector(mut t, "$b.ffn_norm", wide)
+        d.full(mut t, "lilicorr.layers.$i.attn.in_proj", wide, 3 * wide)
+        d.full(mut t, "$b.attn_output", wide, wide)
+        d.full(mut t, "$b.ffn_up", wide, net)
+        d.full(mut t, "$b.ffn_down", net, wide)
+    }
+    let f = "blk.${layers + deep}"
+    d.vector(mut t, "$f.ffn_norm", 5)
+    d.tensor(mut t, "$f.ffn_norm.bias", 5, 1, llama.blood.quant.F32)
+    d.full(mut t, "$f.ffn_up", 5, wide)
+    d.full(mut t, "$f.ffn_down", wide, wide)
+    d.vector(mut t, "lilicorr.output_norm", wide)
+    d.vector(mut t, "lilicorr.anchor_norm", wide)
+    d.full(mut t, "lilicorr.factor_input_proj", 3 * wide, wide)
+    for name in ["out_head", "in_head", "anchor_out_head"] { d.full(mut t, "lilicorr.$name", wide, factor) }
+}
+
+fn Draft.stages(mut d: Draft, mut t: std.Tape, layers: u64, dim: u64, heads: u64, size: u64, newer: bool) {
+    let (a, query, groups, rank, experts, used, hidden) = ("dflash", 1 + t.pick(8), 1 + t.pick(2), 1 + t.pick(6), 4u64, 1 + t.pick(3), 1 + t.pick(8))
+    for (name, value) in [
+        ("hyper_connection.count", 4u64), ("hyper_connection.sinkhorn_iterations", 1 + t.pick(3)), ("expert_gating_func", 4), ("expert_count", experts), ("expert_used_count", used),
+        ("expert_feed_forward_length", hidden), ("expert_shared_count", 1), ("attention.q_lora_rank", query), ("attention.output_group_count", groups), ("attention.output_lora_rank", rank),
+    ] { d.set_word(mut t, "$a.$name", value.to_u32()) }
+    d.set_float(mut t, "$a.hyper_connection.epsilon", 0.000001)
+    d.set_float(mut t, "$a.expert_weights_scale", 1.5)
+    let (clamps, sums) = (t.bool(), t.bool())
+    d.set_float(mut t, "$a.swiglu_clamp_exp", if clamps { 1.0 } else { 0.0 })
+    d.set_bool(mut t, "$a.expert_weights_norm", sums)
+    if newer { d.set_bool(mut t, "$a.hyper_connection.single_pass", true) } else { d.streams_of(mut t, "output_hc", dim, 4, 1) }
+    for l in 0..layers {
+        let b = "blk.$l"
+        d.streams_of(mut t, "$b.hc_attn", dim, 24, 3)
+        d.streams_of(mut t, "$b.hc_ffn", dim, 24, 3)
+        d.vector(mut t, "$b.attn_norm", dim)
+        d.vector(mut t, "$b.ffn_norm", dim)
+        d.vector(mut t, "$b.attn_sinks", heads)
+        d.matrix(mut t, "$b.attn_q_a", dim, query)
+        d.vector(mut t, "$b.attn_q_a_norm", query)
+        d.matrix(mut t, "$b.attn_q_b", query, heads * size)
+        d.matrix(mut t, "$b.attn_kv", dim, size)
+        d.vector(mut t, "$b.attn_kv_a_norm", size)
+        d.matrix(mut t, "$b.attn_output_a", heads * size / groups, groups * rank)
+        d.matrix(mut t, "$b.attn_output_b", groups * rank, dim)
+        d.matrix(mut t, "$b.ffn_gate_inp", dim, experts)
+        d.tensor(mut t, "$b.exp_probs_b.bias", experts, 1, llama.blood.quant.F32)
+        d.stack(mut t, "$b.ffn_gate_exps.weight", dim, hidden, experts, llama.blood.quant.F32)
+        d.stack(mut t, "$b.ffn_up_exps.weight", dim, hidden, experts, llama.blood.quant.F32)
+        d.stack(mut t, "$b.ffn_down_exps.weight", hidden, dim, experts, llama.blood.quant.F32)
+        d.matrix(mut t, "$b.ffn_gate_shexp", dim, hidden)
+        d.matrix(mut t, "$b.ffn_up_shexp", dim, hidden)
+        d.matrix(mut t, "$b.ffn_down_shexp", hidden, dim)
+    }
+}
+
+fn Draft.streams_of(mut d: Draft, mut t: std.Tape, name: str, dim: u64, rows: u64, scales: u64) {
+    d.matrix(mut t, "${name}_fn", 4 * dim, rows)
+    d.vector(mut t, "${name}_scale", scales)
+    d.vector(mut t, "${name}_base", rows)
+}
+
+fn Draft.dense(mut d: Draft, mut t: std.Tape, layers: u64, dim: u64, heads: u64, sizes: (u64, u64, u64, u64)) {
+    let (rank, turned, hidden, block) = sizes
+    let (query, value) = (turned + 1 + t.pick(6), 1 + t.pick(8))
+    d.set_word(mut t, "dflash.attention.kv_lora_rank", rank.to_u32())
+    d.set_word(mut t, "dflash.attention.key_length_mla", query.to_u32())
+    d.set_word(mut t, "dflash.attention.value_length_mla", value.to_u32())
+    d.matrix(mut t, "mask_embd", dim, block - 1)
+    for l in 0..layers {
+        let b = "blk.$l"
+        d.vector(mut t, "$b.attn_norm", dim)
+        d.matrix(mut t, "$b.attn_q", dim, heads * query)
+        d.matrix(mut t, "$b.attn_kv_a_mqa", dim, rank + turned)
+        d.vector(mut t, "$b.attn_kv_a_norm", rank)
+        d.stack(mut t, "$b.attn_k_b.weight", query - turned, rank, heads, llama.blood.quant.F32)
+        d.stack(mut t, "$b.attn_v_b.weight", rank, value, heads, llama.blood.quant.F32)
+        d.matrix(mut t, "$b.attn_output", heads * value, dim)
+        d.network(mut t, b, dim, hidden)
+    }
+}

@@ -16,7 +16,7 @@
 
 The main goal of `llama.blood` is to run LLMs locally, with safe loading of untrusted model files.
 
-It is written in [Blood](https://github.com/anomalyco/blood), a memory-safe language, and runs [175 model architectures](docs/MODELS.md) in the GGUF format, on x86-64 CPUs, NVIDIA GPUs and in the browser.
+It is written in [Blood](https://github.com/anomalyco/blood), a memory-safe language, and runs [178 model architectures](docs/MODELS.md) in the GGUF format, on x86-64 CPUs, NVIDIA GPUs and in the browser.
 
 > [!WARNING]
 > `llama.blood` and Blood are both at an early stage. Expect breaking changes, and don't use it in production.

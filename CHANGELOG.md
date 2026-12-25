@@ -8,6 +8,8 @@ What changed in `llama.blood`, newest first. There are no numbered releases yet,
 
 - A website, written by a Blood program from this repository's documentation: a landing page, a demo in the browser that can also show a malicious file being blocked, documentation, a search of the supported models, and comparisons with llama.cpp, Ollama and LM Studio. Its blood is simulated in Blood too: it runs from the top of every page around the text, down to a pool in the footer. Build it with `bash tools/site/build.sh`. It is at <https://traves-theberge.github.io/llama.blood/>.
 - A [getting started guide](docs/GETTING_STARTED.md) for Linux and Windows.
+- The last 3 architectures, so all 178 of llama.cpp's run: `eagle3`, `gemma4-assistant` and `dflash`, with DFlash 2, DSpark and LiliCorr. They are draft models, which guess the next tokens for another model. The command line and the server don't use them yet.
+- `draft-suite` in the parity harness, which compares the guesses of draft models with llama.cpp's.
 
 ### Changed
 

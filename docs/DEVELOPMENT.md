@@ -46,10 +46,9 @@ The model only sees a `ComputeBackend` service, so a new backend doesn't touch t
 
 ## What's next
 
-- **The remaining architectures** that llama.cpp can run: 3 of 178.
 - **Faster `Q4_K_M` and `Q6_K` prompts:** an 8-bit multiply-add made them 1.30 to 1.36 times as fast in a test, with the same bits. It needs a new instruction in Blood, [proposed here](https://github.com/anomalyco/blood/issues/3545).
 - **Better use of 8 threads** for prompts.
-- **Speculative decoding**, with draft models.
+- **Speculative decoding** in the command line and the server. The draft models themselves already run.
 - **More kinds of image and audio models.**
 
 [The checklist](CHECKLIST.md) has what is done, with the recorded test results.
@@ -64,6 +63,14 @@ python3 parity/llama_blood_parity.py parity-suite -m models/SmolLM2-135M-Instruc
 ```
 
 `max_abs_diff 0.0` means that every logit has the same bits.
+
+A draft model guesses for another model, its target. `make_drafts.py` makes tiny ones and names each file after its target, and `draft-suite` compares their guesses:
+
+```sh
+python3 parity/make_drafts.py models/stories15M.gguf models/drafts   # with llama.cpp's gguf-py on PYTHONPATH
+python3 parity/llama_blood_parity.py draft-suite -m models/drafts/llama-headdim+dflash-f16.gguf \
+    --target models/arch/llama-headdim.gguf --tool "$HOME/llama-blood-parity"
+```
 
 ## Measuring speed
 

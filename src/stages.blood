@@ -1,0 +1,216 @@
+/// The layers of DFlash models for DeepSeek 4, DeepSeek 4.1 and Mistral Large 4, which are like those of these targets.
+///
+/// Follows llama.cpp's `src/models/dspark.cpp`.
+namespace llama.blood.model
+
+/// What the layers of a DFlash model are. See `flash.blood` for `Beam`.
+enum Spine { Beams(Vec<Beam>), Stages(Stages), Dense(Dense) }
+
+/// DeepSeek's: several streams of vectors for each token, and experts.
+struct Stages {
+    layers: Vec<Tight>,
+    /// Makes one vector of the streams, which 4.1 leaves to the last layer.
+    head: Option<Streams>,
+    press: Press,
+    config: Config,
+    newer: bool,
+}
+
+/// Mistral's: the cache has short vectors, which are the values too.
+struct Dense { layers: Vec<DenseLayer>, rank: u64, turned: u64, query: u64, value: u64, masks: llama.blood.weights.Matrix }
+
+struct DenseLayer {
+    norm: gguf.Span,
+    q: llama.blood.weights.Matrix,
+    kv: llama.blood.weights.Matrix,
+    kv_norm: gguf.Span,
+    /// For each head: makes a query for the short vectors, and a value of one.
+    shorten: llama.blood.weights.Matrix,
+    lengthen: llama.blood.weights.Matrix,
+    out: llama.blood.weights.Matrix,
+    net_norm: gguf.Span,
+    net: [llama.blood.weights.Matrix; 3],
+}
+
+fn read_stages(file: [u8], info: gguf.Info, k: Keys, dim: u64, vocab: u64, eps: f32, b: Build, target: Model) -> Stages fails { ModelError } {
+    let layers = k.size(file, "block_count")?
+    for name in ["attention.sliding_window", "hyper_connection.epsilon", "expert_weights_scale", "expert_weights_norm", "swiglu_clamp_exp"] { if !k.has(file, name) { fail .MissingKey } }
+    if k.size(file, "hyper_connection.count")? != STREAMS || gguf.get_u32(file, k.name("expert_gating_func")) != .Some(4) { fail .Unsupported }
+    let newer = gguf.get_bool(file, k.name("hyper_connection.single_pass")) ?? false
+    let ratios = if k.has(file, "attention.compress_ratios") { k.numbers(file, "attention.compress_ratios", layers)? } else { Vec.filled(layers, 0u64) }
+    for r in ratios { if r != 0 { fail .Unsupported } }
+    let rounds = k.size(file, "hyper_connection.sinkhorn_iterations")?
+    let (groups, rank) = (k.size(file, "attention.output_group_count")?, k.size(file, "attention.output_lora_rank")?)
+    if rounds > 1000 || b.heads % groups != 0 || groups * rank > MAX_SIZE { fail .Unsupported }
+    let (experts, used) = (k.size(file, "expert_count")?, k.size(file, "expert_used_count")?)
+    let hidden = k.sizes(file, "expert_feed_forward_length", layers)?[0]
+    let shared = hidden * k.size(file, "expert_shared_count")?
+    if experts > MAX_EXPERTS || used > experts || shared > MAX_SIZE { fail .Unsupported }
+    let limits = k.limits(file, "swiglu_clamp_exp", layers)?
+    let press = Press {
+        ratios: ratios.clone(), rounds, eps: k.float(file, "hyper_connection.epsilon", 0.0), query_rank: k.size(file, "attention.q_lora_rank")?, groups, rank,
+        index: Index { heads: 0, size: 0, most: 0, owns: [], first: 0, pool: 0, means: false, tail: false, split: false, divides: false, eps: 0.0, spread: [] },
+        plain: b.rope.clone(), rope: b.rope.clone(),
+        shared_limits: if k.has(file, "swiglu_clamp_shexp") { k.limits(file, "swiglu_clamp_shexp", layers)? } else { limits.clone() },
+        limits, hashed: 0, newer: .None, many: true,
+    }
+    let sizes: Vec<Sizes> = []
+    for l in 0..layers { sizes.push(Sizes { block: l, heads: b.heads, kv_heads: 1, hidden, scans: false, part: .None, head_dim: b.head_dim, value_dim: b.head_dim, source: .None }) }
+    let config = Config {
+        dim, vocab, eps, layers, sizes, experts, experts_used: used, expert_hidden: hidden, shared_hidden: shared,
+        evens_experts: gguf.get_bool(file, k.name("expert_weights_norm")) ?? false, expert_scale: k.float(file, "expert_weights_scale", 1.0), ..target.config.clone()
+    }
+    let own: Vec<Tight> = []
+    for l in 0..layers { own.push(read_tight(file, info, config, press, l)?) }
+    Stages { layers: own, head: if newer { .None } else { .Some(read_streams(file, info, "output_hc", STREAMS, dim, STREAMS, 1)?) }, press, config, newer }
+}
+
+fn read_dense(file: [u8], info: gguf.Info, k: Keys, dim: u64, block: u64, b: Build) -> Dense fails { ModelError } {
+    let (layers, rank, turned) = (k.size(file, "block_count")?, k.size(file, "attention.kv_lora_rank")?, b.rope.dims)
+    let (query, value) = (k.size(file, "attention.key_length_mla")?, k.size(file, "attention.value_length_mla")?)
+    if !k.has(file, "attention.sliding_window") { fail .MissingKey }
+    if b.head_dim != rank + turned || query <= turned || b.heads * query > MAX_SIZE || b.heads * value > MAX_SIZE || b.heads * rank > MAX_SIZE || block < 2 { fail .Unsupported }
+    let hidden = k.sizes(file, "feed_forward_length", layers)?[0]
+    let own: Vec<DenseLayer> = []
+    for l in 0..layers {
+        let b_name = "blk.$l"
+        own.push(DenseLayer {
+            norm: llama.blood.weights.norm(file, info, "$b_name.attn_norm.weight", dim)?,
+            q: llama.blood.weights.matrix(file, info, "$b_name.attn_q.weight", dim, b.heads * query)?,
+            kv: llama.blood.weights.matrix(file, info, "$b_name.attn_kv_a_mqa.weight", dim, rank + turned)?,
+            kv_norm: llama.blood.weights.norm(file, info, "$b_name.attn_kv_a_norm.weight", rank)?,
+            shorten: llama.blood.weights.stack(file, info, "$b_name.attn_k_b.weight", query - turned, rank, b.heads)?,
+            lengthen: llama.blood.weights.stack(file, info, "$b_name.attn_v_b.weight", rank, value, b.heads)?,
+            out: llama.blood.weights.matrix(file, info, "$b_name.attn_output.weight", b.heads * value, dim)?,
+            net_norm: llama.blood.weights.norm(file, info, "$b_name.ffn_norm.weight", dim)?,
+            net: read_net(file, info, b_name, dim, hidden)?,
+        })
+    }
+    Dense { layers: own, rank, turned, query, value, masks: llama.blood.weights.matrix(file, info, "mask_embd.weight", dim, block - 1)? }
+}
+
+/// Writes the keys and values for the `n` vectors of `x`, the first of which is at `pos`, to the cache of layer `l`.
+fn Stages.hold(t: Stages, f: Flash, own: [u8], mut g: Guesses, l: u64, x: [f32], n: u64, pos: u64) -> () needs { llama.blood.backend.ComputeBackend } {
+    let (w, size): (view Tight, u64) = (t.layers[l], f.build.head_dim)
+    let kv = rooted(own, w.kv_norm, times(own, w.kv, x, n, n > 1), size, t.config.eps)
+    for i in 0..n {
+        llama.blood.backend.rotate(mut kv.slice_mut(i * size, (i + 1) * size), (pos + i).to_i64(), size, f.build.rope)
+        for j in 0..size {
+            g.cache[l].keys[(pos + i) * size + j] = kv[i * size + j]
+            g.cache[l].values[(pos + i) * size + j] = kv[i * size + j]
+        }
+    }
+}
+
+fn Stages.look(t: Stages, f: Flash, own: [u8], mut g: Guesses, l: u64, x: [f32], pos: u64) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
+    let (w, b, eps): (view Tight, view Build, f32) = (t.layers[l], f.build, t.config.eps)
+    let (n, size, inner) = (x.len() / t.config.dim, b.head_dim, b.heads * b.head_dim)
+    let many = n > 1
+    let q = times(own, w.q, rooted(own, w.short_norm, times(own, w.shrink, x, n, many), t.press.query_rank, eps), n, many)
+    if !t.newer { for i in 0..n * b.heads { level_off(mut q.slice_mut(i * size, (i + 1) * size), eps) } }
+    for i in 0..n { llama.blood.backend.rotate(mut q.slice_mut(i * inner, (i + 1) * inner), (pos + i).to_i64(), size, b.rope) }
+    t.hold(f, own, mut g, l, x, n, pos)
+    let found = zeros(n * inner)
+    let reach = f.reach(true, pos, n)
+    if many { llama.blood.backend.attend_batch(mut found, q, g.cache[l..l + 1], b.shape(), w.sinks, reach) } else { llama.blood.backend.attend(mut found, q, g.cache[l..l + 1], b.shape(), w.sinks, reach) }
+    for i in 0..n { llama.blood.backend.rotate(mut found.slice_mut(i * inner, (i + 1) * inner), 0 - (pos + i).to_i64(), size, b.rope) }
+    let (groups, rank) = (t.press.groups, t.press.rank)
+    let part = inner / groups
+    let narrowed = zeros(n * groups * rank)
+    for h in 0..groups {
+        let some: Vec<f32> = Vec.with_capacity(n * part)
+        for i in 0..n { for v in found[i * inner + h * part..i * inner + (h + 1) * part] { some.push(v) } }
+        let made = times(own, w.narrow.rows(h * rank, rank), some, n, many && follows(w.narrow, groups))
+        for i in 0..n { for d in 0..rank { narrowed[(i * groups + h) * rank + d] = made[i * rank + d] } }
+    }
+    times(own, w.out, narrowed, n, many)
+}
+
+fn Stages.run(t: Stages, f: Flash, own: [u8], mut g: Guesses, words: [f32], pos: u64) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
+    let (p, c): (view Press, view Config) = (t.press, t.config)
+    let dim = c.dim
+    let n = words.len() / dim
+    let all: Vec<f32> = Vec.with_capacity(words.len() * STREAMS)
+    for i in 0..n { for _a in 0..STREAMS { for v in words[i * dim..(i + 1) * dim] { all.push(v) } } }
+    let before: Vec<f32> = []
+    for l in 0..t.layers.len() {
+        let w: view Tight = t.layers[l]
+        let first = w.streams[0].weigh(own, all, n, true, p, c)
+        let read = if !t.newer { collect(all, first.read, dim) } else if before.is_empty() { every_nth(all, 0, STREAMS, dim) } else { collect(all, before, dim) }
+        let found = t.look(f, own, mut g, l, rooted(own, w.norms[0], read, dim, c.eps), pos)
+        first.leave(mut all, found, dim)
+        let second = w.streams[1].weigh(own, all, n, true, p, c)
+        let read = collect(all, if t.newer { first.read } else { second.read }, dim)
+        // All that the list says is that these are tokens.
+        let said = w.consult(own, l, rooted(own, w.norms[1], read, dim, c.eps), [f.mask], p, c)
+        second.leave(mut all, said, dim)
+        before = second.read.clone()
+    }
+    collect_apart(all, if t.head is .Some(last) { last.weigh(own, all, n, false, p, c).read } else { before }, dim)
+}
+
+/// Whether llama.cpp multiplies by `m` at once what isn't in order in its memory, unless it has just one part.
+/// It is for BF16, as rounding the numbers puts them in order.
+fn follows(m: llama.blood.weights.Matrix, parts: u64) -> bool { parts == 1 || m.kind == llama.blood.quant.BF16 }
+
+fn Dense.hold(t: Dense, f: Flash, d: Draft, own: [u8], mut g: Guesses, l: u64, x: [f32], n: u64, pos: u64) -> () needs { llama.blood.backend.ComputeBackend } {
+    let (w, rank, each): (view DenseLayer, u64, u64) = (t.layers[l], t.rank, t.rank + t.turned)
+    let both = times(own, w.kv, x, n, n > 1)
+    for i in 0..n {
+        let short = rooted(own, w.kv_norm, both[i * each..i * each + rank], rank, d.eps)
+        let place = both[i * each + rank..(i + 1) * each].to_vec()
+        llama.blood.backend.rotate(mut place, (pos + i).to_i64(), t.turned, f.build.rope)
+        for j in 0..rank {
+            g.cache[l].keys[(pos + i) * each + j] = short[j]
+            g.cache[l].values[(pos + i) * rank + j] = short[j]
+        }
+        for j in 0..t.turned { g.cache[l].keys[(pos + i) * each + rank + j] = place[j] }
+    }
+}
+
+fn Dense.look(t: Dense, f: Flash, d: Draft, own: [u8], mut g: Guesses, l: u64, x: [f32], pos: u64) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
+    let (w, heads, rank): (view DenseLayer, u64, u64) = (t.layers[l], f.build.heads, t.rank)
+    let (n, each, plain) = (x.len() / d.dim, rank + t.turned, t.query - t.turned)
+    let many = n > 1
+    let said = times(own, w.q, x, n, many)
+    let q = zeros(n * heads * each)
+    for h in 0..heads {
+        let some: Vec<f32> = Vec.with_capacity(n * plain)
+        for i in 0..n {
+            let from = (i * heads + h) * t.query
+            for v in said[from..from + plain] { some.push(v) }
+            let place = said[from + plain..from + t.query].to_vec()
+            llama.blood.backend.rotate(mut place, (pos + i).to_i64(), t.turned, f.build.rope)
+            for j in 0..t.turned { q[(i * heads + h) * each + rank + j] = place[j] }
+        }
+        let made = times(own, w.shorten.rows(h * rank, rank), some, n, many && follows(w.shorten, 0))
+        for i in 0..n { for j in 0..rank { q[(i * heads + h) * each + j] = made[i * rank + j] } }
+    }
+    t.hold(f, d, own, mut g, l, x, n, pos)
+    let found = zeros(n * heads * rank)
+    let shape = llama.blood.backend.Heads { value_dim: rank, scale: 1.0f32 / std.f32.sqrt(t.query.to_f32()), ..f.build.shape() }
+    let reach = f.reach(true, pos, n)
+    if many { llama.blood.backend.attend_batch(mut found, q, g.cache[l..l + 1], shape, [], reach) } else { llama.blood.backend.attend(mut found, q, g.cache[l..l + 1], shape, [], reach) }
+    let long = zeros(n * heads * t.value)
+    for h in 0..heads {
+        let some: Vec<f32> = Vec.with_capacity(n * rank)
+        for i in 0..n { for v in found[(i * heads + h) * rank..(i * heads + h + 1) * rank] { some.push(v) } }
+        let made = times(own, w.lengthen.rows(h * t.value, t.value), some, n, many && follows(w.lengthen, heads))
+        for i in 0..n { for j in 0..t.value { long[(i * heads + h) * t.value + j] = made[i * t.value + j] } }
+    }
+    times(own, w.out, long, n, many)
+}
+
+fn Dense.run(t: Dense, f: Flash, d: Draft, own: [u8], mut g: Guesses, words: [f32], pos: u64) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
+    let x = words.to_vec()
+    let n = x.len() / d.dim
+    for l in 0..t.layers.len() {
+        let w: view DenseLayer = t.layers[l]
+        let found = t.look(f, d, own, mut g, l, rooted(own, w.norm, x, d.dim, d.eps), pos)
+        add_to(mut found, x)
+        let made = run_net(own, w.net, rooted(own, w.net_norm, found, d.dim, d.eps), n, n > 1, .Silu, [])
+        add_to(mut made, found)
+        x = made
+    }
+    x
+}
