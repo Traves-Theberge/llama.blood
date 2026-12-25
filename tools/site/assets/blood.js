@@ -205,7 +205,7 @@ function survey(body) {
     const r = el.getBoundingClientRect()
     if (r.width && r.height) add(r.left, r.top, r.width, r.height, 1)
   }
-  for (const el of document.querySelectorAll('.flood, footer')) {
+  for (const el of document.querySelectorAll('footer')) {
     const r = el.getBoundingClientRect(), floor = parseFloat(getComputedStyle(el, '::before').top)
     add(r.left, r.top + floor, r.width, r.height - floor, 2)
     pools.push(r.top + floor - home.top, r.height - floor)
@@ -347,7 +347,7 @@ function start() {
   bleed(home).catch(error => {
     console.warn('No blood today:', error)
     // Show the drawing for browsers without JavaScript.
-    for (const el of document.querySelectorAll('.blood noscript, .start > noscript')) el.outerHTML = el.textContent
+    for (const el of document.querySelectorAll('.blood noscript')) el.outerHTML = el.textContent
   })
 }
 if (home) start()

@@ -14,6 +14,8 @@ struct Args {
     gpu_layers: u64,
     @cli.Command(help: "A draft model, whose guesses after each part of the sequences are written instead", default: "")
     draft: str,
+    @cli.Command(help: "Read the generated tokens several at a time, with wrong ones after them that are taken back")
+    guesses: bool,
 }
 
 /// How many tokens a draft model guesses at a time.
@@ -120,12 +122,35 @@ fails {
             model.feed(file, mut s, job.prompt_tokens[0..n - 1])?
             model.forward(file, mut s, job.prompt_tokens[n - 1])?
         }
+        if a.guesses && model.config.guesses() {
+            for v in s.logits { out.push_u32_le(v.to_bits()) }
+            check_guesses(model, file, mut s, job.generated_tokens[..job.generated_tokens.len() - 1], mut out)?
+            continue
+        }
         for id in job.generated_tokens {
             for v in s.logits { out.push_u32_le(v.to_bits()) }
             model.forward(file, mut s, id)?
         }
     }
     std.sys.Fs.write(a.logits_out, out.into_vec())?
+}
+
+/// Writes the logits after each of `tokens`, which are read as if some were guessed right and those after them wrong.
+fn check_guesses(model: llama.blood.model.Model, file: [u8], mut s: llama.blood.model.Session, tokens: [u32], mut out: std.bytes.Bytes) -> ()
+needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } {
+    let (at, part): (u64, u64) = (0, 0)
+    while at < tokens.len() {
+        let spare = s.spare(model)
+        let right = std.num.min(1 + std.num.min(part * 5 % 7, spare), tokens.len() - at)
+        let wrong = std.num.min(part * 3 % 5, spare + 1 - right)
+        let some = tokens[at..at + right].to_vec()
+        for i in 0..wrong { some.push(((tokens[at].to_u64() + 7 * i + 1) % model.config.vocab).to_u32()) }
+        let rows = model.weigh(file, mut s, some)?
+        for v in rows[..right * model.config.vocab] { out.push_u32_le(v.to_bits()) }
+        at += right
+        s.take_back(s.pos - wrong)
+        part += 1
+    }
 }
 
 /// Writes the logits and the states of each guess. The generated tokens are read a few at a time, with guesses before each part.

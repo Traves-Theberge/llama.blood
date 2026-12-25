@@ -86,11 +86,15 @@ pub struct Engine {
     pub thinks: bool,
     pub name: str,
     pub ctx: u64,
+    /// Room for tokens in a slot: at least `ctx`, and a multiple of 256.
+    cells: u64,
     /// Whether a full context makes room by dropping old tokens instead of ending the reply.
     pub shift: bool,
     pub embedder: Embedder,
     /// For pictures or sound, if there is a model for them.
     pub senses: std.Option<Senses>,
+    pub guessing: Guessing,
+    pub marking: Marking,
     priv params: u64,
     priv size: u64,
 }
@@ -132,7 +136,46 @@ pub fn Engine.load(move file: Vec<u8>, name: str, ctx: u64, shift: bool, move ch
     let wanted = if ctx == 0 { model.config.train_ctx } else { ctx }
     if wanted > MAX_CTX { fail .Context }
     let shift = shift && model.config.shifts
-    Engine { file, tokenizer, model, templates, built_in, chat, thinks, name: name.clone(), ctx: (wanted + 255) / 256 * 256, shift, embedder, senses: .None, params, size }
+    let cells = (wanted + 255) / 256 * 256
+    // Like llama-server, a conversation gets no longer than the texts that the model learned from.
+    let limit = if model.config.train_ctx == 0 { cells } else { std.num.min(cells, model.config.train_ctx) }
+    Engine { file, tokenizer, model, templates, built_in, chat, thinks, name: name.clone(), ctx: limit, cells, shift, embedder, senses: .None, guessing: Guessing { choice: .None, file: [], own: false, most: 0 }, marking: MARKING, params, size }
+}
+
+/// What guesses the next tokens of replies: `choice` from earlier ones, and then the model in `file` if that isn't empty, or the last
+/// layers of the model itself, if `own`.
+pub struct Guessing { pub choice: std.Option<llama.blood.ahead.Choice>, pub file: Vec<u8>, own: bool, pub most: u64 }
+
+/// Lets the smaller model in `file` guess up to `most` tokens at once.
+pub fn Engine.add_guesser(mut e: Engine, move file: Vec<u8>, most: u64) -> () fails { llama.blood.model.ModelError } {
+    if !e.model.config.guesses() { fail .Unsupported }
+    let _tried = llama.blood.ahead.Ahead.with_model(file, e.model, e.file, 1, most)?
+    e.guessing.file = file
+    e.guessing.most = most
+}
+
+/// Lets the model's own last layers guess up to `most` tokens at once.
+pub fn Engine.guess_with_own(mut e: Engine, most: u64) -> () fails { llama.blood.model.ModelError } {
+    if !e.model.config.guesses() || !llama.blood.ahead.is_kind("draft-mtp", e.file) { fail .Unsupported }
+    let _tried = llama.blood.ahead.Ahead.with_model(e.file, e.model, e.file, 256, most)?
+    e.guessing.own = true
+    e.guessing.most = most
+}
+
+/// The file of what guesses, if it's a model.
+fn Engine.guess_file(e: Engine) -> [u8] { if e.guessing.own { e.file } else { e.guessing.file } }
+
+/// What llama.cpp calls the ways to guess. Its list always starts with `none`.
+pub fn Engine.guess_kind(e: Engine) -> str {
+    if e.guessing.choice is .Some(c) { if c.names != "none" { return "none,${c.names}" } }
+    if e.guess_file().is_empty() { "none" } else { "none,${llama.blood.ahead.kind_of(e.guess_file())}" }
+}
+
+fn Engine.guesser(e: Engine) -> llama.blood.ahead.Ahead {
+    let a = if e.guess_file().is_empty() { llama.blood.ahead.Ahead.none() }
+        else { llama.blood.ahead.Ahead.with_model(e.guess_file(), e.model, e.file, e.cells, e.guessing.most) catch { _e => llama.blood.ahead.Ahead.none() } }
+    if e.guessing.choice is .Some(c) { c.apply(mut a) }
+    a
 }
 
 /// The reply to `GET /v1/models`.
@@ -191,6 +234,10 @@ fn file_type_name(id: std.Option<u32>) -> str {
         36 => "TQ1_0 - 1.69 bpw ternary",
         37 => "TQ2_0 - 2.06 bpw ternary",
         38 => "MXFP4 MoE",
+        39 => "NVFP4",
+        40 => "Q1_0",
+        41 => "Q2_0",
+        42 => "F8_E4M3",
         _ => "unknown, may not work",
     }
 }
@@ -376,6 +423,7 @@ pub struct Ending {
     pub stop_tokens: u64,
     pub prompt_time: u64,
     pub generation_time: u64,
+    pub guesses: llama.blood.ahead.Score,
 }
 
 @derive(Show)
@@ -413,6 +461,9 @@ needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fai
     for i in 0..r.replies {
         if i > 0 {
             let (session, tokens) = (slots[0].session.clone(), slots[0].tokens.clone())
+            let first = std.mem.replace(mut slots[0].ahead, llama.blood.ahead.Ahead.none())
+            slots[i].ahead.join(mut first)
+            slots[0].ahead = first
             slots[i].session = session
             slots[i].tokens = tokens
             sampler.reseed(std.u32.wrapping_add(r.settings.seed, i.to_u32()))
@@ -431,7 +482,8 @@ needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fai
             }
             e.speak(mut slots[i], job, i, mut voices[i], prompt_end, mut listener)?
             if !voices[i].open {
-                voices[i].end.held = slots[i].session.pos
+                slots[i].settle()
+                voices[i].end.held = slots[i].held()
                 let end = voices[i].end
                 listener.done(job.first + i, end, e.last_report(job, i, end)) catch { why => fail .Failed { why } }
                 left -= 1
@@ -454,7 +506,7 @@ fn Engine.last_report(e: Engine, job: Job, index: u64, end: Ending) -> str {
 /// Like llama-server, an empty prompt gets empty replies.
 fn Engine.answer_nothing<L: Listener>(e: Engine, s: Slot, job: Job, mut listener: L) -> Vec<Finished> fails { GenerateError } {
     let out: Vec<Finished> = []
-    let end = Ending { stop: .Nothing, slot: s.id, held: s.session.pos, ..Ending.start(0) }
+    let end = Ending { stop: .Nothing, slot: s.id, held: s.held(), ..Ending.start(0) }
     for i in 0..job.request.replies {
         listener.done(job.first + i, end, e.last_report(job, i, end)) catch { why => fail .Failed { why } }
         out.push(Finished { ending: end, written: llama.blood.turn.Written.new(), tokens: [] })
@@ -469,6 +521,9 @@ needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fai
     let r: view Request = job.request
     let cached = s.rewind(prompt, r.reuse)
     let at = cached
+    let marks = s.session.needs_bookmarks()
+    let starts = if marks { e.user_starts(job) } else { [] }
+    let (stop, seen) = (at, false)
     loop {
         if r.progress && (at - cached) % PROGRESS_STEP == 0 {
             let time = std.sys.Clock.now() - start
@@ -476,19 +531,28 @@ needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fai
             listener.progress(job.first, Progress { total: prompt.len(), cached, processed: at, time }, if r.timings { .Some(so_far) } else { .None })
         }
         if at == prompt.len() { return cached }
+        if marks && at >= stop {
+            stop = s.mark(prompt, at, starts, seen, e.marking)
+            seen = false
+        }
         if at + 1 == prompt.len() && !llama.blood.vision.is_place(prompt[at]) { break }
         if listener.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
         if llama.blood.vision.is_place(prompt[at]) {
             at = e.look(mut s, job, at)?
+            seen = true
             continue
         }
         let end = at + 1
-        while end < std.num.min(at + llama.blood.model.BATCH, prompt.len() - 1) && !llama.blood.vision.is_place(prompt[end]) { end += 1 }
-        e.model.feed(e.file, mut s.session, prompt[at..end]) catch { why => fail unrunnable(why) }
+        while end < std.num.min(at + llama.blood.model.BATCH, prompt.len() - 1) && !(marks && end == stop) && !llama.blood.vision.is_place(prompt[end]) { end += 1 }
+        s.ahead.feed(e.model, e.file, e.guess_file(), mut s.session, prompt[at..end]) catch { why => fail unrunnable(why) }
         for id in prompt[at..end] { s.tokens.push(id) }
         at = end
     }
-    e.step(mut s, prompt[at], listener)?
+    let pictures = false
+    for id in prompt { if llama.blood.vision.is_place(id) { pictures = true } }
+    s.ahead.begin(s.tokens, !pictures)
+    // The first token of a reply comes from the prompt, so that many fewer are left.
+    e.step(mut s, prompt[at], (r.max_tokens ?? e.ctx) - std.num.min(r.max_tokens ?? e.ctx, 1), listener)?
     cached
 }
 
@@ -504,6 +568,7 @@ needs { std.sys.Clock, llama.blood.backend.ComputeBackend } fails { GenerateErro
     }
     let id = v.sampler.pick_allowed(e.tokenizer, s.session.logits) catch { why => fail .Failed { why: broken(why) } }
     v.end.generated += 1
+    v.end.guesses = s.ahead.score(id)
     v.tokens.push(id)
     v.end.generation_time = std.sys.Clock.now() - prompt_end
     let last = e.tokenizer.is_end(id)
@@ -529,7 +594,7 @@ needs { std.sys.Clock, llama.blood.backend.ComputeBackend } fails { GenerateErro
         }
         listener.text(job.first + reply, Piece { written, odds, id, so_far: v.end, timed: r.timings || !v.open }) catch { why => fail .Failed { why } }
     }
-    if !e.shift && s.session.pos + 1 >= e.ctx {
+    if !e.shift && s.held() + 1 >= e.ctx {
         v.open = false
         v.end.stop = .Limit
         v.end.truncated = true
@@ -550,14 +615,18 @@ needs { std.sys.Clock, llama.blood.backend.ComputeBackend } fails { GenerateErro
         v.open = false
         v.end.stop = .Model
     }
-    if !v.open { return }
-    if llama.blood.kv.server_shift(s.session.pos, e.ctx, job.prompt.len(), r.keep, r.discard, e.tokenizer.add_bos) is .Some(shift) {
-        s.session.shift(shift.keep, shift.discard)
+    if !v.open {
+        s.ahead.end(id)
+        return
+    }
+    if llama.blood.kv.server_shift(s.held(), e.ctx, job.prompt.len(), r.keep, r.discard, e.tokenizer.add_bos) is .Some(shift) {
+        s.ahead.shift(mut s.session, shift.keep, shift.discard)
         s.tokens.truncate(shift.keep)
         v.shifted = true
         v.end.truncated = true
     }
-    e.step(mut s, id, listener)?
+    let left = if r.max_tokens is .Some(most) { most - v.end.generated - 1 } else { e.ctx }
+    e.step(mut s, id, left, listener)?
     if v.shifted { s.tokens.truncate(s.tokens.len() - 1) }
 }
 
@@ -570,10 +639,11 @@ fn broken(why: llama.blood.grammar.GrammarError) -> ApiError {
     })
 }
 
-fn Engine.step<L: Listener>(e: Engine, mut s: Slot, id: u32, listener: L)
+fn Engine.step<L: Listener>(e: Engine, mut s: Slot, id: u32, left: u64, listener: L)
 needs { std.sys.Clock, llama.blood.backend.ComputeBackend } fails { GenerateError } {
     if listener.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
-    e.model.forward(e.file, mut s.session, id) catch { why => fail unrunnable(why) }
+    let room = e.ctx - std.num.min(s.held() + 1, e.ctx)
+    s.ahead.forward(e.model, e.file, e.guess_file(), mut s.session, id, std.num.min(left, room)) catch { why => fail unrunnable(why) }
     s.tokens.push(id)
 }
 
@@ -582,6 +652,7 @@ fn Ending.start(cached: u64) -> Ending {
     Ending {
         stop: .Limit, word: .None, truncated: false, has_line_break: false, slot: 0, held: 0,
         prompt_tokens: 0, cached, generated: 0, stop_tokens: 0, prompt_time: 0, generation_time: 0,
+        guesses: llama.blood.ahead.Score { tried: 0, hits: 0, rounds: 0 },
     }
 }
 
@@ -617,7 +688,8 @@ fn usage(e: Ending) -> str {
 }
 
 fn timings(e: Ending) -> str {
-    "{\"cache_n\":${e.cached},${pace("prompt", e.prompt_tokens - e.cached, 0, e.prompt_time)},${pace("predicted", e.generated, 1, e.generation_time)}}"
+    let guesses = if e.guesses.tried == 0 { "" } else { ",\"draft_n\":${e.guesses.tried},\"draft_n_accepted\":${e.guesses.hits}" }
+    "{\"cache_n\":${e.cached},${pace("prompt", e.prompt_tokens - e.cached, 0, e.prompt_time)},${pace("predicted", e.generated, 1, e.generation_time)}$guesses}"
 }
 
 /// The first `free` tokens took no time of their own: the first token of a reply comes from the logits of the prompt.

@@ -23,6 +23,9 @@ pub const IQ1_M: u32 = 29
 pub const TQ1_0: u32 = 34
 pub const TQ2_0: u32 = 35
 pub const MXFP4: u32 = 39
+pub const NVFP4: u32 = 40
+pub const Q1_0: u32 = 41
+pub const Q2_0: u32 = 42
 
 /// Values and bytes in a block of `kind`, or nothing if this file doesn't read it.
 pub fn layout(kind: u32) -> Option<(u64, u64)> {
@@ -44,6 +47,9 @@ pub fn layout(kind: u32) -> Option<(u64, u64)> {
         34 => .Some((256, 54)),
         35 => .Some((256, 66)),
         39 => .Some((32, 17)),
+        40 => .Some((64, 36)),
+        41 => .Some((128, 18)),
+        42 => .Some((64, 18)),
         _ => .None,
     }
 }
@@ -59,10 +65,12 @@ pub struct Block {
     pub min_scale: f32,
     /// Whether 1/8 is added to (1) or subtracted from (-1) each 8 values of an IQ1 block.
     pub nudge: [i16; 32],
+    /// The scales of each 16 weights of an NVFP4 block, which has no `scale`.
+    pub parts: [f32; 4],
 }
 
 pub fn Block.new() -> Block {
-    Block { scale: 0.0, v: [0; 256], by: [1; 32], mins: [0; 16], min_scale: 0.0, nudge: [0; 32] }
+    Block { scale: 0.0, v: [0; 256], by: [1; 32], mins: [0; 16], min_scale: 0.0, nudge: [0; 32], parts: [0.0; 4] }
 }
 
 const IQ4_VALUES: [i16; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
@@ -92,6 +100,9 @@ pub fn Block.unpack(mut b: Block, kind: u32, d: [u8]) {
         29 => b.iq1_m(d),
         34 => b.tq1_0(d),
         35 => b.tq2_0(d),
+        40 => b.nvfp4(d),
+        41 => b.q1_0(d),
+        42 => b.q2_0(d),
         _ => b.table(d, FP4_VALUES, 1),
     }
 }
@@ -352,6 +363,45 @@ fn Block.tq2_0(mut b: Block, d: [u8]) {
     for part in 0..8u64 { spread(mut b.v, part * 32, d[part / 4 * 32..32 + part / 4 * 32], (part % 4 * 2).to_u8(), 3) }
 }
 
+/// Half of an unsigned 8-bit float with 3 bits after the point, which has no infinity. ggml takes the largest for 0, not for "not a number".
+fn half_e4m3(x: u8) -> f32 {
+    if x == 127 { return 0.0 }
+    // ggml doesn't look at the first bit.
+    0.5f32 * from_e4m3(x & 127)
+}
+
+/// An 8-bit float with 3 bits after the point.
+@inline(always)
+@overflow(wrap)
+pub fn from_e4m3(x: u8) -> f32 {
+    let size = x.to_u32() & 127
+    if size == 127 { return std.f32.NAN }
+    // This also is right for the numbers too small for a 1 before the point.
+    std.f32.from_bits(size << 20 | (x.to_u32() & 128) << 24) * 1.329227995784916e36f32
+}
+
+fn Block.nvfp4(mut b: Block, d: [u8]) {
+    b.scale = 1.0
+    for p in 0..4u64 {
+        b.parts[p] = half_e4m3(d[p])
+        for i in 0..8u64 {
+            let both = d[4 + p * 8 + i]
+            b.v[p * 16 + i] = FP4_VALUES[(both & 15).to_u64()]
+            b.v[p * 16 + 8 + i] = FP4_VALUES[(both >> 4).to_u64()]
+        }
+    }
+}
+
+fn Block.q1_0(mut b: Block, d: [u8]) {
+    b.scale = llama.blood.quant.f16_le(d, 0)
+    for i in 0..128u64 { b.v[i] = (d[2 + i / 8] >> (i % 8).to_u8() & 1).to_i16() * 2 - 1 }
+}
+
+fn Block.q2_0(mut b: Block, d: [u8]) {
+    b.scale = llama.blood.quant.f16_le(d, 0)
+    for i in 0..64u64 { b.v[i] = (d[2 + i / 4] >> (i % 4 * 2).to_u8() & 3).to_i16() - 1 }
+}
+
 /// Decodes a row, multiplying in the same order as ggml's `dequantize_row_*` functions.
 pub fn decode_row(kind: u32, row: [u8], mut out: [f32]) {
     let .Some((size, bytes)) = layout(kind) else { return }
@@ -368,6 +418,7 @@ pub fn decode_row(kind: u32, row: [u8], mut out: [f32]) {
             18 => b.scale * (by * 0.5f32) * 0.5f32 * v,
             19 | 29 => b.scale * by * (v + b.nudge[at / 8].to_f32() * 0.125f32),
             34 | 35 => (v - 1.0f32) * b.scale,
+            40 => v * b.parts[at / 16],
             _ => b.scale * by * v,
         }
     }

@@ -135,6 +135,7 @@ fn delta_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Scanner
         }
     }
     for i in 0..before { carried.recent[i] = lines[n * wide + i] }
+    for i in 0..n { carried.note_recent(i, lines[(i + 1) * wide..(i + 1) * wide + before]) }
     let x = convolve(lines, n, w, s)
     let ones = Vec.filled(wide, 1.0f32)
     let root = 1.0f32 / std.f32.sqrt(size.to_f32())
@@ -167,6 +168,7 @@ fn delta_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Scanner
                 add_scaled(mut carried.state.slice_mut(row, row + size), x[key..key + size], missing[j])
                 out[to + j] = llama.blood.backend.dot(carried.state[row..row + size], x[query..query + size]) * root
             }
+            carried.note(i, from, from + size * size)
         }
     }
     if w.norm is .Some(span) {

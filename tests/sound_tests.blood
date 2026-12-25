@@ -133,6 +133,8 @@ test "a prompt can end with a sound, which llama-server can't answer" {
     provide { std.sys.Host, std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
         let now = llama.blood.strftime.Moment.now()
         let e = llama.blood.server.Engine.load(llama.blood.testing_tests.model("arch/llama-bias.gguf")?, "bias", 512, false, llama.blood.server.ChatOptions.standard(), now)?
+        // The model was trained with less, but a sound takes more.
+        e.ctx = 512
         e.add_senses(llama.blood.testing_tests.model("arch/hearing.gguf")?, "<sound>", 1)?
         let file = ""
         for c in cases()? { if !c.vectors.is_empty() { file = c.file.clone() } }

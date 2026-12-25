@@ -43,7 +43,37 @@ fn run_case(mut t: std.Tape, mistakes: llama.blood.fuzz_files.Mistakes, damages:
     } catch { e => "$kind: $e" }
 }
 
-fn fuzz(what: str, rates: [u64], damages: bool, wanted: [str]) -> () needs { std.sys.Env, std.sys.Stdio, std.test.Asserts, llama.blood.backend.ComputeBackend } fails { std.Malformed, std.Overflow } {
+/// The same for a model whose own last layers guess, which also goes back and moves to another place.
+fn run_own(mut t: std.Tape, mistakes: llama.blood.fuzz_files.Mistakes, damages: bool) -> str needs { std.test.Asserts, llama.blood.backend.ComputeBackend } {
+    let arch = llama.blood.fuzz_files.GUESSES[t.pick(llama.blood.fuzz_files.GUESSES.len())]
+    let file = llama.blood.fuzz_files.own_guesser(mut t, mistakes, arch)
+    if damages { llama.blood.fuzz_files.damage(mut t, mut file) }
+    try {
+        let info = llama.blood.loader.open(file) catch { _e => return "$arch: unopened" }
+        let model = llama.blood.model.Model.load(file, info)?
+        if !llama.blood.model.has_scouts(file, info) { return "$arch: none" }
+        let ctx = 1 + t.pick(24)
+        let a = llama.blood.ahead.Ahead.with_model(file, model, file, ctx, 1 + t.pick(6))?
+        let s = llama.blood.model.Session.new(model.config, ctx)
+        a.start(mut s)
+        for _i in 0..1 + t.pick(4) {
+            let tokens: Vec<u32> = []
+            for _k in 0..t.pick(5) { tokens.push(t.pick(model.config.vocab).to_u32()) }
+            a.feed(model, file, file, mut s, tokens)?
+            for left in 0..t.pick(5) { a.forward(model, file, file, mut s, t.pick(model.config.vocab).to_u32(), left)? }
+            a.settle(mut s)
+            assert a.hits <= a.tried
+            let stay = a.keeps(t.pick(a.len(s) + 1))
+            if !s.can_continue(stay) { stay = 0 }
+            a.cut(stay)
+            s.truncate(stay)
+            if t.bool() { a.restore(a.save()) }
+        }
+        "$arch: ok"
+    } catch { e => "$arch: $e" }
+}
+
+fn fuzz(what: str, rates: [u64], damages: bool, own: bool, wanted: [str]) -> () needs { std.sys.Env, std.sys.Stdio, std.test.Asserts, llama.blood.backend.ComputeBackend } fails { std.Malformed, std.Overflow } {
     let (cases, first, trace) = (setting("LLAMA_BLOOD_FUZZ_CASES", 3000)?, setting("LLAMA_BLOOD_FUZZ_SEED", 0)?, setting("LLAMA_BLOOD_FUZZ_TRACE", 0)? != 0)
     let seen: Map<str, u64> = Map.new()
     let block = std.num.max(cases / 32, 1u64)
@@ -51,7 +81,7 @@ fn fuzz(what: str, rates: [u64], damages: bool, wanted: [str]) -> () needs { std
         if trace || i % block == 0 { std.sys.Stdio.eprintln("$what seeds from ${first + i}") }
         let t = std.tape.fresh(first + i)
         let mistakes = llama.blood.fuzz_files.Mistakes { format: 0, meaning: rates[t.pick(rates.len())] }
-        let result = run_case(mut t, mistakes, damages)
+        let result = if own { run_own(mut t, mistakes, damages) } else { run_case(mut t, mistakes, damages) }
         seen.insert(result.clone(), (seen.lookup_str(result) ?? 0) + 1)
     }
     let names = seen.keys()
@@ -62,7 +92,7 @@ fn fuzz(what: str, rates: [u64], damages: bool, wanted: [str]) -> () needs { std
 
 test "fuzz: drafts" {
     provide { std.sys.Host, llama.blood.backend.SingleThread } {
-        fuzz("valid drafts", [0], false, [
+        fuzz("valid drafts", [0], false, false, [
             "eagle3: ok", "gemma4-assistant: ok", "dflash: ok", "dflash2: ok", "dspark: ok", "lilicorr: ok", "stages: ok", "stages 4.1: ok", "dense: ok",
             "dflash: ModelError.ContextFull", "dflash: ModelError.UnknownToken",
         ])?
@@ -71,10 +101,21 @@ test "fuzz: drafts" {
 
 test "fuzz: drafts with mistakes" {
     provide { std.sys.Host, llama.blood.backend.SingleThread } {
-        fuzz("drafts with mistakes", [100, 30, 10], false, ["dflash: ok", "dflash: ModelError.MissingTensor", "dflash: ModelError.BadShape", "dflash: ModelError.Unsupported", "eagle3: ModelError.MissingKey"])?
+        fuzz("drafts with mistakes", [100, 30, 10], false, false, ["dflash: ok", "dflash: ModelError.MissingTensor", "dflash: ModelError.BadShape", "dflash: ModelError.Unsupported", "eagle3: ModelError.MissingKey"])?
     }
 }
 
 test "fuzz: damaged drafts" {
-    provide { std.sys.Host, llama.blood.backend.SingleThread } { fuzz("damaged drafts", [0], true, ["dflash: ok", "dflash: unopened"])? }
+    provide { std.sys.Host, llama.blood.backend.SingleThread } { fuzz("damaged drafts", [0], true, false, ["dflash: ok", "dflash: unopened"])? }
+}
+
+test "fuzz: models that guess for themselves" {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
+        let wanted: Vec<str> = []
+        // The random files never have a whole last layer for the first two, so those are only refused here, and hardly ever for the third.
+        for arch in llama.blood.fuzz_files.GUESSES { if arch != "mimo2" && arch != "nemotron_h_moe" && arch != "bailingmoe3" { wanted.push("$arch: ok") } }
+        fuzz("own layers", [0], false, true, wanted)?
+        fuzz("own layers with mistakes", [100, 30, 10], false, true, [])?
+        fuzz("damaged own layers", [0], true, true, [])?
+    }
 }

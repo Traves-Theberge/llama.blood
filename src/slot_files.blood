@@ -82,6 +82,10 @@ pub fn Slot.to_file(s: Slot, mark: [u8; 32]) -> std.Option<std.bytes.Bytes> {
     out.push_u32_le(n.to_u32())
     for id in s.tokens { out.push_u32_le(id) }
     state.push_to(mut out)
+    if !s.marks.is_empty() {
+        out.push_u32_le(s.marks.len().to_u32())
+        for m in s.marks { m.mark.push_to(mut out) }
+    }
     .Some(out)
 }
 
@@ -97,9 +101,30 @@ pub fn Slot.from_file(mut s: Slot, e: Engine, mark: [u8; 32], bytes: [u8]) -> bo
         if id.to_u64() >= e.tokenizer.count() { return false }
         tokens.push(id)
     }
-    let .Some(state) = llama.blood.model.Saved.read(e.model.config, n, bytes[HEAD + n * 4..]) else { return false }
+    let c: view llama.blood.model.Config = e.model.config
+    let rest = bytes[HEAD + n * 4..]
+    let .Some(size) = c.saved_bytes(n) else { return false }
+    if size > rest.len() { return false }
+    let .Some(state) = llama.blood.model.Saved.read(c, n, rest[..size]) else { return false }
+    let marks: Vec<Place> = []
+    if size < rest.len() {
+        // The places to go back to, each after the one before.
+        if rest.len() - size < 4 { return false }
+        let (count, each) = (le32(rest, size).to_u64(), c.bookmark_bytes())
+        if rest.len() - size - 4 != count * each { return false }
+        let last: u64 = 0
+        for i in 0..count {
+            let from = size + 4 + i * each
+            let .Some(mark) = llama.blood.model.Bookmark.read(c, rest[from..from + each]) else { return false }
+            if mark.tokens <= last || mark.tokens > n { return false }
+            last = mark.tokens
+            if i + e.marking.most >= count { marks.push(Place { mark, guesses: [], turn: 0 }) }
+        }
+    }
     s.session.restore(state)
+    s.ahead.lose()
     s.tokens = tokens
+    s.marks = marks
     true
 }
 

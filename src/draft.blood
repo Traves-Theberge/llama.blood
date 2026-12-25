@@ -1,17 +1,23 @@
 /// Small models that guess what a larger one, the target, will say next. They read what its layers made of the text so far, and some
 /// use its embeddings, its last matrix or its cache. The target then checks all guesses at once, which is faster than saying them.
 ///
-/// Follows llama.cpp's `src/models/eagle3.cpp`, `src/models/gemma4-assistant.cpp` and `common/speculative.cpp`. `flash.blood` has DFlash.
+/// Follows llama.cpp's `src/models/eagle3.cpp`, `src/models/gemma4-assistant.cpp` and `common/speculative.cpp`. `flash.blood` has DFlash,
+/// and `scouts.blood` layers that come with the target.
 namespace llama.blood.model
 
 /// Architectures that `Model.load` refuses and `Draft.load` reads.
 pub const DRAFTS: [str; 3] = ["eagle3", "gemma4-assistant", "dflash"]
 
+pub fn is_draft(arch: str) -> bool {
+    for name in DRAFTS { if name == arch { return true } }
+    false
+}
+
 /// Targets whose last state, for models that read it, is what the last layer made, and those that normalize it first.
-const SHOWS_RAW: [str; 3] = ["gpt-oss", "mimo2", "step35"]
-const SHOWS_NORMED: [str; 14] = [
+const SHOWS_RAW: [str; 5] = ["deepseek4", "qwen4exp", "gpt-oss", "mimo2", "step35"]
+const SHOWS_NORMED: [str; 16] = [
     "gemma4", "qwen35", "qwen35moe", "qwen3next", "nemotron_h", "nemotron_h_moe", "deepseek2", "deepseek32", "glm-dsa", "glm4moe", "hy_v3", "mellum", "cohere2moe",
-    "bailingmoe3",
+    "bailingmoe3", "xing4_0", "glm5-next",
 ]
 
 /// A matrix in the draft's own file or in the target's.
@@ -41,9 +47,11 @@ pub struct Draft {
     /// The token that each logit is for, if there are fewer than tokens.
     names: Vec<u64>,
     eps: f32,
+    /// Whether the states that `Kind.Scouts` reads are normalized, those of the target and its own.
+    normed: bool,
 }
 
-enum Kind { Eagle(Eagle), Helper(Helper), Flash(Flash) }
+enum Kind { Eagle(Eagle), Helper(Helper), Flash(Flash), Scouts(Vec<Scout>) }
 
 /// A single layer that reads a token together with what the target made of the one before.
 struct Eagle {
@@ -97,6 +105,10 @@ pub struct Guesses {
     /// The logits for every guess of the last `Draft.guess`, and the state that came with each.
     pub logits: Vec<f32>,
     pub states: Vec<f32>,
+    /// What each of `Kind.Scouts` keeps. After `cut`, it has one token more than `pos`.
+    runs: Vec<Session>,
+    /// The same in a copy.
+    kept: Vec<Saved>,
 }
 
 /// The network of a layer: gates, what they let through, and the way back.
@@ -151,12 +163,12 @@ pub fn Draft.load(file: [u8], info: gguf.Info, target: Model, of: [u8]) -> Draft
     let .Some(words) = gguf.get_array_info(file, "tokenizer.ggml.tokens") else { fail .MissingKey }
     if words.count != vocab { fail .Unsupported }
     let eps = k.float(file, "attention.layer_norm_rms_epsilon", -1.0)
-    if !(eps >= 0.0) { fail .MissingKey }
+    if !(eps >= 0.0) && is_draft(arch) { fail .MissingKey }
     match arch {
         "eagle3" => read_eagle(file, info, k, dim, vocab, eps, target)?,
         "dflash" => read_flash(file, info, k, dim, vocab, eps, target)?,
         "gemma4-assistant" => read_helper(file, info, k, dim, vocab, eps, target, of)?,
-        _ => fail .Unsupported,
+        _ => read_scouts(file, info, k, dim, vocab, target, of)?,
     }
 }
 
@@ -202,7 +214,7 @@ fn read_eagle(file: [u8], info: gguf.Info, k: Keys, dim: u64, vocab: u64, eps: f
         words: borrow(file, info, "token_embd.weight", dim, vocab, target.embedding, target)?,
         last: borrow(file, info, "output.weight", dim, if names.is_empty() { vocab } else { names.len() }, target.output, target)?,
         last_norm: llama.blood.weights.norm(file, info, "output_norm.weight", dim)?,
-        names, eps,
+        names, eps, normed: false,
     }
 }
 
@@ -254,7 +266,7 @@ fn read_helper(file: [u8], info: gguf.Info, k: Keys, dim: u64, vocab: u64, eps: 
         words: Lent { by: target.embedding, own: false },
         last: Lent { by: llama.blood.weights.matrix(file, info, "token_embd.weight", dim, vocab)?, own: true },
         last_norm: llama.blood.weights.norm(file, info, "output_norm.weight", dim)?,
-        names: [], eps,
+        names: [], eps, normed: false,
     }
 }
 
@@ -262,21 +274,84 @@ fn read_helper(file: [u8], info: gguf.Info, k: Keys, dim: u64, vocab: u64, eps: 
 pub fn Draft.reads(d: Draft) -> Vec<u64> { d.reads.clone() }
 
 /// The most tokens that it guesses at once, if there is a limit.
-pub fn Draft.most(d: Draft) -> Option<u64> { if d.kind is .Flash(f) { .Some(f.most()) } else { .None } }
+pub fn Draft.most(d: Draft) -> Option<u64> {
+    match d.kind {
+        .Flash(f) => .Some(f.most()),
+        .Scouts(all) => if all.len() > 1 { .Some(all.len()) } else { .None },
+        _ => .None,
+    }
+}
 
 /// Room for a text of up to `ctx` tokens and the guesses after it.
 pub fn Guesses.new(d: Draft, ctx: u64) -> Guesses {
     let cache: Vec<llama.blood.backend.HeadCache> = []
     if d.kind is .Eagle(e) { for _h in 0..e.build.kv_heads { cache.push(llama.blood.backend.HeadCache { keys: zeros(ctx * e.build.head_dim), values: zeros(ctx * e.build.head_dim) }) } }
     if d.kind is .Flash(f) { cache = f.caches(ctx) }
-    Guesses { pos: 0, ctx, cache, state: [], logits: [], states: [] }
+    let runs: Vec<Session> = if d.kind is .Scouts(all) { scout_runs(all, ctx) } else { [] }
+    Guesses { pos: 0, ctx, cache, state: [], logits: [], states: [], runs, kept: [] }
+}
+
+/// Goes back to the first `len` tokens. The next one must have been there before too: it is read together with the state of the one before,
+/// which is gone. There are no guesses until then. Returns whether that is possible: a sliding window may have lost tokens.
+pub fn Guesses.cut(mut g: Guesses, len: u64) -> bool {
+    g.pos = std.num.min(g.pos, len)
+    g.state = []
+    for r in mut g.runs {
+        let kept = if g.pos == 0 { 0 } else { std.num.min(r.pos, g.pos + 1) }
+        if !r.can_continue(kept) { return false }
+        r.truncate(kept)
+    }
+    true
+}
+
+/// What `back_to` needs to return to where this is now. Empty if it can't.
+pub fn Guesses.place(g: Guesses) -> Vec<f32> { if g.runs.is_empty() { [] } else { g.state.clone() } }
+
+/// Goes back to the first `len` tokens, where `place` was called. Returns whether that is possible.
+pub fn Guesses.back_to(mut g: Guesses, len: u64, place: [f32]) -> bool {
+    if place.is_empty() || len > g.pos { return false }
+    for r in g.runs { if !r.can_continue(len) { return false } }
+    for r in mut g.runs { r.truncate(len) }
+    g.pos = len
+    g.state = place.to_vec()
+    true
+}
+
+/// A copy without the room for more tokens, or nothing if a sliding window has moved some.
+pub fn Guesses.save(g: Guesses) -> Option<Guesses> {
+    let kept: Vec<Saved> = []
+    for r in g.runs { kept.push(r.save(r.pos) ?? return .None) }
+    let cache: Vec<llama.blood.backend.HeadCache> = Vec.with_capacity(g.cache.len())
+    for h in g.cache {
+        let (keys, values) = (h.keys.len() / g.ctx * g.pos, h.values.len() / g.ctx * g.pos)
+        cache.push(llama.blood.backend.HeadCache { keys: h.keys[0..keys].to_vec(), values: h.values[0..values].to_vec() })
+    }
+    .Some(Guesses { pos: g.pos, ctx: g.ctx, cache, state: g.state.clone(), logits: [], states: [], runs: [], kept })
+}
+
+/// Takes over what `save` copied from one for the same models and context.
+pub fn Guesses.restore(mut g: Guesses, saved: Guesses) {
+    for i in 0..g.cache.len() {
+        let from: view llama.blood.backend.HeadCache = saved.cache[i]
+        for j in 0..from.keys.len() { g.cache[i].keys[j] = from.keys[j] }
+        for j in 0..from.values.len() { g.cache[i].values[j] = from.values[j] }
+    }
+    for i in 0..g.runs.len() { g.runs[i].restore(saved.kept[i]) }
+    g.pos = saved.pos
+    g.state = saved.state.clone()
+}
+
+pub fn Guesses.bytes(g: Guesses) -> u64 {
+    let all = g.state.len() * 4
+    for h in g.cache { all += (h.keys.len() + h.values.len()) * 4 }
+    for r in g.kept { all += r.bytes() }
+    all
 }
 
 /// The vector of `token`.
 fn Draft.word(d: Draft, own: [u8], target: [u8], token: u32) -> Vec<f32> {
     let x = zeros(if d.words.own { d.dim } else { d.wide })
-    let row = d.words.by.span.offset + token.to_u64() * d.words.by.stride
-    llama.blood.quant.decode_row(d.words.by.kind, d.words.file(own, target)[row..row + d.words.by.stride], mut x)
+    d.words.by.read(d.words.file(own, target), token.to_u64(), mut x)
     x
 }
 
@@ -309,6 +384,7 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
             }
         },
         .Flash(f) => { for i in 0..tokens.len() { f.follow(d, own, mut g, taken[i * each..(i + 1) * each]) } },
+        .Scouts(all) => follow_all(all, d, own, target, mut g, tokens, taken)?,
         .Helper(_h) => { if !tokens.is_empty() { g.state = taken[(tokens.len() - 1) * each..].to_vec() } },
     }
 }
@@ -322,6 +398,7 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     if g.state.is_empty() { return guesses }
     if last.to_u64() >= d.vocab { fail .UnknownToken }
     if d.kind is .Flash(f) { return f.guess(d, own, target, mut g, last, std.num.min(count, f.most()))? }
+    if d.kind is .Scouts(all) { return guess_ahead(all, d, own, target, mut g, last, count)? }
     if count > g.ctx - g.pos { fail .ContextFull }
     let (token, state) = (last, g.state.clone())
     for i in 0..count {
@@ -335,7 +412,7 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
                 let next = times(own, h.after, normed, 1, false)
                 (normed, next)
             },
-            .Flash(_f) => return guesses,
+            _ => return guesses,
         }
         let logits = d.judge(own, target, normed)
         let best: u64 = 0

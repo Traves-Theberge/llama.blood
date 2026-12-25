@@ -14,7 +14,7 @@
 | Images | SmolVLM, and others with the Idefics 3 projector |
 | Audio | Ultravox |
 
-- **Weights:** `F32`, `F16`, `BF16`, `Q8_0`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `Q2_K` to `Q6_K`, `IQ1_S` to `IQ4_XS`, `TQ1_0`, `TQ2_0` and `MXFP4`, mixed freely within a file.
+- **Weights:** `F32`, `F16`, `BF16`, `Q8_0`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `Q2_K` to `Q6_K`, `IQ1_S` to `IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`, `Q1_0`, `Q2_0` and `F8_E4M3`, mixed freely within a file. Matrices may have a scale (`.scale`), and they may have been turned before they were rounded (`prism.hadamard`).
 - **Tokenizers:** SentencePiece, WordPiece, RWKV, PLaMo, and BPE with all 100 of llama.cpp's pre-tokenizers.
 - **Chat templates:** the model's own Jinja template, or one of llama.cpp's 55 built-in formats with `--no-jinja`.
 - **Context extension:** linear, YaRN, LongRoPE and Llama 3 RoPE scaling.
@@ -33,7 +33,8 @@ Other architectures and weight formats are refused with an error.
 - Most architectures have only been tested with tiny random models. See [which full-size models were tested](#checked-against-llamacpp).
 - Most vision models run as text only. Video isn't supported.
 - Text-to-speech models run, but can't write sound files yet.
-- Draft models run, but the command line and the server don't use them for speculative decoding yet.
+- With EAGLE-3, Gemma 4 Assistant and DFlash models (`--model-draft`), and with multi-token prediction (`--spec-type draft-mtp`), the main model runs on the CPU.
+- Multi-token prediction works for `bailingmoe3`, `cohere2moe`, `deepseek2`, `deepseek32`, `deepseek4`, `glm-dsa`, `glm4moe`, `glm5-next`, `hy_v3`, `mellum`, `mimo2`, `nemotron_h_moe`, `qwen35`, `qwen35moe`, `qwen3next`, `qwen4exp`, `step35` and `xing4_0`, the same architectures as in llama.cpp. It has only been tested with tiny random models.
 
 ## On a GPU
 
@@ -41,7 +42,7 @@ Add `--gpu-layers 99` to the command line or the server. It runs as many layers 
 
 On a laptop RTX 5070 limited to 30 W, Llama 3.2 1B (`Q4_K_M`) read prompts about 7 times as fast as on 8 CPU threads, and generated about twice as fast. SmolLM2 135M generated faster on the CPU.
 
-Every weight format works. Most ordinary transformers do too, as do the layers of image and audio models. Models with recurrent layers, encoders, text diffusion and many of the newest architectures run on the CPU only.
+Every weight format works except `NVFP4`, `Q1_0`, `Q2_0` and `F8_E4M3`. Layers with those, or whose matrices have a scale or were turned, run on the CPU. Most ordinary transformers do too, as do the layers of image and audio models. Models with recurrent layers, encoders, text diffusion and many of the newest architectures run on the CPU only.
 
 ## Checked against llama.cpp
 
@@ -56,9 +57,9 @@ Each model gets up to 8 prompts and 48 greedy steps per prompt. Both engines get
 | Qwen2.5 0.5B Instruct | Q4_K_M | 0.0 |
 | Qwen3 0.6B | Q8_0 | 0.0 |
 | Gemma 3 270M | Q8_0 | 0.0 |
-| 327 tiny random models, for 175 architectures and every RoPE scaling | F32 | 0.0 |
+| 344 tiny random models, for 175 architectures and every RoPE scaling | F32, and a few others | 0.0 |
 | 34 tiny random draft models, for the other 3 architectures | F32, F16, BF16, Q8_0 | 0.0 |
-| 24 tiny random models, one for each tensor type | all but F32 | 0.0 |
+| 28 tiny random models, one for each tensor type | all but F32 | 0.0 |
 
 Tokenizers, chat templates, samplers, image pixels and sound features are compared with llama.cpp too.
 

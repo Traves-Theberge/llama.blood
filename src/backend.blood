@@ -30,6 +30,8 @@ pub shareable service ComputeBackend {
     /// Runs all layers of a vision or audio model if this backend does that all by itself, and returns whether it did. If not,
     /// `x` hasn't changed.
     fn tower(t: llama.blood.vision.Tower, file: [u8], mut x: [f32]) -> bool
+    /// How many threads work on a batch.
+    fn threads() -> u64
 }
 
 /// How a vector is divided among attention heads.
@@ -73,8 +75,8 @@ pub struct Rope {
     pub split: bool,
     /// What the angle of each pair is divided by, or empty.
     pub factors: Vec<f32>,
-    /// YaRN: the pairs between which it changes from unscaled to scaled angles.
-    pub yarn: Option<(f32, f32)>,
+    /// YaRN: the pairs between which it changes from unscaled to scaled angles, and how much unscaled angles count before them.
+    pub yarn: Option<(f32, f32, f32)>,
 }
 
 /// The keys and values that one head of a layer keeps, by cell.
@@ -97,51 +99,69 @@ pub fn multiply(
 ) {
     let rows = out.len() / count
     let cols = x.len() / count
-    if m.batched && llama.blood.vision.takes_batch(m.kind, rows) {
-        llama.blood.vision.multiply_batch(mut out, llama.blood.weights.bytes(file, m.span), m.kind, x, cols)
+    if m.fold.block != 0 {
+        multiply(mut out, mut scratch, file, llama.blood.weights.Matrix { fold: llama.blood.weights.FLAT, ..m }, m.fold.apply(file, x, cols), count)
         return
     }
+    if m.batched && llama.blood.vision.takes_batch(m.kind, rows) {
+        llama.blood.vision.multiply_batch(mut out, llama.blood.weights.bytes(file, m.span), m.kind, x, cols)
+        m.stretch(file, mut out, rows)
+        return
+    }
+    prepare(mut scratch, m.kind, x, count)
+    multiply_rows(mut out, scratch, m.kind, m.interleaved, llama.blood.weights.bytes(file, m.span), cols, count)
+    m.stretch(file, mut out, rows)
+}
+
+/// Rounds `count` vectors for `multiply_rows`.
+pub fn prepare(mut scratch: Vec<llama.blood.quant.Activations>, kind: u32, x: [f32], count: u64) {
+    let cols = x.len() / count
     let tiles = count / llama.blood.quant.TILE
     // Whatever doesn't fill a tile goes one vector at a time, after the tiles.
     let alone = tiles * llama.blood.quant.TILE
     while scratch.len() < tiles + count - alone { scratch.push(llama.blood.quant.Activations.new()) }
     for t in 0..tiles {
         let from = t * llama.blood.quant.TILE * cols
-        scratch[t].set_many(m.kind, x[from..from + llama.blood.quant.TILE * cols], llama.blood.quant.TILE)
+        scratch[t].set_many(kind, x[from..from + llama.blood.quant.TILE * cols], llama.blood.quant.TILE)
     }
-    for k in alone..count { scratch[tiles + k - alone].set(m.kind, x[k * cols..(k + 1) * cols]) }
-    let w = llama.blood.weights.bytes(file, m.span)
+    for k in alone..count { scratch[tiles + k - alone].set(kind, x[k * cols..(k + 1) * cols]) }
+}
+
+/// Multiplies some rows of a matrix, `w`, with the `count` vectors of `cols` values that `prepare` rounded. `out` has these rows' results for each vector in turn.
+pub fn multiply_rows(mut out: [f32], scratch: [llama.blood.quant.Activations], kind: u32, interleaved: bool, w: [u8], cols: u64, count: u64) {
+    let rows = out.len() / count
+    let tiles = count / llama.blood.quant.TILE
+    let alone = tiles * llama.blood.quant.TILE
     let row_bytes = w.len() / rows
-    let interleaved = m.interleaved
     // Taking a tile to a few rows before the next tile keeps both in the CPU's first cache. All tiles
     // together would fill it.
-    let unpack = tiles > 1 && llama.blood.quant.is_unpackable(m.kind, interleaved)
+    let unpack = tiles > 1 && llama.blood.quant.is_unpackable(kind, interleaved)
     let few = std.num.max(1u64, ROWS_IN_CACHE / (if unpack { cols * 2 } else { row_bytes }))
     let unpacked = llama.blood.quant.Unpacked.new()
-    let threes = tiles > 0 && llama.blood.quant.takes_three(m.kind)
+    let threes = tiles > 0 && llama.blood.quant.takes_three(kind)
     if threes { few = (few + llama.blood.quant.THREE - 1) / llama.blood.quant.THREE * llama.blood.quant.THREE }
     let start: u64 = 0
     while start < rows {
         let end = std.num.min(rows, start + few)
-        if unpack { unpacked.set(m.kind, w[start * row_bytes..end * row_bytes], row_bytes) }
+        if unpack { unpacked.set(kind, w[start * row_bytes..end * row_bytes], row_bytes) }
         for t in 0..tiles {
             let next = start
             while threes && next + llama.blood.quant.THREE <= end {
-                let twelve = scratch[t].dot_three(m.kind, w[next * row_bytes..(next + llama.blood.quant.THREE) * row_bytes])
+                let twelve = scratch[t].dot_three(kind, w[next * row_bytes..(next + llama.blood.quant.THREE) * row_bytes])
                 for i in 0..llama.blood.quant.THREE * llama.blood.quant.TILE {
                     out[(t * llama.blood.quant.TILE + i % llama.blood.quant.TILE) * rows + next + i / llama.blood.quant.TILE] = twelve[i]
                 }
                 next += llama.blood.quant.THREE
             }
             for r in next..end {
-                let four = if unpack { scratch[t].dot_unpacked(m.kind, unpacked, r - start) }
-                    else { scratch[t].dot_many(m.kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes]) }
+                let four = if unpack { scratch[t].dot_unpacked(kind, unpacked, r - start) }
+                    else { scratch[t].dot_many(kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes]) }
                 for i in 0..llama.blood.quant.TILE { out[(t * llama.blood.quant.TILE + i) * rows + r] = four[i] }
             }
         }
         for k in alone..count {
             for r in start..end {
-                out[k * rows + r] = scratch[tiles + k - alone].dot(m.kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes])
+                out[k * rows + r] = scratch[tiles + k - alone].dot(kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes])
             }
         }
         start = end
@@ -284,19 +304,19 @@ pub fn Rope.stretches(r: Rope) -> bool { r.stretch() != 1.0 }
 fn Rope.turned(r: Rope, angle: f32, pair: u64) -> f32 {
     let whole = if r.factors.is_empty() { angle } else { angle / r.factors[pair] }
     let scaled = r.scale * whole
-    let .Some((low, high)) = r.yarn else { return scaled }
+    let .Some((low, high, most)) = r.yarn else { return scaled }
     let along = (pair.to_f32() - low) / std.f32.max(0.001, high - low)
-    let mix = 1.0f32 - std.f32.min(1.0, std.f32.max(0.0, along))
+    let mix = (1.0f32 - std.f32.min(1.0, std.f32.max(0.0, along))) * most
     std.f32.fma(scaled, 1.0f32 - mix, whole * mix)
 }
 
 /// Sets `yarn` and `magnitude` as llama.cpp does for a model trained with `original` positions. `evens` is how much of the
-/// longer rotation the model makes up for on its own, or 0.
-pub fn Rope.set_yarn(mut r: Rope, original: u64, fast: f32, slow: f32, evens: f32) {
+/// longer rotation the model makes up for on its own, or 0, and `most` how much of YaRN is used, which is usually 1.
+pub fn Rope.set_yarn(mut r: Rope, original: u64, fast: f32, slow: f32, evens: f32, most: f32) {
     let n = r.dims.to_f32()
     let low = std.f32.floor(corrected(n, original.to_f32(), fast, r.base))
     let high = std.f32.ceil(corrected(n, original.to_f32(), slow, r.base))
-    r.yarn = .Some((std.f32.max(0.0, low), std.f32.min(n - 1.0, high)))
+    r.yarn = .Some((std.f32.max(0.0, low), std.f32.min(n - 1.0, high), most))
     let factor = 1.0f32 / r.scale
     let grown = 0.1f32 * llama.blood.mathf.log(factor) + 1.0f32
     let wanted = if factor <= 1.0 { 1.0f32 } else { grown }

@@ -87,12 +87,12 @@ fn Engine.settings_json(e: Engine, job: Job, index: u64) -> str {
     for i in 0..shown.len() { if i == 0 || shown[i] != shown[i - 1] { preserved.push("${shown[i]}") } }
     let start = ",\"grammar_lazy\":${f.lazy},\"grammar_triggers\":${e.triggers_json(f.triggers)},\"preserved_tokens\":${list_of(preserved)}"
     let style = if e.chat.jinja && !job.shape.is_text() { f.style.name() } else { "Content-only" }
-    job.request.settings_json(index, style, quoted_bytes(f.opening), .Some(start))
+    job.request.settings_json(index, style, quoted_bytes(f.opening), e.guess_kind(), .Some(start))
 }
 
 /// The settings as JSON. `opening` is a JSON string, and `start` tells what starts the grammar. Without that, everything
 /// that can be long is left out, as in `/props` and `/slots`.
-fn Request.settings_json(r: Request, index: u64, style: str, opening: str, start: std.Option<str>) -> str {
+fn Request.settings_json(r: Request, index: u64, style: str, opening: str, guesses: str, start: std.Option<str>) -> str {
     let s: view llama.blood.sampler.Settings = r.settings
     let c: view llama.blood.sampler.Chain = r.chain
     let seed = if r.report.seed == std.u32.MAX { std.u32.MAX } else { std.u32.wrapping_add(r.report.seed, index.to_u32()) }
@@ -129,7 +129,7 @@ fn Request.settings_json(r: Request, index: u64, style: str, opening: str, start
     if start is .Some(start) { out.push("\"grammar\":${quoted_bytes(r.grammar)}$start,") }
     out.push("\"chat_format\":\"$style\",")
     out.push("\"reasoning_format\":\"${r.report.reasoning.name()}\",\"reasoning_in_content\":$in_content,")
-    out.push("\"generation_prompt\":$opening,\"samplers\":${list_of(steps)},\"speculative.types\":\"none\",")
+    out.push("\"generation_prompt\":$opening,\"samplers\":${list_of(steps)},\"speculative.types\":\"$guesses\",")
     out.push("\"timings_per_token\":${r.timings},\"post_sampling_probs\":${r.odds_after},")
     out.push("\"backend_sampling\":${r.report.backend_sampling},\"lora\":${list_of(lora)}}")
     out

@@ -117,33 +117,19 @@ pub struct Aside {
     norm: Norm,
     result_norm: Norm,
     network_norm: Norm,
-    /// What the results of each expert's gate, of what it lets through and of its last matrix are multiplied by, if anything.
-    scales: [Vec<f32>; 3],
 }
 
 fn read_aside(file: [u8], info: gguf.Info, c: Config, l: u64) -> Aside fails { ModelError } {
     let joined = gguf.find_tensor(file, info, "blk.$l.ffn_gate_up_exps.weight").is_some()
     // llama.cpp refuses these.
     if joined && gguf.find_tensor(file, info, "blk.$l.ffn_up_exps.scale").is_some() { fail .Unsupported }
-    let both = "blk.$l.ffn_gate_up_exps.scale"
     let sight = read_numbers(file, .Some(llama.blood.weights.norm(file, info, "blk.$l.ffn_gate_inp.scale", c.dim)?))
     Aside {
         sight,
         norm: read_norm(file, info, c, "blk.$l.pre_ffw_norm_2", c.dim)?,
         result_norm: read_norm(file, info, c, "blk.$l.post_ffw_norm_2", c.dim)?,
         network_norm: read_norm(file, info, c, "blk.$l.post_ffw_norm_1", c.dim)?,
-        scales: [
-            read_numbers(file, llama.blood.weights.optional(file, info, if joined { both } else { "blk.$l.ffn_gate_exps.scale" }, c.experts)?),
-            read_numbers(file, llama.blood.weights.optional(file, info, if joined { both } else { "blk.$l.ffn_up_exps.scale" }, c.experts)?),
-            read_numbers(file, llama.blood.weights.optional(file, info, "blk.$l.ffn_down_exps.scale", c.experts)?),
-        ],
     }
-}
-
-fn Aside.factors(a: Aside, x: u64) -> [f32; 3] {
-    let out = [1.0f32; 3]
-    for i in 0..3u64 { if !a.scales[i].is_empty() { out[i] = a.scales[i][x] } }
-    out
 }
 
 /// What the router reads.

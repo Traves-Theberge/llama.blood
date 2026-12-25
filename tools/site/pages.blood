@@ -98,7 +98,7 @@ fn landing(count: u64) -> str {
     features.push(card(GRID, "Many models", "Runs <a href=\"models/\">$count architectures</a> in the GGUF format: chat models, mixtures of experts, embeddings, and some for images and audio."))
     features.push(card(LOCK, "Private", "Models run on your own computer. Prompts and replies aren't sent anywhere, and there is no telemetry."))
     features.push(card(SLIDERS, "Sampling and structure", "Temperature, top-k, top-p, min-p, DRY, XTC and Mirostat. GBNF grammars and JSON schemas control the form of a reply."))
-    let why = "${card(DROP, "Free and open source", "MIT licensed. Use it, change it and share it, also commercially.")}${card(SHIELD, "Made for files you don't trust", "Models come from strangers. The loader was tested with 20 million generated files, without a crash.")}${card(BOLT, "Fast", "Generates about as fast as llama.cpp on a CPU. Long prompts are slower. See <a href=\"https://github.com/Traves-Theberge/llama.blood/blob/main/docs/PERFORMANCE.md\">the benchmarks</a>.")}"
+    let why = "${card(DROP, "Free and open source", "MIT licensed. Use it, change it and share it, also commercially.")}${card(SHIELD, "Made for files you don't trust", "Models come from strangers. The loader was tested with 20 million generated files, without a crash.")}${card(BOLT, "Fast", "Generates nearly as fast as llama.cpp on a CPU. Prompts are slower. See <a href=\"https://github.com/Traves-Theberge/llama.blood/blob/main/docs/PERFORMANCE.md\">the benchmarks</a>.")}"
     let parts = "${card(FILE, "GGUF loader", "Reads the settings, the vocabulary and the weights from one file, and checks them all.")}${card(BOLT, "CPU kernels", "Work on 8 numbers at once with AVX2, directly on the compressed weights.")}${card(CHIP, "GPU programs", "Written by the engine itself while it starts, for the model that you load.")}${card(LAYERS, "KV cache", "Remembers what the model has read, so that a conversation doesn't start over with every message.")}${card(SHIELD, "Tests", "Every supported architecture is compared with llama.cpp, number by number.")}"
     let body = fill(r##"<section class="hero">
   <h1><img src="wordmark.webp" width="1000" height="327" alt="llama.blood" fetchpriority="high"></h1>
@@ -184,7 +184,7 @@ The capital of France is Paris.</code></pre>
 $ curl http://127.0.0.1:8080/health
 {"status":"ok"}</code></pre>
 </section>
-<section class="flood" id="demo">
+<section class="trial" id="demo">
   <div class="inner">
     <h2>Try it</h2>
     <p>llama.blood compiled to WebAssembly, running stories15M, a tiny model trained on children's stories.</p>
@@ -200,7 +200,6 @@ $ curl http://127.0.0.1:8080/health
   </div>
 </section>
 <section class="start" id="faq">
-  <noscript>{{drips}}</noscript>
   <h2>Frequently asked questions</h2>
   <details open><summary>What is llama.blood?</summary><p>A program that runs large language models on your own computer, from the command line or as a server. It is written in Blood, a memory-safe programming language.</p></details>
   <details><summary>Is it free?</summary><p>Yes. It is open source under the <a href="licensing/">MIT License</a>, also for commercial use. Models have their own licenses.</p></details>
@@ -211,11 +210,11 @@ $ curl http://127.0.0.1:8080/health
   <details><summary>Can I convert my own models?</summary><p>Not with llama.blood. Use llama.cpp's <code>convert_hf_to_gguf.py</code>, or download a model that is already in the GGUF format.</p></details>
   <details><summary>Can a model file harm my computer?</summary><p>The loader checks every size in a file, and Blood prevents most memory errors. But neither is a guarantee: Blood is new, its checks have known gaps, and llama.blood hasn't had a security audit.</p></details>
   <details><summary>Is it ready for production?</summary><p>No. llama.blood and Blood are both at an early stage. For production, use <a href="vs-llama-cpp/">llama.cpp</a>.</p></details>
-  <details><summary>Is it faster than llama.cpp?</summary><p>Not in general. Generation is about as fast on a CPU, and reading long prompts is usually slower.</p></details>
+  <details><summary>Is it faster than llama.cpp?</summary><p>No. On a CPU, generation is close, but llama.cpp reads prompts 1.2 to 1.8 times as fast with its default settings.</p></details>
   <details><summary>Does it run on Windows?</summary><p>Yes, <a href="getting-started/#install-on-windows">through WSL</a>. There is no native version yet.</p></details>
   <details><summary>Does it run on a Mac?</summary><p>Not yet, except for small models <a href="run/">in the browser</a>.</p></details>
   <details><summary>Can I train or fine-tune models?</summary><p>No, llama.blood only runs them. PyTorch is the usual choice for training.</p></details>
-</section>"##, [("drips", drips(23, 90)), ("quick", quick.replace("h3>", "h2>")), ("features", features), ("why", why), ("parts", parts), ("count", "$count")])
+</section>"##, [("quick", quick.replace("h3>", "h2>")), ("features", features), ("why", why), ("parts", parts), ("count", "$count")])
     page("", "llama.blood: LLM inference written in Blood", "Run GGUF models on your own computer, with an inference engine written in Blood, a memory-safe language.", "home", body)
 }
 

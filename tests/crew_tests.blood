@@ -26,19 +26,21 @@ fn compare(crew: llama.blood.crew.Crew, files: [Vec<u8>; 2], rounds: u64) needs 
                 (llama.blood.quant.Q6_K, 210),
             ] {
                 for (blocks, rows) in [(1u64, 1u64), (1, 300), (2, 129), (3, 1000), (8, 67)] {
+                    // One vector, a tile, some that don't fill tiles, and more than one group.
+                    let count = [1u64, 4, 3, 7, 32, 41][round % 6]
                     let x: Vec<f32> = []
-                    for i in 0..blocks * 256 { x.push(((i * 7 + round * 13) % 97).to_f32() / 48.0 - 1.0) }
+                    for i in 0..count * blocks * 256 { x.push(((i * 7 + round * 13) % 97).to_f32() / 48.0 - 1.0) }
                     let m = llama.blood.weights.Matrix { span: gguf.Span { offset: round % 5 * 32, len: blocks * block * rows }, kind,
-                        interleaved: llama.blood.quant.is_interleaved(kind, rows), batched: false, stride: blocks * block }
+                        interleaved: llama.blood.quant.is_interleaved(kind, rows), batched: false, stride: blocks * block, scale: 0, of: 1, fold: llama.blood.weights.FLAT }
                     let alone: Vec<f32> = []
                     let shared: Vec<f32> = []
-                    for _r in 0..rows {
+                    for _r in 0..count * rows {
                         alone.push(0.0)
                         shared.push(1.0)
                     }
-                    llama.blood.backend.multiply(mut alone, mut scratch, file, m, x, 1)
-                    crew.multiply(mut shared, mut scratch, file, m, x)
-                    for r in 0..rows { assert alone[r].to_bits() == shared[r].to_bits() }
+                    llama.blood.backend.multiply(mut alone, mut scratch, file, m, x, count)
+                    crew.multiply(mut shared, mut scratch, file, m, x, count)
+                    for r in 0..count * rows { assert alone[r].to_bits() == shared[r].to_bits() }
                 }
             }
             // Long enough for every helper to fall asleep.
@@ -69,4 +71,13 @@ test "the default is half of the CPUs, and some always stay free" {
     assert llama.blood.crew.threads(16, 16) == 14
     assert llama.blood.crew.threads(4, 4) == 3
     assert llama.blood.crew.threads(9, 1) == 1
+}
+
+test "a batch has a group for every thread, unless groups get too small or too large" {
+    for (n, threads, size) in [
+        (1u64, 8u64, 32u64), (32, 8, 32), (33, 8, 8), (64, 8, 8), (65, 8, 16), (128, 8, 16), (224, 8, 32), (512, 8, 32), (33, 1, 32), (64, 1, 32), (512, 1, 32),
+        (48, 2, 24), (512, 16, 32), (100, 256, 8),
+    ] {
+        assert llama.blood.model.group_size(n, threads) == size
+    }
 }

@@ -61,7 +61,7 @@ fn read_stages(file: [u8], info: gguf.Info, k: Keys, dim: u64, vocab: u64, eps: 
         evens_experts: gguf.get_bool(file, k.name("expert_weights_norm")) ?? false, expert_scale: k.float(file, "expert_weights_scale", 1.0), ..target.config.clone()
     }
     let own: Vec<Tight> = []
-    for l in 0..layers { own.push(read_tight(file, info, config, press, l)?) }
+    for l in 0..layers { own.push(read_tight(file, info, config, press, l, l)?) }
     Stages { layers: own, head: if newer { .None } else { .Some(read_streams(file, info, "output_hc", STREAMS, dim, STREAMS, 1)?) }, press, config, newer }
 }
 

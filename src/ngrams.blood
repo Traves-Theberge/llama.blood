@@ -1,0 +1,623 @@
+/// Guesses the next tokens of a text from what followed the same tokens before, without a second model.
+///
+/// Follows llama.cpp's `common/ngram-map.cpp`, `ngram-mod.cpp`, `ngram-cache.cpp` and `speculative.cpp`, so that the same text gives the
+/// same guesses. The kinds differ in what they remember: places in the text, a table of single tokens, or counts of what followed.
+namespace llama.blood.ngrams
+
+/// Which tokens must match (`same`), how many follow at most, and how often the match must have come up before.
+@derive(Copy)
+pub struct Lookup { pub same: u64, pub most: u64, pub hits: u64 }
+
+pub const LOOKUP: Lookup = Lookup { same: 12, most: 48, hits: 1 }
+
+/// The same for the table. Fewer than `least` guesses are none.
+@derive(Copy)
+pub struct Chain { pub same: u64, pub least: u64, pub most: u64 }
+
+pub const CHAIN: Chain = Chain { same: 24, least: 48, most: 64 }
+
+const NOTHING: u32 = 0xFFFFFFFF
+
+/// Whether `text` has the same `n` tokens at `a` as `other` at `b`.
+fn matches(text: [u32], a: u64, other: [u32], b: u64, n: u64) -> bool {
+    if a + n > text.len() || b + n > other.len() { return false }
+    for i in 0..n { if text[a + i] != other[b + i] { return false } }
+    true
+}
+
+// ngram-map-k and ngram-map-k4v
+
+const PLACES: u64 = 262144
+const MOST_COUNTED: u64 = 16380
+
+/// Something that followed a key: where it is (0 if nowhere), how often it came up, and how many of its tokens were right last time.
+@derive(Copy)
+struct Sequel { at: u64, count: u64, right: u64 }
+
+/// Tokens that came up again: where they are, up to where the text was searched for sequels, and how often they were looked up.
+@derive(Copy)
+struct Key { at: u64, searched: u64, count: u64, sequels: [Sequel; 4] }
+
+/// Remembers places in the text. With `counts`, it only guesses what came up at least twice as often as everything else together.
+pub struct Places {
+    priv sizes: Lookup,
+    priv counts: bool,
+    priv keys: Vec<Key>,
+    /// Where tokens with the same hash are, for all places up to `noted`.
+    priv table: Vec<u32>,
+    priv noted: u64,
+    /// The length of the text when the reply began, and at the last guess.
+    priv began: u64,
+    priv seen: u64,
+    /// The key and the sequel of the last guess.
+    priv last: Option<(u64, u64)>,
+}
+
+pub fn Places.new(sizes: Lookup, counts: bool) -> Places {
+    Places { sizes, counts, keys: [], table: [], noted: 0, began: 0, seen: 0, last: .None }
+}
+
+fn place_of(text: [u32], at: u64, n: u64) -> u64 {
+    let hash: u32 = 0
+    for id in text[at..at + n] { hash = std.u32.wrapping_add(std.u32.wrapping_mul(hash, 2654435761), id) }
+    hash.to_u64() % PLACES
+}
+
+/// A reply begins after `text`. What was remembered of a longer text before it goes, as far as it may have changed.
+fn Places.begin(mut p: Places, text: [u32]) {
+    let n = text.len()
+    if n < p.seen {
+        let from = p.began
+        if from > n { from = n - std.num.min(n, if n > p.sizes.same + p.sizes.most { p.sizes.same + p.sizes.most } else { n }) }
+        for i in 0..p.table.len() { if p.table[i].to_u64() >= from { p.table[i] = 0 } }
+        p.noted = from - std.num.min(from, 1)
+        let kept: Vec<Key> = []
+        for old in p.keys {
+            if old.at >= from { continue }
+            let key = old
+            if p.counts {
+                let none = Sequel { at: 0, count: 0, right: 0 }
+                let rest: [Sequel; 4] = [none; 4]
+                let count: u64 = 0
+                for s in old.sequels {
+                    if s.at != 0 && s.at < from {
+                        rest[count] = s
+                        count += 1
+                    }
+                }
+                if count == 0 { continue }
+                key.sequels = rest
+            }
+            kept.push(key)
+        }
+        p.keys = kept
+    }
+    p.seen = n
+    p.began = n
+    p.last = .None
+}
+
+/// Forgets everything, because the text changed in the middle.
+fn Places.clear(mut p: Places) {
+    p.keys.clear()
+    p.table.clear()
+    p.noted = 0
+    p.began = 0
+    p.seen = 0
+    p.last = .None
+}
+
+/// Where in `text` between `after` and `start` the last place with the tokens of `key` is. 0 if there is none.
+fn search(text: [u32], key: [u32], start: u64, after: u64) -> u64 {
+    let at = start
+    while at > after {
+        // The last token is the rarest match, so it comes first.
+        if text[at + key.len() - 1] == key[key.len() - 1] && matches(text, at, key, 0, key.len()) { return at }
+        at -= 1
+    }
+    0
+}
+
+fn Places.guess(mut p: Places, text: [u32], id: u32) -> Vec<u32> {
+    p.last = .None
+    let (len, n, m) = (text.len(), p.sizes.same, p.sizes.most)
+    if n == 0 || len < 2 * n + m || len <= n + m || len >= NOTHING.to_u64() { return [] }
+    p.seen = len
+    let key = text[len - n + 1..].to_vec()
+    key.push(id)
+    if p.table.is_empty() { p.table = std.Vec.filled(PLACES, 0u32) }
+
+    // Places up to `start` can be used, because enough tokens follow them.
+    let start = len - n - m - 1
+    let found: u64 = 0
+    let noted = p.table[place_of(key, 0, n)].to_u64()
+    if noted != 0 && noted < start && matches(text, noted, key, 0, n) { found = noted }
+    // The prompt comes first, then the reply.
+    let prompt = if p.began > n + m + 1 { p.began - n - m - 1 } else { 0 }
+    if found == 0 { found = search(text, key, prompt, p.noted) }
+    if found == 0 { found = search(text, key, start, std.num.max(p.began, p.noted)) }
+    for (from, after) in [(prompt, p.noted), (start, std.num.max(p.began, p.noted))] {
+        let at = from
+        while at > after {
+            let i = place_of(text, at, n)
+            if p.table[i] == 0 { p.table[i] = at.to_u32() }
+            at -= 1
+        }
+    }
+    p.noted = std.num.max(p.noted, start)
+    if found == 0 { return [] }
+
+    let which = p.keys.len()
+    for i in 0..p.keys.len() {
+        if matches(text, p.keys[i].at, key, 0, n) {
+            which = i
+            break
+        }
+    }
+    if which == p.keys.len() {
+        p.keys.push(Key { at: found, searched: 0, count: 0, sequels: [Sequel { at: 0, count: 0, right: m }; 4] })
+    }
+    let k = p.keys[which]
+    k.count = std.num.min(k.count + 1, MOST_COUNTED)
+    let best: u64 = 0
+    if p.counts {
+        if k.count < p.sizes.hits {
+            p.keys[which] = k
+            return []
+        }
+        for at in k.searched..found + 1 {
+            if !matches(text, at, key, 0, n) { continue }
+            for v in 0..4u64 {
+                if k.sequels[v].at == 0 { k.sequels[v] = Sequel { at: at + n, count: 1, right: m } }
+                else if matches(text, at + n, text, k.sequels[v].at, m) { k.sequels[v].count = std.num.min(k.sequels[v].count + 1, MOST_COUNTED) }
+                else { continue }
+                break
+            }
+        }
+        k.searched = found
+        let all: u64 = 0
+        for v in 0..4u64 {
+            all += k.sequels[v].count
+            if k.sequels[v].count > k.sequels[best].count { best = v }
+        }
+        let others = all - k.sequels[best].count
+        if others > 0 && k.sequels[best].count < 2 * others {
+            p.keys[which] = k
+            return []
+        }
+    }
+    p.keys[which] = k
+    p.last = .Some((which, best))
+    text[found + n..found + n + std.num.min(m, k.sequels[best].right)].to_vec()
+}
+
+fn Places.learn(mut p: Places, right: u64) {
+    if p.last is .Some((key, sequel)) { p.keys[key].sequels[sequel].right = right }
+}
+
+// ngram-mod
+
+const CHAINS: u64 = 4194304
+
+/// A table with the token after others, found by their hash. Guesses follow it from one token to the next.
+pub struct Chains {
+    priv sizes: Chain,
+    priv next: Vec<u32>,
+    priv used: u64,
+    /// How much of the text is in the table, how many tokens the last guess had, and how many guesses in a row were bad.
+    priv noted: u64,
+    priv tried: u64,
+    priv bad: u64,
+}
+
+pub fn Chains.new(sizes: Chain) -> Chains { Chains { sizes, next: [], used: 0, noted: 0, tried: 0, bad: 0 } }
+
+fn link(tokens: [u32]) -> u64 {
+    let hash: u64 = 0
+    for id in tokens { hash = std.u64.wrapping_add(std.u64.wrapping_mul(hash, 6364136223846793005), id.to_u64()) }
+    hash % CHAINS
+}
+
+fn Chains.note(mut c: Chains, text: [u32], from: u64) {
+    let n = c.sizes.same
+    if c.next.is_empty() { c.next = std.Vec.filled(CHAINS, NOTHING) }
+    let i = from
+    while i + n < text.len() {
+        let at = link(text[i..i + n])
+        if c.next[at] == NOTHING { c.used += 1 }
+        c.next[at] = text[i + n]
+        i += 1
+    }
+    c.noted = text.len() - n
+}
+
+fn Chains.clear(mut c: Chains) {
+    c.next.clear()
+    c.used = 0
+}
+
+fn Chains.begin(mut c: Chains, text: [u32]) {
+    c.noted = 0
+    c.tried = 0
+    if text.len() < c.sizes.same { return }
+    c.note(text, 0)
+    if c.used * 4 > CHAINS { c.clear() }
+}
+
+fn Chains.guess(mut c: Chains, text: [u32], id: u32) -> Vec<u32> {
+    c.tried = 0
+    let n = c.sizes.same
+    if n == 0 || text.len() < n { return [] }
+    if c.noted + 32 < text.len() { c.note(text, c.noted) }
+    if c.next.is_empty() { return [] }
+    let all = text[text.len() - n + 1..].to_vec()
+    all.push(id)
+    for i in 0..c.sizes.most {
+        let next = c.next[link(all[i..i + n])]
+        if next == NOTHING {
+            if i < c.sizes.least { return [] }
+            break
+        }
+        all.push(next)
+    }
+    c.tried = all.len() - n
+    all[n..].to_vec()
+}
+
+fn Chains.learn(mut c: Chains, right: u64) {
+    if c.tried == 0 { return }
+    if right * 4 >= c.tried {
+        c.bad = 0
+        return
+    }
+    c.bad += 1
+    if c.bad >= 5 {
+        c.clear()
+        c.bad = 0
+        c.noted = 0
+    }
+}
+
+// ngram-cache
+
+const LONGEST: u64 = 4
+const FIRST: u32 = 0xFFFFFFFE
+const MOST_SEEN: u32 = 2147483647
+/// No more tokens than these start new counts, so that a server's memory has a limit.
+const MOST_KEYS: u64 = 4194304
+
+/// Sizes that C++'s library gives its hash tables, each time that they are full.
+const SIZES: [u64; 19] = [13, 29, 59, 127, 257, 541, 1109, 2357, 5087, 10273, 20753, 42043, 85229, 172933, 351061, 712697, 1447153, 2938679, 5967347]
+
+@derive(Copy)
+struct Follower { id: u32, count: u32, next: u32 }
+
+/// How often each token followed the same others. They are in the order of a C++ `unordered_map`, since the first of several that came
+/// up equally often is guessed. `doors` has what is before the first token of each bucket.
+struct Followers { all: Vec<Follower>, doors: Vec<u32>, first: u32 }
+
+fn Followers.new() -> Followers { Followers { all: [], doors: [], first: NOTHING } }
+
+fn Followers.bucket(f: Followers, i: u32) -> u64 { f.all[i.to_u64()].id.to_u64() % f.doors.len() }
+
+/// Puts `all[i]` into the order.
+fn Followers.link(mut f: Followers, i: u32) {
+    let (at, bucket) = (i.to_u64(), f.bucket(i))
+    let door = f.doors[bucket]
+    if door == NOTHING || door == FIRST {
+        let old = f.first
+        f.all[at].next = old
+        f.first = i
+        f.doors[bucket] = FIRST
+        if door == NOTHING && old != NOTHING {
+            let moved = f.bucket(old)
+            f.doors[moved] = i
+        }
+    } else {
+        f.all[at].next = f.all[door.to_u64()].next
+        f.all[door.to_u64()].next = i
+    }
+}
+
+fn Followers.find(f: Followers, id: u32) -> Option<u64> {
+    if f.doors.is_empty() { return .None }
+    let bucket = id.to_u64() % f.doors.len()
+    let door = f.doors[bucket]
+    if door == NOTHING { return .None }
+    let i = if door == FIRST { f.first } else { f.all[door.to_u64()].next }
+    while i != NOTHING && f.bucket(i) == bucket {
+        if f.all[i.to_u64()].id == id { return .Some(i.to_u64()) }
+        i = f.all[i.to_u64()].next
+    }
+    .None
+}
+
+fn Followers.add(mut f: Followers, id: u32, count: u32) {
+    if f.find(id) is .Some(i) {
+        f.all[i].count = std.num.min(std.u32.saturating_add(f.all[i].count, count), MOST_SEEN)
+        return
+    }
+    if f.all.len() == f.doors.len() {
+        let size = f.doors.len() * 2 + 1
+        for s in SIZES {
+            if s > f.doors.len() {
+                size = s
+                break
+            }
+        }
+        f.doors = std.Vec.filled(size, NOTHING)
+        let i = f.first
+        f.first = NOTHING
+        while i != NOTHING {
+            let next = f.all[i.to_u64()].next
+            f.link(i)
+            i = next
+        }
+    }
+    f.all.push(Follower { id, count, next: NOTHING })
+    f.link((f.all.len() - 1).to_u32())
+}
+
+/// Up to four tokens, as in the files: from the front, and -1 for those that it doesn't have.
+@derive(Copy, Eq)
+struct Few { low: u64, high: u64 }
+
+/// What followed up to four tokens, and how often. llama.cpp's programs keep it in files.
+pub struct Counts { priv secret: std.crypto.SipKey, priv table: Vec<u32>, priv keys: Vec<Few>, priv followers: Vec<Followers> }
+
+/// `secret` keeps others from choosing a text that makes this slow.
+pub fn Counts.new(secret: [u8; 16]) -> Counts {
+    Counts { secret: std.crypto.SipKey.from_bytes(secret), table: [], keys: [], followers: [] }
+}
+
+pub fn Counts.len(c: Counts) -> u64 { c.keys.len() }
+
+fn pack(tokens: [u32]) -> Few {
+    let all: [u32; 4] = [NOTHING; 4]
+    for i in 0..tokens.len() { all[i] = tokens[i] }
+    Few { low: all[0].to_u64() | all[1].to_u64() << 32, high: all[2].to_u64() | all[3].to_u64() << 32 }
+}
+
+/// Reads a file that llama.cpp or `to_bytes` made. `None` if it's broken.
+pub fn Counts.read(bytes: [u8], secret: [u8; 16]) -> Option<Counts> {
+    let c = Counts.new(secret)
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes.len() - at < 20 { return .None }
+        let key = pack([word(bytes, at), word(bytes, at + 4), word(bytes, at + 8), word(bytes, at + 12)])
+        let count = word(bytes, at + 16).to_u64()
+        at += 20
+        if count == 0 || count > (bytes.len() - at) / 8 { return .None }
+        let f = Followers.new()
+        for i in 0..count {
+            let (id, times) = (word(bytes, at + i * 8), word(bytes, at + i * 8 + 4))
+            if times == 0 || times > MOST_SEEN { return .None }
+            if f.find(id).is_none() { f.add(id, times) }
+        }
+        at += count * 8
+        if c.lookup(key).is_none() { c.put(key, move f) }
+    }
+    .Some(c)
+}
+
+fn word(d: [u8], at: u64) -> u32 { d[at].to_u32() | d[at + 1].to_u32() << 8 | d[at + 2].to_u32() << 16 | d[at + 3].to_u32() << 24 }
+
+/// The file that llama.cpp would write, except for the order of the keys, which means nothing.
+pub fn Counts.to_bytes(c: Counts) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..c.keys.len() {
+        out.push_u64_le(c.keys[i].low)
+        out.push_u64_le(c.keys[i].high)
+        out.push_u32_le(c.followers[i].all.len().to_u32())
+        let at = c.followers[i].first
+        while at != NOTHING {
+            let f = c.followers[i].all[at.to_u64()]
+            out.push_u32_le(f.id)
+            out.push_u32_le(f.count)
+            at = f.next
+        }
+    }
+    out.into_vec()
+}
+
+/// Where the table has `key`, or room for it. It has the places in `keys`, and always some room.
+fn Counts.slot(c: Counts, key: Few) -> u64 {
+    let at = c.secret.hash13_le(c.secret.hash13_le(key.low, 8) ^ key.high, 8) % c.table.len()
+    while c.table[at] != NOTHING && c.keys[c.table[at].to_u64()] != key { at = if at + 1 == c.table.len() { 0 } else { at + 1 } }
+    at
+}
+
+fn Counts.lookup(c: Counts, key: Few) -> Option<u64> {
+    if c.table.is_empty() { return .None }
+    let place = c.table[c.slot(key)]
+    if place == NOTHING { .None } else { .Some(place.to_u64()) }
+}
+
+/// Adds a key that isn't there.
+fn Counts.put(mut c: Counts, key: Few, move f: Followers) {
+    if c.table.len() <= c.keys.len() * 2 {
+        c.table = Vec.filled(std.num.max(c.table.len() * 2, 64), NOTHING)
+        for i in 0..c.keys.len() {
+            let at = c.slot(c.keys[i])
+            c.table[at] = i.to_u32()
+        }
+    }
+    let at = c.slot(key)
+    c.table[at] = c.keys.len().to_u32()
+    c.keys.push(key)
+    c.followers.push(f)
+}
+
+/// Adds everything that `other` counted.
+pub fn Counts.merge(mut c: Counts, other: Counts) {
+    for i in 0..other.keys.len() {
+        if c.lookup(other.keys[i]) is .Some(place) {
+            let at = other.followers[i].first
+            while at != NOTHING {
+                let f = other.followers[i].all[at.to_u64()]
+                c.followers[place].add(f.id, f.count)
+                at = f.next
+            }
+        } else { c.put(other.keys[i], other.followers[i].clone()) }
+    }
+}
+
+/// Counts the tokens of `text` from `from` on.
+fn Counts.count(mut c: Counts, text: [u32], from: u64) {
+    for n in 1..LONGEST + 1 {
+        for i in std.num.max(from, n)..text.len() {
+            let key = pack(text[i - n..i])
+            if c.lookup(key) is .Some(place) { c.followers[place].add(text[i], 1) }
+            else if c.keys.len() < MOST_KEYS {
+                let f = Followers.new()
+                f.add(text[i], 1)
+                c.put(key, move f)
+            }
+        }
+    }
+}
+
+/// How often the followers of a key must have come up together, and which part of that the best one needs in percent, for keys of 1 to 4 tokens.
+const LAX: [(u64, u64); 4] = [(2, 66), (2, 50), (1, 50), (1, 50)]
+const STRICT: [(u64, u64); 4] = [(4, 75), (3, 66), (2, 66), (2, 66)]
+
+/// The best follower of the last tokens in `text`. What `fixed` counted after the last two weighs in.
+fn Counts.best(c: Counts, text: [u32], fixed: Counts, needs_all: [(u64, u64); 4]) -> Option<u32> {
+    let known = fixed.lookup(pack(text[text.len() - 2..]))
+    let n = std.num.min(LONGEST, text.len())
+    while n > 0 {
+        n -= 1
+        let .Some(place) = c.lookup(pack(text[text.len() - n - 1..])) else { continue }
+        let (best, most, all): (u32, u64, u64) = (NOTHING, 0, 0)
+        let most_known: u64 = 0
+        let at = c.followers[place].first
+        while at != NOTHING {
+            let f = c.followers[place].all[at.to_u64()]
+            let weight: u64 = 1
+            if known is .Some(k) { if fixed.followers[k].find(f.id) is .Some(i) { weight = 100 * fixed.followers[k].all[i].count.to_u64() } }
+            if std.u64.saturating_mul(f.count.to_u64(), weight) > std.u64.saturating_mul(most, most_known) {
+                best = f.id
+                most = f.count.to_u64()
+                most_known = weight
+            }
+            all += f.count.to_u64()
+            at = f.next
+        }
+        let (least, percent) = needs_all[n]
+        if all >= least && 100 * most >= percent * all { return .Some(best) }
+    }
+    .None
+}
+
+/// The best token after the last two in `text`.
+fn Counts.plain(c: Counts, text: [u32]) -> Option<u32> {
+    let .Some(place) = c.lookup(pack(text[text.len() - 2..])) else { return .None }
+    let (best, most, all): (u32, u64, u64) = (NOTHING, 0, 0)
+    let at = c.followers[place].first
+    while at != NOTHING {
+        let f = c.followers[place].all[at.to_u64()]
+        if f.count.to_u64() > most {
+            best = f.id
+            most = f.count.to_u64()
+        }
+        all += f.count.to_u64()
+        at = f.next
+    }
+    if all >= LAX[1].0 && 100 * most >= LAX[1].1 * all { .Some(best) } else { .None }
+}
+
+/// The most tokens that counts guess at once.
+const COUNTED: u64 = 8
+
+/// Counts of this text, of earlier ones, and of a large collection of texts, which only checks the others unless they know nothing.
+pub struct Memory { priv own: Counts, priv earlier: Counts, priv fixed: Counts, priv counted: u64 }
+
+pub fn Memory.new(move earlier: Counts, move fixed: Counts, secret: [u8; 16]) -> Memory {
+    Memory { own: Counts.new(secret), earlier, fixed, counted: 0 }
+}
+
+fn Memory.guess(mut m: Memory, text: [u32], id: u32) -> Vec<u32> {
+    let all = text.to_vec()
+    all.push(id)
+    if m.counted < all.len() {
+        m.own.count(all, m.counted)
+        m.counted = all.len()
+    }
+    if all.len() < 2 { return [] }
+    while all.len() - text.len() - 1 < COUNTED {
+        let next = m.own.best(all, m.fixed, LAX) ?? m.earlier.best(all, m.fixed, STRICT) ?? m.fixed.plain(all) ?? break
+        all.push(next)
+    }
+    all[text.len() + 1..].to_vec()
+}
+
+// All of them together
+
+/// Ways to guess, tried in this order: `ngram-map-k`, `ngram-map-k4v`, `ngram-mod` and `ngram-cache`. Each is empty or has one.
+pub struct Ways { pub keys: Vec<Places>, pub sequels: Vec<Places>, pub chains: Vec<Chains>, pub memory: Vec<Memory>, priv last: u64 }
+
+pub fn Ways.none() -> Ways { Ways { keys: [], sequels: [], chains: [], memory: [], last: 0 } }
+
+pub fn Ways.is_empty(w: Ways) -> bool { w.keys.is_empty() && w.sequels.is_empty() && w.chains.is_empty() && w.memory.is_empty() }
+
+/// The most tokens at once.
+pub fn Ways.most(w: Ways) -> u64 {
+    let most: u64 = if w.memory.is_empty() { 0 } else { COUNTED }
+    for p in w.keys { most = std.num.max(most, p.sizes.most) }
+    for p in w.sequels { most = std.num.max(most, p.sizes.most) }
+    for c in w.chains { most = std.num.max(most, c.sizes.most) }
+    most
+}
+
+/// A reply begins after `text`.
+pub fn Ways.begin(mut w: Ways, text: [u32]) {
+    for i in 0..w.keys.len() { w.keys[i].begin(text) }
+    for i in 0..w.sequels.len() { w.sequels[i].begin(text) }
+    for i in 0..w.chains.len() { w.chains[i].begin(text) }
+    for i in 0..w.memory.len() { w.memory[i].counted = 0 }
+    w.last = 0
+}
+
+/// The text lost something in the middle.
+pub fn Ways.shift(mut w: Ways) {
+    for i in 0..w.keys.len() { w.keys[i].clear() }
+    for i in 0..w.sequels.len() { w.sequels[i].clear() }
+}
+
+/// What may come after `text` and `id`.
+pub fn Ways.guess(mut w: Ways, text: [u32], id: u32) -> Vec<u32> {
+    w.last = 0
+    for i in 0..w.keys.len() {
+        let found = w.keys[i].guess(text, id)
+        w.last = 1
+        if !found.is_empty() { return found }
+    }
+    for i in 0..w.sequels.len() {
+        let found = w.sequels[i].guess(text, id)
+        w.last = 2
+        if !found.is_empty() { return found }
+    }
+    for i in 0..w.chains.len() {
+        let found = w.chains[i].guess(text, id)
+        w.last = 3
+        if !found.is_empty() { return found }
+    }
+    for i in 0..w.memory.len() {
+        let found = w.memory[i].guess(text, id)
+        w.last = 4
+        if !found.is_empty() { return found }
+    }
+    w.last = 0
+    []
+}
+
+/// `right` of the last guesses came true.
+pub fn Ways.learn(mut w: Ways, right: u64) {
+    if w.last == 1 { w.keys[0].learn(right) }
+    if w.last == 2 { w.sequels[0].learn(right) }
+    if w.last == 3 { w.chains[0].learn(right) }
+    w.last = 0
+}
+
+/// Adds what this counted of its texts to `to`.
+pub fn Ways.recall(w: Ways, mut to: Counts) { for m in w.memory { to.merge(m.own) } }

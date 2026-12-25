@@ -225,7 +225,9 @@ pub struct Network {
 pub struct Experts {
     /// Scores the experts for a token.
     router: llama.blood.weights.Matrix,
-    /// Numbers inside each expert.
+    /// How many experts there are, how many of them a token goes through, and the numbers inside each.
+    count: u64,
+    used: u64,
     hidden: u64,
     gate: llama.blood.weights.Matrix,
     up: llama.blood.weights.Matrix,
@@ -306,7 +308,8 @@ pub struct Model {
 pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
     let config = read_config(file, info)?
     let dim = config.dim
-    let layers: Vec<Layer> = Vec.with_capacity(config.layers)
+    // A file may claim more layers than it has tensors for, and nearly every layer has three or more.
+    let layers: Vec<Layer> = Vec.with_capacity(std.num.min(config.layers, info.tensor_count / 3 + 1))
     for l in 0..(if config.distances != 0 || config.voices || config.inkling.is_some() || config.press.is_some() { 0 } else { config.layers }) { layers.push(read_layer(file, info, config, l)?) }
     // Inkling's files have more rows than there are tokens.
     let padded = if config.inkling.is_some() { (gguf.find_tensor(file, info, "token_embd.weight") ?? fail .MissingTensor).dims[1] } else { config.vocab }
@@ -317,6 +320,11 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
         positions = .Some(llama.blood.weights.matrix(file, info, "position_embd.weight", dim, config.train_ctx)?)
     }
     let tied = gguf.find_tensor(file, info, "output.weight").is_none()
+    // llama.cpp refuses scales for a last matrix that is the embeddings.
+    if tied && (gguf.find_tensor(file, info, "output.scale").is_some() || gguf.find_tensor(file, info, "output.input_scale").is_some()) { fail .Unsupported }
+    let folds = read_folds(file, info, arch)?
+    if folds.latent { embedding.fold = folds.whole }
+    for l in 0..layers.len() { folds.turn(mut layers[l]) }
     if tied && (config.situ.is_some() || config.press.is_some() || arch == "hy_v4" || arch == "glm5-next") { fail .MissingTensor }
     let kinds: Option<gguf.Span> = .None
     if config.norms_sums && arch != "kokoro" {
@@ -351,6 +359,9 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
     if is_in(["moshi", "qwen3vl", "qwen3tts"], arch) && gguf.find_tensor(file, info, "output.weight") is .Some(t) && t.dims[1] < known { known = t.dims[1] }
     // llama.cpp expects 3,072 rows then.
     if arch == "qwen3tts" && tied && known < 3072 { fail .BadShape }
+    let last = if arch == "gemma-embedding2" { llama.blood.weights.matrix(file, info, "output.weight", dim, config.out_dim)? } else if !config.guesses { llama.blood.weights.NOTHING } else if tied { embedding } else if config.inkling.is_some() { llama.blood.weights.matrix(file, info, "output.weight", dim, padded)?.rows(0, known) } else { llama.blood.weights.matrix(file, info, "output.weight", dim, known)? }
+    if !tied { last = folds.on(last) }
+    folds.check(config.layers)?
     let offsets = read_numbers(file, if config.passes is .Some(p) { .Some(llama.blood.weights.norms(file, info, "stream_embd.weight", p.streams, dim)?) } else { .None })
     Model {
         head,
@@ -375,7 +386,7 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
         embedding_bias: kinds,
         embedding_scales: scales,
         output_norm: if config.voices || arch == "qwen4exp" || config.norms_sums || config.stacks.is_some() { .None } else { .Some(read_norm(file, info, config, if arch == "neo-bert" || arch == "t5encoder" { "enc.output_norm" } else if arch == "t5" { "dec.output_norm" } else if arch.starts_with("lfm2") { "token_embd_norm" } else { "output_norm" }, dim)?) },
-        output: if arch == "gemma-embedding2" { llama.blood.weights.matrix(file, info, "output.weight", dim, config.out_dim)? } else if !config.guesses { llama.blood.weights.NOTHING } else if tied { embedding } else if config.inkling.is_some() { llama.blood.weights.matrix(file, info, "output.weight", dim, padded)?.rows(0, known) } else { llama.blood.weights.matrix(file, info, "output.weight", dim, known)? },
+        output: last,
         output_bias: if config.adds_all { llama.blood.weights.optional(file, info, "output.bias", config.vocab)? } else { .None },
         refiner: Refiner.load(file, info, config)?,
     }
@@ -464,7 +475,8 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
     let dim = c.dim
     let size = c.sizes[at]
     let l = size.block
-    let expert_hidden = c.expert_hidden_at(at)
+    let crowd = c.crowd_at(at)
+    let expert_hidden = crowd.hidden
     let look = size.look()
     let inner = size.heads * size.head_dim
     let kv_dim = size.kv_heads * size.head_dim
@@ -521,8 +533,8 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
     if !has_experts && size.hidden != 0 || c.consults_early || c.keeps_network && gguf.find_tensor(file, info, "blk.$l.ffn_up.weight").is_some() { network = .Some(read_network(file, info, c, l, size.hidden)?) }
     if has_experts {
         // Hunyuan 3's files leave out the end of the name.
-        let span: Option<gguf.Span> = if c.delays { .None } else { llama.blood.weights.optional(file, info, "blk.$l.exp_probs_b.bias", c.experts)? }
-        if span.is_none() && !c.delays { span = llama.blood.weights.optional(file, info, "blk.$l.exp_probs_b", c.experts)? }
+        let span: Option<gguf.Span> = if c.delays { .None } else { llama.blood.weights.optional(file, info, "blk.$l.exp_probs_b.bias", crowd.count)? }
+        if span.is_none() && !c.delays { span = llama.blood.weights.optional(file, info, "blk.$l.exp_probs_b", crowd.count)? }
         let leaning = read_numbers(file, span)
         let wide = if c.narrow == 0 { dim } else { c.narrow }
         if (c.passes.is_some() || c.situ.is_some()) && leaning.is_empty() { fail .MissingTensor }
@@ -534,22 +546,22 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         }
         let merged = c.joins_experts && gguf.find_tensor(file, info, "blk.$l.ffn_gate_up_exps.weight").is_some()
         let (gate, up) = if merged {
-            let both = llama.blood.weights.stack(file, info, "blk.$l.ffn_gate_up_exps.weight", wide, expert_hidden * 2, c.experts)?
+            let both = llama.blood.weights.stack(file, info, "blk.$l.ffn_gate_up_exps.weight", wide, expert_hidden * 2, crowd.count)?
             (both, both)
         } else {
             (
-                if c.gated { llama.blood.weights.stack(file, info, "blk.$l.ffn_gate_exps.weight", wide, expert_hidden, c.experts)? } else { llama.blood.weights.NOTHING },
-                llama.blood.weights.stack(file, info, "blk.$l.ffn_up_exps.weight", wide, expert_hidden, c.experts)?,
+                if c.gated { llama.blood.weights.stack(file, info, "blk.$l.ffn_gate_exps.weight", wide, expert_hidden, crowd.count)? } else { llama.blood.weights.NOTHING },
+                llama.blood.weights.stack(file, info, "blk.$l.ffn_up_exps.weight", wide, expert_hidden, crowd.count)?,
             )
         }
         experts = .Some(Experts {
-            router: if c.delays || c.passes.is_some() { llama.blood.weights.NOTHING } else { llama.blood.weights.matrix(file, info, "blk.$l.ffn_gate_inp.weight", dim, c.experts)? },
-            hidden: expert_hidden,
+            router: if c.delays || c.passes.is_some() { llama.blood.weights.NOTHING } else { llama.blood.weights.matrix(file, info, "blk.$l.ffn_gate_inp.weight", dim, crowd.count)? },
+            count: crowd.count, used: crowd.used, hidden: expert_hidden,
             gate, up, merged,
-            down: llama.blood.weights.stack(file, info, "blk.$l.ffn_down_exps.weight", expert_hidden, wide, c.experts)?,
+            down: llama.blood.weights.stack(file, info, "blk.$l.ffn_down_exps.weight", expert_hidden, wide, crowd.count)?,
             shared_router: if c.has_shared_router { .Some(llama.blood.weights.matrix(file, info, "blk.$l.ffn_gate_inp_shexp.weight", dim, 1)?) }
                 else { .None },
-            router_bias: if c.delays || c.passes.is_some() { .None } else { llama.blood.weights.optional(file, info, "blk.$l.ffn_gate_inp.bias", c.experts)? },
+            router_bias: if c.delays || c.passes.is_some() { .None } else { llama.blood.weights.optional(file, info, "blk.$l.ffn_gate_inp.bias", crowd.count)? },
             gate_bias: read_stack(file, info, c, "blk.$l.ffn_gate_exps.bias", expert_hidden)?,
             up_bias: read_stack(file, info, c, "blk.$l.ffn_up_exps.bias", expert_hidden)?,
             down_bias: read_stack(file, info, c, "blk.$l.ffn_down_exps.bias", dim)?,
@@ -566,7 +578,7 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
             let count = c.experts / c.helped
             helpers = .Some(Experts {
                 router: llama.blood.weights.NOTHING,
-                hidden: c.helper_hidden,
+                count, used: std.num.min(c.experts_used, count), hidden: c.helper_hidden,
                 gate: llama.blood.weights.stack(file, info, "blk.$l.ffn_gate_chexps.weight", dim, c.helper_hidden, count)?,
                 up: llama.blood.weights.stack(file, info, "blk.$l.ffn_up_chexps.weight", dim, c.helper_hidden, count)?,
                 down: llama.blood.weights.stack(file, info, "blk.$l.ffn_down_chexps.weight", c.helper_hidden, dim, count)?,
@@ -789,6 +801,8 @@ pub struct Session {
     priv id: u64,
     /// How often the cache was changed by anything but `ComputeBackend.layers`.
     priv edits: u64,
+    /// See `stay_on_cpu`.
+    priv stays: bool,
 }
 
 /// What a batch does with the cache, besides what its tokens are.
@@ -885,8 +899,14 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
     if c.carries() {
         for s in c.sizes {
             let (recent, state) = c.carried(s)
-            carried.push(Carried { recent: zeros(recent), state: zeros(state) })
+            carried.push(Carried { recent: zeros(recent), state: zeros(state), log: [], row: c.carried_row(s) })
         }
+    }
+    // A layer that guesses for DeepSeek 4 keeps nothing there.
+    if c.press.is_some() {
+        let all: u64 = 0
+        for k in carried { all += k.values() }
+        if all == 0 { carried.clear() }
     }
     Session {
         pos: 0,
@@ -903,6 +923,7 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
         rope: c.rope_for(ctx),
         id: std.sync.next_unique_id(),
         edits: 1,
+        stays: false,
     }
 }
 
@@ -929,6 +950,33 @@ pub fn Session.truncate(mut s: Session, len: u64) {
     s.cells.truncate(len)
     s.pos = s.cells.len()
 }
+
+/// Whether tokens that were read can be taken back.
+pub fn Config.guesses(c: Config) -> bool { c.inkling.is_none() && !c.sees_all && c.listens == 0 }
+
+/// Takes back all but the first `len` tokens, as if they had never been read. At least one token of the last batch must stay, and that
+/// batch must have been one of `weigh`.
+pub fn Session.take_back(mut s: Session, len: u64) {
+    if len == s.pos { return }
+    if !s.window_cells.is_unused() { s.window_cells.take_back(len, s.cells.len()) }
+    // The log has what came after each token of the batch.
+    for c in mut s.carried { if c.values() != 0 { c.go_back(c.log.len() / c.noted() - 1 - (s.pos - len), s.pos) } }
+    s.cells.truncate(len)
+    s.pos = s.cells.len()
+}
+
+/// How many of up to `most` tokens `feed` reads in one batch. `taken` only has the last batch.
+pub fn Session.at_once(s: Session, most: u64) -> u64 { if s.window_cells.is_unused() { most } else { s.window_cells.free_run(most) } }
+
+/// How many tokens `weigh` can read after another one, if all of those may have to be taken back.
+pub fn Session.spare(s: Session, m: Model) -> u64 {
+    let room = std.num.min(m.room(s), GROUP * 2)
+    let most = if s.window_cells.is_unused() { room } else { s.window_cells.free_run(room) }
+    most - std.num.min(most, 1)
+}
+
+/// For a second model beside the one whose layers run on a GPU.
+pub fn Session.stay_on_cpu(mut s: Session) { s.stays = true }
 
 /// Drops the `discard` tokens after the first `keep` and moves the rest down, making room without
 /// running them again. `llama.blood.kv` has llama.cpp's rules for choosing both numbers.
@@ -970,7 +1018,9 @@ pub fn Session.save(s: Session, tokens: u64) -> Option<Saved> {
         let (keys, values) = (h.keys.len() / s.ctx * tokens, h.values.len() / s.ctx * tokens)
         cache.push(llama.blood.backend.HeadCache { keys: h.keys[0..keys].to_vec(), values: h.values[0..values].to_vec() })
     }
-    .Some(Saved { tokens, cache, carried: s.carried.clone() })
+    let carried: Vec<Carried> = []
+    for c in s.carried { carried.push(c.without_log()) }
+    .Some(Saved { tokens, cache, carried })
 }
 
 /// Goes back to what `save` copied from a session of the same model and size.
@@ -982,8 +1032,42 @@ pub fn Session.restore(mut s: Session, saved: Saved) {
         for j in 0..from.keys.len() { s.cache[i].keys[j] = from.keys[j] }
         for j in 0..from.values.len() { s.cache[i].values[j] = from.values[j] }
     }
-    s.carried = saved.carried.clone()
+    s.carried.clear()
+    for c in saved.carried { s.carried.push(c.without_log()) }
     s.pos = saved.tokens
+    s.edits += 1
+}
+
+/// The states of a session's layers after its first `tokens` tokens. The rest of what it knows of them stays in the session.
+pub struct Bookmark { pub tokens: u64, priv carried: Vec<Carried> }
+
+pub fn Bookmark.bytes(b: Bookmark) -> u64 {
+    let all: u64 = 0
+    for c in b.carried { all += c.values() * 4 }
+    all
+}
+
+/// Whether some layers keep a state, so that the session can only go back to a bookmark.
+pub fn Session.needs_bookmarks(s: Session) -> bool { !s.carried.is_empty() }
+
+pub fn Session.bookmark(s: Session) -> Bookmark {
+    let carried: Vec<Carried> = []
+    for c in s.carried { carried.push(c.without_log()) }
+    Bookmark { tokens: s.pos, carried }
+}
+
+/// Whether `go_to` works, if the session still starts with the same tokens as when the bookmark was made.
+pub fn Session.can_go_to(s: Session, b: Bookmark) -> bool {
+    b.carried.len() == s.carried.len() && b.tokens <= s.pos && s.cells.starts_with(b.tokens) && (s.window_cells.is_unused() || s.window_cells.can_continue(b.tokens))
+}
+
+/// Forgets everything after the bookmark.
+pub fn Session.go_to(mut s: Session, b: Bookmark) {
+    s.window_cells.remove(b.tokens, s.cells.len())
+    s.cells.truncate(b.tokens)
+    s.carried.clear()
+    for c in b.carried { s.carried.push(c.without_log()) }
+    s.pos = b.tokens
     s.edits += 1
 }
 
@@ -1007,9 +1091,14 @@ fn resize(mut v: Vec<f32>, n: u64) {
     while v.len() < n { v.push(0.0) }
 }
 
+/// How many of `n` tokens a group gets. A backend shares a single group's matrices among its threads, but gives each of several groups
+/// to one thread. So there should be a group for every thread, unless that makes them smaller than 8, where matrices take longer per token.
+pub fn group_size(n: u64, threads: u64) -> u64 { if n <= GROUP { GROUP } else { std.num.clamp((n + threads * 8 - 1) / (threads * 8) * 8, 8, GROUP) } }
+
 /// Gets the groups ready for a batch of `n` tokens.
-fn Session.divide(mut s: Session, c: Config, n: u64) {
-    let groups = (n + GROUP - 1) / GROUP
+fn Session.divide(mut s: Session, c: Config, n: u64, threads: u64) {
+    let most = group_size(n, threads)
+    let groups = (n + most - 1) / most
     s.groups.truncate(groups)
     s.groups.reserve(groups - s.groups.len())
     while s.groups.len() < groups {
@@ -1021,8 +1110,8 @@ fn Session.divide(mut s: Session, c: Config, n: u64) {
         })
     }
     for i in 0..groups {
-        let first = i * GROUP
-        let count = std.num.min(GROUP, n - first)
+        let first = i * most
+        let count = std.num.min(most, n - first)
         s.groups[i].first = first
         s.groups[i].count = count
         resize(mut s.groups[i].x, count * c.dim)
@@ -1081,16 +1170,45 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     let start: u64 = 0
     while start < tokens.len() {
         let most = std.num.min(BATCH, tokens.len() - start)
-        let end = start + (if m.config.window == 0 { most } else { s.window_cells.free_run(most) })
+        let end = start + s.at_once(most)
         m.run(file, mut s, tokens[start..end], [], false)?
         start = end
     }
 }
 
+/// Like `forward` for each of a few tokens in turn, but faster. Returns the logits after each. `s.logits` may be anything after it.
+pub fn Model.weigh(m: Model, file: [u8], mut s: Session, tokens: [u32]) -> Vec<f32>
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
+    let vocab = m.config.vocab
+    if tokens.len() == 1 {
+        m.forward(file, mut s, tokens[0])?
+        return s.logits.clone()
+    }
+    if m.config.sees_all { fail .ReadsWhole }
+    m.check(s, tokens)?
+    if !s.window_cells.is_unused() && s.window_cells.free_run(tokens.len()) < tokens.len() { fail .ContextFull }
+    for c in mut s.carried { c.open_log(tokens.len()) }
+    m.run(file, mut s, tokens, [], false)?
+    let all = zeros(tokens.len() * vocab)
+    for k in 0..s.groups.len() {
+        s.groups[k].norm(file, m.output_norm, m.config)
+        scale(mut s.groups[k].normed, m.config.state_scale)
+        let (first, count) = (s.groups[k].first, s.groups[k].count)
+        let some = zeros(count * m.known())
+        llama.blood.backend.ComputeBackend.matmul(mut some, mut s.groups[k].scratch, file, m.output, s.groups[k].normed, count)
+        for i in 0..count {
+            let from = (first + i) * vocab
+            for t in 0..m.known() { all[from + m.mute + t] = some[i * m.known() + t] }
+            m.finish(file, mut all.slice_mut(from, from + vocab))
+        }
+    }
+    all
+}
+
 /// Like `feed`, but with vectors instead of tokens, such as those of an image. Each has `config.dim` numbers.
 pub fn Model.feed_vectors(m: Model, file: [u8], mut s: Session, vectors: [f32]) -> ()
 needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
-    let dim = m.config.dim
+    let dim = m.config.dim * m.config.read_at_once()
     if m.config.sees_all { fail .ReadsWhole }
     if vectors.len() % dim != 0 { fail .BadShape }
     let count = vectors.len() / dim
@@ -1098,7 +1216,7 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     let start: u64 = 0
     while start < count {
         let most = std.num.min(BATCH, count - start)
-        let end = start + (if m.config.window == 0 { most } else { s.window_cells.free_run(most) })
+        let end = start + s.at_once(most)
         m.run(file, mut s, [], vectors[start * dim..end * dim], false)?
         start = end
     }
@@ -1121,10 +1239,12 @@ fn Model.room(m: Model, s: Session) -> u64 {
 fn Model.run(m: Model, file: [u8], mut s: Session, tokens: [u32], vectors: [f32], judges: bool) -> bool
 needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     let c: view Config = m.config
-    let count = tokens.len() + vectors.len() / c.dim
+    let count = tokens.len() + vectors.len() / (c.dim * c.read_at_once())
     // Only tokens have values of their own.
     if (m.values.is_some() || c.switches.is_some()) && !vectors.is_empty() { fail .Unsupported }
     if c.listens != 0 && s.heard.is_none() { fail .HeardNothing }
+    // Only `weigh` makes room for notes.
+    for w in mut s.carried { if w.log.len() != count * w.noted() { w.log.clear() } }
     let turns = s.cells.settle(s.rope.stretches())
     let window_turns = s.window_cells.settle(c.window_rope.stretches())
     if !turns.is_empty() || !window_turns.is_empty() { s.edits += 1 }
@@ -1174,18 +1294,22 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
             }
         }
     }
-    s.divide(c, count)
+    s.divide(c, count, llama.blood.backend.ComputeBackend.threads())
 
     let row_bytes = m.embedding.span.len / c.vocab
     for g in mut s.groups {
+        if c.reads_streams {
+            let each = c.dim * c.shows_streams
+            g.strands = vectors[g.first * each..(g.first + g.count) * each].to_vec()
+            continue
+        }
         if tokens.is_empty() {
             for i in 0..g.count * c.dim { g.x[i] = vectors[g.first * c.dim + i] }
             if c.scales_vectors { scale(mut g.x, c.embedding_scale) }
         } else {
             for i in 0..g.count {
                 let token = if c.switches is .Some(w) { w.stand_in(tokens[g.first + i]) } else { tokens[g.first + i] }
-                let row = m.embedding.span.offset + token.to_u64() * row_bytes
-                llama.blood.quant.decode_row(m.embedding.kind, file[row..row + row_bytes], mut g.x.slice_mut(i * c.dim, (i + 1) * c.dim))
+                m.embedding.read(file, token.to_u64(), mut g.x.slice_mut(i * c.dim, (i + 1) * c.dim))
             }
             scale(mut g.x, c.embedding_scale)
         }
@@ -1247,8 +1371,9 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     }
     if m.pressed is .Some(w) && c.press is .Some(p) {
         let all: Vec<f32> = []
-        for g in s.groups { for i in 0..g.count * c.dim { all.push(g.x[i]) } }
-        w.write(file, mut all, tokens, mut s, batch.sights[1], start, p, c)
+        if c.reads_streams { for g in s.groups { for v in g.strands { all.push(v) } } } else { for g in s.groups { for i in 0..g.count * c.dim { all.push(g.x[i]) } } }
+        let streams = w.write(file, mut all, tokens, mut s, batch.sights[1], start, p, c)
+        s.taken = if s.tapped.contains(c.layers) { streams } else { [] }
         for g in mut s.groups { for i in 0..g.count * c.dim { g.x[i] = all[g.first * c.dim + i] } }
         s.pos = s.cells.len()
         return false
@@ -1259,8 +1384,8 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     }
     let room = if judges { s.logits.len() } else { 0 }
     // Only this function can tell what a layer read.
-    let done = if s.tapped.is_empty() { llama.blood.backend.ComputeBackend.layers(m, file, mut s.groups, mut s.cache, s.rope, batch, mut s.logits.slice_mut(0, room)) } else { 0 }
-    s.taken = zeros(count * s.tapped.len() * c.dim)
+    let done = if s.tapped.is_empty() && !s.stays { llama.blood.backend.ComputeBackend.layers(m, file, mut s.groups, mut s.cache, s.rope, batch, mut s.logits.slice_mut(0, room)) } else { 0 }
+    s.taken = zeros(count * s.tapped.len() * c.dim * c.shows_streams)
     if done == 0 { s.edits += 1 }
     let batched: Vec<Layer> = []
     if c.sees_all && count > 1 { for w in m.layers { batched.push(w.for_batch()) } }
@@ -1325,7 +1450,11 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     if m.last_score is .Some(span) { for g in mut s.groups { if c.banks != 0 { g.mix_bank(file, span, c) } else { g.gather(file, span, c) } } }
     if m.strands is .Some(t) { for g in mut s.groups { g.merge(file, t, c) } }
     if s.tapped.contains(c.layers) {
-        if c.shows == .Some(true) {
+        if c.shows_streams != 1 {
+            // Nothing else is tapped then.
+            let each = c.dim * c.shows_streams
+            for g in s.groups { for i in 0..g.count * each { s.taken[g.first * each + i] = g.strands[i] } }
+        } else if c.shows == .Some(true) {
             for i in 0..s.groups.len() {
                 let raw = s.groups[i].x.clone()
                 normalize_all(mut s.groups[i].x, file, m.output_norm, c, c.dim)
@@ -1337,6 +1466,9 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     s.pos = s.cells.len()
     done > c.layers
 }
+
+/// How many vectors for each token `Model.feed_vectors` gets.
+fn Config.read_at_once(c: Config) -> u64 { if c.reads_streams { c.shows_streams } else { 1 } }
 
 /// Notes what layer `l` reads, if that is tapped.
 fn Session.take(mut s: Session, l: u64, dim: u64) {
@@ -1837,12 +1969,12 @@ fn Group.consult(
 ) {
     let n = g.count
     if !c.routes_early && w.aside.is_none() {
-        resize(mut g.mixture.odds, n * c.experts)
+        resize(mut g.mixture.odds, n * w.count)
         multiply(mut g.mixture.odds, mut g.scratch, w.router, g.normed, n)
     }
-    for i in 0..n { add_bias(mut g.mixture.odds.slice_mut(i * c.experts, (i + 1) * c.experts), file, w.router_bias) }
-    choose_experts(c, w.leaning, mut g.mixture.odds, mut g.mixture.picks, mut g.mixture.weights)
-    g.mix(file, w, c, c.experts, w.hidden, multiply)
+    for i in 0..n { add_bias(mut g.mixture.odds.slice_mut(i * w.count, (i + 1) * w.count), file, w.router_bias) }
+    choose_experts(c, w.count, w.used, w.leaning, mut g.mixture.odds, mut g.mixture.picks, mut g.mixture.weights)
+    g.mix(file, w, c, w.count, w.hidden, multiply)
 }
 
 /// Runs each vector of `normed` through those of `experts` networks that `mixture` has picked for it.
@@ -1877,9 +2009,6 @@ fn Group.mix(
         let (gate_start, up_start) = w.starts(x, hidden)
         if c.gated { multiply(mut g.gate, mut g.scratch, w.gate.rows(gate_start, hidden), g.mixture.inputs, count) }
         multiply(mut g.up, mut g.scratch, w.up.rows(up_start, hidden), g.mixture.inputs, count)
-        let factors = if w.aside is .Some(a) { a.factors(x) } else { [1.0f32; 3] }
-        scale(mut g.gate, factors[0])
-        scale(mut g.up, factors[1])
         for k in 0..count {
             add_bias(mut g.gate.slice_mut(k * hidden, (k + 1) * hidden), file, part_of(w.gate_bias, x, hidden))
             add_bias(mut g.up.slice_mut(k * hidden, (k + 1) * hidden), file, part_of(w.up_bias, x, hidden))
@@ -1892,7 +2021,6 @@ fn Group.mix(
         let scales: Vec<f32> = []
         if c.levels_experts { for k in 0..count { scales.push(llama.blood.backend.level(mut g.gate.slice_mut(k * hidden, (k + 1) * hidden))) } }
         multiply(mut g.mixture.outputs, mut g.scratch, w.down.rows(x * wide, wide), g.gate, count)
-        scale(mut g.mixture.outputs, factors[2])
         for k in 0..scales.len() { scale(mut g.mixture.outputs.slice_mut(k * wide, (k + 1) * wide), scales[k]) }
         for k in 0..count { add_bias(mut g.mixture.outputs.slice_mut(k * wide, (k + 1) * wide), file, part_of(w.down_bias, x, wide)) }
         if !w.result_scales.is_empty() {
@@ -1922,18 +2050,17 @@ fn open_by(score: f32) -> f32 { 1.0f32 / (1.0f32 + llama.blood.mathf.libm_exp(0.
 /// How much to add of the network that every token goes through, by what its router says. llama.cpp computes the sigmoid as SiLU(x) / x.
 pub fn share_of(score: f32) -> f32 { score / (1.0f32 + llama.blood.mathf.libm_exp(0.0f32 - score)) / score }
 
-/// Turns the routers' scores for some tokens into odds, and finds each token's experts, best first, and their weights.
-pub fn choose_experts(c: Config, leaning: [f32], mut odds: [f32], mut picks: Vec<u64>, mut weights: Vec<f32>) {
-    let used = c.experts_used
+/// Turns the routers' scores for some tokens into odds, and finds the `used` of `count` experts for each token, best first, and their weights.
+pub fn choose_experts(c: Config, count: u64, used: u64, leaning: [f32], mut odds: [f32], mut picks: Vec<u64>, mut weights: Vec<f32>) {
     picks.clear()
     weights.clear()
-    for i in 0..odds.len() / c.experts {
-        let from = i * c.experts
-        let scores: Vec<f32> = if c.chooses_by == .Odds { [] } else { odds[from..from + c.experts].to_vec() }
+    for i in 0..odds.len() / count {
+        let from = i * count
+        let scores: Vec<f32> = if c.chooses_by == .Odds { [] } else { odds[from..from + count].to_vec() }
         if c.chooses_by == .Sigmoids { judge_alone(mut scores) }
-        if c.judges_experts_alone { judge_alone(mut odds[from..from + c.experts]) }
-        else if !c.judges_experts_last { llama.blood.backend.softmax(mut odds[from..from + c.experts], false) }
-        choose(odds[from..from + c.experts], scores, leaning, used, mut picks, mut weights)
+        if c.judges_experts_alone { judge_alone(mut odds[from..from + count]) }
+        else if !c.judges_experts_last { llama.blood.backend.softmax(mut odds[from..from + count], false) }
+        choose(odds[from..from + count], scores, leaning, used, mut picks, mut weights)
         if c.judges_experts_last { llama.blood.backend.softmax(mut weights.slice_mut(i * used, (i + 1) * used), false) }
         if c.evens_experts { even_out(mut weights.slice_mut(i * used, (i + 1) * used)) }
         scale(mut weights.slice_mut(i * used, (i + 1) * used), c.expert_scale)

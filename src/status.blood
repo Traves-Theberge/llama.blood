@@ -132,7 +132,7 @@ fn Engine.special_json(e: Engine, id: u32) -> str {
 /// The settings of a request that gives none.
 fn default_settings() -> str {
     let r = Request.read(.Object([]), 0, 1, .Mixed) catch { ApiError { .. } => return "{}" }
-    r.settings_json(0, "Content-only", "\"\"", .None)
+    r.settings_json(0, "Content-only", "\"\"", "none", .None)
 }
 
 /// What `/slots` tells about one slot.
@@ -182,8 +182,9 @@ pub fn Seat.leave(mut s: Seat, held: u64) {
     s.so_far = Ending.start(0)
 }
 
-pub fn Seat.json(s: Seat, ctx: u64) -> str {
-    let out = "{\"id\":${s.id},\"n_ctx\":$ctx,\"speculative\":false,\"is_processing\":${s.busy}"
+/// `guesses` is whether the server guesses ahead.
+pub fn Seat.json(s: Seat, ctx: u64, guesses: bool) -> str {
+    let out = "{\"id\":${s.id},\"n_ctx\":$ctx,\"speculative\":$guesses,\"is_processing\":${s.busy}"
     if s.task is .Some((task, settings)) {
         let e = s.so_far
         let left = if s.most is .Some(most) { "${most.to_i64() - e.generated.to_i64()}" } else { "-1" }
@@ -199,7 +200,7 @@ pub fn Seat.json(s: Seat, ctx: u64) -> str {
 pub fn Engine.short_settings(e: Engine, job: Job, index: u64) -> str {
     let f: view llama.blood.template.Format = job.turn.format
     let style = if e.chat.jinja && !job.shape.is_text() { f.style.name() } else { "Content-only" }
-    job.request.settings_json(index, style, quoted_bytes(f.opening), .None)
+    job.request.settings_json(index, style, quoted_bytes(f.opening), e.guess_kind(), .None)
 }
 
 /// The errors of what llama-server only does with other options or models, which llama.blood doesn't have.

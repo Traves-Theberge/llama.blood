@@ -20,7 +20,7 @@ pub fn block_size(kind: u32) -> Option<u64> {
     if is_float(kind) { return .Some(0) }
     if kind == llama.blood.quant.Q8_0 || kind == llama.blood.quant.Q5_0 || kind == llama.blood.quant.Q4_0 { return .Some(32) }
     if kind == llama.blood.quant.Q4_K || kind == llama.blood.quant.Q6_K { return .Some(256) }
-    if llama.blood.blocks.layout(kind) is .Some((values, _)) { return .Some(values) }
+    if llama.blood.blocks.layout(kind) is .Some((values, _)) && (values == 32 || values == 256) { return .Some(values) }
     .None
 }
 

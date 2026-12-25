@@ -10,7 +10,7 @@ struct Args {
     mmproj: str,
     @cli.Command(help: "port to listen on, on 127.0.0.1 (0 = any free port)", default: "8080")
     port: u16,
-    @cli.Command(short: "c", help: "size of the context of each request, rounded up to a multiple of 256 (0 = loaded from model)", default: "0")
+    @cli.Command(short: "c", help: "size of the context of each request, rounded up to a multiple of 256, at most what the model was trained with (0 = loaded from model)", default: "0")
     ctx: u64,
     @cli.Command(help: "drop the oldest tokens when the context is full, instead of stopping")
     context_shift: bool,
@@ -20,10 +20,46 @@ struct Args {
     threads: u64,
     @cli.Command(help: "maximum number of layers to run on an NVIDIA GPU; stops at what fits", default: "0")
     gpu_layers: u64,
+    @cli.Command(help: "path to a draft model for speculative decoding", default: "")
+    model_draft: str,
+    @cli.Command(help: "maximum number of tokens to draft with --model-draft or draft-mtp", default: "3")
+    spec_draft_n_max: u64,
+    @cli.Command(help: "comma-separated types of speculative decoding: none, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache, draft-mtp, or the draft-... type of --model-draft, which implies it", default: "none")
+    spec_type: str,
+    @cli.Command(help: "tokens that must match for ngram-simple", default: "12")
+    spec_ngram_simple_size_n: u64,
+    @cli.Command(help: "max tokens that ngram-simple guesses at once", default: "48")
+    spec_ngram_simple_size_m: u64,
+    @cli.Command(help: "tokens that must match for ngram-map-k", default: "12")
+    spec_ngram_map_k_size_n: u64,
+    @cli.Command(help: "max tokens that ngram-map-k guesses at once", default: "48")
+    spec_ngram_map_k_size_m: u64,
+    @cli.Command(help: "how often a match must come up before ngram-map-k guesses; llama.cpp reads it but doesn't use it, and neither does this", default: "1")
+    spec_ngram_map_k_min_hits: u64,
+    @cli.Command(help: "tokens that must match for ngram-map-k4v", default: "12")
+    spec_ngram_map_k4v_size_n: u64,
+    @cli.Command(help: "max tokens that ngram-map-k4v guesses at once", default: "48")
+    spec_ngram_map_k4v_size_m: u64,
+    @cli.Command(help: "how often a match must come up before ngram-map-k4v guesses", default: "1")
+    spec_ngram_map_k4v_min_hits: u64,
+    @cli.Command(help: "tokens that must match for ngram-mod", default: "24")
+    spec_ngram_mod_n_match: u64,
+    @cli.Command(help: "fewest tokens that ngram-mod guesses at once", default: "48")
+    spec_ngram_mod_n_min: u64,
+    @cli.Command(help: "max tokens that ngram-mod guesses at once", default: "64")
+    spec_ngram_mod_n_max: u64,
+    @cli.Command(help: "path to a static lookup cache for ngram-cache (not updated)", default: "")
+    lookup_cache_static: str,
+    @cli.Command(help: "path to a dynamic lookup cache for ngram-cache (updated when the server stops)", default: "")
+    lookup_cache_dynamic: str,
     @cli.Command(help: "number of server slots", default: "1")
     parallel: u64,
     @cli.Command(help: "maximum prompt cache size in MiB (0 = disabled, -1 = as many tokens as one context)", default: "8192")
     cache_ram: i64,
+    @cli.Command(help: "maximum number of context checkpoints per slot, for recurrent models such as Mamba (0 = disabled)", default: "32")
+    ctx_checkpoints: u64,
+    @cli.Command(help: "minimum number of tokens between context checkpoints", default: "8192")
+    checkpoint_min_step: u64,
     @cli.Command(help: "how much of a prompt a slot must already hold to be reused, from 0 to 1 (0 = disabled)", default: "0.1")
     slot_prompt_similarity: f64,
     @cli.Command(help: "directory for saved slots (empty = disabled)", default: "")
@@ -113,7 +149,7 @@ needs {
     std.tasks.Tasks, http.SseHub, llama.blood.gpu.Accelerator,
 } fails { std.sys.IoError, Failure } {
     scope {
-        let helpers = fork { crew.help(engine.file) }
+        let helpers = fork { crew.help_both(engine.file, engine.guessing.file) }
         defer {
             crew.stop()
             move helpers.join_ok()
@@ -163,7 +199,38 @@ fn media_marker() -> str needs { std.sys.Env, std.sys.Random } fails { Failure }
     "<__media_${std.enc.hex_str(secret)}__>"
 }
 
-fn load(a: Args) -> llama.blood.server.Engine needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
+/// The sizes for all ways to guess from repeats.
+fn sizes(a: Args) -> llama.blood.ahead.Sizes {
+    llama.blood.ahead.Sizes {
+        simple: llama.blood.ahead.Repeats { same: a.spec_ngram_simple_size_n, most: a.spec_ngram_simple_size_m },
+        map_k: llama.blood.ngrams.Lookup { same: a.spec_ngram_map_k_size_n, most: a.spec_ngram_map_k_size_m, hits: a.spec_ngram_map_k_min_hits },
+        map_k4v: llama.blood.ngrams.Lookup { same: a.spec_ngram_map_k4v_size_n, most: a.spec_ngram_map_k4v_size_m, hits: a.spec_ngram_map_k4v_min_hits },
+        chain: llama.blood.ngrams.Chain { same: a.spec_ngram_mod_n_match, least: a.spec_ngram_mod_n_min, most: a.spec_ngram_mod_n_max },
+    }
+}
+
+/// What --spec-type chooses. `own` is the file of --model-draft.
+fn choice(a: Args, own: [u8]) -> llama.blood.ahead.Choice needs { std.sys.Random } fails { Failure } {
+    let (random, secret) = (std.sys.Random.bytes(16) catch { _ => fail Failure { message: "no random numbers" } }, [0u8; 16])
+    for i in 0..16u64 { secret[i] = random[i] }
+    let c = llama.blood.ahead.Choice.new(a.spec_type, sizes(a), secret) catch { llama.blood.ahead.BadChoice { why } => fail Failure { message: why } }
+    if a.model_draft.is_empty() {
+        if !c.draft.is_empty() && c.draft != "draft-mtp" { fail Failure { message: "--spec-type ${c.draft} needs --model-draft" } }
+    } else if c.draft.is_empty() {
+        if c.names != "none" { fail Failure { message: "--spec-type needs a type that starts with draft- for the model in --model-draft" } }
+    } else if !llama.blood.ahead.is_kind(c.draft, own) { fail Failure { message: "--spec-type ${c.draft} doesn't fit the model in --model-draft" } }
+    if a.spec_draft_n_max == 0 && (!c.draft.is_empty() || !a.model_draft.is_empty()) { fail Failure { message: "--spec-draft-n-max must be at least 1" } }
+    c
+}
+
+/// Reads a file of --lookup-cache-static or --lookup-cache-dynamic.
+fn counts(path: str) -> llama.blood.ngrams.Counts needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Failure } {
+    let (random, secret) = (std.sys.Random.bytes(16) catch { _ => fail Failure { message: "no random numbers" } }, [0u8; 16])
+    for i in 0..16u64 { secret[i] = random[i] }
+    llama.blood.ngrams.Counts.read(std.sys.Fs.read(path)?, secret) ?? fail Failure { message: "$path has no valid counts" }
+}
+
+fn load(a: Args) -> llama.blood.server.Engine needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
     if a.parallel == 0 || a.parallel > 64 { fail Failure { message: "--parallel must be from 1 to 64" } }
     let name = if a.alias.is_empty() { file_name(a.model) } else { a.alias.clone() }
     let file = std.sys.Fs.read(a.model)?
@@ -178,6 +245,20 @@ fn load(a: Args) -> llama.blood.server.Engine needs { std.sys.Fs, std.sys.Clock,
             why => fail Failure { message: "cannot load the model in --mmproj: $why" }
         }
     }
+    let other: Vec<u8> = if a.model_draft.is_empty() { [] } else { std.sys.Fs.read(a.model_draft)? }
+    let c = choice(a, other)?
+    if !a.lookup_cache_static.is_empty() { c.fixed = counts(a.lookup_cache_static)? }
+    if !a.lookup_cache_dynamic.is_empty() && std.sys.Fs.exists(a.lookup_cache_dynamic)? { c.earlier = counts(a.lookup_cache_dynamic)? }
+    if !other.is_empty() {
+        engine.add_guesser(move other, a.spec_draft_n_max) catch { why => fail Failure { message: "cannot use the model in --model-draft: $why" } }
+    } else if !c.draft.is_empty() {
+        engine.guess_with_own(a.spec_draft_n_max) catch { why => fail Failure { message: "the model has no layers for --spec-type draft-mtp that can be used: $why" } }
+    }
+    engine.guessing.choice = .Some(c)
+    if a.ctx_checkpoints > 1024 { fail Failure { message: "--ctx-checkpoints must be at most 1024" } }
+    if a.checkpoint_min_step > 2147483647 { fail Failure { message: "--checkpoint-min-step must be at most 2147483647" } }
+    if a.ctx > engine.ctx { std.sys.Stdio.eprintln("llama-blood-server: the model learned from texts of ${engine.ctx} tokens, so a request can't have more than that") }
+    engine.marking = llama.blood.server.Marking { most: a.ctx_checkpoints, step: a.checkpoint_min_step }
     engine.embedder.on = a.embeddings || a.reranking
     engine.embedder.normalize = a.embd_normalize
     if a.embd_normalize < -1 || a.embd_normalize > 2147483647 { fail Failure { message: "--embd-normalize must be from -1 to 2147483647" } }
@@ -209,7 +290,7 @@ needs {
     let max_body = if a.max_body > 0 { a.max_body } else if a.mmproj.is_empty() { 1048576u64 } else { 67108864u64 }
     let options = Options {
         port: a.port, slots: a.parallel, queue: a.queue, timeout_ns: a.timeout * SECOND, max_body,
-        room, likeness: a.slot_prompt_similarity.to_f32(), metrics: a.metrics, slot_files: a.slot_save_path.clone(),
+        room, likeness: a.slot_prompt_similarity.to_f32(), metrics: a.metrics, slot_files: a.slot_save_path.clone(), counts: if engine.guess_kind().contains("ngram-cache") { a.lookup_cache_dynamic.clone() } else { "" },
     }
     if !a.slot_save_path.is_empty() { let _ = std.sys.Fs.list(a.slot_save_path) catch { _ => fail Failure { message: "--slot-save-path must be a directory that exists" } } }
     let (server, handle) = bind(options)?

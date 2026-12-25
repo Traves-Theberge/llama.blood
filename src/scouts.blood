@@ -1,0 +1,266 @@
+/// The layers at the end of some models that guess what comes after the next token: llama.cpp's multi-token prediction (MTP). Each reads
+/// a token together with the model's last state for the one before, and has its own keys and values for the whole text.
+///
+/// Follows llama.cpp's `graph_mtp` in `src/models` and `common/speculative.cpp`.
+namespace llama.blood.model
+
+/// Architectures whose such layers llama.cpp runs too, and those that may have several, one for each guess of a round.
+const SCOUTS: [str; 18] = [
+    "glm4moe", "hy_v3", "cohere2moe", "deepseek2", "deepseek32", "glm-dsa", "mellum", "step35", "mimo2", "qwen35", "qwen35moe", "qwen3next", "bailingmoe3", "nemotron_h_moe",
+    "xing4_0", "glm5-next", "qwen4exp", "deepseek4",
+]
+const SEVERAL_SCOUTS: [str; 5] = ["hy_v3", "step35", "mimo2", "deepseek32", "glm-dsa"]
+/// Those whose layers may have an ordinary network instead of experts.
+const PLAIN_SCOUTS: [str; 4] = ["hy_v3", "step35", "mimo2", "qwen35"]
+
+/// Whether `file` ends with such a layer. llama.cpp uses a draft model that way then.
+pub fn has_scouts(file: [u8], info: gguf.Info) -> bool {
+    let arch = gguf.get_str(file, "general.architecture") ?? ""
+    let blocks = (gguf.get_u32(file, "$arch.block_count") ?? 0).to_u64()
+    is_in(SCOUTS, arch) && blocks != 0 && gguf.find_tensor(file, info, "blk.${blocks - 1}.nextn.eh_proj.weight").is_some()
+}
+
+struct Scout {
+    /// Only its layer. It reads vectors and makes no logits.
+    model: Model,
+    words: Lent,
+    word_norm: Norm,
+    state_norm: Norm,
+    join: llama.blood.weights.Matrix,
+    last: Lent,
+    /// Qwen 4 mixes its streams instead.
+    last_norm: Option<Norm>,
+    /// Whether that norm is in the draft's own file.
+    own_norm: bool,
+}
+
+/// A number of the file for block `at` of `all`.
+fn Keys.size_at(k: Keys, file: [u8], key: str, all: u64, at: u64) -> u64 fails { ModelError } { k.sizes(file, key, all)?[at] }
+
+/// How the layer in block `at` of `all` works: like the target's others, but it always has keys and values.
+fn scout_config(file: [u8], info: gguf.Info, k: Keys, c: Config, at: u64, all: u64) -> Config fails { ModelError } {
+    let arch: view str = k.arch
+    let heads = k.size_at(file, "attention.head_count", all, at)?
+    let kv_heads = if k.has(file, "attention.head_count_kv") { k.size_at(file, "attention.head_count_kv", all, at)? } else { heads }
+    if heads == 0 || kv_heads == 0 || heads % kv_heads != 0 || heads > c.heads || kv_heads > c.kv_heads { fail .Unsupported }
+    // llama.cpp takes the first number of heads for every layer of these.
+    if is_in(FORGETS_EACH, arch) && heads != c.heads { fail .Unsupported }
+    let hidden = if is_in(VARIES, arch) { k.size_at(file, "feed_forward_length", all, at)? } else { c.hidden }
+    let routes = gguf.find_tensor(file, info, "blk.$at.ffn_gate_inp.weight").is_some()
+    // llama.cpp crashes then.
+    if !routes && !is_in(PLAIN_SCOUTS, arch) || routes && arch == "mimo2" { fail .Unsupported }
+    if arch == "mimo2" && gguf.find_tensor(file, info, "blk.$at.attn_qkv.weight").is_none() { fail .MissingTensor }
+    let listed = gguf.get_array_info(file, k.name("attention.sliding_window_pattern")).is_some()
+    let windowed = arch == "deepseek4" || c.window != 0 && listed && k.flags(file, "attention.sliding_window_pattern", all)?[at]
+    let still = arch == "nemotron_h_moe"
+    // Its experts are as many as in the layer with the most, but may be of another size.
+    let crowds: Vec<Crowd> = []
+    if still {
+        let used = k.numbers(file, "expert_used_count", all)?[at]
+        let inside = if k.has(file, "expert_feed_forward_length") { k.numbers(file, "expert_feed_forward_length", all)?[at] } else { 0 }
+        if used == 0 || used > c.experts { fail .Unsupported }
+        if inside == 0 { inside = k.size_at(file, "feed_forward_length", all, 0)? / used }
+        if inside == 0 { fail .Unsupported }
+        crowds.push(Crowd { count: c.experts, used, hidden: inside })
+    }
+    // Whether it finds blocks of tokens. The target must have an index of the same kind then.
+    let blocks = false
+    if arch == "qwen4exp" && k.has(file, "attention.compress_ratios") {
+        let ratio = k.numbers(file, "attention.compress_ratios", all)?[at]
+        blocks = ratio != 0
+        if blocks { if c.index is .Some(x) { if x.pool != ratio { fail .Unsupported } } else { fail .Unsupported } }
+    }
+    Config {
+        layers: 1,
+        sizes: [Sizes {
+            block: at, heads, kv_heads, hidden: if hidden == 0 { c.expert_hidden } else { hidden },
+            scans: false, part: .None, head_dim: c.head_dim, value_dim: c.value_dim, source: .None,
+        }],
+        heads, kv_heads, crowds,
+        windowed: [windowed], rotated: [!still],
+        window: if windowed { c.window } else { 0 },
+        ffn_norm_name: if still { "post_attention_norm" } else { c.ffn_norm_name.clone() },
+        limits: if c.limits.0.is_empty() { ([], []) } else { (k.limits(file, "swiglu_clamp_exp", all)?, k.limits(file, if arch == "glm5-next" && !k.has(file, "swiglu_clamp_shexp") { "swiglu_clamp_exp" } else { "swiglu_clamp_shexp" }, all)?) },
+        index: if arch == "glm5-next" || arch == "qwen4exp" && blocks { if c.index is .Some(x) { .Some(Index { owns: [true], ..x.clone() }) } else { .None } } else { .None }, scan: .None, hyper: if arch == "qwen4exp" { c.hyper } else { .None }, recalls: .None, reads_streams: c.shows_streams != 1,
+        shows: .Some(false),
+        ..c.clone()
+    }
+}
+
+/// Reads the layers at the end of `file`, which may be the target's own or have nothing else.
+fn read_scouts(file: [u8], info: gguf.Info, k: Keys, dim: u64, vocab: u64, target: Model, of: [u8]) -> Draft fails { ModelError } {
+    let c: view Config = target.config
+    let arch: view str = k.arch
+    if !is_in(SCOUTS, arch) || (gguf.get_str(of, "general.architecture") ?? "") != arch || dim != c.dim || c.shows.is_none() { fail .Unsupported }
+    let (all, count) = (k.size(file, "block_count")?, k.size(file, "nextn_predict_layers")?)
+    if all > 512 || count >= all || count > 1 && !is_in(SEVERAL_SCOUTS, arch) { fail .Unsupported }
+    // llama.cpp crashes with either.
+    if arch == "deepseek2" { if c.warmth != 0.0 { fail .Unsupported } }
+    if arch == "deepseek2" || arch == "deepseek32" || arch == "glm-dsa" || arch == "xing4_0" || arch == "glm5-next" { if c.squeeze is .Some(s) { if s.query_rank == 0 { fail .Unsupported } } else { fail .Unsupported } }
+    let words = borrow(file, info, "token_embd.weight", dim, vocab, target.embedding, target)?
+    // A model without a last matrix uses its embeddings.
+    let last = if gguf.find_tensor(file, info, "output.weight").is_none() && words.own { words } else { borrow(file, info, "output.weight", dim, vocab, target.output, target)? }
+    let folds = read_folds(file, info, arch)?
+    if words.own && folds.latent { words.by.fold = folds.whole }
+    if last.own { last.by = if gguf.find_tensor(file, info, "output.weight").is_some() { folds.on(last.by) } else { words.by } }
+    let all_scouts: Vec<Scout> = []
+    for at in all - count..all {
+        let config = scout_config(file, info, k, c, at, all)?
+        let b = "blk.$at.nextn"
+        let own_norm = true
+        let last_norm: Option<Norm> = if arch == "qwen4exp" { .None } else { .Some(if arch == "nemotron_h_moe" {
+            if !k.has(file, "attention.layer_norm_epsilon") { fail .MissingKey }
+            Norm { centers: true, eps: k.float(file, "attention.layer_norm_epsilon", 0.0), ..read_norm(file, info, c, "$b.shared_head_norm", dim)? }
+        } else if arch == "bailingmoe3" { read_norm(file, info, c, "blk.$at.layer_output_norm", dim)? }
+            else if gguf.find_tensor(file, info, "$b.shared_head_norm.weight").is_some() { read_norm(file, info, c, "$b.shared_head_norm", dim)? }
+            else if arch == "mellum" { fail .MissingTensor }
+            else if arch == "mimo2" && gguf.find_tensor(file, info, "blk.$at.layer_output_norm.weight").is_some() { read_norm(file, info, c, "blk.$at.layer_output_norm", dim)? }
+            else if gguf.find_tensor(file, info, "output_norm.weight").is_some() { read_norm(file, info, c, "output_norm", dim)? }
+            else {
+                own_norm = false
+                target.output_norm ?? fail .MissingTensor
+            }) }
+        // llama.cpp ignores what else the files of these have.
+        let may_own = arch != "mellum" && arch != "bailingmoe3" && arch != "qwen4exp"
+        let own_words = "$b.embed_tokens.weight"
+        let own_last = "$b.shared_head_head.weight"
+        let model = if c.press is .Some(p) { lone_press(file, info, k, config, p, at, all)? } else { lone_layer(file, info, config)? }
+        for l in 0..model.layers.len() { folds.turn(mut model.layers[l]) }
+        all_scouts.push(Scout {
+            words: if may_own && gguf.find_tensor(file, info, own_words).is_some() { Lent { by: llama.blood.weights.matrix(file, info, own_words, dim, vocab)?, own: true } } else { words },
+            word_norm: read_norm(file, info, c, "$b.enorm", dim)?,
+            state_norm: if arch == "qwen4exp" { read_stream_norm(file, info, c, "$b.hnorm.weight", c.shows_streams)? } else { read_norm(file, info, c, "$b.hnorm", dim)? },
+            join: llama.blood.weights.matrix(file, info, "$b.eh_proj.weight", 2 * dim, dim)?,
+            last: if may_own && gguf.find_tensor(file, info, own_last).is_some() { Lent { by: llama.blood.weights.matrix(file, info, own_last, dim, vocab)?, own: true } } else { last },
+            last_norm, own_norm,
+            model,
+        })
+    }
+    Draft {
+        kind: .Scouts(all_scouts), dim, wide: dim * c.shows_streams, vocab, reads: [c.layers], words, last,
+        last_norm: gguf.Span { offset: 0, len: 0 }, names: [], eps: c.eps, normed: c.shows == .Some(true),
+    }
+}
+
+/// A model that has nothing but one layer.
+fn lone_layer(file: [u8], info: gguf.Info, config: Config) -> Model fails { ModelError } {
+    let m = lone_model(config)
+    m.layers.push(read_layer(file, info, config, 0)?)
+    m
+}
+
+/// That without the layer.
+fn lone_model(config: Config) -> Model {
+    Model {
+        config: config.clone(), id: std.sync.next_unique_id(), layers: [],
+        embedding: llama.blood.weights.NOTHING, output: llama.blood.weights.NOTHING,
+        head: .None, talk: .None, voice: .None, ink: .None, pressed: .None, values: .None, first_low: [], offsets: [], front: .None, last_score: .None,
+        mute: 0, extras: .None, strands: .None, positions: .None, embedding_norm: .None, embedding_bias: .None, embedding_scales: .None,
+        output_norm: .None, output_bias: .None, refiner: Refiner { steps: [] },
+    }
+}
+
+/// The same for DeepSeek 4, whose last layers see every token of the window on its own.
+fn lone_press(file: [u8], info: gguf.Info, k: Keys, given: Config, of: Press, at: u64, all: u64) -> Model fails { ModelError } {
+    let config = given.clone()
+    config.sizes[0].block = 0
+    // llama.cpp crashes with either.
+    if at < of.hashed || k.numbers(file, "attention.compress_ratios", all)?[at] != 0 { fail .Unsupported }
+    let p = Press { ratios: [0], hashed: 0, limits: [of.limits[at]], shared_limits: [of.shared_limits[at]], ..of.clone() }
+    let tight = Tight { other_leaning: [], ..read_tight(file, info, config, p, 0, at)? }
+    let m = lone_model(config)
+    m.pressed = .Some(Pressed { layers: [tight], head: .Some(read_streams(file, info, "output_hc", STREAMS, config.dim, STREAMS, 1)?), grams: .None })
+    m.config.press = .Some(p)
+    m
+}
+
+/// What the layers made of the last token.
+fn Session.last_vector(s: Session, dim: u64) -> Vec<f32> {
+    let g: view Group = s.groups[s.groups.len() - 1]
+    g.x[(g.count - 1) * dim..g.count * dim].to_vec()
+}
+
+/// Room for what each layer keeps of a text of `ctx` tokens.
+fn scout_runs(all: Vec<Scout>, ctx: u64) -> Vec<Session> {
+    let runs: Vec<Session> = []
+    for w in all {
+        let s = Session.new(w.model.config, ctx)
+        s.stay_on_cpu()
+        s.tap([1])
+        runs.push(s)
+    }
+    runs
+}
+
+/// What the layer reads for `tokens`, of which each has a state in `states`.
+fn Scout.mix(w: Scout, d: Draft, own: [u8], target: [u8], tokens: [u32], states: [f32]) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
+    let c: view Config = w.model.config
+    let known = states.to_vec()
+    normalize_all(mut known, own, .Some(w.state_norm), c, d.dim)
+    let both: Vec<f32> = Vec.with_capacity(2 * known.len())
+    let (word, streams) = (zeros(d.dim), d.wide / d.dim)
+    let file = w.words.file(own, target)
+    for i in 0..tokens.len() {
+        w.words.by.read(file, tokens[i].to_u64(), mut word)
+        normalize_all(mut word, own, .Some(w.word_norm), c, d.dim)
+        for a in 0..streams {
+            for v in word { both.push(v) }
+            for v in known[(i * streams + a) * d.dim..(i * streams + a + 1) * d.dim] { both.push(v) }
+        }
+    }
+    // llama.cpp multiplies all streams of a token at once.
+    times(own, w.join, both, tokens.len() * streams, streams > 1)
+}
+
+/// Lets every layer read `tokens`. `taken` has the target's last states for them.
+fn follow_all(all: Vec<Scout>, d: Draft, own: [u8], target: [u8], mut g: Guesses, tokens: [u32], taken: [f32]) -> ()
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
+    if tokens.is_empty() { return }
+    // The state before the first token is all zeros. After `Guesses.cut`, the first of these was read before.
+    let skip: u64 = if g.state.is_empty() && g.runs[0].pos > g.pos { 1 } else { 0 }
+    if skip == 0 && g.state.is_empty() && g.pos != 0 { fail .BadShape }
+    if tokens.len() > skip {
+        let states: Vec<f32> = if skip == 1 { [] } else if g.state.is_empty() { zeros(d.wide) } else { g.state.clone() }
+        for v in taken[..(tokens.len() - 1) * d.wide] { states.push(v) }
+        for h in 0..all.len() { all[h].model.feed_vectors(own, mut g.runs[h], all[h].mix(d, own, target, tokens[skip..], states))? }
+    }
+    g.state = taken[(tokens.len() - 1) * d.wide..].to_vec()
+    g.pos += tokens.len()
+}
+
+/// Guesses up to `count` tokens after `last`. With several layers, each makes one guess, for which it reads all those before.
+fn guess_ahead(all: Vec<Scout>, d: Draft, own: [u8], target: [u8], mut g: Guesses, last: u32, count: u64) -> Vec<u32>
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
+    let guesses: Vec<u32> = []
+    let many = all.len() > 1
+    let count = if many { std.num.min(count, all.len()) } else { count }
+    // What is read here is taken back, so it mustn't replace anything.
+    for r in g.runs { count = std.num.min(count, r.at_once(count)) }
+    if count > g.ctx - g.pos { fail .ContextFull }
+    let tokens = [last].to_vec()
+    let states = g.state.clone()
+    for i in 0..count {
+        let h = if many { i } else { 0 }
+        let w: view Scout = all[h]
+        w.model.feed_vectors(own, mut g.runs[h], w.mix(d, own, target, tokens, states))?
+        let raw = g.runs[h].taken[g.runs[h].taken.len() - d.wide..].to_vec()
+        let normed = if d.wide == d.dim { raw.clone() } else { g.runs[h].last_vector(d.dim) }
+        normalize_all(mut normed, if w.own_norm { own } else { target }, w.last_norm, w.model.config, d.dim)
+        let logits = times(w.last.file(own, target), w.last.by, normed, 1, false)
+        scale(mut logits, w.model.config.logit_scale)
+        let next = if d.normed { normed } else { raw }
+        let best: u64 = 0
+        for t in 1..logits.len() { if logits[t] > logits[best] { best = t } }
+        guesses.push(best.to_u32())
+        for v in logits { g.logits.push(v) }
+        for v in next { g.states.push(v) }
+        if many { g.runs[h].take_back(g.pos) } else {
+            tokens.clear()
+            states.clear()
+        }
+        tokens.push(best.to_u32())
+        for v in next { states.push(v) }
+    }
+    if !many { g.runs[0].take_back(g.pos) }
+    guesses
+}

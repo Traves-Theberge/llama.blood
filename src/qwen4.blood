@@ -87,7 +87,7 @@ fn read_low(file: [u8], info: gguf.Info, c: Config, h: Hyper, name: str, writes:
 fn read_lows(file: [u8], info: gguf.Info, c: Config, h: Hyper, l: u64, last: bool) -> Lows fails { ModelError } {
     Lows {
         parts: [read_low(file, info, c, h, "blk.$l.hc_attn", true)?, read_low(file, info, c, h, "blk.$l.hc_ffn", true)?],
-        head: if last { .Some(read_low(file, info, c, h, "output_hc", false)?) } else { .None },
+        head: if last { .Some(read_low(file, info, c, h, if c.reads_streams { "blk.$l.nextn.hc_head" } else { "output_hc" }, false)?) } else { .None },
     }
 }
 
@@ -149,8 +149,8 @@ fn Group.mix_low(
             for a in 0..s {
                 let from = (i * s + a) * dim + d
                 let gate = open_by(gates[from])
-                // llama.cpp does the last mixture in separate steps.
-                if last {
+                // llama.cpp does the last mixture in separate steps, unless it is that of a layer that guesses.
+                if last && !c.reads_streams {
                     let part = level[from] * gate
                     sum = if a == 0 { part } else { sum + part }
                 } else { sum = std.f32.fma(level[from], gate, sum) }
@@ -223,9 +223,13 @@ fn recall_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Recall
             n += 1
         }
     }
-    for j in 0..reach * wide { carried.state[before + j] = past[n * wide + j] }
     let short = g.longest - 1
-    for j in 0..short { carried.state[before + reach * wide + j] = line[line.len() - short + j] }
+    // After each token, and what the last one leaves stays.
+    for i in (if carried.log.is_empty() { n - 1 } else { 0 })..n {
+        for j in 0..reach * wide { carried.state[before + j] = past[(i + 1) * wide + j] }
+        for j in 0..short { carried.state[before + reach * wide + j] = line[line.len() - n + i + 1 - short + j] }
+        carried.note(i, before, carried.state.len())
+    }
 }
 
 /// Reads the sizes of the index for blocks of tokens, if any layer uses it.

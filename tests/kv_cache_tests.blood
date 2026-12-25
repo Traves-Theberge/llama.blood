@@ -44,6 +44,14 @@ test "Llama with biases, head sizes and rope scaling" {
     }
 }
 
+test "matrices with a scale, and matrices that were turned before they were rounded" {
+    provide { std.sys.Host, llama.blood.backend.SingleThread } {
+        for name in [
+            "llama-scaled", "llama-scaled-last", "llama-scaled-nvfp4", "llama-e4m3", "qwen2moe-scaled", "bitnet-scaled", "llama-folded", "llama-folded-tied", "llama-folded-q1_0", "qwen3moe-folded", "qwen3next-folded", "qwen35-ahead-folded",
+        ] { arch(name)? }
+    }
+}
+
 test "Qwen" {
     provide { std.sys.Host, llama.blood.backend.SingleThread } { for name in ["qwen2", "qwen2-yarn", "qwen3"] { arch(name)? } }
 }
@@ -100,7 +108,7 @@ test "models with experts in some of their layers" {
 
 test "models with experts that decide in other ways" {
     provide { std.sys.Host, llama.blood.backend.SingleThread } {
-        for name in ["afmoe", "afmoe-plain", "grok", "grok-2", "cohere2moe", "cohere2moe-joined", "smallthinker", "smallthinker-plain"] { arch(name)? }
+        for name in ["afmoe", "afmoe-plain", "grok", "grok-2", "grok-part", "grok-none", "grok-linear", "cohere2moe", "cohere2moe-joined", "smallthinker", "smallthinker-plain"] { arch(name)? }
     }
 }
 
@@ -170,7 +178,7 @@ test "Mamba, Mamba 2 and models that have such layers beside attention" {
 
 test "Nemotron-H, PLaMo 2 and LFM2" {
     provide { std.sys.Host, llama.blood.backend.SingleThread } {
-        for name in ["nemotron-h", "nemotron-h-moe", "nemotron-h-narrow", "plamo2", "plamo2-wide", "lfm2", "lfm2-window", "lfm2moe"] { arch(name)? }
+        for name in ["nemotron-h", "nemotron-h-moe", "nemotron-h-narrow", "nemotron-h-puzzle", "nemotron-h-uneven", "plamo2", "plamo2-wide", "lfm2", "lfm2-window", "lfm2moe"] { arch(name)? }
     }
 }
 

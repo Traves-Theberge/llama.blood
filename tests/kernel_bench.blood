@@ -55,7 +55,7 @@ fn run_matrix(mut b: std.perf.Bencher, kind: u32, row_bytes: u64) -> u64 {
     let scratch: Vec<llama.blood.quant.Activations> = []
     let m = llama.blood.weights.Matrix {
         kind: kind.black_box(), span: gguf.Span { offset: 0, len: file.len() },
-        interleaved: llama.blood.quant.is_interleaved(kind, 768), batched: false, stride: row_bytes,
+        interleaved: llama.blood.quant.is_interleaved(kind, 768), batched: false, stride: row_bytes, scale: 0, of: 1, fold: llama.blood.weights.FLAT,
     }
     while b.step() { llama.blood.backend.multiply(mut out, mut scratch, file, m, x, 32) }
     out[0].to_bits().to_u64()

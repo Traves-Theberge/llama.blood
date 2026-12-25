@@ -49,7 +49,7 @@ fn Group.end_route(
         for i in 0..n { llama.blood.backend.normalize_in_place(mut seen.slice_mut(i * c.dim, (i + 1) * c.dim), c.ones[0..c.dim * 4], c.eps) }
         resize(mut g.mixture.odds, n * c.experts)
         multiply(mut g.mixture.odds, mut g.scratch, experts.router, seen, n)
-        choose_experts(c, experts.leaning, mut g.mixture.odds, mut g.mixture.picks, mut g.mixture.weights)
+        choose_experts(c, experts.count, experts.used, experts.leaning, mut g.mixture.odds, mut g.mixture.picks, mut g.mixture.weights)
         g.mix(file, experts, c, c.experts, experts.hidden, multiply)
     }
     g.past.push(g.projected.clone())

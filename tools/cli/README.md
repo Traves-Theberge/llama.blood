@@ -25,8 +25,40 @@ The reply goes to stdout, errors to stderr. `--help` lists every option.
 | Image or audio input | `--mmproj mmproj.gguf --image photo.jpg`, or `--audio speech.wav` |
 | NVIDIA GPU | `--gpu-layers 99` |
 | CPU threads (default: half of the CPUs) | `-t 8` |
+| Guess ahead from repeats in the text | `--spec-type ngram-simple` |
+| Guess ahead with a draft model | `--model-draft small.gguf` |
 | Context size | `-c 4096` |
 | Continue when the context is full | `--context-shift` |
+
+## Guessing ahead
+
+With `--spec-type` or `--model-draft`, the program guesses several tokens and lets the model check them at once (speculative decoding). The text stays the same, down to the last bit of every logit, also with a seed. Only the time changes, and wrong guesses cost some.
+
+- **`--spec-type ngram-simple`** needs no second model. It guesses what followed the same words earlier, so it helps when a reply repeats parts of the prompt, as in edited code or quotes. `--spec-ngram-simple-size-n` (12) sets how many tokens must match, and `--spec-ngram-simple-size-m` (48) the most to guess.
+- **Four more ways to guess from repeats** work like llama.cpp's and make the same guesses:
+
+| `--spec-type` | Guesses | Options |
+| :--- | :--- | :--- |
+| `ngram-map-k` | what followed the same tokens earlier, and only as much of it as was right the last time | `--spec-ngram-map-k-size-n` (12 tokens must match), `-size-m` (at most 48) |
+| `ngram-map-k4v` | the same, but only what came up at least twice as often as everything else there | `--spec-ngram-map-k4v-size-n` (12), `-size-m` (48), `-min-hits` (1) |
+| `ngram-mod` | token by token from a table of 16 MiB, which remembers earlier texts too | `--spec-ngram-mod-n-match` (24), `-n-min` (48), `-n-max` (64) |
+| `ngram-cache` | up to 8 tokens, from counts of what followed the last 1 to 4 tokens | the [server](../server/README.md) can keep the counts in a file |
+
+- **Several at once**, such as `--spec-type ngram-mod,draft-mtp`: each is asked in the order above until one has a guess, and the model for guesses comes last.
+- **`--model-draft FILE`** takes a smaller model with the same vocabulary, or one made for the main model: EAGLE-3, Gemma 4 Assistant or DFlash. `--spec-draft-n-max` (3) sets the most to guess. The second model runs on the CPU, and with one of those three, so does the main model.
+- **`--spec-type draft-mtp`** uses the last layers of the model itself, if its file has some for that (multi-token prediction). [Which architectures](../../docs/MODELS.md#limits). `--spec-draft-n-max` sets the most to guess, and the model runs on the CPU. How much faster it makes a full-size model hasn't been measured.
+
+How much it helps depends on the model, the text and the threads. Time for 200 tokens, against no guessing (medians of 8 pairs, AMD Ryzen AI 7 350):
+
+| Main model | Guesses from | 8 threads | 1 thread |
+| :--- | :--- | :--- | :--- |
+| stories110M Q8_0 | stories15M Q8_0 | 1.40 times as fast | 1.04 |
+| Qwen3 0.6B Q8_0, repeating code | `ngram-simple`, 4 tokens must match | 1.09 | 1.02 |
+| Llama 3.2 1B Q4_K_M, repeating code | `ngram-simple`, 4 tokens must match | 1.05 | 0.96 |
+
+So use it with several threads, and try it on your own text first.
+
+At the end, it tells on stderr how many guesses were right. `inkling2` and T5 models don't guess.
 
 ## Sampling
 

@@ -56,6 +56,8 @@ struct Options {
     metrics: bool,
     /// The directory for saved conversations, or empty.
     slot_files: str,
+    /// File for the counts of --lookup-cache-dynamic, if they are in use.
+    counts: str,
 }
 
 /// A request in progress, and the part of its stream that has not been sent.
@@ -140,13 +142,13 @@ fn Desk.end(d: Desk, id: u64, started: bool) {
 fn Desk.wanted(d: Desk, id: u64) -> bool { d.calls.with({ mut c => !c.stopping && c.find(id).is_some() }) }
 
 /// The reply to `GET /slots`. With `needs_room` it's an error that all of them are busy.
-fn Desk.show_slots(d: Desk, ctx: u64, needs_room: bool) -> http.Response {
+fn Desk.show_slots(d: Desk, ctx: u64, guesses: bool, needs_room: bool) -> http.Response {
     let (idle, text) = d.seats.with({ mut seats =>
         let idle = false
         let all: Vec<str> = []
         for s in seats {
             if !s.busy { idle = true }
-            all.push(s.json(ctx))
+            all.push(s.json(ctx, guesses))
         }
         (idle, "[${std.text.join(all, ",")}]")
     })
@@ -278,7 +280,8 @@ needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fai
                 seats[slots[i].id].leave(held)
                 ending
             })
-            c.desk.metrics.with({ mut m => m.add(reached, i == 0, busy) })
+            let depths = slots[i].take_depths()
+            c.desk.metrics.with({ mut m => m.add(reached, i == 0, busy, depths) })
         }
         c.desk.rack.with({ mut rack => rack.give(std.mem.take(mut slots)) })
         let _ = c.desk.room.try_send(true)
@@ -561,7 +564,7 @@ layer Site(e: llama.blood.server.Engine, d: Desk, slots: u64, max_body: u64, met
             HEALTH | HEALTH_V1 => json(200, "{\"status\":\"ok\"}"),
             MODELS | MODELS_V1 => json(200, e.models_json(now())),
             PROPS => json(200, e.props_json(slots, metrics)),
-            SLOTS => d.show_slots(e.ctx, !query_value(req.query(), "fail_on_no_slot").is_empty()),
+            SLOTS => d.show_slots(e.ctx, e.guess_kind() != "none", !query_value(req.query(), "fail_on_no_slot").is_empty()),
             ADAPTERS => json(200, "[]"),
             NO_STREAM => refuse(llama.blood.server.invalid("Missing conversation id in path")),
             METRICS => if metrics { d.show_metrics() } else { refuse(llama.blood.server.unsupported_page("/metrics")) },
@@ -602,6 +605,11 @@ fn serve(
     let desk = Desk.new(e, o)
     defer desk.release()
     run_tasks(e, o, move server, handle, signals, desk, pool)?
+    if !o.counts.is_empty() && e.guessing.choice is .Some(c) {
+        let counts = c.earlier.clone()
+        desk.rack.with({ mut rack => rack.recall(mut counts) })
+        std.sys.Fs.write(o.counts, counts.to_bytes())?
+    }
 }
 
 fn run_tasks(

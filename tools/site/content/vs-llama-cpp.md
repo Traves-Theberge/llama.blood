@@ -17,8 +17,8 @@
 | **Architectures** | {{count}} | 178, in the version we compare with |
 | **Images and audio** | A few models | Many models |
 | **Server** | OpenAI, Anthropic and llama.cpp APIs | OpenAI, Anthropic and its own APIs, and a chat app |
-| **Generation speed** | About the same on the CPU | About the same on the CPU |
-| **Prompt speed** | Usually slower | Usually faster |
+| **Generation speed** | Close, on the CPU | Often a little faster |
+| **Prompt speed** | Slower | 1.2 to 1.8 times as fast |
 | **License** | MIT | MIT |
 
 The speeds are from [our benchmarks](../../../docs/PERFORMANCE.md) with small models on one laptop. Yours may differ.

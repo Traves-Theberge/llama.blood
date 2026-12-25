@@ -103,11 +103,63 @@ pub struct Carried {
     /// What the convolution still has to read, for each token in turn.
     recent: Vec<f32>,
     state: Vec<f32>,
+    /// Both of them after each token of the last batch, if it had room for that. See `Session.take_back`.
+    log: Vec<f32>,
+    /// If `recent` has a row of so many numbers for each of the last tokens, which takes the place of the oldest one, `log` has the row that
+    /// was there before, and then `state`. Otherwise 0.
+    row: u64,
 }
 
 fn Carried.clear(mut c: Carried) {
     for v in mut c.recent { v = 0.0 }
     for v in mut c.state { v = 0.0 }
+}
+
+fn Carried.without_log(c: Carried) -> Carried { Carried { recent: c.recent.clone(), state: c.state.clone(), log: [], row: c.row } }
+
+/// Makes room to note what a batch of `n` tokens leaves after each.
+fn Carried.open_log(mut c: Carried, n: u64) { resize(mut c.log, n * c.noted()) }
+
+/// How many numbers `log` has for each token.
+fn Carried.noted(c: Carried) -> u64 { if c.row != 0 { c.row + c.state.len() } else { c.values() } }
+
+/// Notes row `at` of `recent` before token `i` takes its place.
+fn Carried.note_row(mut c: Carried, i: u64, at: u64) {
+    if c.log.is_empty() { return }
+    let to = i * c.noted()
+    for j in 0..c.row { c.log[to + j] = c.recent[at * c.row + j] }
+}
+
+/// Notes numbers `from..to` of the state as they are after token `i` of the batch.
+fn Carried.note(mut c: Carried, i: u64, from: u64, to: u64) {
+    if c.log.is_empty() { return }
+    let at = i * c.noted() + (if c.row != 0 { c.row } else { c.recent.len() })
+    for j in from..to { c.log[at + j] = c.state[j] }
+}
+
+/// Notes what the convolution still has to read after token `i`.
+fn Carried.note_recent(mut c: Carried, i: u64, recent: [f32]) {
+    if c.log.is_empty() { return }
+    let at = i * c.values()
+    for j in 0..recent.len() { c.log[at + j] = recent[j] }
+}
+
+/// Goes back to what was noted after token `i` of the batch. `pos` tokens were read until its end.
+fn Carried.go_back(mut c: Carried, i: u64, pos: u64) {
+    if c.row != 0 {
+        let (each, room) = (c.noted(), c.recent.len() / c.row)
+        let n = c.log.len() / each
+        for back in 0..n - 1 - i {
+            let to = (pos - 1 - back) % room * c.row
+            let from = (n - 1 - back) * each
+            for j in 0..c.row { c.recent[to + j] = c.log[from + j] }
+        }
+        for j in 0..c.state.len() { c.state[j] = c.log[i * each + c.row + j] }
+        return
+    }
+    let (at, before) = (i * c.values(), c.recent.len())
+    for j in 0..before { c.recent[j] = c.log[at + j] }
+    for j in 0..c.state.len() { c.state[j] = c.log[at + before + j] }
 }
 
 pub fn Carried.values(c: Carried) -> u64 { c.recent.len() + c.state.len() }
@@ -311,6 +363,7 @@ fn blend_batch(mut groups: [Group], mut carried: Carried, w: Scanner, s: Scan) {
         }
     }
     for i in 0..before { carried.recent[i] = lines[n * size + i] }
+    for i in 0..n { carried.note_recent(i, lines[(i + 1) * size..(i + 1) * size + before]) }
     let made = convolve(lines, n, w, s)
     for g in mut groups {
         let out: Vec<f32> = Vec.with_capacity(g.count * size)
@@ -365,6 +418,7 @@ needs { llama.blood.backend.ComputeBackend } {
         }
     }
     for i in 0..before { carried.recent[i] = lines[n * wide + i] }
+    for i in 0..n { carried.note_recent(i, lines[(i + 1) * wide..(i + 1) * wide + before]) }
     let x = convolve(lines, n, w, s)
     let ones = Vec.filled(std.num.max(wide, s.inner), 1.0f32)
     for i in 0..n { llama.blood.backend.gate_silu(mut x.slice_mut(i * wide, (i + 1) * wide), ones[0..wide]) }
@@ -423,6 +477,7 @@ needs { llama.blood.backend.ComputeBackend } {
                 out[i * s.inner + d] = y + value * w.pass[h]
             }
         }
+        carried.note(i, 0, carried.state.len())
         // ggml rounds the last few values of each vector differently, and here every head has a vector.
         let part = if s.kind == .Mamba { s.inner } else { size }
         for p in 0..s.inner / part {

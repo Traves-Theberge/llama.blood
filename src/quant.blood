@@ -14,9 +14,10 @@ pub const Q8_0: u32 = 8
 pub const Q4_K: u32 = 12
 pub const Q6_K: u32 = 14
 pub const BF16: u32 = 30
+pub const F8_E4M3: u32 = 43
 
 pub fn is_supported(kind: u32) -> bool {
-    kind == F32 || kind == F16 || kind == Q4_0 || kind == Q5_0 || kind == Q8_0 || kind == Q4_K || kind == Q6_K || kind == BF16
+    kind == F32 || kind == F16 || kind == Q4_0 || kind == Q5_0 || kind == Q8_0 || kind == Q4_K || kind == Q6_K || kind == BF16 || kind == F8_E4M3
         || llama.blood.blocks.layout(kind).is_some()
 }
 
@@ -76,7 +77,7 @@ pub fn Activations.set_many(mut a: Activations, kind: u32, x: [f32], count: u64)
     a.scale.clear()
     a.sums.clear()
     a.totals.clear()
-    if kind == F32 || kind == F16 {
+    if kind == F32 || kind == F16 || kind == F8_E4M3 {
         a.exact.reserve(x.len())
         for v in x { a.exact.push(v) }
         return
@@ -91,7 +92,7 @@ pub fn Activations.set_many(mut a: Activations, kind: u32, x: [f32], count: u64)
         for _v in x { a.q.push(0) }
     }
     let small = kind == Q4_0 || kind == Q5_0 || kind == Q8_0
-        || (if llama.blood.blocks.layout(kind) is .Some((values, _)) { values == 32 } else { false })
+        || (if llama.blood.blocks.layout(kind) is .Some((values, _)) { values < 256 } else { false })
     let size: u64 = if small { 32 } else { 256 }
     let cols = x.len() / count
     for b in 0..cols / size {
@@ -195,11 +196,15 @@ pub fn Activations.dot_many(a: Activations, kind: u32, interleaved: bool, row: [
 /// calls inside a kernel's innermost loop would double its time.
 fn Activations.dots_of<W: Width>(a: Activations, kind: u32, interleaved: bool, row: [u8], width: W) -> [f32; 4] {
     let n = width.vectors()
-    if kind == F32 || kind == F16 || kind == BF16 {
+    if kind == F32 || kind == F16 || kind == BF16 || kind == F8_E4M3 {
         let out: [f32; 4] = [0.0; 4]
         let len = a.exact.len() / n
         if kind == BF16 {
             for k in 0..n { out[k] = dot_bf16(row, a.exact[k * len..(k + 1) * len]) }
+            return out
+        }
+        if kind == F8_E4M3 {
+            for k in 0..n { out[k] = dot_e4m3(row, a.exact[k * len..(k + 1) * len]) }
             return out
         }
         if n == 1 {
@@ -220,7 +225,9 @@ fn Activations.dots_of<W: Width>(a: Activations, kind: u32, interleaved: bool, r
     if kind == Q4_0 { return if interleaved { a.dot_q4_0_interleaved(row, width) } else { a.dot_q4_0(row, width) } }
     if kind == Q4_K { return if interleaved { a.dot_q4_k_interleaved(row, width) } else { a.dot_q4_k(row, width) } }
     if kind == Q6_K { return a.dot_q6_k(row, width) }
-    if llama.blood.blocks.layout(kind) is .Some((values, bytes)) && values == 256 { return a.dot_blocks(kind, bytes, row, width) }
+    if llama.blood.blocks.layout(kind) is .Some((values, bytes)) && values != 32 {
+        return if values == 256 { a.dot_blocks(kind, bytes, row, width) } else { a.dot_middle_blocks(kind, values / 32, bytes, row, width) }
+    }
     a.dot_small_blocks(kind, interleaved, row, width)
 }
 
@@ -340,6 +347,43 @@ fn Activations.dot_small_blocks<W: Width>(a: Activations, kind: u32, interleaved
     out
 }
 
+/// The kernel for every format of `llama.blood.blocks` with 64 or 128 values per block, which are multiplied by `parts` blocks of 32.
+@inline(never)
+fn Activations.dot_middle_blocks<W: Width>(a: Activations, kind: u32, parts: u64, bytes: u64, row: [u8], width: W) -> [f32; 4] {
+    let n = width.vectors()
+    let even: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    let odd: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    let block = llama.blood.blocks.Block.new()
+    for b in 0..a.scale.len() / n / parts {
+        block.unpack(kind, row[b * bytes..(b + 1) * bytes])
+        // Q1_0 has a sum for each block, which is then multiplied by the block's scale.
+        let whole: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+        for p in 0..parts {
+            let low = std.simd.i16x16.load_slice(block.v, p * 32)
+            let high = std.simd.i16x16.load_slice(block.v, p * 32 + 16)
+            for k in 0..n {
+                let at = (b * parts + p) * n + k
+                let sums = quads(low, high, a.q, at * 32).to_f32()
+                let scale = a.scale[at]
+                if kind == llama.blood.blocks.Q1_0 {
+                    whole[k] = if p == 0 { std.simd.f32x8.mul(std.simd.f32x8.splat(scale), sums) } else { llama.blood.fma.x8(std.simd.f32x8.splat(scale), sums, whole[k]) }
+                } else if kind == llama.blood.blocks.NVFP4 {
+                    // Each half of the 32 values has its own scale. The lanes are in the order of `quads`.
+                    let (s, t) = (block.parts[p * 2] * scale, block.parts[p * 2 + 1] * scale)
+                    even[k] = llama.blood.fma.x8(std.simd.f32x8.from_array([s, s, t, t, s, s, t, t]), sums, even[k])
+                } else if b % 2 == 0 {
+                    even[k] = llama.blood.fma.x8(std.simd.f32x8.splat(block.scale * scale), sums, even[k])
+                } else {
+                    odd[k] = llama.blood.fma.x8(std.simd.f32x8.splat(block.scale * scale), sums, odd[k])
+                }
+            }
+        }
+        if kind == llama.blood.blocks.Q1_0 { for k in 0..n { even[k] = llama.blood.fma.x8(std.simd.f32x8.splat(block.scale), whole[k], even[k]) } }
+    }
+    if kind == llama.blood.blocks.Q2_0 { for k in 0..n { even[k] = std.simd.f32x8.add(even[k], odd[k]) } }
+    totals_of(even, width)
+}
+
 /// The nearest number with 16 fewer bits, or the even one of two.
 @overflow(wrap)
 pub fn to_bf16(x: f32) -> f32 {
@@ -367,6 +411,25 @@ fn dot_bf16(row: [u8], x: [f32]) -> f32 {
     let total = llama.blood.mathf.sum8(std.simd.f32x8.to_array(sums)).to_f64()
     for j in whole..x.len() { total += (bf16_le(row, j * 2) * x[j]).to_f64() }
     total.to_f32()
+}
+
+/// Dot product of a row of 8-bit floats with a vector.
+@inline(never)
+fn dot_e4m3(row: [u8], x: [f32]) -> f32 {
+    let s: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    let whole = x.len() / 32 * 32
+    let i: u64 = 0
+    while i < whole {
+        for j in 0..4u64 {
+            let w: [f32; 8] = [0.0; 8]
+            for l in 0..8u64 { w[l] = llama.blood.blocks.from_e4m3(row[i + j * 8 + l]) }
+            s[j] = llama.blood.fma.x8(std.simd.f32x8.load_slice(w, 0), std.simd.f32x8.load_slice(x, i + j * 8), s[j])
+        }
+        i += 32
+    }
+    let total = sum_vectors(s[0], s[1], s[2], s[3])
+    for j in whole..x.len() { total = std.f32.fma(llama.blood.blocks.from_e4m3(row[j]), x[j], total) }
+    total
 }
 
 @inline(always)
@@ -730,6 +793,8 @@ pub fn decode_row(kind: u32, row: [u8], mut out: [f32]) {
         for i in 0..n { out[i] = f16_le(row, i * 2) }
     } else if kind == BF16 {
         for i in 0..n { out[i] = bf16_le(row, i * 2) }
+    } else if kind == F8_E4M3 {
+        for i in 0..n { out[i] = llama.blood.blocks.from_e4m3(row[i]) }
     } else if llama.blood.blocks.layout(kind).is_some() {
         llama.blood.blocks.decode_row(kind, row, mut out)
     } else if kind == Q8_0 {

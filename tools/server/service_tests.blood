@@ -27,7 +27,7 @@ const SHORT: str = r#"{"messages":[{"role":"user","content":"hi"}],"temperature"
 enum Script { Golden, Answers, Texts, Limits, Leaving, Slowness, Queue, Several, Files, Counts, Vectors, Ranks }
 
 fn options() -> llama_blood_server.Options {
-    llama_blood_server.Options { port: 0, slots: 1, queue: 4, timeout_ns: 60 * llama_blood_server.SECOND, max_body: 100000, room: .Bytes(1048576), likeness: 0.1, metrics: true, slot_files: "" }
+    llama_blood_server.Options { port: 0, slots: 1, queue: 4, timeout_ns: 60 * llama_blood_server.SECOND, max_body: 100000, room: .Bytes(1048576), likeness: 0.1, metrics: true, slot_files: "", counts: "" }
 }
 
 fn pause(ms: u64) {
@@ -38,7 +38,10 @@ fn pause(ms: u64) {
 
 fn engine(name: str, ctx: u64) -> llama.blood.server.Engine
 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, llama.blood.server.EngineError } {
-    llama.blood.server.Engine.load(llama.blood.testing_tests.model(name)?, name, ctx, false, llama.blood.server.ChatOptions.standard(), llama.blood.strftime.Moment.now())?
+    let e = llama.blood.server.Engine.load(llama.blood.testing_tests.model(name)?, name, ctx, false, llama.blood.server.ChatOptions.standard(), llama.blood.strftime.Moment.now())?
+    // The small model was trained with 128, which some replies here are too long for.
+    e.ctx = std.num.max(e.ctx, 256)
+    e
 }
 
 fn connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {

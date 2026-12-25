@@ -117,6 +117,9 @@ pub fn Config.carried(c: Config, s: Sizes) -> (u64, u64) {
     (0, 0)
 }
 
+/// See `Carried.row`.
+fn Config.carried_row(c: Config, s: Sizes) -> u64 { if c.press is .Some(p) { p.row(s.block, s.head_dim) } else { 0 } }
+
 /// Whether the model has layers that keep a state.
 pub fn Config.carries(c: Config) -> bool { c.scan.is_some() || c.echo.is_some() || c.delays || c.inkling.is_some() || c.press.is_some() }
 
@@ -276,8 +279,9 @@ needs { llama.blood.backend.ComputeBackend } {
     let gaps: Vec<f32> = Vec.with_capacity(x.len())
     for i in 0..x.len() { gaps.push((if i < dim { carried.recent[i] } else { x[i - dim] }) - x[i]) }
     for i in 0..dim { carried.recent[i] = x[(n - 1) * dim + i] }
+    for i in 0..n { carried.note_recent(i, x[i * dim..(i + 1) * dim]) }
     let out = match w {
-        .Times(t) => if e.sixth() { t.mix_sixth(mut carried.state, file, e, x, gaps, n, dim) } else { t.mix_seventh(mut carried.state, mut first, file, e, x, gaps, n, dim) },
+        .Times(t) => if e.sixth() { t.mix_sixth(mut carried, file, e, x, gaps, n, dim) } else { t.mix_seventh(mut carried, mut first, file, e, x, gaps, n, dim) },
         .Channels(k) => k.mix(file, e, x, gaps, n, dim),
     }
     for g in mut groups {
@@ -314,7 +318,7 @@ fn Times.level(w: Times, mut x: [f32], size: u64) {
     for i in 0..x.len() { x[i] = x[i] * w.norm[i % dim] + w.norm_bias[i % dim] }
 }
 
-fn Times.mix_sixth(w: Times, mut state: Vec<f32>, file: [u8], e: Echo, x: [f32], gaps: [f32], n: u64, dim: u64) -> Vec<f32>
+fn Times.mix_sixth(w: Times, mut carried: Carried, file: [u8], e: Echo, x: [f32], gaps: [f32], n: u64, dim: u64) -> Vec<f32>
 needs { llama.blood.backend.ComputeBackend } {
     let qwen = e.edition == .SixthQwen
     let rank = e.ranks[0]
@@ -354,10 +358,11 @@ needs { llama.blood.backend.ComputeBackend } {
             for j in 0..e.size {
                 let from = (h * e.size + j) * e.size
                 let to = from + e.size
-                if qwen { learn_gated(mut state.slice_mut(from, to), mut out.slice_mut(at, at + e.size), values, k[at + j], r[at + j] * scale, fade[at + j]) }
-                else { learn_sixth(mut state.slice_mut(from, to), mut out.slice_mut(at, at + e.size), values, k[at + j], r[at + j], w.now[h * e.size + j], fade[at + j]) }
+                if qwen { learn_gated(mut carried.state.slice_mut(from, to), mut out.slice_mut(at, at + e.size), values, k[at + j], r[at + j] * scale, fade[at + j]) }
+                else { learn_sixth(mut carried.state.slice_mut(from, to), mut out.slice_mut(at, at + e.size), values, k[at + j], r[at + j], w.now[h * e.size + j], fade[at + j]) }
             }
         }
+        carried.note(i, 0, carried.state.len())
     }
     if qwen {
         judge_alone(mut gate)
@@ -398,7 +403,7 @@ fn learn_gated(mut state: [f32], mut out: [f32], values: [f32], key: f32, recept
 }
 
 fn Times.mix_seventh(
-    w: Times, mut state: Vec<f32>, mut first: Vec<f32>, file: [u8], e: Echo, x: [f32], gaps: [f32], n: u64, dim: u64,
+    w: Times, mut carried: Carried, mut first: Vec<f32>, file: [u8], e: Echo, x: [f32], gaps: [f32], n: u64, dim: u64,
 ) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
     let inputs: Vec<Vec<f32>> = []
     for p in 0..w.lerps.len() / dim { inputs.push(lerped(x, gaps, w.lerps[p * dim..(p + 1) * dim])) }
@@ -449,9 +454,10 @@ fn Times.mix_seventh(
             let (a, b) = (i * dim + h * e.size, i * dim + (h + 1) * e.size)
             for j in 0..e.size {
                 let from = (h * e.size + j) * e.size
-                out[a + j] = learn_seventh(mut state.slice_mut(from, from + e.size), r[a..b], fade[a..b], k[a..b], v[a + j], old[a..b], new[a..b])
+                out[a + j] = learn_seventh(mut carried.state.slice_mut(from, from + e.size), r[a..b], fade[a..b], k[a..b], v[a + j], old[a..b], new[a..b])
             }
         }
+        carried.note(i, 0, carried.state.len())
     }
     w.level(mut out, e.size)
     for i in 0..n * e.heads {

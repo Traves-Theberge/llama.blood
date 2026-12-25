@@ -8,8 +8,25 @@ What changed in `llama.blood`, newest first. There are no numbered releases yet,
 
 - A website, written by a Blood program from this repository's documentation: a landing page, a demo in the browser that can also show a malicious file being blocked, documentation, a search of the supported models, and comparisons with llama.cpp, Ollama and LM Studio. Its blood is simulated in Blood too: it runs from the top of every page around the text, down to a pool in the footer. Build it with `bash tools/site/build.sh`. It is at <https://traves-theberge.github.io/llama.blood/>.
 - A [getting started guide](docs/GETTING_STARTED.md) for Linux and Windows.
-- The last 3 architectures, so all 178 of llama.cpp's run: `eagle3`, `gemma4-assistant` and `dflash`, with DFlash 2, DSpark and LiliCorr. They are draft models, which guess the next tokens for another model. The command line and the server don't use them yet.
-- `draft-suite` in the parity harness, which compares the guesses of draft models with llama.cpp's.
+- The last 3 architectures, so all 178 of llama.cpp's run: `eagle3`, `gemma4-assistant` and `dflash`, with DFlash 2, DSpark and LiliCorr. They are draft models, which guess the next tokens for another model.
+- Speculative decoding: `--spec-type ngram-simple` and `--model-draft` guess several tokens at once, in the command line and the server. The text stays the same. The second model can also be an EAGLE-3, Gemma 4 Assistant or DFlash model made for the main one. The server reports guesses in `timings`, `/slots` and `/metrics`, like `llama-server`. `--spec-draft-n-max`, llama.cpp's name, replaces `--draft-max`, which was there for a few hours.
+- `--spec-type draft-mtp`: models of 18 architectures, all that llama.cpp can do it for, guess the next tokens with their own last layers (multi-token prediction), in the command line and the server. The guesses are llama.cpp's, bit for bit, and the text stays the same.
+- `--spec-type` also has `ngram-map-k`, `ngram-map-k4v`, `ngram-mod` and `ngram-cache`, which make the same guesses as in llama.cpp, and takes several types at once, separated by commas. The server reads and writes llama.cpp's files of counts with `--lookup-cache-static` and `--lookup-cache-dynamic`.
+- Models with recurrent layers, such as Mamba, RWKV and Qwen3.5, and DeepSeek 4 can guess ahead too.
+- The server remembers places in a conversation for models with recurrent layers, such as Mamba, RWKV and Qwen3.5, and goes back to one of them when a prompt differs. Before, it read the whole prompt again. As many tokens are kept as in `llama-server`; `--ctx-checkpoints` and `--checkpoint-min-step` set how many places there are.
+- Four more weight formats, so all that llama.cpp can run: `NVFP4`, `Q1_0`, `Q2_0` and `F8_E4M3`. They run on the CPU.
+- Matrices with a scale, also in `bitnet` files, and matrices that were turned with a Hadamard transform before they were rounded (`prism.hadamard`).
+- `grok` files that use YaRN only in part, and `nemotron_h_moe` files whose layers have different numbers of experts, such as Nemotron 3 Puzzle.
+- `draft-suite` in the parity harness, which compares the guesses of draft models with llama.cpp's, also for models that guess for themselves.
+
+### Changed
+
+- The benchmarks say that llama.cpp ran without flash attention, which isn't its default, and also compare with the default. That reads prompts 1.2 to 1.8 times as fast as `llama.blood`.
+- A request to the server gets at most the context that the model was trained with, like in `llama-server`, even if `--ctx` is higher.
+- Damaged model files can no longer ask for memory for attention heads and layers that they don't have.
+- The parity harness uses the YaRN settings of the file. `llama-cpp-python` replaced some of them with its own before.
+- Prompts of 5 to about 200 tokens are read faster on several threads, with the same bits: up to 2.3 times as fast on 8. Batches of up to 32 tokens used only one thread before.
+- Small models generate text faster on several threads, with the same bits: stories15M Q8_0 1.16 times as fast on 8, larger models about 1.03 to 1.05.
 
 ### Changed
 

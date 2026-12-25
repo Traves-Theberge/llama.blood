@@ -1,0 +1,84 @@
+/// Which ways to guess tokens someone chose, by llama.cpp's names for them.
+namespace llama.blood.ahead
+
+/// Sizes for each way that needs some.
+@derive(Copy)
+pub struct Sizes {
+    pub simple: Repeats,
+    pub map_k: llama.blood.ngrams.Lookup,
+    pub map_k4v: llama.blood.ngrams.Lookup,
+    pub chain: llama.blood.ngrams.Chain,
+}
+
+pub const SIZES: Sizes = Sizes { simple: REPEATS, map_k: llama.blood.ngrams.LOOKUP, map_k4v: llama.blood.ngrams.LOOKUP, chain: llama.blood.ngrams.CHAIN }
+
+/// Why the choice isn't possible, for whoever made it.
+pub struct BadChoice { pub why: str }
+
+pub struct Choice {
+    /// All names as given, and the one that needs a model, if there is one.
+    pub names: str,
+    pub draft: str,
+    priv on: Vec<str>,
+    priv sizes: Sizes,
+    priv secret: [u8; 16],
+    /// What `ngram-cache` starts with: counts of earlier texts, and of a large collection of texts.
+    pub earlier: llama.blood.ngrams.Counts,
+    pub fixed: llama.blood.ngrams.Counts,
+}
+
+/// `names` are separated by commas, and `none` turns off all of them. `secret` should be random.
+pub fn Choice.new(names: str, sizes: Sizes, secret: [u8; 16]) -> Choice fails { BadChoice } {
+    let (on, draft): (Vec<str>, str) = ([], "")
+    let start: u64 = 0
+    for i in 0..names.len() + 1 {
+        if i < names.len() && names.byte(i) != 0x2C { continue }
+        let name = names[start..i].clone()
+        start = i + 1
+        match name {
+            "none" => {
+                on.clear()
+                draft = ""
+                break
+            },
+            "ngram-simple" => check(name, sizes.simple.same, sizes.simple.most, 1)?,
+            "ngram-map-k" => check(name, sizes.map_k.same, sizes.map_k.most, sizes.map_k.hits)?,
+            "ngram-map-k4v" => check(name, sizes.map_k4v.same, sizes.map_k4v.most, sizes.map_k4v.hits)?,
+            "ngram-mod" => {
+                check(name, sizes.chain.same, 1, 1)?
+                if sizes.chain.most > 1024 || sizes.chain.least > 1024 { fail BadChoice { why: "the least and most tokens for ngram-mod must be from 0 to 1024" } }
+            },
+            "ngram-cache" => (),
+            _ => {
+                if !name.starts_with("draft-") {
+                    fail BadChoice { why: "--spec-type must be none, or any of ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache and a type that starts with draft-" }
+                }
+                if !draft.is_empty() && draft != name { fail BadChoice { why: "--spec-type can have only one type that starts with draft-" } }
+                draft = name.clone()
+            },
+        }
+        on.push(name)
+    }
+    let (earlier, fixed) = (llama.blood.ngrams.Counts.new(secret), llama.blood.ngrams.Counts.new(secret))
+    Choice { names: if on.is_empty() { "none" } else { names.clone() }, draft, on, sizes, secret, earlier, fixed }
+}
+
+fn check(name: str, same: u64, most: u64, hits: u64) -> () fails { BadChoice } {
+    if same == 0 || same > 1024 || most == 0 || most > 1024 { fail BadChoice { why: "the sizes for $name must be from 1 to 1024" } }
+    if hits == 0 || hits > 65535 { fail BadChoice { why: "the hits for $name must be from 1 to 65535" } }
+}
+
+pub fn Choice.has(c: Choice, name: str) -> bool {
+    for n in c.on { if n == name { return true } }
+    false
+}
+
+/// Puts everything chosen that needs no model before what `a` does.
+pub fn Choice.apply(c: Choice, mut a: Ahead) {
+    let ways = llama.blood.ngrams.Ways.none()
+    if c.has("ngram-map-k") { ways.keys.push(llama.blood.ngrams.Places.new(c.sizes.map_k, false)) }
+    if c.has("ngram-map-k4v") { ways.sequels.push(llama.blood.ngrams.Places.new(c.sizes.map_k4v, true)) }
+    if c.has("ngram-mod") { ways.chains.push(llama.blood.ngrams.Chains.new(c.sizes.chain)) }
+    if c.has("ngram-cache") { ways.memory.push(llama.blood.ngrams.Memory.new(c.earlier.clone(), c.fixed.clone(), c.secret)) }
+    a.first(if c.has("ngram-simple") { .Some(c.sizes.simple) } else { .None }, move ways)
+}

@@ -35,7 +35,7 @@ struct NetworkAt { gate: Option<Placed>, up: Placed, down: Placed, gate_bias: u6
 
 /// See `llama.blood.model.Experts`.
 @derive(Copy)
-struct ExpertsAt { router: Placed, gate: Placed, up: Placed, merged: bool, down: Placed, shared_router: Option<Placed>, norm: LevelAt, router_bias: u64, gate_bias: u64, up_bias: u64, down_bias: u64, shrink: Option<Placed>, grow: Option<Placed>, limit: f32 }
+struct ExpertsAt { count: u64, used: u64, hidden: u64, router: Placed, gate: Placed, up: Placed, merged: bool, down: Placed, shared_router: Option<Placed>, norm: LevelAt, router_bias: u64, gate_bias: u64, up_bias: u64, down_bias: u64, shrink: Option<Placed>, grow: Option<Placed>, limit: f32 }
 
 /// A copy of a session's cache, by layer.
 struct Mirror {
@@ -140,13 +140,13 @@ fn is_supported(c: llama.blood.model.Config, w: llama.blood.model.Layer) -> bool
 
 /// Whether there are programs for all of these matrices.
 fn can_multiply(all: [llama.blood.weights.Matrix]) -> bool {
-    for m in all { if llama.blood.ptx.block_size(m.kind).is_none() { return false } }
+    for m in all { if llama.blood.ptx.block_size(m.kind).is_none() || m.scale != 0 || m.fold.block != 0 { return false } }
     true
 }
 
 fn Board.place_vector(mut b: Board, file: [u8], span: Option<gguf.Span>) -> u64 needs { Accelerator } fails { GpuError } {
     let .Some(span) = span else { return 0 }
-    let m = llama.blood.weights.Matrix { span, kind: llama.blood.quant.F32, interleaved: false, batched: false, stride: span.len }
+    let m = llama.blood.weights.Matrix.plain(span, llama.blood.quant.F32, span.len)
     b.place(file, m, 1)?.numbers
 }
 
@@ -175,13 +175,13 @@ fn Board.place_any(mut b: Board, file: [u8], m: llama.blood.weights.Matrix, rows
     if m.span.len == 0 { NO_MATRIX } else { b.place(file, m, rows)? }
 }
 
-/// Copies `count` experts to the GPU, except what not all models have.
-fn Board.place_experts(mut b: Board, file: [u8], c: llama.blood.model.Config, e: llama.blood.model.Experts, count: u64, hidden: u64) -> ExpertsAt
+/// Copies experts to the GPU, except what not all models have.
+fn Board.place_experts(mut b: Board, file: [u8], c: llama.blood.model.Config, e: llama.blood.model.Experts) -> ExpertsAt
 needs { Accelerator } fails { GpuError } {
     // One matrix with both is placed once.
-    let rows = hidden * count * (if e.merged { 2 } else { 1 })
+    let (count, rows) = (e.count, e.hidden * e.count * (if e.merged { 2 } else { 1 }))
     ExpertsAt {
-        router: b.place_any(file, e.router, count)?, gate: b.place(file, e.gate, rows)?,
+        count, used: e.used, hidden: e.hidden, router: b.place_any(file, e.router, count)?, gate: b.place(file, e.gate, rows)?,
         up: b.place(file, e.up, rows)?, merged: e.merged, down: b.place(file, e.down, (if c.narrow == 0 { c.dim } else { c.narrow }) * count)?,
         shared_router: .None, shrink: .None, grow: .None, limit: e.limit,
         norm: b.place_norm(file, e.norm)?, router_bias: b.place_vector(file, e.router_bias)?,
@@ -209,10 +209,10 @@ fn Board.place_layer(mut b: Board, file: [u8], c: llama.blood.model.Config, w: l
         let grow: Option<Placed> = .None
         if e.shrink is .Some(m) { shrink = .Some(b.place(file, m, c.narrow)?) }
         if e.grow is .Some(m) { grow = .Some(b.place(file, m, c.dim)?) }
-        experts = .Some(ExpertsAt { shared_router, shrink, grow, ..b.place_experts(file, c, e, c.experts, c.expert_hidden)? })
+        experts = .Some(ExpertsAt { shared_router, shrink, grow, ..b.place_experts(file, c, e)? })
     }
     let helpers: Option<ExpertsAt> = .None
-    if w.helpers is .Some(e) { helpers = .Some(b.place_experts(file, c, e, c.experts / c.helped, c.helper_hidden)?) }
+    if w.helpers is .Some(e) { helpers = .Some(b.place_experts(file, c, e)?) }
     let attn_gate: Option<Placed> = .None
     if w.attn_gate is .Some(gate) { attn_gate = .Some(b.place(file, gate, gate.span.len / gate.stride)?) }
     let packer: Option<PackerAt> = .None
@@ -283,7 +283,7 @@ fn Board.settle(mut b: Board, file: [u8], m: llama.blood.model.Model, card: Card
         b.layers.push(at)
         b.leanings.push(if m.layers[l].experts is .Some(e) { e.leaning.clone() } else { [] })
     }
-    if b.layers.len() == c.layers && llama.blood.ptx.block_size(m.output.kind).is_some() {
+    if b.layers.len() == c.layers && can_multiply([m.output]) {
         let placed = try { (b.place_norm(file, m.output_norm)?, b.place(file, m.output, c.vocab)?) }
         if placed is .Ok(output) { b.output = .Some(output) }
     }
@@ -680,27 +680,27 @@ fn Board.consult(
         grid("share", c.dim, n, [e.shared, e.odds, n, c.dim])?
     }
     if !c.routes_early { b.product(e.odds, w.router, read, c.dim, n, d.rounded)? }
-    add(e.odds, w.router_bias, n * c.experts, c.experts)?
-    let odds: Vec<f32> = Vec.filled(n * c.experts, 0.0f32)
+    add(e.odds, w.router_bias, n * w.count, w.count)?
+    let odds: Vec<f32> = Vec.filled(n * w.count, 0.0f32)
     Accelerator.read_floats(mut odds, e.odds)?
     let picks: Vec<u64> = []
     let weights: Vec<f32> = []
-    llama.blood.model.choose_experts(c, b.leanings[l], mut odds, mut picks, mut weights)
-    b.mix(c, w, picks, weights, c.experts, c.expert_hidden, read, n, d)?
+    llama.blood.model.choose_experts(c, w.count, w.used, b.leanings[l], mut odds, mut picks, mut weights)
+    b.mix(c, w, picks, weights, read, n, d)?
     let .Some(helpers) = helpers else { return }
     let all = n * c.dim
     each("copy", all, [d.normed, d.projected, all])?
     let (picks, weights) = llama.blood.model.helpers_for(c, odds, picks)
-    b.mix(c, helpers, picks, weights, c.experts / c.helped, c.helper_hidden, d.normed, n, d)?
+    b.mix(c, helpers, picks, weights, d.normed, n, d)?
     scale(d.projected, all, c.help_scale)?
     add(d.projected, d.normed, all, all)?
 }
 
-/// Runs the `n` vectors at `read` through those of `experts` networks that `picks` lists for each. See `llama.blood.model.Group.mix`.
+/// Runs the `n` vectors at `read` through those of its networks that `picks` lists for each. See `llama.blood.model.Group.mix`.
 fn Board.mix(
-    mut b: Board, c: llama.blood.model.Config, w: ExpertsAt, picks: [u64], weights: [f32], experts: u64, hidden: u64, read: u64, n: u64, d: Desk,
+    mut b: Board, c: llama.blood.model.Config, w: ExpertsAt, picks: [u64], weights: [f32], read: u64, n: u64, d: Desk,
 ) needs { Accelerator } fails { GpuError } {
-    let e = d.experts
+    let (e, experts, hidden) = (d.experts, w.count, w.hidden)
     let used = picks.len() / n
     // The vectors of the first expert come first, then those of the second.
     let list: Vec<u32> = []

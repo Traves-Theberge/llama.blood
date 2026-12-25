@@ -131,21 +131,22 @@ test "filling in the middle asks with the text around it" {
 
 test "a slot tells what it did, and only while it is busy how far it is" {
     let s = llama.blood.server.Seat.new(1)
-    assert s.json(256) == r#"{"id":1,"n_ctx":256,"speculative":false,"is_processing":false}"#
+    assert s.json(256, false) == r#"{"id":1,"n_ctx":256,"speculative":false,"is_processing":false}"#
     let r = llama.blood.server.Request.read(.Object([]), 0, 1, .Mixed)?
     r.max_tokens = .Some(8)
     s.take(5, "chatcmpl-a", r, "{}")
-    assert s.busy && s.json(256) == r#"{"id":1,"n_ctx":256,"speculative":false,"is_processing":true,"id_task":5,"n_prompt_tokens":0,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":0,"params":{},"next_token":[{"has_next_token":true,"has_new_line":false,"n_remain":8,"n_decoded":0}]}"#
+    assert s.json(256, true).contains("\"speculative\":true,")
+    assert s.busy && s.json(256, false) == r#"{"id":1,"n_ctx":256,"speculative":false,"is_processing":true,"id_task":5,"n_prompt_tokens":0,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":0,"params":{},"next_token":[{"has_next_token":true,"has_new_line":false,"n_remain":8,"n_decoded":0}]}"#
     let e = llama.blood.server.Ending.start(1)
     e.prompt_tokens = 10
     e.cached = 4
     e.generated = 3
     s.follow(e)
-    assert s.json(256).contains(r#""n_prompt_tokens":13,"n_prompt_tokens_processed":6,"n_prompt_tokens_cache":4,"#)
-    assert s.json(256).contains(r#""n_remain":5,"n_decoded":3}]"#)
+    assert s.json(256, false).contains(r#""n_prompt_tokens":13,"n_prompt_tokens_processed":6,"n_prompt_tokens_cache":4,"#)
+    assert s.json(256, false).contains(r#""n_remain":5,"n_decoded":3}]"#)
     s.leave(12)
-    assert !s.busy && s.json(256).contains(r#""n_prompt_tokens":12,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":0,"#)
-    assert s.json(256).contains(r#""has_next_token":false,"has_new_line":false,"n_remain":-1,"n_decoded":0}]"#)
+    assert !s.busy && s.json(256, false).contains(r#""n_prompt_tokens":12,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":0,"#)
+    assert s.json(256, false).contains(r#""has_next_token":false,"has_new_line":false,"n_remain":-1,"n_decoded":0}]"#)
 }
 
 test "a request to end the thinking finds the reply by its ID" {

@@ -206,7 +206,7 @@ fn read_flash(file: [u8], info: gguf.Info, k: Keys, dim: u64, vocab: u64, eps: f
         words: borrow(file, info, "token_embd.weight", dim, vocab, target.embedding, target)?,
         last: borrow(file, info, "output.weight", dim, if names.is_empty() { vocab } else { names.len() }, target.output, target)?,
         last_norm: llama.blood.weights.norm(file, info, "output_norm.weight", dim)?,
-        names, eps,
+        names, eps, normed: false,
     }
 }
 
@@ -461,8 +461,7 @@ fn largest(x: [f32], count: u64) -> Vec<u64> {
 /// Row `at` of a matrix.
 fn row_of(file: [u8], m: llama.blood.weights.Matrix, at: u64, len: u64) -> Vec<f32> {
     let x = zeros(len)
-    let from = m.span.offset + at * m.stride
-    llama.blood.quant.decode_row(m.kind, file[from..from + m.stride], mut x)
+    m.read(file, at, mut x)
     x
 }
 

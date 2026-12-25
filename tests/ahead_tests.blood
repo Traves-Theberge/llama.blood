@@ -1,0 +1,209 @@
+/// Speculative decoding: guesses change no bit of the results.
+namespace llama.blood.ahead_tests
+
+test "repeats are found like in llama.cpp" {
+    let r = llama.blood.ahead.Repeats { same: 3, most: 4 }
+    // The last place with 7, 8 and 9 counts, not the first.
+    let text: [u32] = [1, 7, 8, 9, 20, 21, 22, 23, 24, 7, 8, 9, 30, 31, 32, 33, 34, 7, 8]
+    assert llama.blood.ahead.repeat(text, 9, r) == [30u32, 31, 32, 33].to_vec()
+    assert llama.blood.ahead.repeat(text, 10, r).is_empty()
+    // A match at the very start doesn't count, and neither does a short text.
+    assert llama.blood.ahead.repeat([7, 8, 9, 30, 31, 32, 33, 34, 7, 8], 9, r).is_empty()
+    assert llama.blood.ahead.repeat([1, 7, 8, 9, 7, 8], 9, r).is_empty()
+}
+
+/// Small sizes, so that short texts have something to guess.
+const SMALL: llama.blood.ahead.Sizes = llama.blood.ahead.Sizes {
+    simple: llama.blood.ahead.Repeats { same: 2, most: 7 },
+    map_k: llama.blood.ngrams.Lookup { same: 2, most: 5, hits: 1 },
+    map_k4v: llama.blood.ngrams.Lookup { same: 2, most: 5, hits: 2 },
+    chain: llama.blood.ngrams.Chain { same: 3, least: 1, most: 6 },
+}
+
+const ALL_WAYS: [str; 6] = ["ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-mod", "ngram-cache", "ngram-map-k4v,ngram-mod,ngram-cache"]
+
+/// Reads a text and a reply of `tokens`, with a context shift on the way. Returns the bits of all logits, and how many guesses were right.
+fn play(file: [u8], own: [u8], ways: str, ctx: u64, tokens: [u32], greedy: bool) -> (Vec<u32>, Vec<u32>, u64)
+needs { llama.blood.backend.ComputeBackend, std.test.Asserts } fails { llama.blood.loader.LoadError, llama.blood.model.ModelError, llama.blood.ahead.BadChoice } {
+    let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
+    let s = llama.blood.model.Session.new(model.config, ctx)
+    let a = if own.is_empty() { llama.blood.ahead.Ahead.none() } else { llama.blood.ahead.Ahead.with_model(own, model, file, ctx, 5)? }
+    llama.blood.ahead.Choice.new(ways, SMALL, [3; 16])?.apply(mut a)
+    a.start(mut s)
+    let (bits, said): (Vec<u32>, Vec<u32>) = ([], [])
+    let first = 20u64
+    a.feed(model, file, own, mut s, tokens[..first])?
+    for i in first..tokens.len() {
+        let id = tokens[i]
+        if greedy && i > first {
+            let best: u64 = 0
+            for t in 1..s.logits.len() { if s.logits[t] > s.logits[best] { best = t } }
+            id = best.to_u32()
+        }
+        if a.len(s) == ctx { a.shift(mut s, 3, ctx / 2) }
+        let before = a.score(id)
+        a.forward(model, file, own, mut s, id, tokens.len() - i - 1)?
+        // It knows that a guess is right before the token is read.
+        assert before.hits == a.hits && a.hits <= a.tried
+        said.push(id)
+        for v in s.logits { bits.push(v.to_bits()) }
+    }
+    a.settle(mut s)
+    let sum: u64 = 0
+    for n in a.take_depths() { sum += n }
+    assert sum == a.hits
+    (bits, said, a.hits)
+}
+
+/// Words that come again and again, with a few others.
+fn words(vocab: u64, n: u64) -> Vec<u32> {
+    let random = llama.blood.mt19937.Random.new(3)
+    let out: Vec<u32> = []
+    for i in 0..n { out.push(if i % 23 == 22 { random.next() % vocab.to_u32() } else { (1 + i % 9 * 5 % (vocab - 1)).to_u32() }) }
+    out
+}
+
+/// Each of `ways` must guess something right.
+fn compare(name: str, other: str, ctx: u64, ways: [str])
+needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, llama.blood.loader.LoadError, llama.blood.model.ModelError, llama.blood.ahead.BadChoice } {
+    let file = llama.blood.testing_tests.model(name)?
+    let own: Vec<u8> = if other.is_empty() { [] } else { llama.blood.testing_tests.model(other)? }
+    let vocab = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?.config.vocab
+    let all: Vec<u64> = []
+    for _w in ways { all.push(0) }
+    provide { llama.blood.backend.SingleThread } {
+        for greedy in [false, true] {
+            let tokens = words(vocab, 120)
+            let (bits, said, _none) = play(file, [], "none", ctx, tokens, greedy)?
+            for i in 0..ways.len() {
+                let (same, again, hits) = play(file, own, ways[i], ctx, tokens, greedy)?
+                assert said == again && bits == same
+                all[i] += hits
+            }
+        }
+    }
+    // Otherwise only wrong guesses were tested.
+    for hits in all { assert hits > 0 }
+}
+
+test "guesses from repeats change nothing" { provide { std.sys.Host } { compare("stories15M-q8_0.gguf", "", 70, ALL_WAYS)? } }
+
+test "guesses with a sliding window change nothing" { provide { std.sys.Host } { compare("arch/gemma3.gguf", "", 70, ["ngram-simple", "ngram-mod,ngram-cache"])? } }
+
+test "guesses from another model change nothing" { provide { std.sys.Host } { compare("stories15M-q8_0.gguf", "stories15M-q4_0.gguf", 70, ["none", "ngram-simple", "ngram-map-k"])? } }
+
+test "guesses change nothing for models with a state" { provide { std.sys.Host } {
+    for name in ["mamba", "rwkv7", "jamba", "lfm2", "qwen35", "kimi-linear", "zaya1", "deepseek4", "deepseek41"] { compare("arch/$name.gguf", "", 200, ["ngram-simple", "ngram-mod"])? }
+} }
+
+test "guesses from a model's own last layers change nothing" { provide { std.sys.Host } {
+    for name in ["glm4moe-ahead", "hy_v3-ahead", "mimo2-ahead", "qwen35-ahead", "bailingmoe3-ahead", "glm5-next", "xing4_0", "qwen4exp-ahead", "deepseek4-ahead"] { compare_own("arch/$name.gguf")? }
+} }
+
+/// `compare` for a model that is its own second model. Tiny random ones guess nothing right, so that isn't checked.
+fn compare_own(name: str)
+needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, llama.blood.loader.LoadError, llama.blood.model.ModelError, llama.blood.ahead.BadChoice } {
+    let file = llama.blood.testing_tests.model(name)?
+    let vocab = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?.config.vocab
+    provide { llama.blood.backend.SingleThread } {
+        for greedy in [false, true] {
+            let tokens = words(vocab, 90)
+            let (bits, said, _none) = play(file, [], "none", 200, tokens, greedy)?
+            let (same, again, _hits) = play(file, file, "ngram-map-k4v", 200, tokens, greedy)?
+            assert said == again && bits == same
+        }
+    }
+}
+
+/// Reads `tokens` and lets the model go on for 40 more. Returns those, and how many tokens were guessed and how many of them were right.
+fn go_on(model: llama.blood.model.Model, file: [u8], own: [u8], mut a: llama.blood.ahead.Ahead, mut s: llama.blood.model.Session, tokens: [u32]) -> (Vec<u32>, u64, u64)
+needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } {
+    let last = tokens.len() - 1
+    a.feed(model, file, own, mut s, tokens[..last])?
+    a.begin(tokens[..last], true)
+    let said: Vec<u32> = []
+    let id = tokens[last]
+    for i in 0..40u64 {
+        a.forward(model, file, own, mut s, id, 40 - i)?
+        let best: u64 = 0
+        for t in 1..s.logits.len() { if s.logits[t] > s.logits[best] { best = t } }
+        id = best.to_u32()
+        said.push(id)
+    }
+    a.settle(mut s)
+    (said, a.tried, a.hits)
+}
+
+test "a draft model guesses the same after going back, moving to another session and starting again" { provide { std.sys.Host } {
+    for (target, draft) in [("qwen3", "qwen3+eagle3-wide"), ("qwen3", "qwen3+dflash-q8"), ("gemma4-plain", "gemma4-plain+assistant-q8"), ("glm4moe-ahead", ""), ("hy_v3-ahead", ""), ("qwen35-ahead", ""), ("qwen4exp-ahead", ""), ("deepseek4-ahead", "")] {
+        let file = llama.blood.testing_tests.model("arch/$target.gguf")?
+        let own = if draft.is_empty() { file } else { llama.blood.testing_tests.model("drafts/$draft.gguf")? }
+        let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
+        let ctx = 200u64
+        provide { llama.blood.backend.SingleThread } {
+            let text = words(model.config.vocab, 60)
+            let sessions: Vec<llama.blood.model.Session> = []
+            let all: Vec<llama.blood.ahead.Ahead> = []
+            for _i in 0..2u64 {
+                sessions.push(llama.blood.model.Session.new(model.config, ctx))
+                all.push(llama.blood.ahead.Ahead.with_model(own, model, file, ctx, 4)?)
+            }
+            for i in 0..2u64 { all[i].start(mut sessions[i]) }
+            let fresh = go_on(model, file, own, mut all[0], mut sessions[0], text)?
+            assert fresh.1 > 0
+            // Its reply is still there.
+            for keep in [50u64, 1, 0, 59] {
+                let stay = go_back(mut all[0], mut sessions[0], keep)
+                let again = go_on_from(model, file, own, mut all[0], mut sessions[0], text, stay)?
+                std.test.assert_eq("$draft kept $stay", "${again.0 == fresh.0} ${again.1} ${again.2}", "true ${fresh.1} ${fresh.2}")
+            }
+            // A shift loses it, until the text goes on from before that.
+            all[0].shift(mut sessions[0], 20, 30)
+            let stay = go_back(mut all[0], mut sessions[0], 20)
+            let again = go_on_from(model, file, own, mut all[0], mut sessions[0], text, stay)?
+            std.test.assert_eq("$draft later $stay", "${again.0 == fresh.0} ${again.1} ${again.2}", "true ${fresh.1} ${fresh.2}")
+            let stay = go_back(mut all[0], mut sessions[0], 40)
+            let .Some(saved) = sessions[0].save(stay) else {
+                // A window that has moved can't be copied.
+                assert model.config.window != 0
+                continue
+            }
+            sessions[1].restore(saved)
+            all[1].restore(all[0].save())
+            let again = go_on_from(model, file, own, mut all[1], mut sessions[1], text, stay)?
+            std.test.assert_eq("$draft later $stay", "${again.0 == fresh.0} ${again.1} ${again.2}", "true ${fresh.1} ${fresh.2}")
+        }
+    }
+} }
+
+/// Keeps up to `len` tokens as the server does, and returns how many.
+fn go_back(mut a: llama.blood.ahead.Ahead, mut s: llama.blood.model.Session, len: u64) -> u64 {
+    let stay = a.keeps(len)
+    if !s.can_continue(stay) { stay = 0 }
+    a.cut(stay)
+    s.truncate(stay)
+    stay
+}
+
+/// `go_on` when the session has the first `stay` tokens.
+fn go_on_from(
+    model: llama.blood.model.Model, file: [u8], own: [u8], mut a: llama.blood.ahead.Ahead, mut s: llama.blood.model.Session, tokens: [u32], stay: u64,
+) -> (Vec<u32>, u64, u64)
+needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } { go_on(model, file, own, mut a, mut s, tokens[stay..])? }
+
+fn small(names: str) -> llama.blood.ahead.Choice fails { llama.blood.ahead.BadChoice } { llama.blood.ahead.Choice.new(names, SMALL, [0; 16])? }
+
+test "ways to guess are chosen by name" {
+    let both = small("ngram-mod,draft-mtp")?
+    assert both.has("ngram-mod") && !both.has("ngram-map-k") && both.draft == "draft-mtp" && both.names == "ngram-mod,draft-mtp"
+    // As in llama.cpp, `none` turns off the others.
+    let none = small("ngram-simple,none,ngram-mod")?
+    assert !none.has("ngram-simple") && !none.has("ngram-mod") && none.names == "none"
+    for bad in ["", "ngram", "ngram-mod,", "ngram-mod ngram-cache", "draft-mtp,draft-simple"] { assert (try small(bad)) is .Err(_) }
+    let sizes = SMALL
+    sizes.map_k.hits = 0
+    assert (try llama.blood.ahead.Choice.new("ngram-map-k", sizes, [0; 16])) is .Err(_)
+    assert (try llama.blood.ahead.Choice.new("ngram-map-k4v", sizes, [0; 16])) is .Ok(_)
+    sizes.chain.most = 1025
+    assert (try llama.blood.ahead.Choice.new("ngram-mod", sizes, [0; 16])) is .Err(_)
+}

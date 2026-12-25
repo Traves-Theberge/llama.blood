@@ -111,7 +111,22 @@ GGML_TYPES: dict[int, tuple[str, int, int]] = {
     13: ("Q5_K", 256, 176),
     14: ("Q6_K", 256, 210),
     16: ("IQ2_XXS", 256, 66),
+    17: ("IQ2_XS", 256, 74),
+    18: ("IQ3_XXS", 256, 104),
+    19: ("IQ1_S", 256, 50),
+    20: ("IQ4_NL", 32, 18),
+    21: ("IQ3_S", 256, 110),
+    22: ("IQ2_S", 256, 82),
+    23: ("IQ4_XS", 256, 136),
+    29: ("IQ1_M", 256, 56),
     30: ("BF16", 1, 2),
+    34: ("TQ1_0", 256, 54),
+    35: ("TQ2_0", 256, 66),
+    39: ("MXFP4", 32, 17),
+    40: ("NVFP4", 64, 36),
+    41: ("Q1_0", 128, 18),
+    42: ("Q2_0", 64, 18),
+    43: ("F8_E4M3", 1, 1),
 }
 
 PARITY_TIERS: dict[str, dict[str, float]] = {
@@ -1105,6 +1120,7 @@ def cmd_dump_ref(args: argparse.Namespace) -> int:
         type_k=0,  # GGML_TYPE_F32
         type_v=0,
         verbose=False,
+        **FROM_THE_FILE,
     )
     prompt_tokens = llm.tokenize(args.prompt.encode("utf-8"), add_bos=True)
     llm.reset()
@@ -1623,7 +1639,7 @@ def cmd_sampler_suite(args: argparse.Namespace) -> int:
     import llama_cpp as lc  # type: ignore
     import numpy as np
 
-    llm = lc.Llama(model_path=args.model, n_ctx=512, type_k=0, type_v=0, verbose=False)
+    llm = lc.Llama(model_path=args.model, n_ctx=512, type_k=0, type_v=0, verbose=False, **FROM_THE_FILE)
     vocab, n = lc.llama_model_get_vocab(llm.model), llm.n_vocab()
     dtype = np.dtype([("id", "<i4"), ("logit", "<f4"), ("p", "<f4")])
     prompt = llm.tokenize(args.prompt.encode("utf-8"), add_bos=True, special=False)
@@ -1690,7 +1706,7 @@ def cmd_dump_server(args: argparse.Namespace) -> int:
     import numpy as np
     from llama_cpp.llama_chat_format import Jinja2ChatFormatter  # type: ignore
 
-    llm = lc.Llama(model_path=args.model, n_ctx=1024, type_k=0, type_v=0, verbose=False)
+    llm = lc.Llama(model_path=args.model, n_ctx=1024, type_k=0, type_v=0, verbose=False, **FROM_THE_FILE)
     vocab, n = lc.llama_model_get_vocab(llm.model), llm.n_vocab()
     dtype = np.dtype([("id", "<i4"), ("logit", "<f4"), ("p", "<f4")])
     template = Jinja2ChatFormatter(llm.metadata["tokenizer.chat_template"], "", "")._environment
@@ -2002,12 +2018,16 @@ def architecture(model: str) -> str:
     return start[at + 12 : at + 12 + size].decode()
 
 
+# llama-cpp-python has values of its own for these. Negative ones let llama.cpp read the file's, as its own programs do.
+FROM_THE_FILE = {"yarn_ext_factor": -1.0, "yarn_attn_factor": -1.0, "yarn_beta_fast": -1.0, "yarn_beta_slow": -1.0}
+
+
 def open_whole(model: str, n_ctx: int) -> Any:
     """The model with full precision for keys and values, set up for `read_whole` if it needs that."""
     from llama_cpp import Llama  # type: ignore
 
     more = {"embedding": True, "pooling_type": 0} if architecture(model) in ENCODES | DECIDES else {}
-    return Llama(model_path=model, n_ctx=n_ctx, logits_all=True, type_k=0, type_v=0, verbose=False, **more)
+    return Llama(model_path=model, n_ctx=n_ctx, logits_all=True, type_k=0, type_v=0, verbose=False, **FROM_THE_FILE, **more)
 
 
 def cmd_dump_cache(args: argparse.Namespace) -> int:
@@ -2306,7 +2326,7 @@ def cmd_parity_suite(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         jobs_path, out_path = Path(tmp) / "jobs.json", Path(tmp) / "logits.f32"
         jobs_path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
-        subprocess.run([args.tool, args.model, str(jobs_path), str(out_path)], check=True)
+        subprocess.run([args.tool, args.model, str(jobs_path), str(out_path), *(["--guesses"] if args.guesses else [])], check=True)
         cand = np.fromfile(out_path, dtype="<f4")
     ref = np.stack(refs)
     if cand.size != ref.size:
@@ -2350,15 +2370,20 @@ class Drafter:
 
         self.lc, self.target = lc, target
         self.arch = architecture(path)
-        self.model = lc.llama_model_load_from_file(path.encode(), lc.llama_model_default_params())
+        # Layers at the end of a model that guess further tokens.
+        self.own = self.arch not in ("eagle3", "gemma4-assistant", "dflash")
+        options = lc.llama_model_default_params()
+        options.load_mtp = self.own
+        self.model = lc.llama_model_load_from_file(path.encode(), options)
         if not self.model:
             raise ValueError(f"llama.cpp can't load {path}")
+        self.heads = max(1, lc.llama_model_n_layer_nextn(self.model)) if self.own else 0
         params = lc.llama_context_default_params()
         params.n_ctx = params.n_batch = params.n_ubatch = target.n_ctx()
         params.type_k = params.type_v = 0
         params.flash_attn_type = 0
         params.ctx_other = target.ctx
-        if self.arch == "gemma4-assistant":
+        if self.arch == "gemma4-assistant" or self.own:
             # Only then does a batch take states. 1 stands for LLAMA_CONTEXT_TYPE_MTP.
             params.ctx_type = 1
         self.ctx = lc.llama_init_from_model(self.model, params)
@@ -2376,10 +2401,12 @@ class Drafter:
         for layer in self.reads:
             if layer < layers:
                 lc.llama_set_embeddings_layer_inp(target.ctx, layer, True)
-        if self.arch == "gemma4-assistant" or layers in self.reads:
+        if self.arch == "gemma4-assistant" or self.own or layers in self.reads:
             lc.llama_set_embeddings_nextn(target.ctx, True, False)
         lc.llama_set_embeddings_nextn(self.ctx, True, self.arch != "dflash")
         self.batch = lc.llama_batch_ext_init(self.ctx)
+        if self.heads > 1:
+            self.most = self.heads
         self.clear()
 
     def read_block(self, path: str) -> None:
@@ -2402,6 +2429,10 @@ class Drafter:
 
     def clear(self) -> None:
         self.pos, self.state = 0, None
+        if self.own:
+            import numpy as np  # type: ignore
+
+            self.state = np.zeros(self.lc.llama_model_n_embd_out(self.model), dtype=np.float32)
         memory = self.lc.llama_get_memory(self.ctx)
         # The assistant's memory is the target's.
         if memory and self.arch != "gemma4-assistant":
@@ -2424,11 +2455,23 @@ class Drafter:
         if self.lc.llama_process(self.ctx, kind, self.batch) != 0:
             raise ValueError("llama.cpp failed")
 
+    def run_own(self, head: int, tokens: list[int], states: list[Any]) -> tuple[Any, Any]:
+        """Lets one of several layers read tokens and states from `self.pos` on, and returns the logits and the state of the last one."""
+        self.lc.llama_set_nextn_layer_offset(self.ctx, head)
+        made = None, None
+        for i, (token, state) in enumerate(zip(tokens, states)):
+            made = self.step(token, state, self.pos + i)
+        return made
+
+    def forget(self) -> None:
+        """Drops the tokens from `self.pos` on."""
+        self.lc.llama_memory_seq_rm(self.lc.llama_get_memory(self.ctx), 0, self.pos, -1)
+
     def step(self, token: int, state: Any, pos: int) -> tuple[Any, Any]:
         """The logits and the state that a token with a state gives."""
         lc = self.lc
         lc.llama_batch_ext_clear(self.batch)
-        put = lc.llama_batch_ext_set_embd_state if self.arch == "gemma4-assistant" else lc.llama_batch_ext_set_embd_token
+        put = lc.llama_batch_ext_set_embd_state if self.arch == "gemma4-assistant" or self.own else lc.llama_batch_ext_set_embd_token
         if lc.llama_batch_ext_add_token(self.batch, 0, token) != 0 or not put(self.batch, 0, self.vector(state)) \
                 or not lc.llama_batch_ext_set_pos(self.batch, 0, (lc.llama_pos * 4)(pos, pos, pos, 0)) or not lc.llama_batch_ext_set_output_logits(self.batch, 0, True):
             raise ValueError("a token doesn't fit in the batch")
@@ -2441,7 +2484,8 @@ class Drafter:
         import numpy as np  # type: ignore
 
         lc = self.lc
-        parts = [self.copy(lc.llama_get_embeddings_nextn(self.target.ctx) if layer == self.layers else lc.llama_get_embeddings_layer_inp(self.target.ctx, layer), self.wide)
+        parts = [self.copy(lc.llama_get_embeddings_nextn(self.target.ctx), lc.llama_model_n_embd_out(self.target.model)) if layer == self.layers
+                 else self.copy(lc.llama_get_embeddings_layer_inp(self.target.ctx, layer), self.wide)
                  for layer in (self.reads or [self.layers])]
         return np.concatenate(parts)
 
@@ -2452,6 +2496,13 @@ class Drafter:
             self.pos += 1
             return
         lc = self.lc
+        if self.own:
+            for head in range(self.heads):
+                self.forget()
+                self.run_own(head, [token], [self.state])
+            self.state = self.taken()
+            self.pos += 1
+            return
         if self.arch == "dflash":
             lc.llama_batch_ext_clear(self.batch)
             lc.llama_batch_ext_add_embd(self.batch, 0, self.vector(self.taken()))
@@ -2477,6 +2528,17 @@ class Drafter:
             return self.guess_block(last, count)
         token, state = last, self.state
         logits, states = [], []
+        if self.heads > 1:
+            read, before = [last], [self.state]
+            for head in range(min(count, self.heads)):
+                self.forget()
+                row, state = self.run_own(head, read, before)
+                read.append(int(row.argmax()))
+                before.append(state)
+                logits.append(row)
+                states.append(state)
+            self.forget()
+            return logits, states
         for i in range(count):
             row, state = self.step(token, state, self.pos if self.arch == "gemma4-assistant" else self.pos + i)
             token = int(row.argmax())
@@ -2532,7 +2594,7 @@ def cmd_draft_suite(args: argparse.Namespace) -> int:
         part = 0
         while len(generated) < args.max_tokens:
             last = int(np.array(llm._scores[llm.n_tokens - 1]).argmax())
-            logits, states = drafter.guess(last, drafter.most if part % 2 == 0 or drafter.arch != "dflash" else min(3, drafter.most))
+            logits, states = drafter.guess(last, drafter.most if part % 2 == 0 or drafter.arch != "dflash" and drafter.heads < 2 else min(3, drafter.most))
             refs += logits + states
             part += 1
             for i in range(min(1 + part % 3, args.max_tokens - len(generated))):
@@ -2817,6 +2879,7 @@ def main() -> int:
     sp.add_argument("-n", "--max-tokens", type=int, default=48)
     sp.add_argument("--n-ctx", type=int, default=256)
     sp.add_argument("--tier", choices=sorted(PARITY_TIERS.keys()), default="f32")
+    sp.add_argument("--guesses", action="store_true", help="Let llama.blood read several tokens at a time and take wrong ones back, as with guesses")
     sp.set_defaults(func=cmd_parity_suite)
 
     sp = sub.add_parser("draft-suite", help="Compare the guesses of a draft model with llama.cpp's")

@@ -48,13 +48,31 @@ Errors are JSON: `{"error": {"code": 400, "message": "...", "type": "invalid_req
 | `-m, --model` | required | path to a GGUF model |
 | `--mmproj` | – | path to a multimodal projector file (mmproj) |
 | `--port` | `8080` | port to listen on, on 127.0.0.1 (0 = any free port) |
-| `-c, --ctx` | `0` | size of the context of each request, rounded up to a multiple of 256 (0 = loaded from model) |
+| `-c, --ctx` | `0` | size of the context of each request, rounded up to a multiple of 256, at most what the model was trained with (0 = loaded from model) |
 | `--context-shift` | off | drop the oldest tokens when the context is full, instead of stopping |
 | `-a, --alias` | – | model name used by the API (empty = file name) |
 | `-t, --threads` | `0` | number of CPU threads (0 = half of the CPUs); some CPUs always stay free |
 | `--gpu-layers` | `0` | maximum number of layers to run on an NVIDIA GPU; stops at what fits |
+| `--model-draft` | – | path to a draft model for speculative decoding |
+| `--spec-draft-n-max` | `3` | maximum number of tokens to draft with --model-draft or draft-mtp |
+| `--spec-type` | `none` | comma-separated types of speculative decoding: none, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache, draft-mtp, or the draft-... type of --model-draft, which implies it |
+| `--spec-ngram-simple-size-n` | `12` | tokens that must match for ngram-simple |
+| `--spec-ngram-simple-size-m` | `48` | max tokens that ngram-simple guesses at once |
+| `--spec-ngram-map-k-size-n` | `12` | tokens that must match for ngram-map-k |
+| `--spec-ngram-map-k-size-m` | `48` | max tokens that ngram-map-k guesses at once |
+| `--spec-ngram-map-k-min-hits` | `1` | how often a match must come up before ngram-map-k guesses; llama.cpp reads it but doesn't use it, and neither does this |
+| `--spec-ngram-map-k4v-size-n` | `12` | tokens that must match for ngram-map-k4v |
+| `--spec-ngram-map-k4v-size-m` | `48` | max tokens that ngram-map-k4v guesses at once |
+| `--spec-ngram-map-k4v-min-hits` | `1` | how often a match must come up before ngram-map-k4v guesses |
+| `--spec-ngram-mod-n-match` | `24` | tokens that must match for ngram-mod |
+| `--spec-ngram-mod-n-min` | `48` | fewest tokens that ngram-mod guesses at once |
+| `--spec-ngram-mod-n-max` | `64` | max tokens that ngram-mod guesses at once |
+| `--lookup-cache-static` | – | path to a static lookup cache for ngram-cache (not updated) |
+| `--lookup-cache-dynamic` | – | path to a dynamic lookup cache for ngram-cache (updated when the server stops) |
 | `--parallel` | `1` | number of server slots |
 | `--cache-ram` | `8192` | maximum prompt cache size in MiB (0 = disabled, -1 = as many tokens as one context) |
+| `--ctx-checkpoints` | `32` | maximum number of context checkpoints per slot, for recurrent models such as Mamba (0 = disabled) |
+| `--checkpoint-min-step` | `8192` | minimum number of tokens between context checkpoints |
 | `--slot-prompt-similarity` | `0.1` | how much of a prompt a slot must already hold to be reused, from 0 to 1 (0 = disabled) |
 | `--slot-save-path` | – | directory for saved slots (empty = disabled) |
 | `--metrics` | off | enable the Prometheus endpoint /metrics |
@@ -78,3 +96,7 @@ Errors are JSON: `{"error": {"code": 400, "message": "...", "type": "invalid_req
 ## Images and audio
 
 Start with `--mmproj FILE`. Send PNG or JPEG images as `data:` URLs, and WAV, FLAC or MP3 as `input_audio`. The server doesn't fetch image URLs.
+
+## Speculative decoding
+
+`--spec-type` and `--model-draft` can make replies faster without changing them. [How it works](../cli/README.md#guessing-ahead). EAGLE-3, Gemma 4 Assistant and DFlash models, and `draft-mtp`, need the main model on the CPU. They don't draft after a slot is restored from a file, or after an image or audio.

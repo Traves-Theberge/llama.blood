@@ -10,6 +10,18 @@ pub fn target(mut t: std.Tape, arch: str) -> Vec<u8> {
     d.finish(mut t)
 }
 
+/// A model of `arch` that may guess its own next tokens.
+pub fn own_guesser(mut t: std.Tape, mistakes: Mistakes, arch: str) -> Vec<u8> {
+    let d = Draft.new(mistakes)
+    d.set_str(mut t, "general.architecture", arch)
+    let vocab = 8 + t.pick(24)
+    let words: Vec<str> = []
+    for i in 0..vocab { words.push("w$i") }
+    d.set_strs(mut t, "tokenizer.ggml.tokens", words)
+    d.model(mut t, arch, vocab)
+    d.finish(mut t)
+}
+
 fn Draft.vector(mut d: Draft, mut t: std.Tape, name: str, len: u64) { d.tensor(mut t, "$name.weight", len, 1, llama.blood.quant.F32) }
 
 fn Draft.matrix(mut d: Draft, mut t: std.Tape, name: str, cols: u64, rows: u64) {

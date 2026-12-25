@@ -62,7 +62,7 @@ In a Python environment with `llama-cpp-python` and `numpy`:
 python3 parity/llama_blood_parity.py parity-suite -m models/SmolLM2-135M-Instruct-Q4_K_M.gguf --tool "$HOME/llama-blood-parity" --tier exact
 ```
 
-`max_abs_diff 0.0` means that every logit has the same bits.
+`max_abs_diff 0.0` means that every logit has the same bits. With `--guesses`, `llama.blood` reads several tokens at a time and takes wrong ones back, as it does when it guesses ahead.
 
 A draft model guesses for another model, its target. `make_drafts.py` makes tiny ones and names each file after its target, and `draft-suite` compares their guesses:
 
@@ -71,6 +71,8 @@ python3 parity/make_drafts.py models/stories15M.gguf models/drafts   # with llam
 python3 parity/llama_blood_parity.py draft-suite -m models/drafts/llama-headdim+dflash-f16.gguf \
     --target models/arch/llama-headdim.gguf --tool "$HOME/llama-blood-parity"
 ```
+
+For a model that guesses with its own last layers, give the same file as `-m` and `--target`.
 
 ## Measuring speed
 
