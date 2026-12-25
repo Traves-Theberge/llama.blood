@@ -13,6 +13,7 @@ pub struct Special {
     merges: Vec<str>,
     ids: Vec<(str, u32)>,
     adds: Vec<(str, bool)>,
+    limit: Option<u64>,
     template: Option<llama.blood.json.Json>,
     composes: Option<bool>,
     lowers: Option<bool>,
@@ -31,7 +32,12 @@ pub struct Files {
     pub template: Option<str>,
     pub other_template: llama.blood.json.Json,
     pub merges: Option<str>,
+    /// How many tokens a vocabulary with scores has. Those have no merges, and IDs past the end are left out.
+    pub limit: Option<u64>,
 }
+
+/// The kinds of tokens that llama.cpp usually looks for.
+pub const USUAL: [str; 7] = ["bos", "eos", "unk", "sep", "pad", "cls", "mask"]
 
 fn kind_of(v: llama.blood.json.Json) -> str { if v.get("type") is .Some(.Text(s)) { s.clone() } else { "" } }
 
@@ -77,6 +83,7 @@ fn Special.put_id(mut s: Special, kind: str, id: llama.blood.json.Json) fails { 
     let .Int(n) = id else { return }
     let .Some(k) = llama_blood_convert.hf.token_id(id) else { fail .BadToken(kind.clone()) }
     let _ = n
+    if s.limit is .Some(end) { if k.to_u64() >= end { return } }
     for (have, _) in s.ids { if have == kind { return } }
     s.ids.push((kind.clone(), k))
 }
@@ -179,13 +186,13 @@ fn Special.read_template(mut s: Special, v: llama.blood.json.Json, mut config: l
     if adds && !is_set(sep) && has_config { config.set("sep_token", eos) }
 }
 
-pub fn Special.read(f: Files) -> Special fails { Bad } {
-    let s = Special { merges: [], ids: [], adds: [], template: .None, composes: .None, lowers: .None, strips: .None, cleans: .None, scheme: .None }
-    s.read_merges(f)?
+pub fn Special.read(f: Files, usual: [str]) -> Special fails { Bad } {
+    let s = Special { merges: [], ids: [], adds: [], limit: f.limit, template: .None, composes: .None, lowers: .None, strips: .None, cleans: .None, scheme: .None }
+    if f.limit.is_none() { s.read_merges(f)? }
     s.read_normalizer(field(f.tokenizer, "normalizer"))
     s.read_scheme(field(f.tokenizer, "pre_tokenizer"))
     let config = f.config.clone()
-    let kinds: Vec<str> = ["bos", "eos", "unk", "sep", "pad", "cls", "mask"]
+    let kinds = usual.to_vec()
     if is_set(f.tokenizer) {
         if is_set(config) {
             for (to, from) in [("bos_token", "cls_token"), ("eos_token", "sep_token")] { if !is_set(field(config, to)) && is_set(field(config, from)) { config.set(to, field(config, from)) } }
@@ -244,6 +251,12 @@ fn Special.read_config(mut s: Special, f: Files, config: llama.blood.json.Json, 
     }
 }
 
+/// Gives a kind of token an ID, unless it has one.
+pub fn Special.or_id(mut s: Special, kind: str, id: u32) {
+    for (have, _) in s.ids { if have == kind { return } }
+    s.ids.push((kind.clone(), id))
+}
+
 /// The key for the ID of each kind of token.
 fn id_key(kind: str) -> Option<str> {
     let name: str = match kind {
@@ -255,6 +268,9 @@ fn id_key(kind: str) -> Option<str> {
         "mask" => "mask",
         "eot" => "eot",
         "eom" => "eom",
+        "prefix" => "prefix",
+        "suffix" => "suffix",
+        "middle" => "middle",
         _ => return .None,
     }
     .Some("tokenizer.ggml.${name}_token_id")

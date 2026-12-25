@@ -113,37 +113,72 @@ fn bad_setting(e: llama_blood_convert.config.Bad) -> Failure {
     match e { .BadSetting(key) => say("config.json has no usable $key") }
 }
 
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+fn bad_special(e: llama_blood_convert.special.Bad) -> Failure {
+    match e {
+        .BadMerges => say("tokenizer.json has merges that aren't pairs"),
+        .BadToken(kind) => say("the $kind token has no valid ID"),
+        .Unsupported(what) => say("this converter doesn't know tokenizers with $what yet"),
+    }
+}
+
+fn bad_vocab(e: llama_blood_convert.vocab.Bad, size: u64) -> Failure {
+    match e {
+        .TooMany(id) => say("the tokenizer has a token $id, but the model only has $size"),
+        .TooLarge => say("the model claims $size tokens, which is too many"),
+        .Unknown(hash) => say("llama.cpp doesn't know this tokenizer, whose hash is $hash"),
+        .Mixed(what) => say("this tokenizer can't be converted: $what"),
+    }
+}
+
+fn bad_hf(e: llama_blood_convert.hf.Bad) -> Failure {
+    match e {
+        .Broken(what) => say("tokenizer.json is broken: $what"),
+        .Unsupported(what) => say("this converter doesn't know tokenizers with $what yet"),
+    }
+}
+
 /// Adds everything about the tokenizer.
 fn set_vocab(mut h: llama_blood_convert.writer.Header, dir: str, family: str, config: llama_blood_convert.config.Config, model: llama.blood.json.Json) needs { std.sys.Fs } fails { Failure } {
     let files = llama_blood_convert.special.Files {
         tokenizer: maybe_json("$dir/tokenizer.json")?, config: maybe_json("$dir/tokenizer_config.json")?, model: model.clone(),
-        template: maybe_text("$dir/chat_template.jinja")?, other_template: maybe_json("$dir/chat_template.json")?, merges: maybe_text("$dir/merges.txt")?,
+        template: maybe_text("$dir/chat_template.jinja")?, other_template: maybe_json("$dir/chat_template.json")?, merges: maybe_text("$dir/merges.txt")?, limit: .None,
     }
-    // llama.cpp would use this one, whose tokens and scores differ from what tokenizer.json says.
-    if std.sys.Fs.exists("$dir/tokenizer.model") catch { std.sys.IoError { .. } => false } { fail say("this converter can't read tokenizer.model yet") }
-    if files.tokenizer.is_null() { fail say("$dir has no tokenizer.json") }
+    let has_pieces = exists("$dir/tokenizer.model")
+    if files.tokenizer.is_null() && !has_pieces { fail say("$dir has no tokenizer.json or tokenizer.model") }
     if files.config.get("tokenizer_class") is .Some(.Text(name)) { if name == "HybridDNATokenizer" { fail say("this converter can't convert tokenizers for DNA yet") } }
-    if std.sys.Fs.exists("$dir/additional_chat_templates") catch { std.sys.IoError { .. } => false } { fail say("this converter can't read additional_chat_templates yet") }
+    if exists("$dir/additional_chat_templates") { fail say("this converter can't read additional_chat_templates yet") }
     let size = config.count(["vocab_size"]) catch { e => fail bad_setting(e) }
     if family == "llama" { if files.config.get("add_prefix_space") is .Some(.Bool(on)) { h.set("tokenizer.ggml.add_space_prefix", .Bool(on)) } }
-    let hf = llama_blood_convert.hf.Hf.read(files.tokenizer, files.config) catch {
-        llama_blood_convert.hf.Bad.Broken { what } => fail say("tokenizer.json is broken: $what"),
-        llama_blood_convert.hf.Bad.Unsupported { what } => fail say("this converter doesn't know tokenizers with $what yet"),
+    if has_pieces {
+        let raw = std.sys.Fs.read_regular_bounded("$dir/tokenizer.model", MAX_TEXT) catch { _ => fail say("cannot read $dir/tokenizer.model") }
+        let pieces = llama_blood_convert.sentences.read(raw.view_of()) catch { llama_blood_convert.sentences.Bad.Broken { what } => fail say("tokenizer.model is broken: $what") }
+        let more = maybe_json("$dir/added_tokens.json")?
+        llama_blood_convert.vocab.set_pieces(mut h, pieces, more, files.config, size) catch { e => fail bad_vocab(e, size) }
+        files.limit = .Some(size)
+    } else if family == "llama" && llama_blood_convert.vocab.is_from_pieces(files.tokenizer) {
+        let hf = llama_blood_convert.hf.Hf.read_tokens(files.tokenizer, files.config) catch { e => fail bad_hf(e) }
+        let map = maybe_json("$dir/special_tokens_map.json")?
+        let count = llama_blood_convert.vocab.set_from_pieces(mut h, hf, files.config, map) catch { e => fail bad_vocab(e, size) }
+        files.limit = .Some(count)
+    } else {
+        let cleans = files.config.get("clean_up_tokenization_spaces") is .Some(.Bool(true))
+        let hf = llama_blood_convert.hf.Hf.read(files.tokenizer, files.config) catch { e => fail bad_hf(e) }
+        llama_blood_convert.vocab.set(mut h, hf, size, cleans) catch { e => fail bad_vocab(e, size) }
     }
-    let cleans = files.config.get("clean_up_tokenization_spaces") is .Some(.Bool(true))
-    llama_blood_convert.vocab.set(mut h, hf, size, cleans) catch {
-        llama_blood_convert.vocab.Bad.TooMany { id } => fail say("the tokenizer has a token $id, but the model only has $size"),
-        llama_blood_convert.vocab.Bad.TooLarge => fail say("config.json claims $size tokens, which is too many"),
-        llama_blood_convert.vocab.Bad.Unknown { hash } => fail say("llama.cpp doesn't know this tokenizer, whose hash is $hash"),
-    }
-    let special = llama_blood_convert.special.Special.read(files) catch {
-        llama_blood_convert.special.Bad.BadMerges => fail say("tokenizer.json has merges that aren't pairs"),
-        llama_blood_convert.special.Bad.BadToken { kind } => fail say("the $kind token has no valid ID"),
-        llama_blood_convert.special.Bad.Unsupported { what } => fail say("this converter doesn't know tokenizers with $what yet"),
-    }
+    let special = llama_blood_convert.special.Special.read(files, llama_blood_convert.special.USUAL) catch { e => fail bad_special(e) }
     special.set(mut h)
-    // llama.cpp does this for small Granite models, which it knows by the size.
-    if family == "llama" && size == 49152 { h.set("tokenizer.ggml.add_bos_token", .Bool(false)) }
+    if family != "llama" { return }
+    // llama.cpp knows CodeLlama by the size, and gives it tokens for filling in the middle.
+    if size == 32016 {
+        files.limit = .Some(size)
+        let more = llama_blood_convert.special.Special.read(files, ["prefix", "suffix", "middle", "eot"]) catch { e => fail bad_special(e) }
+        for (kind, id) in [("prefix", 32007u32), ("suffix", 32008), ("middle", 32009), ("eot", 32010)] { more.or_id(kind, id) }
+        more.set(mut h)
+    }
+    // And small Granite models, too.
+    if size == 49152 { h.set("tokenizer.ggml.add_bos_token", .Bool(false)) }
 }
 
 fn run(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {

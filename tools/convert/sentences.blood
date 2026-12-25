@@ -1,0 +1,117 @@
+/// SentencePiece's `tokenizer.model`: a list of texts with scores, in the format of Protocol Buffers.
+namespace llama_blood_convert.sentences
+
+pub enum Bad {
+    /// The file is cut, or its bytes make no sense.
+    Broken { what: str },
+}
+
+pub struct Piece {
+    pub text: str,
+    pub score: f32,
+    /// SentencePiece's number for its kind, from 1 to 6. GGUF files use the same numbers.
+    pub kind: i32,
+}
+
+pub const NORMAL: i32 = 1
+const UNKNOWN: i32 = 2
+
+/// Reads one message from start to end.
+@derive(Copy)
+struct Reader { at: u64, end: u64 }
+
+fn Reader.varint(mut r: Reader, data: [u8]) -> u64 fails { Bad } {
+    let n: u64 = 0
+    for i in 0..10u64 {
+        if r.at >= r.end { fail .Broken("it is cut") }
+        let b = data[r.at].to_u64()
+        r.at += 1
+        // Only one bit is left for the tenth byte.
+        if i == 9 && b > 1 { fail .Broken("a number is too large") }
+        n |= (b & 127) << (7 * i)
+        if b < 128 { return n }
+    }
+    fail .Broken("a number is too large")
+}
+
+/// The place of the next `n` bytes, which are then behind us.
+fn Reader.take(mut r: Reader, n: u64) -> u64 fails { Bad } {
+    if n > r.end - r.at { fail .Broken("it is cut") }
+    let from = r.at
+    r.at += n
+    from
+}
+
+/// Goes past a value that we don't need.
+fn Reader.skip(mut r: Reader, data: [u8], wire: u64) fails { Bad } {
+    match wire {
+        0 => { let _ = r.varint(data)? },
+        1 => { let _ = r.take(8)? },
+        2 => {
+            let n = r.varint(data)?
+            let _ = r.take(n)?
+        },
+        5 => { let _ = r.take(4)? },
+        _ => fail .Broken("it has a value of an unknown kind"),
+    }
+}
+
+fn read_piece(data: [u8], from: u64, to: u64) -> Piece fails { Bad } {
+    let r = Reader { at: from, end: to }
+    let p = Piece { text: "", score: 0.0, kind: NORMAL }
+    while r.at < r.end {
+        let tag = r.varint(data)?
+        match (tag >> 3, tag & 7) {
+            (1, 2) => {
+                let n = r.varint(data)?
+                let at = r.take(n)?
+                p.text = std.text.from_utf8(data[at..at + n].to_vec()) catch { std.Malformed => fail .Broken("a token isn't UTF-8 text") }
+            },
+            (2, 5) => {
+                let at = r.take(4)?
+                p.score = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+            },
+            (3, 0) => {
+                let kind = r.varint(data)?
+                // Kinds from the future count as not given.
+                if kind >= 1 && kind <= 6 { p.kind = kind.to_i32() }
+            },
+            (0, _) => fail .Broken("it has a value without a number"),
+            (_, wire) => r.skip(data, wire)?,
+        }
+    }
+    p
+}
+
+/// All tokens, in the order of their numbers.
+pub fn read(data: [u8]) -> Vec<Piece> fails { Bad } {
+    let r = Reader { at: 0, end: data.len() }
+    let all: Vec<Piece> = []
+    let seen: Map<str, bool> = Map.new()
+    let unknowns: u64 = 0
+    while r.at < r.end {
+        let tag = r.varint(data)?
+        if tag >> 3 == 0 { fail .Broken("it has a value without a number") }
+        if tag != 10 {
+            r.skip(data, tag & 7)?
+            continue
+        }
+        let n = r.varint(data)?
+        let at = r.take(n)?
+        let p = read_piece(data, at, at + n)?
+        // SentencePiece refuses these too.
+        if p.text.is_empty() { fail .Broken("a token is empty") }
+        if seen.lookup(p.text).is_some() { fail .Broken("it has a token twice") }
+        seen.insert(p.text.clone(), true)
+        if p.kind == UNKNOWN { unknowns += 1 }
+        all.push(p)
+    }
+    if unknowns != 1 { fail .Broken("it needs one token for unknown text") }
+    all
+}
+
+/// Whether a token has the form `<0x0A>`, which stands for a byte.
+pub fn is_byte(text: str) -> bool {
+    let b = std.bytes.of_str(text)
+    b.len() == 6 && text.starts_with("<0x") && text.ends_with(">") && std.text.is_ascii_hexdigit(b[3]) && std.text.is_ascii_hexdigit(b[4])
+}

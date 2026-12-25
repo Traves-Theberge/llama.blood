@@ -54,18 +54,31 @@ pub fn token_id(v: llama.blood.json.Json) -> Option<u32> {
 /// Between the halves of a merge. No token has it.
 const GAP: str = "\u{0}"
 
-/// Reads `tokenizer.json` with what `tokenizer_config.json` changes.
-pub fn Hf.read(file: llama.blood.json.Json, config: llama.blood.json.Json) -> Hf fails { Bad } {
+/// Reads only the tokens and their numbers, which is all that a vocabulary made from SentencePiece's needs.
+pub fn Hf.read_tokens(file: llama.blood.json.Json, config: llama.blood.json.Json) -> Hf fails { Bad } {
     let .Some(model) = file.get("model") else { fail .Broken("it has no model") }
-    let kind = kind_of(model)
-    // Older files don't say what they are.
-    if kind != "BPE" && !(kind.is_empty() && model.has("merges")) { fail .Unsupported("a vocabulary of the kind \"$kind\"") }
+    let t = Hf.start(model)?
+    t.read_added(file, config)?
+    t
+}
+
+fn Hf.start(model: llama.blood.json.Json) -> Hf fails { Bad } {
     let .Some(.Object(entries)) = model.get("vocab") else { fail .Broken("it has no vocabulary") }
     let t = Hf { vocab: Map.new(), added: [], is_byte_level: false, steps: [], ranks: Map.new(), whole_words: flag(model, "ignore_merges"), first: [], last: [] }
     for e in entries {
         let .Some(id) = token_id(e.value) else { fail .Broken("a token has no valid ID") }
         t.vocab.insert(e.key.clone(), id)
     }
+    t
+}
+
+/// Reads `tokenizer.json` with what `tokenizer_config.json` changes.
+pub fn Hf.read(file: llama.blood.json.Json, config: llama.blood.json.Json) -> Hf fails { Bad } {
+    let .Some(model) = file.get("model") else { fail .Broken("it has no model") }
+    let kind = kind_of(model)
+    // Older files don't say what they are.
+    if kind != "BPE" && !(kind.is_empty() && model.has("merges")) { fail .Unsupported("a vocabulary of the kind \"$kind\"") }
+    let t = Hf.start(model)?
     if model.get("merges") is .Some(.List(merges)) {
         for i in 0..merges.len() {
             let pair: str = match merges[i] {
@@ -90,6 +103,12 @@ pub fn Hf.read(file: llama.blood.json.Json, config: llama.blood.json.Json) -> Hf
     if file.get("normalizer") is .Some(n) { check_normalizer(n)? }
     if file.get("pre_tokenizer") is .Some(p) { t.read_steps(p, config)? }
     if file.get("decoder") is .Some(d) { t.is_byte_level = kind_of(d) == "ByteLevel" }
+    t.read_added(file, config)?
+    if file.get("post_processor") is .Some(p) { t.read_ends(p)? }
+    t
+}
+
+fn Hf.read_added(mut t: Hf, file: llama.blood.json.Json, config: llama.blood.json.Json) fails { Bad } {
     if file.get("added_tokens") is .Some(.List(all)) {
         for a in all {
             let .Some(.Text(text)) = a.get("content") else { fail .Broken("an added token has no text") }
@@ -99,8 +118,6 @@ pub fn Hf.read(file: llama.blood.json.Json, config: llama.blood.json.Json) -> Hf
         }
     }
     t.add_from(config)
-    if file.get("post_processor") is .Some(p) { t.read_ends(p)? }
-    t
 }
 
 /// The test text is composed already and nothing else uses the normaliser, so composing needs no work.
@@ -153,7 +170,7 @@ fn Hf.add_from(mut t: Hf, config: llama.blood.json.Json) {
     let more: Vec<(u32, str, bool, bool)> = []
     if config.get("added_tokens_decoder") is .Some(.Object(fields)) {
         for f in fields {
-            let id = (std.num.parse_u64(f.key) catch { std.Malformed => 0, std.Overflow => 0 }).to_u32()
+            let id = std.num.min(std.num.parse_u64(f.key) catch { std.Malformed => 0, std.Overflow => 0 }, std.u32.MAX.to_u64()).to_u32()
             if f.value.get("content") is .Some(.Text(s)) { more.push((id, s.clone(), flag(f.value, "special"), flag(f.value, "normalized"))) }
         }
     }

@@ -118,7 +118,7 @@ test "text becomes tokens as in Hugging Face's library" {
     // Digits stay apart although a merge would join them, and added tokens are cut out first.
     assert t.encode("ab ab11<tool>b") == [0u32, 5, 6, 3, 3, 8, 2]
     assert t.encode("") == [0u32]
-    let s = llama_blood_convert.special.Special.read(llama_blood_convert.special.Files { tokenizer: file, config, model: .Null, template: .None, other_template: .Null, merges: .None })?
+    let s = llama_blood_convert.special.Special.read(llama_blood_convert.special.Files { tokenizer: file, config, model: .Null, template: .None, other_template: .Null, merges: .None, limit: .None }, llama_blood_convert.special.USUAL)?
     let h = llama_blood_convert.writer.Header.new()
     h.set("general.architecture", .Text("llama"))
     s.set(mut h)
@@ -133,6 +133,82 @@ test "a tokenizer that llama.cpp doesn't know is refused" {
     let h = llama_blood_convert.writer.Header.new()
     assert (try { llama_blood_convert.vocab.set(mut h, t, 9, false)? }) is .Err(.Unknown(_))
     assert (try { llama_blood_convert.vocab.set(mut h, t, 8, false)? }) is .Err(.TooMany(8))
+}
+
+/// A `tokenizer.model` with `<unk>`, `<s>`, a byte, a word and one that a user added; then a setting that isn't needed.
+const PIECES: [u8; 72] = [
+    10, 14, 10, 5, 60, 117, 110, 107, 62, 21, 0, 0, 0, 0, 24, 2, 10, 7, 10, 3, 60, 115, 62, 24, 3, 10, 10, 10, 6, 60, 48, 120, 48, 65, 62, 24, 6, 10, 11, 10, 4, 0xE2, 0x96, 0x81, 97, 21, 0, 0, 0xC0, 0xBF,
+    10, 5, 10, 1, 98, 24, 4, 18, 13, 10, 4, 116, 101, 120, 116, 16, 5, 29, 0, 0, 0, 0,
+]
+
+test "SentencePiece's tokens keep their scores and kinds" {
+    let all = llama_blood_convert.sentences.read(PIECES)?
+    assert all.len() == 5
+    for i in 0..5u64 {
+        let texts: [str; 5] = ["<unk>", "<s>", "<0x0A>", "\u{2581}a", "b"]
+        let kinds: [i32; 5] = [2, 3, 6, 1, 4]
+        assert all[i].text == texts[i] && all[i].kind == kinds[i] && all[i].score == (if i == 3 { -1.5f32 } else { 0.0 })
+    }
+    let config = llama.blood.json.Json.parse("{\"added_tokens_decoder\":{\"1\":{\"content\":\"<s>\",\"special\":true},\"5\":{\"content\":\"\u{2581}x\"},\"9\":{\"content\":\"y\"}}}")?
+    let more = llama.blood.json.Json.parse("{\"z\":6}")?
+    let h = llama_blood_convert.writer.Header.new()
+    h.set("general.architecture", .Text("llama"))
+    llama_blood_convert.vocab.set_pieces(mut h, all, more, config, 8)?
+    let made = h.bytes()?
+    let want = llama_blood_convert.writer.Header.new()
+    want.set("general.architecture", .Text("llama"))
+    want.set("tokenizer.ggml.model", .Text("llama"))
+    want.set("tokenizer.ggml.pre", .Text("default"))
+    want.set("tokenizer.ggml.tokens", .Texts(["<unk>", "<s>", "<0x0A>", "\u{2581}a", "b", " x", "z", "[PAD7]"]))
+    want.set("tokenizer.ggml.scores", .F32s([0.0, -1000.0, 0.0, -1.5, 0.0, -1000.0, -1000.0, -10000.0]))
+    want.set("tokenizer.ggml.token_type", .I32s([2, 3, 6, 1, 1, 4, 4, 5]))
+    let wanted = want.bytes()?
+    assert made.view_of() == wanted.view_of()
+}
+
+test "a damaged tokenizer.model is refused without a crash" {
+    let state: u64 = 1225
+    for n in 0..PIECES.len() { let _ = try { llama_blood_convert.sentences.read(PIECES[0..n])? } }
+    for _round in 0..20000u64 {
+        let bytes = PIECES.to_vec()
+        for _i in 0..next(mut state, 4) + 1 {
+            let at = next(mut state, bytes.len())
+            bytes[at] = next(mut state, 256).to_u8()
+        }
+        let _ = try { llama_blood_convert.sentences.read(bytes)? }
+    }
+    // Lengths and numbers that go past the end, and no or two unknown tokens.
+    let bad: [Vec<u8>; 5] = [[10, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1], [10, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 2], [10, 3, 10, 9, 97], [], [10, 5, 10, 1, 97, 24, 2, 10, 5, 10, 1, 98, 24, 2]]
+    for b in bad { assert (try { llama_blood_convert.sentences.read(b)? }).is_err() }
+}
+
+/// What Hugging Face makes of a `tokenizer.model`.
+const FROM_PIECES: str = "{\"added_tokens\":[{\"id\":0,\"content\":\"<unk>\",\"special\":true},{\"id\":4,\"content\":\"<s>\",\"special\":true},{\"id\":5,\"content\":\"<x>\",\"special\":true}],\"normalizer\":null,\"pre_tokenizer\":null,\"post_processor\":null,\"decoder\":{\"type\":\"Sequence\"},\"model\":{\"type\":\"BPE\",\"byte_fallback\":true,\"vocab\":{\"<unk>\":0,\"<0x0A>\":1,\"a\":2,\"b\":3},\"merges\":[]}}"
+
+test "a tokenizer.json made from SentencePiece's file" {
+    let file = llama.blood.json.Json.parse(FROM_PIECES)?
+    assert llama_blood_convert.vocab.is_from_pieces(file)
+    assert !llama_blood_convert.vocab.is_from_pieces(llama.blood.json.Json.parse(TOKENIZER)?)
+    let config = llama.blood.json.Json.parse("{\"added_tokens_decoder\":{},\"tokenizer_class\":\"PreTrainedTokenizerFast\",\"bos_token\":\"<s>\",\"unk_token\":{\"content\":\"<unk>\"}}")?
+    let t = llama_blood_convert.hf.Hf.read_tokens(file, .Null)?
+    // An ID that is too large for one is no reason to crash.
+    let _ = llama_blood_convert.hf.Hf.read_tokens(file, llama.blood.json.Json.parse("{\"added_tokens_decoder\":{\"99999999999\":{\"content\":\"q\"}}}")?)?
+    let h = llama_blood_convert.writer.Header.new()
+    h.set("general.architecture", .Text("llama"))
+    assert llama_blood_convert.vocab.set_from_pieces(mut h, t, config, .Null)? == 6
+    let want = llama_blood_convert.writer.Header.new()
+    want.set("general.architecture", .Text("llama"))
+    want.set("tokenizer.ggml.model", .Text("llama"))
+    want.set("tokenizer.ggml.pre", .Text("default"))
+    want.set("tokenizer.ggml.tokens", .Texts(["<unk>", "<0x0A>", "a", "b", "<s>", "<x>"]))
+    want.set("tokenizer.ggml.scores", .F32s([-1000.0, -1000.0, -1000.0, -1000.0, -1000.0, -1000.0]))
+    want.set("tokenizer.ggml.token_type", .I32s([3, 6, 1, 1, 3, 4]))
+    let made = h.bytes()?
+    let wanted = want.bytes()?
+    assert made.view_of() == wanted.view_of()
+    // The usual end token isn't among these.
+    let usual = llama.blood.json.Json.parse("{\"added_tokens_decoder\":{},\"tokenizer_class\":\"LlamaTokenizer\"}")?
+    assert (try { llama_blood_convert.vocab.set_from_pieces(mut h, t, usual, .Null)? }) is .Err(.Mixed(_))
 }
 
 /// Numbers that are different every time, but the same in every run.
@@ -185,7 +261,7 @@ fn try_all(config: llama.blood.json.Json, tokenizer: llama.blood.json.Json, list
     llama_blood_convert.settings.set(mut h, "llama", c, 1)?
     llama_blood_convert.settings.set_llama(mut h, "llama", c)?
     let t = llama_blood_convert.hf.Hf.read(tokenizer, config)?
-    let s = llama_blood_convert.special.Special.read(llama_blood_convert.special.Files { tokenizer: tokenizer.clone(), config: config.clone(), model: config.clone(), template: .None, other_template: .Null, merges: .None })?
+    let s = llama_blood_convert.special.Special.read(llama_blood_convert.special.Files { tokenizer: tokenizer.clone(), config: config.clone(), model: config.clone(), template: .None, other_template: .Null, merges: .None, limit: .None }, llama_blood_convert.special.USUAL)?
     s.set(mut h)
     llama_blood_convert.vocab.set(mut h, t, std.num.min(c.count(["vocab_size"])?, 1000), true)?
 }
