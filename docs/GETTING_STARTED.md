@@ -167,6 +167,8 @@ A GPU helps most with long prompts and larger models. Some models run on the CPU
 2. Check that its architecture is [supported](MODELS.md).
 3. Pick a file that fits in your memory. `Q4_K_M` is a good first choice: a model with 7 billion parameters takes about 4 GB.
 
+If there is no GGUF file, you can [convert](../tools/convert/README.md) Llama, Mistral, Qwen2 and Qwen3 models yourself.
+
 ## Troubleshooting
 
 - **`Cannot load the model`:** the download may be incomplete, or the architecture isn't supported. The message says which.

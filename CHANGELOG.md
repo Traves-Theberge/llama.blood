@@ -7,6 +7,7 @@ What changed in `llama.blood`, newest first. There are no numbered releases yet,
 ### Added
 
 - `llama-blood-convert` turns models from Hugging Face into GGUF files, without Python, like llama.cpp's converter. So far it takes Llama, Mistral, Qwen2 and Qwen3 models with a SentencePiece or byte-level BPE vocabulary. SmolLM2-135M-Instruct has the same bytes as llama.cpp's in `f32`, `f16`, `bf16`, `q8_0` and `auto`, and the tensors of Qwen3-0.6B, Qwen2.5-0.5B-Instruct, Llama-160M-Chat-v1 and TinyMistral-248M have the same bytes as in published files. `convert-suite` in the parity harness repeats the check.
+- The converter's page on the website, with links from the menu, the questions, the getting started guide and the comparison with llama.cpp.
 - A website, written by a Blood program from this repository's documentation: a landing page, a demo in the browser that can also show a malicious file being blocked, documentation, a search of the supported models, and comparisons with llama.cpp, Ollama and LM Studio. Its blood is simulated in Blood too: it runs from the top of every page around the text, down to a pool in the footer. Build it with `bash tools/site/build.sh`. It is at <https://traves-theberge.github.io/llama.blood/>.
 - A [getting started guide](docs/GETTING_STARTED.md) for Linux and Windows.
 - The last 3 architectures, so all 178 of llama.cpp's run: `eagle3`, `gemma4-assistant` and `dflash`, with DFlash 2, DSpark and LiliCorr. They are draft models, which guess the next tokens for another model.

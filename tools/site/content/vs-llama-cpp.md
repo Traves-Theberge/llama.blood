@@ -12,7 +12,7 @@
 | **CPUs** | x86-64 with AVX2 | x86-64, ARM, RISC-V and others |
 | **GPUs** | NVIDIA | NVIDIA, AMD, Intel, Apple and others |
 | **Systems** | Linux, Windows through WSL, browsers | Linux, macOS, Windows, Android and others |
-| **Model files** | GGUF | GGUF, with tools to convert and quantize |
+| **Model files** | GGUF, with [a tool to convert](../../convert/README.md) Llama, Mistral, Qwen2 and Qwen3 models | GGUF, with tools to convert many more models, and to quantize |
 | **Getting models** | Download the file yourself | Downloads from Hugging Face with `-hf` |
 | **Architectures** | {{count}} | 178, in the version we compare with |
 | **Images and audio** | A few models | Many models |
