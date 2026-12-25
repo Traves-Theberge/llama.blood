@@ -19,6 +19,7 @@ What changed in `llama.blood`, newest first. There are no numbered releases yet,
 
 ### Changed
 
+- The benchmarks say that llama.cpp ran without flash attention, which isn't its default, and also compare with the default. That reads prompts 1.2 to 1.8 times as fast as `llama.blood`.
 - A request to the server gets at most the context that the model was trained with, like in `llama-server`, even if `--ctx` is higher.
 - Damaged model files can no longer ask for memory for attention heads and layers that they don't have.
 - The parity harness uses the YaRN settings of the file. `llama-cpp-python` replaced some of them with its own before.

@@ -72,7 +72,7 @@ To use an NVIDIA GPU, add `--gpu-layers 99` to either program. You only need NVI
 
 ## Benchmarks
 
-Tokens per second on an 8-core laptop CPU (AMD Ryzen AI 7 350, under WSL), with an empty context: reading a 512-token prompt, and generating 128 tokens. **Bold** is the faster one.
+Tokens per second on an 8-core laptop CPU (AMD Ryzen AI 7 350, under WSL), with an empty context: reading a 512-token prompt, and generating 128 tokens. **Bold** is the faster one. llama.cpp ran **without flash attention** here, which isn't its default: see [below](#against-llamacpps-default).
 
 | Model | Threads | Prompt: llama.blood | Prompt: llama.cpp | Generation: llama.blood | Generation: llama.cpp |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -88,7 +88,24 @@ Tokens per second on an 8-core laptop CPU (AMD Ryzen AI 7 350, under WSL), with 
 - **Generation** is about level: 97% to 120% of llama.cpp's speed on 1 thread, and 88% to 100% on 8.
 - **Prompts** are usually slower: 84% to 102% on 1 thread, and 75% to 94% on 8. llama.cpp has special kernels for reading many tokens at once, whose results differ slightly from its own one-token results. `llama.blood` keeps the exact bits.
 
-**How it was measured:** by `bench-suite` at commit `8763b36`, with llama.cpp's own `llama-bench`. The two programs took turns, and each number is the median of 18 runs. `llama-bench` used its default `F16` KV cache. Laptop timings are noisy, so treat differences of a few percent as a tie. Larger models haven't been measured. Every measurement, also with 512 tokens already in the context, is in [`parity/bench_history.jsonl`](parity/bench_history.jsonl).
+### Against llama.cpp's default
+
+llama.cpp normally uses flash attention, which is faster and gives slightly different results. `llama.blood` reproduces the results without it, so `bench-suite` compares with that. **With its default settings, llama.cpp reads prompts 1.2 to 1.8 times as fast as `llama.blood`:**
+
+| Model | Threads | llama.blood | llama.cpp, default | llama.cpp is faster by |
+| :--- | ---: | ---: | ---: | ---: |
+| stories15M F32 | 1 | 4,410 | **7,394** | 1.68× |
+| stories15M F32 | 8 | 12,888 | **22,974** | 1.78× |
+| stories15M Q8_0 | 1 | 4,943 | **7,509** | 1.52× |
+| stories15M Q8_0 | 8 | 14,628 | **21,254** | 1.45× |
+| stories110M Q8_0 | 1 | 488 | **684** | 1.40× |
+| stories110M Q8_0 | 8 | 1,677 | **2,050** | 1.22× |
+| stories110M Q4_K_M | 1 | 545 | **796** | 1.46× |
+| stories110M Q4_K_M | 8 | 1,809 | **2,658** | 1.47× |
+
+Prompts of 512 tokens, medians of 10 rounds in turns, at commit `dca47ce`. Generation also gains from flash attention: llama.cpp was 0.96 to 1.23 times as fast with it as without, for stories15M F32 and stories110M Q4_K_M.
+
+**How the first table was measured:** by `bench-suite` at commit `8763b36`, with llama.cpp's own `llama-bench`. The two programs took turns, and each number is the median of 18 runs. `llama-bench` ran with `-fa off` and its default `F16` KV cache. Laptop timings are noisy, so treat differences of a few percent as a tie. Larger models haven't been measured. Every measurement, also with 512 tokens already in the context, is in [`parity/bench_history.jsonl`](parity/bench_history.jsonl).
 
 [Measure your own computer](docs/DEVELOPMENT.md#measuring-speed).
 
@@ -96,7 +113,7 @@ Tokens per second on an 8-core laptop CPU (AMD Ryzen AI 7 350, under WSL), with 
 
 ### Since the first benchmark
 
-Share of llama.cpp's speed on 1 thread, from the first record (`b169430`) to the latest (`8763b36`):
+Share of llama.cpp's speed without flash attention on 1 thread, from the first record (`b169430`) to the latest (`8763b36`):
 
 | Model | Prompts: first | Prompts: latest | Generation: first | Generation: latest |
 | :--- | ---: | ---: | ---: | ---: |
@@ -121,6 +138,7 @@ These steps brought the latest gains in reading prompts. Each was kept only beca
 
 - **Faster `Q4_K_M` and `Q6_K` prompts:** an 8-bit multiply-add made them 1.30 to 1.36 times as fast in a test, with the same bits. It needs a new instruction in Blood, [proposed here](https://github.com/anomalyco/blood/issues/3545).
 - **Better use of 8 threads** for long prompts.
+- **Catching up with flash attention,** llama.cpp's default.
 - **More kinds of image and audio models.**
 
 [`docs/CHECKLIST.md`](docs/CHECKLIST.md) lists what is done, with the recorded test results.

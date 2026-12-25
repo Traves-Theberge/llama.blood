@@ -77,8 +77,9 @@ One step per commit, in this order. Shares are re-measured after each step, and 
 2. The old and new programs run in turns, at least 10 pairs, and the medians are compared.
 3. `bench-suite --record`, with the new lines of `parity/bench_history.jsonl` committed.
 
-**What `bench-suite` gets wrong.** Two things to know when reading its ratios:
+**What `bench-suite` gets wrong.** Three things to know when reading its ratios:
 
+- It runs `llama-bench` with `-fa off`, because the reference logits are made without flash attention. That isn't llama.cpp's default. Default against `-fa off`, 4 rounds in turns on 2026-12-25, stories15M F32 and stories110M Q4_K_M, 1 and 8 threads, with and without 512 tokens of context: prompts 1.23 to 1.55 times as fast, generation 0.96 to 1.23 times. Against the default, prompts of 512 tokens at `dca47ce` have 0.56 to 0.82 times llama.cpp's speed (10 rounds, 4 models, 1 and 8 threads).
 - With context already filled, llama.cpp's first repeat is slower than its later ones and ours isn't: 10,480 then 11,476 tokens per second for prompts of stories15M F32 on 8 threads, against 10,246 and 10,166 for llama.blood (medians of 6 runs). The suite takes 2 repeats per run, so for that work it reports llama.cpp about 5% too slow. Against the later repeats, llama.blood is at about 0.9 times its speed, not level.
 - A single record can be an outlier. The one for `8763b36` has 1.155 for that same work, where the five before it have 0.92 to 0.99. So the check failed for `4889f82` at 0.962, and that commit has no record. Both programs in turns, 20 rounds, 8 threads: `4889f82` at 0.991 times the speed of `8763b36` (6 wins of 20), so any slowdown is about 1%, not the 17% that the check saw. Measured again on 2026-12-25 in turns with llama.cpp, 10 rounds: `8763b36` at 0.72 times llama.cpp's speed and `871ddbb` at 0.67, so the older program doesn't reach 1.155 either. `871ddbb` has no record for the same reason.
 
