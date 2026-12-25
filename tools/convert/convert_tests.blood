@@ -1,0 +1,215 @@
+/// What the converter makes of names, model cards, tokenizers and weights.
+namespace llama_blood_convert.convert_tests
+
+fn same(a: Option<str>, b: str) -> bool {
+    match a {
+        .Some(s) => s == b,
+        .None => b.is_empty(),
+    }
+}
+
+test "names are taken apart like in llama.cpp's own tests" {
+    // The cases of `gguf-py/tests/test_metadata.py`: full name, owner, base, tune, version and size.
+    for (id, params, want) in [
+        ("Mistral/Mixtral-8x7B-Instruct-v0.1", 0u64, ["Mixtral-8x7B-Instruct-v0.1", "Mistral", "Mixtral", "Instruct", "v0.1", "8x7B"]),
+        ("Mixtral-8x7B-Instruct-v0.1", 0, ["Mixtral-8x7B-Instruct-v0.1", "", "Mixtral", "Instruct", "v0.1", "8x7B"]),
+        ("Mixtral-8x7B-Instruct", 0, ["Mixtral-8x7B-Instruct", "", "Mixtral", "Instruct", "", "8x7B"]),
+        ("Mixtral-8x7B-v0.1", 0, ["Mixtral-8x7B-v0.1", "", "Mixtral", "", "v0.1", "8x7B"]),
+        ("Mixtral-8x7B", 0, ["Mixtral-8x7B", "", "Mixtral", "", "", "8x7B"]),
+        ("Mixtral-v0.1", 0, ["Mixtral-v0.1", "", "Mixtral", "", "v0.1", ""]),
+        ("Mixtral", 0, ["Mixtral", "", "", "", "", ""]),
+        ("NousResearch/Meta-Llama-3-8B", 0, ["Meta-Llama-3-8B", "NousResearch", "Meta-Llama-3", "", "", "8B"]),
+        ("Qwen1.5-MoE-A2.7B-Chat", 0, ["Qwen1.5-MoE-A2.7B-Chat", "", "Qwen1.5-MoE", "Chat", "", "A2.7B"]),
+        ("Qwen2-57B-A14B-Instruct", 0, ["Qwen2-57B-A14B-Instruct", "", "Qwen2", "Instruct", "", "57B-A14B"]),
+        ("microsoft/Phi-3-mini-4k-instruct", 4000000000, ["Phi-3-mini-4k-instruct", "microsoft", "Phi-3", "4k-instruct", "", "mini"]),
+        ("delphi-suite/stories-llama2-50k", 50000, ["stories-llama2-50k", "delphi-suite", "stories-llama2", "", "", "50K"]),
+        ("DeepSeek-Coder-V2-Lite-Instruct", 0, ["DeepSeek-Coder-V2-Lite-Instruct", "", "DeepSeek-Coder-V2-Lite", "Instruct", "", ""]),
+        ("crestf411/daybreak-kunoichi-2dpo-7b", 0, ["daybreak-kunoichi-2dpo-7b", "crestf411", "daybreak-kunoichi", "2dpo", "", "7B"]),
+        ("Qwen2-0.5B-Instruct", 0, ["Qwen2-0.5B-Instruct", "", "Qwen2", "Instruct", "", "0.5B"]),
+        ("smallcloudai/Refact-1_6B-fim", 0, ["Refact-1_6B-fim", "smallcloudai", "Refact", "fim", "", "1.6B"]),
+        ("UCLA-AGI/Gemma-2-9B-It-SPPO-Iter3", 0, ["Gemma-2-9B-It-SPPO-Iter3", "UCLA-AGI", "Gemma-2", "It-SPPO", "Iter3", "9B"]),
+        ("NousResearch/Hermes-2-Theta-Llama-3-8B", 0, ["Hermes-2-Theta-Llama-3-8B", "NousResearch", "Hermes-2-Theta-Llama-3", "", "", "8B"]),
+        ("SeaLLMs/SeaLLMs-v3-7B-Chat", 0, ["SeaLLMs-v3-7B-Chat", "SeaLLMs", "SeaLLMs-v3", "Chat", "", "7B"]),
+        ("internlm/internlm2_5-7b-chat-1m", 7000000000, ["internlm2_5-7b-chat-1m", "internlm", "internlm2_5", "chat-1m", "", "7B"]),
+        ("pszemraj/jamba-900M-v0.13-KIx2", 0, ["jamba-900M-v0.13-KIx2", "pszemraj", "jamba", "KIx2", "v0.13", "900M"]),
+        ("state-spaces/mamba-2.8b-hf", 0, ["mamba-2.8b-hf", "state-spaces", "mamba", "hf", "", "2.8B"]),
+        ("abacaj/llama-161M-100B", 161000000, ["llama-161M-100B", "abacaj", "llama", "100b", "", "161M"]),
+        ("SparseLLM/relu-100B", 1340000000, ["relu-100B", "SparseLLM", "relu", "100b", "", ""]),
+        ("bigscience/bloom-7b1-petals", 0, ["bloom-7b1-petals", "bigscience", "bloom", "petals", "", "7.1B"]),
+        ("MaziyarPanahi/GreenNode-mini-7B-multilingual-v1olet-Mistral-7B-Instruct-v0.1", 0, ["GreenNode-mini-7B-multilingual-v1olet-Mistral-7B-Instruct-v0.1", "MaziyarPanahi", "GreenNode-mini", "multilingual-v1olet-Mistral-Instruct", "v0.1", "7B"]),
+        ("mistralai/Mistral-Nemo-Instruct-2407", 0, ["Mistral-Nemo-Instruct-2407", "mistralai", "Mistral-Nemo", "Instruct", "2407", ""]),
+        ("deepseek-ai/DeepSeek-V2-Chat-0628", 0, ["DeepSeek-V2-Chat-0628", "deepseek-ai", "DeepSeek-V2", "Chat", "0628", ""]),
+        ("OpenGVLab/Mini-InternVL-Chat-2B-V1-5", 0, ["Mini-InternVL-Chat-2B-V1-5", "OpenGVLab", "Mini-InternVL", "Chat", "V1-5", "2B"]),
+        ("jondurbin/bagel-dpo-2.8b-v0.2", 0, ["bagel-dpo-2.8b-v0.2", "jondurbin", "bagel-dpo", "", "v0.2", "2.8B"]),
+        ("voxmenthe/SFR-Iterative-DPO-LLaMA-3-8B-R-unquantized", 0, ["SFR-Iterative-DPO-LLaMA-3-8B-R-unquantized", "voxmenthe", "SFR-Iterative-DPO-LLaMA-3", "R-unquantized", "", "8B"]),
+        ("microsoft/Florence-2-base", 0, ["Florence-2-base", "microsoft", "", "", "", ""]),
+        ("mistralai/-Mistral--Nemo-Base-2407-", 0, ["-Mistral--Nemo-Base-2407-", "mistralai", "Mistral-Nemo-Base", "", "2407", ""]),
+        ("Llama-3-Instruct-abliteration-LoRA-8B", 0, ["Llama-3-Instruct-abliteration-LoRA-8B", "", "Llama-3", "Instruct-abliteration-LoRA", "", "8B"]),
+    ] {
+        let p = llama_blood_convert.words.parts(id, params)
+        assert p.full == want[0]
+        assert same(p.owner, want[1]) && same(p.base, want[2]) && same(p.tune, want[3]) && same(p.version, want[4]) && same(p.size, want[5])
+    }
+}
+
+test "titles and sizes for people" {
+    for (id, want) in [("SmolLM2-135M-Instruct", "SmolLM2 135M Instruct"), ("smol-model-v2", "Smol Model v2"), ("meta-llama", "Meta Llama"), ("a1b-7b", "A1B 7b")] { assert llama_blood_convert.words.title(id) == want }
+    for (n, want) in [(134515008u64, "135M"), (1711376384, "1.7B"), (999, "1.0K"), (9960000, "10M"), (260000, "260K"), (1000000, "1000K"), (100, "0.10K")] { assert llama_blood_convert.words.rounded(n) == want }
+}
+
+const CARD: str = "---\nlicense: apache-2.0  # comment\nlanguage:\n- en\n- no\nname: \"A \\\"b\\\"\"\ntags: [one, 'it''s', \"x, y\"]\nversion: 1.5\ndescription: >\n  two\n  lines\n\n  more\nmodel-index:\n- name: x\n  results:\n  - task: {type: y}\nbase_model:\n---\nauthor: nobody\n"
+
+test "model cards" {
+    let c = llama_blood_convert.card.Card.read(CARD)
+    assert c.get("license") == .Some(.Text("apache-2.0"))
+    assert c.get("language") == .Some(.List(["en", "no"]))
+    assert c.get("name") == .Some(.Text("A \"b\""))
+    assert c.get("tags") == .Some(.List(["one", "it's", "x, y"]))
+    assert c.get("version") == .Some(.Other)
+    assert c.get("description") == .Some(.Text("two lines\nmore\n"))
+    assert c.get("model-index") == .Some(.Other)
+    assert c.get("base_model") == .Some(.Nothing)
+    assert c.get("author").is_none()
+    assert llama_blood_convert.card.Card.read("---\nname: 🩸 blood\n---").get("name") == .Some(.Text("🩸 blood"))
+    // None of these may stop the program, whatever they mean.
+    for n in 0..CARD.len() { let _ = llama_blood_convert.card.Card.read(CARD[0..n]) }
+    for bad in ["", "---", "---\n", "---\na: [", "---\na: '", "---\na: |\n", "---\n: x\n---", "---\na: [']\n---", "---\na: \"\n---", "---\r\na: b\r\n---\r\n"] { let _ = llama_blood_convert.card.Card.read(bad) }
+}
+
+test "tensors get llama.cpp's names" {
+    for (name, want) in [
+        ("model.embed_tokens.weight", "token_embd.weight"), ("lm_head.weight", "output.weight"), ("model.norm.weight", "output_norm.weight"),
+        ("model.layers.7.self_attn.q_proj.weight", "blk.7.attn_q.weight"), ("model.layers.7.self_attn.q_proj.bias", "blk.7.attn_q.bias"),
+        ("model.layers.7.post_attention_layernorm.weight", "blk.7.ffn_norm.weight"), ("layers.0.feed_forward.experts.w1.weight", "blk.0.ffn_gate_exps.weight"),
+    ] { assert same(llama_blood_convert.plan.new_name(name, 8), want) }
+    for name in ["model.layers.8.self_attn.q_proj.weight", "model.layers.07.self_attn.q_proj.weight", "model.layers.{bid}.self_attn.q_proj.weight", "model.layers.7.nothing.weight", "", ".", ".weight"] { assert llama_blood_convert.plan.new_name(name, 8).is_none() }
+}
+
+test "rows of queries and keys change places" {
+    // Two heads of six rows: each takes a row of its first half, then one of its second.
+    let order: Vec<u64> = []
+    for r in 0..12u64 { order.push(llama_blood_convert.values.old_row(r, 12, 2)) }
+    assert order == [0, 3, 1, 4, 2, 5, 6, 9, 7, 10, 8, 11]
+    assert llama_blood_convert.values.old_row(5, 12, 0) == 5
+}
+
+test "values of every kind" {
+    for (kind, bytes, want) in [
+        (llama_blood_convert.safetensors.Kind.BF16, [0x80u8, 0xBF, 0, 0, 0, 0, 0, 0], -1.0f32), (.F16, [0, 0xC0, 0, 0, 0, 0, 0, 0], -2.0), (.F32, [0, 0, 0x20, 0x41, 0, 0, 0, 0], 10.0),
+        (.F64, [0, 0, 0, 0, 0, 0, 0xF0, 0x3F], 1.0), (.I64, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], -1.0), (.I32, [0xFE, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0], -2.0),
+        (.I16, [0, 0x80, 0, 0, 0, 0, 0, 0], -32768.0), (.I8, [0x80, 0, 0, 0, 0, 0, 0, 0], -128.0), (.U8, [0x80, 0, 0, 0, 0, 0, 0, 0], 128.0), (.Bool, [1, 0, 0, 0, 0, 0, 0, 0], 1.0),
+    ] {
+        let out = std.bytes.Bytes.new()
+        llama_blood_convert.values.push_rows(mut out, bytes, kind, .F32, 1, 1, 0, 0, 1)
+        assert std.bytes.load_u32_le(out.view_of(), 0) == want.to_bits()
+    }
+}
+
+const TOKENIZER: str = "{\"added_tokens\":[{\"id\":0,\"content\":\"<s>\",\"special\":true,\"normalized\":false},{\"id\":8,\"content\":\"<tool>\",\"special\":false,\"normalized\":false}],\"normalizer\":null,\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Digits\",\"individual_digits\":true},{\"type\":\"ByteLevel\",\"add_prefix_space\":false}]},\"post_processor\":{\"type\":\"TemplateProcessing\",\"single\":[{\"SpecialToken\":{\"id\":\"<s>\",\"type_id\":0}},{\"Sequence\":{\"id\":\"A\",\"type_id\":0}}],\"pair\":[],\"special_tokens\":{\"<s>\":{\"id\":\"<s>\",\"ids\":[0],\"tokens\":[\"<s>\"]}}},\"decoder\":{\"type\":\"ByteLevel\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"<s>\":0,\"a\":1,\"b\":2,\"1\":3,\"Ġ\":4,\"ab\":5,\"Ġab\":6,\"11\":7},\"merges\":[\"a b\",\"Ġ ab\",\"1 1\"]}}"
+
+test "text becomes tokens as in Hugging Face's library" {
+    let file = llama.blood.json.Json.parse(TOKENIZER)?
+    let config = llama.blood.json.Json.parse("{\"bos_token\":\"<s>\",\"add_bos_token\":true}")?
+    let t = llama_blood_convert.hf.Hf.read(file, config)?
+    // Digits stay apart although a merge would join them, and added tokens are cut out first.
+    assert t.encode("ab ab11<tool>b") == [0u32, 5, 6, 3, 3, 8, 2]
+    assert t.encode("") == [0u32]
+    let s = llama_blood_convert.special.Special.read(llama_blood_convert.special.Files { tokenizer: file, config, model: .Null, template: .None, other_template: .Null, merges: .None })?
+    let h = llama_blood_convert.writer.Header.new()
+    h.set("general.architecture", .Text("llama"))
+    s.set(mut h)
+    let made = h.bytes()?
+    let bytes = made.view_of()
+    assert gguf.get_u32(bytes, "tokenizer.ggml.bos_token_id") == .Some(0)
+}
+
+test "a tokenizer that llama.cpp doesn't know is refused" {
+    let file = llama.blood.json.Json.parse(TOKENIZER)?
+    let t = llama_blood_convert.hf.Hf.read(file, .Null)?
+    let h = llama_blood_convert.writer.Header.new()
+    assert (try { llama_blood_convert.vocab.set(mut h, t, 9, false)? }) is .Err(.Unknown(_))
+    assert (try { llama_blood_convert.vocab.set(mut h, t, 8, false)? }) is .Err(.TooMany(8))
+}
+
+/// Numbers that are different every time, but the same in every run.
+fn next(mut state: u64, below: u64) -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    state % below
+}
+
+const MODEL: str = "{\"architectures\":[\"LlamaForCausalLM\"],\"hidden_size\":8,\"num_attention_heads\":2,\"num_hidden_layers\":1,\"num_key_value_heads\":1,\"num_local_experts\":1,\"rope_scaling\":{\"factor\":8.0,\"rope_type\":\"llama3\"},\"vocab_size\":9}"
+
+const LIST: str = "{\"model.embed_tokens.weight\":{\"dtype\":\"F16\",\"shape\":[9,8],\"data_offsets\":[0,144]},\"model.layers.0.self_attn.k_proj.weight\":{\"dtype\":\"F16\",\"shape\":[4,8],\"data_offsets\":[144,208]},\"model.layers.0.block_sparse_moe.experts.0.w1.weight\":{\"dtype\":\"U8\",\"shape\":[8,1],\"data_offsets\":[208,216]}}"
+
+/// `text` with a few places changed, taken out or doubled.
+fn damaged(text: str, mut state: u64) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(text) { out.push(b) }
+    let marks = std.bytes.of_str("0123456789-{}[]\",:.eE\\ \n")
+    for _i in 0..next(mut state, 4) + 1 {
+        if out.is_empty() { break }
+        let at = next(mut state, out.len())
+        match next(mut state, 4) {
+            0 => out[at] = marks[next(mut state, marks.len())],
+            1 => out[at] = next(mut state, 256).to_u8(),
+            2 => {
+                let end = std.num.min(at + next(mut state, 40), out.len())
+                let rest = out[end..].to_vec()
+                out.truncate(at)
+                for b in rest { out.push(b) }
+            },
+            _ => {
+                let rest = out[at..].to_vec()
+                for b in rest { out.push(b) }
+            },
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn try_all(config: llama.blood.json.Json, tokenizer: llama.blood.json.Json, list: str) fails { llama_blood_convert.config.Bad, llama_blood_convert.safetensors.Bad, llama_blood_convert.plan.Bad, llama_blood_convert.settings.Bad, llama_blood_convert.hf.Bad, llama_blood_convert.vocab.Bad, llama_blood_convert.special.Bad } {
+    let c = llama_blood_convert.config.Config.llama(config)?
+    let size = list.len() + 8 + 216
+    let sources: Vec<llama_blood_convert.plan.Source> = []
+    for t in llama_blood_convert.safetensors.read(std.bytes.of_str(list), size)? { sources.push(llama_blood_convert.plan.Source { part: 0, tensor: t.clone() }) }
+    let all = llama_blood_convert.plan.llama(sources, c, llama_blood_convert.settings.llama3_factors(c)?, .Q8_0)?
+    let _ = llama_blood_convert.plan.size_label(all)
+    for o in all { if !o.shape.is_empty() { let _ = o.format.row_bytes(o.shape[o.shape.len() - 1]) } }
+    let h = llama_blood_convert.writer.Header.new()
+    llama_blood_convert.settings.set(mut h, "llama", c, 1)?
+    llama_blood_convert.settings.set_llama(mut h, "llama", c)?
+    let t = llama_blood_convert.hf.Hf.read(tokenizer, config)?
+    let s = llama_blood_convert.special.Special.read(llama_blood_convert.special.Files { tokenizer: tokenizer.clone(), config: config.clone(), model: config.clone(), template: .None, other_template: .Null, merges: .None })?
+    s.set(mut h)
+    llama_blood_convert.vocab.set(mut h, t, std.num.min(c.count(["vocab_size"])?, 1000), true)?
+}
+
+test "damaged files are refused without a crash" {
+    let state: u64 = 20261225
+    let refused: u64 = 0
+    for round in 0..6000u64 {
+        let _ = llama_blood_convert.card.Card.read(damaged(CARD, mut state))
+        // One of the three is damaged, so that the others are reached.
+        let texts: [str; 3] = [MODEL, TOKENIZER, LIST]
+        texts[round % 3] = damaged(texts[round % 3], mut state)
+        let config = llama.blood.json.Json.parse(texts[0]) catch { llama.blood.json.Bad { .. } => .Null }
+        let tokenizer = llama.blood.json.Json.parse(texts[1]) catch { llama.blood.json.Bad { .. } => .Null }
+        let whole: Option<bool> = try {
+            try_all(config, tokenizer, texts[2])?
+            true
+        }
+        if whole.is_none() { refused += 1 }
+    }
+    // The whole ones get as far as the unknown vocabulary.
+    assert refused == 6000
+    let config = llama.blood.json.Json.parse(MODEL)?
+    let tokenizer = llama.blood.json.Json.parse(TOKENIZER)?
+    let is_unknown = false
+    try { try_all(config, tokenizer, std.text.replace(LIST, "block_sparse_moe.experts.0.w1", "mlp.gate_proj"))? } catch {
+        llama_blood_convert.vocab.Bad.Unknown { .. } => is_unknown = true,
+        _ => ?,
+    }
+    assert is_unknown
+}

@@ -64,6 +64,15 @@ python3 parity/llama_blood_parity.py parity-suite -m models/SmolLM2-135M-Instruc
 
 `max_abs_diff 0.0` means that every logit has the same bits. With `--guesses`, `llama.blood` reads several tokens at a time and takes wrong ones back, as it does when it guesses ahead.
 
+`convert-suite` converts models from Hugging Face and compares the files with the checksums of llama.cpp's in `parity/fixtures/convert.json`, which also names the models to download:
+
+```sh
+./blood.sh build llama_blood_convert.main --release -o "$HOME/llama-blood-convert"
+python3 parity/llama_blood_parity.py convert-suite --models path/to/downloads --tool "$HOME/llama-blood-convert"
+```
+
+`gen_convert.py` makes the converter's tables from llama.cpp's source: `python3 parity/gen_convert.py path/to/llama.cpp tools/convert`.
+
 A draft model guesses for another model, its target. `make_drafts.py` makes tiny ones and names each file after its target, and `draft-suite` compares their guesses:
 
 ```sh

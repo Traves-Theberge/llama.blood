@@ -1,0 +1,237 @@
+/// Reads the settings at the start of a model's `README.md`, which are YAML between two lines of dashes.
+///
+/// This is the part of YAML that those files use at their first level: texts, lists of texts and long texts. What isn't
+/// needed is skipped, and what is needed but written in another way is refused rather than guessed.
+namespace llama_blood_convert.card
+
+@derive(Eq, Show)
+pub enum Field {
+    /// There, but empty.
+    Nothing,
+    Text { s: str },
+    List { all: Vec<str> },
+    /// Something that isn't a text or a list of texts.
+    Other,
+}
+
+pub struct Card { priv fields: Map<str, Field> }
+
+pub fn Card.empty() -> Card { Card { fields: Map.new() } }
+
+pub fn Card.get(c: Card, key: str) -> Option<Field> {
+    let .Some(f) = c.fields.lookup(key) else { return .None }
+    .Some(match f {
+        .Nothing => .Nothing,
+        .Text(s) => .Text(s.clone()),
+        .List(all) => .List(all.clone()),
+        .Other => .Other,
+    })
+}
+
+fn indent(line: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(line) {
+        if b != 32 { break }
+        n += 1
+    }
+    n
+}
+
+fn is_blank(line: str) -> bool {
+    let t = std.text.trim(line)
+    t.is_empty() || t.starts_with("#")
+}
+
+fn is_item(line: str) -> bool { line == "-" || line.starts_with("- ") }
+
+pub fn Card.read(file: str) -> Card {
+    let card = Card.empty()
+    let lines: Vec<str> = []
+    for l in std.text.split(file, "\n") {
+        // Tabs aren't allowed in YAML, but some of these files have them.
+        lines.push(std.text.replace(if l.ends_with("\r") { l[0..l.len() - 1].clone() } else { l.clone() }, "\t", "  "))
+    }
+    if lines[0] != "---" { return card }
+    let end: u64 = 1
+    while end < lines.len() && lines[end] != "---" { end += 1 }
+    let at: u64 = 1
+    while at < end {
+        let line = lines[at].clone()
+        at += 1
+        if is_blank(line) || indent(line) > 0 || is_item(line) { continue }
+        let block: Vec<str> = []
+        while at < end && (is_blank(lines[at]) || indent(lines[at]) > 0 || is_item(lines[at])) {
+            block.push(lines[at].clone())
+            at += 1
+        }
+        let .Some(colon) = colon_of(line) else { continue }
+        let key = std.text.trim_matches(std.text.trim_matches(std.text.trim(line[0..colon]), "\""), "'")
+        card.fields.insert(key, value(std.text.trim(line[colon + 1..line.len()]), block))
+    }
+    card
+}
+
+/// Where the key of a line ends.
+fn colon_of(line: str) -> Option<u64> {
+    let s = std.bytes.of_str(line)
+    for i in 0..s.len() { if s[i] == 58 && (i + 1 == s.len() || s[i + 1] == 32) { return .Some(i) } }
+    .None
+}
+
+/// What a key stands for, from the rest of its line and the lines below that belong to it.
+fn value(rest: str, block: [str]) -> Field {
+    if rest.starts_with("|") || rest.starts_with(">") { return long_text(rest, block) }
+    let full: Vec<str> = []
+    for l in block { if !is_blank(l) { full.push(l.clone()) } }
+    let first = without_comment(rest)
+    if first.starts_with("[") {
+        for l in full { first = "$first ${std.text.trim(without_comment(l))}" }
+        return flow(first)
+    }
+    if !first.is_empty() {
+        for l in full { first = "$first ${std.text.trim(without_comment(l))}" }
+        return scalar(first)
+    }
+    if full.is_empty() { return .Nothing }
+    if !is_item(std.text.trim_start(full[0])) {
+        for l in full { if colon_of(l).is_some() { return .Other } }
+        for l in full { first = "$first ${std.text.trim(without_comment(l))}" }
+        return scalar(std.text.trim(first))
+    }
+    // A list, whose items may go on in lines that are further in.
+    let edge = indent(full[0])
+    let items: Vec<str> = []
+    for l in full {
+        let t = std.text.trim(without_comment(l))
+        if indent(l) == edge && is_item(t) { items.push(std.text.trim(t[1..t.len()])) } else if items.is_empty() || indent(l) <= edge { return .Other } else {
+            let last = items.len() - 1
+            items[last] = "${items[last]} $t"
+        }
+    }
+    let all: Vec<str> = []
+    for i in items {
+        // Norwegian, which YAML would take for a false.
+        if i == "no" {
+            all.push("no")
+            continue
+        }
+        if !i.starts_with("\"") && !i.starts_with("'") && colon_of(i).is_some() { return .Other }
+        match scalar(i) {
+            .Text(s) => all.push(s),
+            _ => return .Other,
+        }
+    }
+    .List(all)
+}
+
+fn without_comment(s: str) -> str {
+    if s.starts_with("#") { return "" }
+    let b = std.bytes.of_str(s)
+    let quote: u8 = 0
+    for i in 0..b.len() {
+        if quote != 0 { if b[i] == quote { quote = 0 } } else if (b[i] == 34 || b[i] == 39) && (i == 0 || b[i - 1] == 32 || b[i - 1] == 91 || b[i - 1] == 44) { quote = b[i] } else if b[i] == 35 && i > 0 && b[i - 1] == 32 { return std.text.trim_end(s[0..i]) }
+    }
+    std.text.trim_end(s)
+}
+
+/// `[a, "b"]`
+fn flow(s: str) -> Field {
+    if !s.ends_with("]") { return .Other }
+    let inside: str = s[1..s.len() - 1].clone()
+    let b = std.bytes.of_str(inside)
+    let pieces: Vec<str> = []
+    let quote: u8 = 0
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if quote != 0 { if b[i] == quote { quote = 0 } } else if b[i] == 34 || b[i] == 39 { quote = b[i] } else if b[i] == 91 || b[i] == 123 { return .Other } else if b[i] == 44 {
+            pieces.push(std.text.trim(inside[from..i]))
+            from = i + 1
+        }
+    }
+    let rest = std.text.trim(inside[from..inside.len()])
+    if !rest.is_empty() { pieces.push(rest) }
+    let all: Vec<str> = []
+    for p in pieces {
+        match scalar(p) {
+            .Text(t) => all.push(t),
+            _ => return .Other,
+        }
+    }
+    .List(all)
+}
+
+/// One value on its own.
+fn scalar(s: str) -> Field {
+    if s.is_empty() { return .Nothing }
+    if s.starts_with("'") {
+        if s.len() < 2 || !s.ends_with("'") { return .Other }
+        let inside: str = s[1..s.len() - 1].clone()
+        return .Text(std.text.replace(inside, "''", "'"))
+    }
+    if s.starts_with("\"") {
+        // The usual escapes are those of JSON.
+        let v = llama.blood.json.Json.parse(s) catch { llama.blood.json.Bad { .. } => return .Other }
+        return match v {
+            .Text(t) => .Text(t.clone()),
+            _ => .Other,
+        }
+    }
+    let b = std.bytes.of_str(s)
+    // Marks that start other kinds of values.
+    if b[0] < 128 && std.bytes.of_str("&*!{}[]|>%@`,?").contains(b[0]) { return .Other }
+    if s == "~" { return .Nothing }
+    match llama_blood_convert.words.lower(s) {
+        "null" => return .Nothing,
+        "true" | "false" | "yes" | "no" | "on" | "off" => return .Other,
+        _ => {},
+    }
+    if is_other(s) { return .Other }
+    .Text(s.clone())
+}
+
+/// Whether YAML reads it as a number, a date or a time.
+fn is_other(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let from: u64 = if b[0] == 43 || b[0] == 45 { 1 } else { 0 }
+    if from == b.len() { return false }
+    if !std.text.is_ascii_digit(b[from]) && b[from] != 46 { return false }
+    let has_digit = false
+    for i in from..b.len() {
+        let c = b[i]
+        if std.text.is_ascii_digit(c) { has_digit = true } else if !(c == 46 || c == 95 || c == 58 || c == 45 || c == 43 || c == 101 || c == 69 || c == 120) { return false }
+    }
+    // 1.2.3 is a text.
+    has_digit && std.text.split(s, ".").len() <= 2
+}
+
+/// Text after `|`, which keeps its lines, or `>`, which joins them.
+fn long_text(mark: str, block: [str]) -> Field {
+    let how: str = without_comment(mark)
+    let keeps = how.starts_with("|")
+    let ends: view str = how[1..how.len()]
+    if ends != "" && ends != "-" { return .Other }
+    let edge: u64 = 0
+    for l in block {
+        if !std.text.trim(l).is_empty() {
+            edge = indent(l)
+            break
+        }
+    }
+    let out = ""
+    let gap: u64 = 0
+    for l in block {
+        if std.text.trim(l).is_empty() {
+            gap += 1
+            continue
+        }
+        // Lines that are further in keep their form, which nobody needs here.
+        if indent(l) < edge || (!keeps && indent(l) > edge) { return .Other }
+        if !out.is_empty() {
+            if keeps || gap > 0 { for _i in 0..(if keeps { gap + 1 } else { gap }) { out = "$out\n" } } else { out = "$out " }
+        }
+        gap = 0
+        out = "$out${l[edge..l.len()]}"
+    }
+    if out.is_empty() { return .Nothing }
+    .Text(if ends == "-" { out } else { "$out\n" })
+}

@@ -1,0 +1,158 @@
+/// Writes GGUF version 3 files, with the same bytes as llama.cpp's `gguf_writer.py`.
+namespace llama_blood_convert.writer
+
+const MAGIC: u32 = 0x46554747
+const VERSION: u32 = 3
+
+pub const ALIGNMENT: u64 = 32
+
+pub enum Value {
+    U32 { n: u32 },
+    I32 { n: i32 },
+    F32 { x: f32 },
+    Bool { on: bool },
+    Text { s: str },
+    Texts { all: Vec<str> },
+    /// Texts that needn't be valid UTF-8.
+    Pieces { all: Vec<Vec<u8>> },
+    I32s { all: Vec<i32> },
+    F32s { all: Vec<f32> },
+    Bools { all: Vec<bool> },
+}
+
+/// A tensor that the file will have.
+pub struct Entry {
+    pub name: str,
+    /// The outermost dimension first.
+    pub shape: Vec<u64>,
+    /// ggml's number for how its values are stored, and how many bytes they take.
+    pub kind: u32,
+    pub bytes: u64,
+}
+
+pub struct Header {
+    keys: Map<str, u64>,
+    pairs: Vec<(str, Value)>,
+    tensors: Vec<Entry>,
+    names: Map<str, u64>,
+}
+
+pub enum Bad { SameName { name: str }, TooLarge }
+
+pub fn Header.new() -> Header { Header { keys: Map.new(), pairs: [], tensors: [], names: Map.new() } }
+
+/// Sets a value. A key that is there already keeps its place. Empty texts and lists are left out, as in llama.cpp.
+pub fn Header.set(mut h: Header, key: str, move v: Value) {
+    let empty = match v {
+        .Text(s) => s.is_empty(),
+        .Texts(all) => all.is_empty(),
+        .Pieces(all) => all.is_empty(),
+        .I32s(all) => all.is_empty(),
+        .F32s(all) => all.is_empty(),
+        .Bools(all) => all.is_empty(),
+        _ => false,
+    }
+    if empty { return }
+    if h.keys.lookup(key) is .Some(i) {
+        h.pairs[i].1 = v
+        return
+    }
+    h.keys.insert(key.clone(), h.pairs.len())
+    h.pairs.push((key.clone(), v))
+}
+
+pub fn Header.add(mut h: Header, move e: Entry) fails { Bad } {
+    if h.names.lookup(e.name).is_some() { fail .SameName(e.name.clone()) }
+    h.names.insert(e.name.clone(), h.tensors.len())
+    h.tensors.push(e)
+}
+
+pub fn Header.entries(h: Header) -> [Entry] { h.tensors }
+
+/// `n`, rounded up to where the next tensor may start.
+pub fn padded(n: u64) -> u64 fails { Bad } {
+    let more = std.u64.checked_add(n, ALIGNMENT - 1) catch { std.Overflow => fail .TooLarge }
+    more / ALIGNMENT * ALIGNMENT
+}
+
+/// Everything before the first tensor's values, with the padding after it.
+pub fn Header.bytes(h: Header) -> std.bytes.Bytes fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(VERSION)
+    out.push_u64_le(h.tensors.len())
+    out.push_u64_le(h.pairs.len())
+    for p in h.pairs {
+        push_text(mut out, std.bytes.of_str(p.0))
+        push_value(mut out, p.1)
+    }
+    let offset: u64 = 0
+    for t in h.tensors {
+        push_text(mut out, std.bytes.of_str(t.name))
+        out.push_u32_le(t.shape.len().to_u32())
+        for i in 0..t.shape.len() { out.push_u64_le(t.shape[t.shape.len() - 1 - i]) }
+        out.push_u32_le(t.kind)
+        out.push_u64_le(offset)
+        let size = padded(t.bytes)?
+        offset = std.u64.checked_add(offset, size) catch { std.Overflow => fail .TooLarge }
+    }
+    let end = padded(out.len())?
+    while out.len() < end { out.push_byte(0) }
+    out
+}
+
+fn push_text(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_u64_le(s.len())
+    out.push_bytes(s)
+}
+
+fn push_list(mut out: std.bytes.Bytes, kind: u32, n: u64) {
+    out.push_u32_le(9)
+    out.push_u32_le(kind)
+    out.push_u64_le(n)
+}
+
+fn push_value(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .U32(n) => {
+            out.push_u32_le(4)
+            out.push_u32_le(n)
+        },
+        .I32(n) => {
+            out.push_u32_le(5)
+            out.push_u32_le(n.cast_unsigned())
+        },
+        .F32(x) => {
+            out.push_u32_le(6)
+            out.push_u32_le(x.to_bits())
+        },
+        .Bool(on) => {
+            out.push_u32_le(7)
+            out.push_byte(if on { 1 } else { 0 })
+        },
+        .Text(s) => {
+            out.push_u32_le(8)
+            push_text(mut out, std.bytes.of_str(s))
+        },
+        .Texts(all) => {
+            push_list(mut out, 8, all.len())
+            for s in all { push_text(mut out, std.bytes.of_str(s)) }
+        },
+        .Pieces(all) => {
+            push_list(mut out, 8, all.len())
+            for s in all { push_text(mut out, s) }
+        },
+        .I32s(all) => {
+            push_list(mut out, 5, all.len())
+            for n in all { out.push_u32_le(n.cast_unsigned()) }
+        },
+        .F32s(all) => {
+            push_list(mut out, 6, all.len())
+            for x in all { out.push_u32_le(x.to_bits()) }
+        },
+        .Bools(all) => {
+            push_list(mut out, 7, all.len())
+            for on in all { out.push_byte(if on { 1 } else { 0 }) }
+        },
+    }
+}

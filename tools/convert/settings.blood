@@ -1,0 +1,108 @@
+/// Writes a language model's settings, in the order of llama.cpp's `conversion/base.py`.
+namespace llama_blood_convert.settings
+
+/// Positions that are scaled in a way this can't write.
+pub enum Bad { UnknownRope { kind: str } }
+
+/// The most values a head may have.
+const MAX_WIDTH: u64 = 1048576
+
+fn put_count(mut h: llama_blood_convert.writer.Header, key: str, c: llama_blood_convert.config.Config, from: [str]) fails { llama_blood_convert.config.Bad } {
+    if c.maybe_count(from)? is .Some(n) { h.set(key, .U32(n.to_u32())) }
+}
+
+fn put_number(mut h: llama_blood_convert.writer.Header, key: str, c: llama_blood_convert.config.Config, from: [str]) fails { llama_blood_convert.config.Bad } {
+    if c.maybe_number(from)? is .Some(x) { h.set(key, .F32(x.to_f32())) }
+}
+
+/// How positions are scaled: the object, or an empty one.
+fn scaling(c: llama_blood_convert.config.Config) -> llama_blood_convert.config.Config {
+    let key: str = if c.all.has("rope_parameters") { "rope_parameters" } else { "rope_scaling" }
+    if c.all.get(key) is .Some(v) { if v.is_object() { return llama_blood_convert.config.Config { all: v.to_owned() } } }
+    llama_blood_convert.config.Config { all: .Object([]) }
+}
+
+/// The kind of scaling, in small letters.
+fn rope_kind(r: llama_blood_convert.config.Config) -> str {
+    // Hugging Face's library prefers the older name.
+    if r.all.get("type") is .Some(.Text(s)) { return llama_blood_convert.words.lower(s) }
+    if r.all.get("rope_type") is .Some(.Text(s)) { return llama_blood_convert.words.lower(s) }
+    ""
+}
+
+fn is_scaled_by_layer(r: llama_blood_convert.config.Config) -> bool { r.all.has("full_attention") || r.all.has("sliding_attention") }
+
+/// All settings of the model but those that only some architectures have. `kind` is the number of the file's main format.
+pub fn set(mut h: llama_blood_convert.writer.Header, arch: str, c: llama_blood_convert.config.Config, kind: u32) fails { llama_blood_convert.config.Bad, Bad } {
+    put_count(mut h, "$arch.block_count", c, ["n_layers", "num_hidden_layers", "n_layer", "num_layers"])?
+    put_count(mut h, "$arch.context_length", c, ["max_position_embeddings", "n_ctx", "n_positions", "max_length", "max_sequence_length", "model_max_length"])?
+    put_count(mut h, "$arch.embedding_length", c, ["hidden_size", "n_embd", "dim"])?
+    put_count(mut h, "$arch.feed_forward_length", c, ["prefix_dense_intermediate_size", "dense_intermediate_size", "intermediate_size", "n_inner", "hidden_dim"])?
+    put_count(mut h, "$arch.attention.head_count", c, ["num_attention_heads", "n_head", "n_heads"])?
+    put_count(mut h, "$arch.attention.head_count_kv", c, ["num_key_value_heads", "n_kv_heads"])?
+    if c.all.get("is_causal") is .Some(.Bool(false)) { h.set("$arch.attention.causal", .Bool(false)) } else if c.all.get("use_bidirectional_attention") is .Some(.Bool(true)) { h.set("$arch.attention.causal", .Bool(false)) }
+    let r = scaling(c)
+    if is_scaled_by_layer(r) { fail .UnknownRope("different for some layers") }
+    let factor = r.maybe_number(["factor"])?
+    match rope_kind(r) {
+        "" | "default" | "llama3" | "dynamic" => {},
+        "linear" => if factor is .Some(x) {
+            h.set("$arch.rope.scaling.type", .Text("linear"))
+            h.set("$arch.rope.scaling.factor", .F32(x.to_f32()))
+        },
+        "yarn" => if factor is .Some(x) {
+            h.set("$arch.rope.scaling.type", .Text("yarn"))
+            h.set("$arch.rope.scaling.factor", .F32(x.to_f32()))
+            h.set("$arch.rope.scaling.original_context_length", .U32(r.count(["original_max_position_embeddings"])?.to_u32()))
+            if r.all.get("truncate") is .Some(.Bool(on)) { h.set("$arch.rope.scaling.yarn_truncate", .Bool(on)) }
+            put_number(mut h, "$arch.rope.scaling.yarn_ext_factor", r, ["extrapolation_factor"])?
+            put_number(mut h, "$arch.rope.scaling.yarn_attn_factor", r, ["attention_factor", "attn_factor"])?
+            put_number(mut h, "$arch.rope.scaling.yarn_beta_fast", r, ["beta_fast"])?
+            put_number(mut h, "$arch.rope.scaling.yarn_beta_slow", r, ["beta_slow"])?
+        },
+        k => fail .UnknownRope(k.clone()),
+    }
+    let base = r.maybe_number(["rope_theta"])?
+    if base.is_none() { base = c.maybe_number(["global_rope_theta", "rope_global_theta", "rope_theta_global", "rope_theta", "rotary_emb_base"])? }
+    if base is .Some(x) { h.set("$arch.rope.freq_base", .F32(x.to_f32())) }
+    put_number(mut h, "$arch.attention.layer_norm_rms_epsilon", c, ["rms_norm_eps", "norm_eps"])?
+    put_number(mut h, "$arch.attention.layer_norm_epsilon", c, ["layer_norm_eps", "layer_norm_epsilon", "norm_epsilon"])?
+    put_count(mut h, "$arch.expert_count", c, ["num_local_experts", "num_experts", "n_routed_experts"])?
+    put_count(mut h, "$arch.expert_used_count", c, ["num_experts_per_tok", "num_experts_per_token", "top_k_experts"])?
+    put_count(mut h, "$arch.attention.key_length", c, ["head_dim"])?
+    put_count(mut h, "$arch.attention.value_length", c, ["head_dim"])?
+    h.set("general.file_type", .U32(kind))
+}
+
+/// What Llama models have besides.
+pub fn set_llama(mut h: llama_blood_convert.writer.Header, arch: str, c: llama_blood_convert.config.Config) fails { llama_blood_convert.config.Bad } {
+    h.set("$arch.vocab_size", .U32(c.count(["vocab_size"])?.to_u32()))
+    let width = c.maybe_count(["head_dim"])? ?? c.count(["hidden_size"])? / std.num.max(c.count(["num_attention_heads"])?, 1)
+    h.set("$arch.rope.dimension_count", .U32(width.to_u32()))
+}
+
+/// How much each frequency of Llama 3's positions is slowed down, if the model wants that.
+pub fn llama3_factors(c: llama_blood_convert.config.Config) -> Option<Vec<f32>> fails { llama_blood_convert.config.Bad } {
+    let r = scaling(c)
+    if rope_kind(r) != "llama3" { return .None }
+    let base = r.maybe_number(["rope_theta"])? ?? c.number_or(["rope_theta"], 10000.0)?
+    let width = c.maybe_count(["head_dim"])? ?? c.count(["hidden_size"])? / std.num.max(c.count(["num_attention_heads"])?, 1)
+    if width > MAX_WIDTH { fail llama_blood_convert.config.Bad.BadSetting { key: "head_dim" } }
+    let factor = r.maybe_number(["factor"])? ?? 8.0
+    let low = r.maybe_number(["low_freq_factor"])? ?? 1.0
+    let high = r.maybe_number(["high_freq_factor"])? ?? 4.0
+    let old = r.maybe_number(["original_max_position_embeddings"])? ?? 8192.0
+    let out: Vec<f32> = []
+    for i in 0..(width + 1) / 2 {
+        // The frequencies have single precision there, and what is made of them too.
+        let power = (2 * i).to_f32() / width.to_f32()
+        let freq = 1.0f32 / std.f64.pow(base, power.to_f64()).to_f32()
+        let wave = (2.0 * std.f64.PI).to_f32() / freq
+        let x: f32 = if wave < (old / high).to_f32() { 1.0 } else if wave > (old / low).to_f32() { factor.to_f32() } else {
+            let smooth = (old.to_f32() / wave - low.to_f32()) / (high - low).to_f32()
+            1.0f32 / ((1.0f32 - smooth) / factor.to_f32() + smooth)
+        }
+        out.push(x)
+    }
+    .Some(out)
+}

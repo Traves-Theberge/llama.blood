@@ -1,0 +1,282 @@
+/// The `llama-blood-convert` program: turns a model from Hugging Face into a GGUF file, as llama.cpp's `convert_hf_to_gguf.py` does.
+namespace llama_blood_convert
+
+/// Convert a Hugging Face model to a GGUF file.
+@derive(cli.Command)
+struct Args {
+    @cli.Command(positional: true, help: "The model's directory, with config.json, tokenizer.json and its safetensors files")
+    model: str,
+    @cli.Command(help: "Where to write the file; {ftype} becomes the output type. The default is a name made from the model's, in its directory", default: "")
+    outfile: str,
+    @cli.Command(help: "How to store the weights: f32, f16, bf16, q8_0, or auto for the model's own 16-bit format", default: "auto")
+    outtype: str,
+    @cli.Command(help: "The model's name in the file; the default comes from its model card or directory", default: "")
+    model_name: str,
+}
+
+/// A failure to show the user.
+struct Failure { message: str }
+
+/// How much is read of the small files, and written at once.
+const MAX_TEXT: u64 = 268435456
+const CHUNK: u64 = 8388608
+
+fn say(message: str) -> Failure { Failure { message: message.clone() } }
+
+fn maybe_text(path: str) -> Option<str> needs { std.sys.Fs } fails { Failure } {
+    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !there { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_TEXT) catch { _ => fail say("cannot read $path") }
+    .Some(std.text.from_utf8(bytes.view_of().to_vec()) catch { _ => fail say("$path isn't UTF-8 text") })
+}
+
+/// A JSON file, or null if there is none.
+fn maybe_json(path: str) -> llama.blood.json.Json needs { std.sys.Fs } fails { Failure } {
+    let .Some(text) = maybe_text(path)? else { return .Null }
+    llama.blood.json.Json.parse(text) catch { _ => fail say("$path isn't valid JSON") }
+}
+
+/// The names of the model's weight files, in order.
+fn part_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let names: Vec<str> = []
+    let index = maybe_json("$dir/model.safetensors.index.json")?
+    if index.get("weight_map") is .Some(.Object(fields)) {
+        for f in fields {
+            let .Text(name) = f.value else { fail say("model.safetensors.index.json names a file that isn't a text") }
+            if name.contains("/") || name.contains("\\") { fail say("model.safetensors.index.json names a file outside the model's directory") }
+            if !names.contains(name) { names.push(name.clone()) }
+        }
+    } else {
+        let there = std.sys.Fs.list(dir) catch { _ => fail say("cannot list $dir") }
+        for e in there { if e.name.starts_with("model") && e.name.ends_with(".safetensors") { names.push(e.name.clone()) } }
+    }
+    if names.is_empty() { fail say("$dir has no model*.safetensors files") }
+    names.sort_by({ a, b => a.cmp(b) })
+    names
+}
+
+fn read_at(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Failure } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => fail say("cannot open $path") }
+    defer std.sys.Fs.close_quiet(fd)
+    let bytes = std.sys.Fs.read_exact_at(fd, at, len) catch { _ => fail say("cannot read $path") }
+    bytes
+}
+
+/// All tensors of the files.
+fn sources(dir: str, parts: [str]) -> Vec<llama_blood_convert.plan.Source> needs { std.sys.Fs } fails { Failure } {
+    let all: Vec<llama_blood_convert.plan.Source> = []
+    let seen: Map<str, u64> = Map.new()
+    for p in 0..parts.len() {
+        let path = "$dir/${parts[p]}"
+        let stat = std.sys.Fs.stat(path) catch { _ => fail say("the model needs $path, which isn't there") }
+        let size = stat.len
+        if size < 8 { fail say("$path isn't a safetensors file: it is cut") }
+        let start = read_at(path, 0, 8)?
+        let len = llama_blood_convert.safetensors.list_len(start, size) catch { _ => fail say("$path isn't a safetensors file, or it is cut") }
+        let list = read_at(path, 8, len)?
+        let tensors = llama_blood_convert.safetensors.read(list, size) catch {
+            llama_blood_convert.safetensors.Bad.Cut => fail say("$path is cut"),
+            llama_blood_convert.safetensors.Bad.NotAList => fail say("$path has no valid list of tensors"),
+            llama_blood_convert.safetensors.Bad.Broken { name, why } => fail say("$path has a broken tensor $name: $why"),
+        }
+        for t in tensors {
+            if seen.lookup(t.name).is_some() { fail say("the model has the tensor ${t.name} twice") }
+            seen.insert(t.name.clone(), p)
+            all.push(llama_blood_convert.plan.Source { part: p, tensor: t.clone() })
+        }
+    }
+    all
+}
+
+/// The number that a file has for its main format.
+fn file_type(f: llama_blood_convert.store.Format) -> u32 {
+    match f { .F32 => 0, .F16 => 1, .Q8_0 => 7, .BF16 => 32 }
+}
+
+fn type_name(f: llama_blood_convert.store.Format) -> str {
+    match f { .F32 => "F32", .F16 => "F16", .Q8_0 => "Q8_0", .BF16 => "BF16" }
+}
+
+fn folder(dir: str) -> str {
+    let pieces = std.text.split(dir, "/")
+    pieces[pieces.len() - 1].clone()
+}
+
+/// The usual name for such a file.
+fn usual_file(about: llama_blood_convert.metadata.About, kind: str) -> str {
+    let name = std.text.replace(std.text.replace(std.text.trim(about.get("basename") ?? about.get("name") ?? "ggml-model"), " ", "-"), "/", "-")
+    for key in ["size_label", "finetune", "version"] { if about.get(key) is .Some(s) { name = "$name-${std.text.replace(std.text.trim(s), " ", "-")}" } }
+    "$name-$kind.gguf"
+}
+
+fn bad_setting(e: llama_blood_convert.config.Bad) -> Failure {
+    match e { .BadSetting(key) => say("config.json has no usable $key") }
+}
+
+/// Adds everything about the tokenizer.
+fn set_vocab(mut h: llama_blood_convert.writer.Header, dir: str, config: llama_blood_convert.config.Config, model: llama.blood.json.Json) needs { std.sys.Fs } fails { Failure } {
+    let files = llama_blood_convert.special.Files {
+        tokenizer: maybe_json("$dir/tokenizer.json")?, config: maybe_json("$dir/tokenizer_config.json")?, model: model.clone(),
+        template: maybe_text("$dir/chat_template.jinja")?, other_template: maybe_json("$dir/chat_template.json")?, merges: maybe_text("$dir/merges.txt")?,
+    }
+    // llama.cpp would use this one, whose tokens and scores differ from what tokenizer.json says.
+    if std.sys.Fs.exists("$dir/tokenizer.model") catch { std.sys.IoError { .. } => false } { fail say("this converter can't read tokenizer.model yet") }
+    if files.tokenizer.is_null() { fail say("$dir has no tokenizer.json") }
+    if files.config.get("tokenizer_class") is .Some(.Text(name)) { if name == "HybridDNATokenizer" { fail say("this converter can't convert tokenizers for DNA yet") } }
+    if std.sys.Fs.exists("$dir/additional_chat_templates") catch { std.sys.IoError { .. } => false } { fail say("this converter can't read additional_chat_templates yet") }
+    let size = config.count(["vocab_size"]) catch { e => fail bad_setting(e) }
+    if files.config.get("add_prefix_space") is .Some(.Bool(on)) { h.set("tokenizer.ggml.add_space_prefix", .Bool(on)) }
+    let hf = llama_blood_convert.hf.Hf.read(files.tokenizer, files.config) catch {
+        llama_blood_convert.hf.Bad.Broken { what } => fail say("tokenizer.json is broken: $what"),
+        llama_blood_convert.hf.Bad.Unsupported { what } => fail say("this converter doesn't know tokenizers with $what yet"),
+    }
+    let cleans = files.config.get("clean_up_tokenization_spaces") is .Some(.Bool(true))
+    llama_blood_convert.vocab.set(mut h, hf, size, cleans) catch {
+        llama_blood_convert.vocab.Bad.TooMany { id } => fail say("the tokenizer has a token $id, but the model only has $size"),
+        llama_blood_convert.vocab.Bad.TooLarge => fail say("config.json claims $size tokens, which is too many"),
+        llama_blood_convert.vocab.Bad.Unknown { hash } => fail say("llama.cpp doesn't know this tokenizer, whose hash is $hash"),
+    }
+    let special = llama_blood_convert.special.Special.read(files) catch {
+        llama_blood_convert.special.Bad.BadMerges => fail say("tokenizer.json has merges that aren't pairs"),
+        llama_blood_convert.special.Bad.BadToken { kind } => fail say("the $kind token has no valid ID"),
+        llama_blood_convert.special.Bad.Unsupported { what } => fail say("this converter doesn't know tokenizers with $what yet"),
+    }
+    special.set(mut h)
+    // llama.cpp does this for small Granite models, which it knows by the size.
+    if size == 49152 { h.set("tokenizer.ggml.add_bos_token", .Bool(false)) }
+}
+
+fn run(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let dir = a.model.clone()
+    while dir.len() > 1 && dir.ends_with("/") { dir = dir[0..dir.len() - 1].clone() }
+    let asked: Option<llama_blood_convert.store.Format> = match a.outtype {
+        "auto" => .None,
+        "f32" => .Some(.F32),
+        "f16" => .Some(.F16),
+        "bf16" => .Some(.BF16),
+        "q8_0" => .Some(.Q8_0),
+        _ => fail say("--outtype must be f32, f16, bf16, q8_0 or auto"),
+    }
+    let raw = maybe_json("$dir/config.json")?
+    if raw.is_null() { fail say("$dir has no config.json") }
+    let arch: str = match raw.get("architectures") {
+        .Some(.List(all)) => if !all.is_empty() && all[0] is .Text(s) { s.clone() } else { "" },
+        _ => "",
+    }
+    let kind: str = if raw.get("model_type") is .Some(.Text(s)) { s.clone() } else { "" }
+    if arch != "LlamaForCausalLM" || kind != "llama" { fail say("this converter can't convert ${if arch.is_empty() { "models without an architecture" } else { arch }} yet") }
+    if raw.has("draft_vocab_size") || raw.has("text_config") || raw.has("transformer_layer_config") { fail say("this converter can't convert draft models or parts of larger models yet") }
+    if raw.has("quantization_config") { fail say("this converter can't convert weights that are quantized already") }
+    let config = llama_blood_convert.config.Config.llama(raw) catch { e => fail bad_setting(e) }
+    let parts = part_names(dir)?
+    let from = sources(dir, parts)?
+    let main = asked ?? llama_blood_convert.plan.guess(from)
+    let slowed = llama_blood_convert.settings.llama3_factors(config) catch { e => fail bad_setting(e) }
+    let all = llama_blood_convert.plan.llama(from, config, slowed, main) catch {
+        llama_blood_convert.config.Bad.BadSetting { key } => fail say("config.json has no usable $key"),
+        llama_blood_convert.plan.Bad.Unknown { name } => fail say("llama.cpp has no name for the tensor $name"),
+        llama_blood_convert.plan.Bad.BadShape { name } => fail say("the shape of $name doesn't fit config.json"),
+        llama_blood_convert.plan.Bad.MissingExperts { layer } => fail say("layer $layer has experts that are missing"),
+    }
+    let h = llama_blood_convert.writer.Header.new()
+    h.set("general.architecture", .Text("llama"))
+    h.set("general.type", .Text("model"))
+    let settings = maybe_json("$dir/generation_config.json") catch { Failure { .. } => .Null }
+    let (params, size) = llama_blood_convert.plan.size_label(all)
+    let card = match maybe_text("$dir/README.md")? {
+        .Some(text) => llama_blood_convert.card.Card.read(text),
+        .None => llama_blood_convert.card.Card.empty(),
+    }
+    let about = llama_blood_convert.metadata.About.gather(card, raw, folder(dir), a.model_name, params, size) catch {
+        llama_blood_convert.metadata.Bad.BadCard { key } => fail say("README.md has a value for \"$key\" that isn't a text or a list of texts"),
+        llama_blood_convert.metadata.Bad.BadSetting { key } => fail say("generation_config.json has no usable $key"),
+    }
+    llama_blood_convert.metadata.set_sampling(mut h, settings) catch {
+        llama_blood_convert.metadata.Bad.BadCard { key } => fail say("README.md has no usable $key"),
+        llama_blood_convert.metadata.Bad.BadSetting { key } => fail say("generation_config.json has no usable $key"),
+    }
+    about.set(mut h)
+    llama_blood_convert.settings.set(mut h, "llama", config, file_type(main)) catch {
+        llama_blood_convert.config.Bad.BadSetting { key } => fail say("config.json has no usable $key"),
+        llama_blood_convert.settings.Bad.UnknownRope { kind: what } => fail say("this converter can't convert models whose positions are scaled this way yet: $what"),
+    }
+    llama_blood_convert.settings.set_llama(mut h, "llama", config) catch { e => fail bad_setting(e) }
+    h.set("general.quantization_version", .U32(2))
+    set_vocab(mut h, dir, config, raw)?
+    let path: str = if a.outfile.is_empty() { "$dir/${usual_file(about, type_name(main))}" } else { std.text.replace(std.text.replace(a.outfile, "{ftype}", llama_blood_convert.words.lower(type_name(main))), "{FTYPE}", type_name(main)) }
+    write(path, dir, parts, from, all, h)?
+    std.sys.Stdio.eprintln("Wrote $path: ${all.len()} tensors, mostly ${type_name(main)}")
+}
+
+/// Writes the file beside its place, and moves it there when it is complete.
+fn write(path: str, dir: str, parts: [str], from: [llama_blood_convert.plan.Source], all: [llama_blood_convert.plan.Output], move h: llama_blood_convert.writer.Header) needs { std.sys.Fs } fails { Failure } {
+    for o in all {
+        let width: u64 = if o.shape.is_empty() { 1 } else { o.shape[o.shape.len() - 1] }
+        let each = o.format.row_bytes(width) ?? fail say("${o.name} has rows that don't fit its format")
+        let rows = if width == 0 { 0 } else { llama_blood_convert.plan.product(o.shape) / width }
+        h.add(llama_blood_convert.writer.Entry { name: o.name.clone(), shape: o.shape.clone(), kind: o.format.kind(), bytes: each * rows }) catch { _ => fail say("two tensors would be called ${o.name}") }
+    }
+    let head = h.bytes() catch { _ => fail say("the file would be too large") }
+    let file = std.sys.AtomicFile.create(path, 420) catch { _ => fail say("cannot write $path") }
+    write_all(file, dir, parts, from, all, head) catch {
+        e => {
+            file.abort()
+            fail e
+        },
+    }
+    file.commit() catch { _ => fail say("cannot write $path") }
+}
+
+fn put(file: std.sys.AtomicFile, bytes: [u8]) needs { std.sys.Fs } fails { Failure } { file.write_all(bytes) catch { _ => fail say("cannot write the file; is the disk full?") } }
+
+fn write_all(file: std.sys.AtomicFile, dir: str, parts: [str], from: [llama_blood_convert.plan.Source], all: [llama_blood_convert.plan.Output], head: std.bytes.Bytes) needs { std.sys.Fs } fails { Failure } {
+    put(file, head.view_of())?
+    for o in all {
+        let out = std.bytes.Bytes.new()
+        let done: u64 = 0
+        o.format.push(mut out, o.made)
+        for k in o.from {
+            let t: view llama_blood_convert.safetensors.Tensor = from[k].tensor
+            let raw = read_at("$dir/${parts[from[k].part]}", t.from, t.to - t.from)?
+            // A vector has rows of one value when its order changes.
+            let width: u64 = if t.shape.is_empty() || (t.shape.len() == 1 && o.heads > 0) { 1 } else { t.shape[t.shape.len() - 1] }
+            if width == 0 { continue }
+            let rows = llama_blood_convert.plan.product(t.shape) / width
+            let step = std.num.max(CHUNK / (width * 4), 1)
+            let r: u64 = 0
+            while r < rows {
+                let to = std.num.min(r + step, rows)
+                llama_blood_convert.values.push_rows(mut out, raw, t.kind, o.format, width, rows, o.heads, r, to)
+                put(file, out.view_of())?
+                done += out.len()
+                out.clear()
+                r = to
+            }
+        }
+        done += out.len()
+        let end = llama_blood_convert.writer.padded(done) catch { _ => fail say("the file would be too large") }
+        while done < end {
+            out.push_byte(0)
+            done += 1
+        }
+        put(file, out.view_of())?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = cli.parse<Args>(std.os.args())?
+            run(a)?
+            0
+        } catch {
+            Failure { message } => report(message),
+            u => cli.report(u),
+        }
+    }
+}
+
+fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("llama-blood-convert: $message")
+    1
+}

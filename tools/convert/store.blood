@@ -1,0 +1,60 @@
+/// Turns numbers into the formats of a new file, bit for bit as llama.cpp's `gguf-py/gguf/quants.py`.
+namespace llama_blood_convert.store
+
+@derive(Copy, Eq, Show)
+pub enum Format { F32, F16, BF16, Q8_0 }
+
+/// ggml's number for the format.
+pub fn Format.kind(f: Format) -> u32 {
+    match f { .F32 => 0, .F16 => 1, .Q8_0 => 8, .BF16 => 30 }
+}
+
+/// Longer rows than this can't be in any file.
+const MAX_ROW: u64 = 1152921504606846976
+
+/// Bytes of a row of `n` values, unless the format can't have such rows.
+pub fn Format.row_bytes(f: Format, n: u64) -> Option<u64> {
+    if n > MAX_ROW { return .None }
+    match f {
+        .F32 => .Some(n * 4),
+        .F16 | .BF16 => .Some(n * 2),
+        .Q8_0 => if n % 32 == 0 { .Some(n / 32 * 34) } else { .None },
+    }
+}
+
+/// Adds the values of `x`, which are whole blocks.
+pub fn Format.push(f: Format, mut out: std.bytes.Bytes, x: [f32]) {
+    match f {
+        .F32 => for v in x { out.push_u32_le(v.to_bits()) },
+        .F16 => for v in x { out.push_u16_le(v.to_f16().to_bits()) },
+        .BF16 => for v in x { out.push_u16_le(brain(v)) },
+        .Q8_0 => for b in 0..x.len() / 32 { push_block(mut out, x[b * 32..(b + 1) * 32]) },
+    }
+}
+
+/// The nearest BF16 value, or of two the even one. All that aren't numbers become quiet.
+fn brain(v: f32) -> u16 {
+    let n = v.to_bits()
+    if n & 0x7fffffff > 0x7f800000 { return (n >> 16 | 64).to_u16() }
+    (n.to_u64() + 0x7fff + (n >> 16 & 1).to_u64() >> 16).to_u16()
+}
+
+fn push_block(mut out: std.bytes.Bytes, x: [f32]) {
+    let most: f32 = 0.0
+    for v in x { most = std.f32.max(most, std.f32.abs(v)) }
+    let step = most / 127.0
+    let by: f32 = if step == 0.0 { 0.0 } else { 1.0f32 / step }
+    out.push_u16_le(step.to_f16().to_bits())
+    let block: [u8; 32] = [0; 32]
+    for i in 0..32u64 { block[i] = (away(x[i] * by).cast_unsigned() & 255).to_u8() }
+    out.push_bytes(block)
+}
+
+/// The nearest whole number of a small one. Halves go away from zero.
+fn away(x: f32) -> i32 {
+    // Every value here is from -127 to 127, unless the block has infinities or values that aren't numbers.
+    if !(x > -1000.0 && x < 1000.0) { return 0 }
+    let whole = x.to_i32()
+    let rest = x - whole.to_f32()
+    if rest >= 0.5 { whole + 1 } else if rest <= -0.5 { whole - 1 } else { whole }
+}

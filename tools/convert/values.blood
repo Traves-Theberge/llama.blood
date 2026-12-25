@@ -1,0 +1,51 @@
+/// Turns the values of a model's tensors into those of the new file.
+namespace llama_blood_convert.values
+
+/// A number whose highest bit, `top`, counts as negative.
+fn signed(n: u32, top: u32) -> f32 { if n < top { n.to_f32() } else { n.to_f32() - (top * 2).to_f32() } }
+
+/// Reads the `n`th value of a tensor as a number.
+fn value(raw: [u8], kind: llama_blood_convert.safetensors.Kind, n: u64) -> f32 {
+    match kind {
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(raw, n * 4)),
+        .BF16 => std.f32.from_bits(std.bytes.load_u16_le(raw, n * 2).to_u32() << 16),
+        .F16 => std.f16.from_bits(std.bytes.load_u16_le(raw, n * 2)).to_f32(),
+        .F64 => std.f64.from_bits(std.bytes.load_u64_le(raw, n * 8)).to_f32(),
+        .I64 => std.bytes.load_u64_le(raw, n * 8).cast_signed().to_f32(),
+        .I32 => std.bytes.load_u32_le(raw, n * 4).cast_signed().to_f32(),
+        .I16 => signed(std.bytes.load_u16_le(raw, n * 2).to_u32(), 0x8000),
+        .I8 => signed(raw[n].to_u32(), 0x80),
+        .U8 => raw[n].to_f32(),
+        .Bool => if raw[n] == 0 { 0.0 } else { 1.0 },
+    }
+}
+
+/// Which row of the source becomes row `r`. Hugging Face keeps the two halves of each head's rows apart, and llama.cpp
+/// takes one of each in turn.
+pub fn old_row(r: u64, rows: u64, heads: u64) -> u64 {
+    if heads == 0 { return r }
+    let each = rows / heads
+    let k = r % each
+    r / each * each + k % 2 * (each / 2) + k / 2
+}
+
+/// Whether the values can be copied as they are.
+fn is_same(kind: llama_blood_convert.safetensors.Kind, format: llama_blood_convert.store.Format) -> bool {
+    (kind == .F32 && format == .F32) || (kind == .F16 && format == .F16)
+}
+
+/// Adds the rows `from..to` of a tensor whose rows have `width` values.
+pub fn push_rows(mut out: std.bytes.Bytes, raw: [u8], kind: llama_blood_convert.safetensors.Kind, format: llama_blood_convert.store.Format, width: u64, rows: u64, heads: u64, from: u64, to: u64) {
+    let size = width * kind.size()
+    let row: Vec<f32> = Vec.filled(width, 0.0f32)
+    for r in from..to {
+        let at = old_row(r, rows, heads) * size
+        let bytes = raw[at..at + size]
+        if is_same(kind, format) {
+            out.push_bytes(bytes)
+            continue
+        }
+        for i in 0..width { row[i] = value(bytes, kind, i) }
+        format.push(mut out, row)
+    }
+}

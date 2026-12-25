@@ -1,0 +1,66 @@
+/// Writes the vocabulary of a model with byte-level BPE, as llama.cpp's `_set_vocab_gpt2` does.
+namespace llama_blood_convert.vocab
+
+pub enum Bad {
+    /// A token has a number that the model doesn't have.
+    TooMany { id: u32 },
+    /// The model claims more tokens than any has.
+    TooLarge,
+    /// The tokenizer isn't one that llama.cpp knows. It is recognised by this hash.
+    Unknown { hash: str },
+}
+
+/// The most tokens a vocabulary may have.
+const MAX_TOKENS: u64 = 16777216
+
+const NORMAL: i32 = 1
+const CONTROL: i32 = 3
+const USER_DEFINED: i32 = 4
+const UNUSED: i32 = 5
+
+/// Whether an added token looks like one that shouldn't be shown, though it isn't marked.
+fn looks_special(t: str) -> bool {
+    if t == "<pad>" || t == "<mask>" || t == "<2mass>" || t == "[@BOS@]" { return true }
+    (t.starts_with("<|") && t.ends_with("|>")) || (t.starts_with("<｜") && t.ends_with("｜>")) || (t.starts_with("<unused") && t.ends_with(">"))
+}
+
+/// The hash of the tokens of llama.cpp's test text.
+pub fn fingerprint(t: llama_blood_convert.hf.Hf) -> str {
+    let ids: Vec<str> = []
+    for id in t.encode(llama_blood_convert.known.TEXT) { ids.push("$id") }
+    let list = "[${std.text.join(ids, ", ")}]"
+    std.text.to_hex(std.crypto.sha256(std.bytes.of_str(list)).to_vec())
+}
+
+/// Adds the tokens of a vocabulary of `size` tokens.
+pub fn set(mut h: llama_blood_convert.writer.Header, t: llama_blood_convert.hf.Hf, size: u64, cleans: bool) fails { Bad } {
+    if size > MAX_TOKENS { fail .TooLarge }
+    let texts: Vec<str> = []
+    let types: Vec<i32> = []
+    for i in 0..size {
+        texts.push("[PAD$i]")
+        types.push(UNUSED)
+    }
+    for (text, id) in t.vocab.entries() {
+        let i = id.to_u64()
+        if i >= size { fail .TooMany(id) }
+        texts[i] = text.clone()
+        types[i] = NORMAL
+    }
+    for a in t.added {
+        let i = a.id.to_u64()
+        if i >= size { fail .TooMany(a.id) }
+        let text = if a.is_normalized { a.text.clone() } else { t.read_back(a.text, cleans) }
+        if a.is_special || looks_special(text) { types[i] = CONTROL } else {
+            types[i] = USER_DEFINED
+            text = std.text.replace(text, "\u{2581}", " ")
+        }
+        texts[i] = text
+    }
+    let hash = fingerprint(t)
+    let .Some(pre) = llama_blood_convert.known.name(hash) else { fail .Unknown(hash) }
+    h.set("tokenizer.ggml.model", .Text("gpt2"))
+    h.set("tokenizer.ggml.pre", .Text(pre))
+    h.set("tokenizer.ggml.tokens", .Texts(texts))
+    h.set("tokenizer.ggml.token_type", .I32s(types))
+}

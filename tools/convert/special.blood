@@ -1,0 +1,304 @@
+/// What a file says about a tokenizer besides its tokens, found as llama.cpp's `SpecialVocab` finds it.
+namespace llama_blood_convert.special
+
+pub enum Bad {
+    /// Merges that aren't pairs of texts.
+    BadMerges,
+    BadToken { kind: str },
+    /// Something that needs work this converter can't do yet.
+    Unsupported { what: str },
+}
+
+pub struct Special {
+    merges: Vec<str>,
+    ids: Vec<(str, u32)>,
+    adds: Vec<(str, bool)>,
+    template: Option<llama.blood.json.Json>,
+    composes: Option<bool>,
+    lowers: Option<bool>,
+    strips: Option<bool>,
+    cleans: Option<bool>,
+    scheme: Option<str>,
+}
+
+/// The files of a tokenizer. A file that isn't there is null.
+pub struct Files {
+    pub tokenizer: llama.blood.json.Json,
+    pub config: llama.blood.json.Json,
+    /// The model's own `config.json`.
+    pub model: llama.blood.json.Json,
+    /// `chat_template.jinja` and what `chat_template.json` has.
+    pub template: Option<str>,
+    pub other_template: llama.blood.json.Json,
+    pub merges: Option<str>,
+}
+
+fn kind_of(v: llama.blood.json.Json) -> str { if v.get("type") is .Some(.Text(s)) { s.clone() } else { "" } }
+
+fn list(v: llama.blood.json.Json, key: str) -> Vec<llama.blood.json.Json> { if v.get(key) is .Some(.List(all)) { all.clone() } else { [] } }
+
+fn maybe_bool(v: llama.blood.json.Json, key: str) -> Option<bool> { if v.get(key) is .Some(.Bool(on)) { .Some(on) } else { .None } }
+
+fn field(v: llama.blood.json.Json, key: str) -> llama.blood.json.Json {
+    match v.get(key) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+/// The name in `{"SpecialToken": {"id": name}}` or `{"Sequence": {"id": name}}`, or nothing.
+fn name_of(piece: llama.blood.json.Json, key: str) -> str {
+    if piece.get(key) is .Some(v) { if v.get("id") is .Some(.Text(s)) { return s.clone() } }
+    ""
+}
+
+fn is(v: llama.blood.json.Json, s: str) -> bool { v is .Text(x) && x == s }
+
+/// Whether Python takes it for something.
+fn is_set(v: llama.blood.json.Json) -> bool {
+    match v {
+        .Null => false,
+        .Bool(on) => on,
+        _ => !v.is_empty(),
+    }
+}
+
+priv fn Special.put_add(mut s: Special, kind: str, on: bool, replaces: bool) {
+    for i in 0..s.adds.len() {
+        if s.adds[i].0 == kind {
+            if replaces { s.adds[i].1 = on }
+            return
+        }
+    }
+    s.adds.push((kind.clone(), on))
+}
+
+fn Special.put_id(mut s: Special, kind: str, id: llama.blood.json.Json) fails { Bad } {
+    let .Int(n) = id else { return }
+    let .Some(k) = llama_blood_convert.hf.token_id(id) else { fail .BadToken(kind.clone()) }
+    let _ = n
+    for (have, _) in s.ids { if have == kind { return } }
+    s.ids.push((kind.clone(), k))
+}
+
+fn Special.read_merges(mut s: Special, f: Files) fails { Bad } {
+    if f.tokenizer.get("model") is .Some(model) {
+        for m in list(model, "merges") {
+            match m {
+                .Text(t) => s.merges.push(t.clone()),
+                .List(two) => {
+                    if two.len() != 2 { fail .BadMerges }
+                    let .Text(a) = two[0] else { fail .BadMerges }
+                    let .Text(b) = two[1] else { fail .BadMerges }
+                    s.merges.push("${std.text.replace(a, " ", "\u{120}")} ${std.text.replace(b, " ", "\u{120}")}")
+                },
+                _ => fail .BadMerges,
+            }
+        }
+    }
+    if !s.merges.is_empty() { return }
+    let .Some(text) = f.merges else { return }
+    let lines = std.text.split(text, "\n")
+    for i in 0..lines.len() {
+        if i == 0 && std.text.trim(lines[0]).starts_with("#") { continue }
+        let two = std.text.split_whitespace(lines[i])
+        if two.len() == 2 { s.merges.push(std.text.join(two, " ")) }
+    }
+}
+
+fn Special.read_normalizer(mut s: Special, v: llama.blood.json.Json) {
+    match kind_of(v) {
+        "Lowercase" => s.lowers = .Some(true),
+        "NFC" => s.composes = .Some(true),
+        "StripAccents" => s.strips = .Some(true),
+        "BertNormalizer" => {
+            if v.has("lowercase") { s.lowers = maybe_bool(v, "lowercase") }
+            if v.has("strip_accents") { s.strips = maybe_bool(v, "strip_accents") }
+        },
+        "Sequence" => for n in list(v, "normalizers") { s.read_normalizer(n) },
+        _ => {},
+    }
+}
+
+fn Special.read_scheme(mut s: Special, v: llama.blood.json.Json) {
+    match kind_of(v) {
+        "Metaspace" => if v.get("prepend_scheme") is .Some(.Text(x)) { s.scheme = .Some(x.clone()) },
+        "Sequence" => for p in list(v, "pretokenizers") { s.read_scheme(p) },
+        _ => {},
+    }
+}
+
+/// Finds which tokens go around a text, and corrects the names of the special tokens in `config` by it.
+fn Special.read_template(mut s: Special, v: llama.blood.json.Json, mut config: llama.blood.json.Json, mut kinds: Vec<str>) {
+    let has_config = is_set(config)
+    let single = list(v, "single")
+    let first = ""
+    let last = ""
+    if single.len() > 1 {
+        first = name_of(single[0], "SpecialToken")
+        if !first.is_empty() {
+            if has_config && !is(field(config, "bos_token"), first) && !is(field(config, "cls_token"), first) {
+                if !is_set(field(config, "bos_token")) { config.set("bos_token", .Text(first.clone())) }
+                if !is_set(field(config, "cls_token")) { config.set("cls_token", .Text(first.clone())) }
+            }
+            s.put_add("bos", !has_config || is(field(config, "bos_token"), first) || is(field(config, "cls_token"), first), true)
+        }
+        last = name_of(single[single.len() - 1], "SpecialToken")
+        if !last.is_empty() {
+            if has_config && !is(field(config, "eos_token"), last) {
+                // The old end token still ends something.
+                for (kind, key) in [("eot", "eot_token"), ("eom", "eom_token")] {
+                    if kinds.contains(kind) { continue }
+                    kinds.push(kind.clone())
+                    config.set(key, field(config, "eos_token"))
+                    break
+                }
+                config.set("eos_token", .Text(last.clone()))
+            }
+            s.put_add("eos", true, true)
+        }
+    }
+    let pair = list(v, "pair")
+    if pair.is_empty() { return }
+    let from: u64 = if !first.is_empty() && name_of(pair[0], "SpecialToken") == first { 1 } else { 0 }
+    let to = pair.len()
+    if !last.is_empty() && name_of(pair[to - 1], "SpecialToken") == last { to -= 1 }
+    // A, what is between them, B
+    if to < from + 3 || name_of(pair[from], "Sequence") != "A" || name_of(pair[to - 1], "Sequence") != "B" { return }
+    let middle = pair[from + 1..to - 1].to_vec()
+    let sep = field(config, "sep_token")
+    let eos = field(config, "eos_token")
+    let adds = false
+    let one = name_of(middle[0], "SpecialToken")
+    if !one.is_empty() && (is(sep, one) || is(eos, one)) && last.is_empty() { adds = true }
+    if middle.len() == 2 {
+        let two = name_of(middle[1], "SpecialToken")
+        if !two.is_empty() && (is(sep, two) || is(eos, two)) { adds = true }
+    }
+    s.put_add("sep", adds, true)
+    if adds && !is_set(sep) && has_config { config.set("sep_token", eos) }
+}
+
+pub fn Special.read(f: Files) -> Special fails { Bad } {
+    let s = Special { merges: [], ids: [], adds: [], template: .None, composes: .None, lowers: .None, strips: .None, cleans: .None, scheme: .None }
+    s.read_merges(f)?
+    s.read_normalizer(field(f.tokenizer, "normalizer"))
+    s.read_scheme(field(f.tokenizer, "pre_tokenizer"))
+    let config = f.config.clone()
+    let kinds: Vec<str> = ["bos", "eos", "unk", "sep", "pad", "cls", "mask"]
+    if is_set(f.tokenizer) {
+        if is_set(config) {
+            for (to, from) in [("bos_token", "cls_token"), ("eos_token", "sep_token")] { if !is_set(field(config, to)) && is_set(field(config, from)) { config.set(to, field(config, from)) } }
+        }
+        let post = field(f.tokenizer, "post_processor")
+        let steps = list(post, "processors")
+        if !post.has("processors") { steps.push(post.clone()) }
+        for p in steps {
+            match kind_of(p) {
+                "ByteLevel" => {
+                    s.put_add("bos", false, false)
+                    s.put_add("eos", false, false)
+                },
+                "RobertaProcessing" => {
+                    for kind in ["bos", "eos", "sep"] { s.put_add(kind, true, true) }
+                    for (key, there) in [("cls_token", "cls"), ("sep_token", "sep")] {
+                        let two = list(p, there)
+                        if is_set(config) && !is_set(field(config, key)) && !two.is_empty() { config.set(key, two[0].clone()) }
+                    }
+                },
+                "TemplateProcessing" => s.read_template(p, mut config, mut kinds),
+                _ => {},
+            }
+        }
+    }
+    if is_set(config) { s.read_config(f, config, kinds)? }
+    for kind in kinds {
+        let id = field(f.model, "${kind}_token_id")
+        if id.is_null() { id = field(field(f.model, "text_config"), "${kind}_token_id") }
+        s.put_id(kind, id)?
+    }
+    s
+}
+
+fn Special.read_config(mut s: Special, f: Files, config: llama.blood.json.Json, kinds: [str]) fails { Bad } {
+    let template = field(config, "chat_template")
+    if f.template is .Some(t) { template = .Text(t.clone()) } else if !f.other_template.is_null() { template = field(f.other_template, "chat_template") }
+    if template is .Text(_) || template is .List(_) { s.template = .Some(template) }
+    s.cleans = maybe_bool(config, "clean_up_tokenization_spaces")
+    let added = list(f.tokenizer, "added_tokens")
+    for kind in kinds {
+        if maybe_bool(config, "add_${kind}_token") is .Some(on) { s.put_add(kind, on, false) }
+        let entry = field(config, "${kind}_token")
+        let name: str = match entry {
+            .Text(t) => t.clone(),
+            _ => if entry.get("content") is .Some(.Text(t)) { t.clone() } else { continue },
+        }
+        for a in added {
+            if a.get("content") is .Some(.Text(t)) {
+                if t == name {
+                    s.put_id(kind, field(a, "id"))?
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// The key for the ID of each kind of token.
+fn id_key(kind: str) -> Option<str> {
+    let name: str = match kind {
+        "bos" => "bos",
+        "eos" => "eos",
+        "unk" => "unknown",
+        "sep" => "seperator",
+        "pad" => "padding",
+        "mask" => "mask",
+        "eot" => "eot",
+        "eom" => "eom",
+        _ => return .None,
+    }
+    .Some("tokenizer.ggml.${name}_token_id")
+}
+
+fn set_bool(mut h: llama_blood_convert.writer.Header, key: str, v: Option<bool>) { if v is .Some(on) { h.set(key, .Bool(on)) } }
+
+/// The template, or the several ones with names.
+fn set_template(mut h: llama_blood_convert.writer.Header, v: llama.blood.json.Json) {
+    if v is .Text(t) {
+        h.set("tokenizer.chat_template", .Text(t.clone()))
+        return
+    }
+    let .List(all) = v else { return }
+    let usual: Option<str> = .None
+    let names: Vec<str> = []
+    for one in all {
+        let .Some(.Text(raw)) = one.get("name") else { continue }
+        let .Some(.Text(t)) = one.get("template") else { continue }
+        let name = ""
+        for code: u32 in raw.chars() {
+            let is_plain = code < 128 && std.text.is_ascii_alnum(code.to_u8())
+            name = if is_plain { "$name${std.text.from_utf8_lossy([code.to_u8()])}" } else { "${name}_" }
+        }
+        if name.is_empty() { continue }
+        if name == "default" {
+            usual = .Some(t.clone())
+            continue
+        }
+        if !names.contains(name) { names.push(name.clone()) }
+        h.set("tokenizer.chat_template.$name", .Text(t.clone()))
+    }
+    h.set("tokenizer.chat_templates", .Texts(names))
+    if usual is .Some(t) { h.set("tokenizer.chat_template", .Text(t.clone())) }
+}
+
+pub fn Special.set(s: Special, mut h: llama_blood_convert.writer.Header) {
+    h.set("tokenizer.ggml.merges", .Texts(s.merges.clone()))
+    for (kind, id) in s.ids { if id_key(kind) is .Some(key) { h.set(key, .U32(id)) } }
+    for (kind, on) in s.adds { if kind == "bos" || kind == "eos" || kind == "sep" { h.set("tokenizer.ggml.add_${kind}_token", .Bool(on)) } }
+    if s.template is .Some(t) { set_template(mut h, t) }
+    set_bool(mut h, "tokenizer.ggml.normalizer.nfc", s.composes)
+    set_bool(mut h, "tokenizer.ggml.normalizer.lowercase", s.lowers)
+    set_bool(mut h, "tokenizer.ggml.normalizer.strip_accents", s.strips)
+    set_bool(mut h, "tokenizer.ggml.clean_spaces", s.cleans)
+    if s.scheme is .Some(x) { h.set("tokenizer.ggml.metaspace.prepend_scheme", .Text(x.clone())) }
+}

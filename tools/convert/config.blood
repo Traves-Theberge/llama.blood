@@ -1,0 +1,77 @@
+/// A model's `config.json`, with what Hugging Face's library fills in when something is missing.
+namespace llama_blood_convert.config
+
+pub enum Bad {
+    /// A setting that is needed isn't there, or isn't a number that fits.
+    BadSetting { key: str },
+}
+
+pub struct Config { pub all: llama.blood.json.Json }
+
+pub fn whole(v: llama.blood.json.Json) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+pub fn number(v: llama.blood.json.Json) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64()),
+        .Big(n) => .Some(n.to_f64()),
+        .Float(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+/// Fills in what Hugging Face's `LlamaConfig` does.
+pub fn Config.llama(all: llama.blood.json.Json) -> Config fails { Bad } {
+    let c = Config { all: all.clone() }
+    for (key, n) in [("vocab_size", 32000i64), ("hidden_size", 4096), ("intermediate_size", 11008), ("num_hidden_layers", 32), ("num_attention_heads", 32), ("max_position_embeddings", 2048)] {
+        if !c.all.has(key) { c.all.set(key, .Int(n)) }
+    }
+    if !c.all.has("rms_norm_eps") { c.all.set("rms_norm_eps", .Float(1e-6)) }
+    if !c.all.has("rope_theta") { c.all.set("rope_theta", .Float(10000.0)) }
+    let heads = c.count(["num_attention_heads"])?
+    if heads == 0 { fail .BadSetting("num_attention_heads") }
+    if c.is_missing("num_key_value_heads") { c.all.set("num_key_value_heads", .Int(heads.to_i64())) }
+    if c.is_missing("head_dim") { c.all.set("head_dim", .Int((c.count(["hidden_size"])? / heads).to_i64())) }
+    c
+}
+
+/// Whether a setting isn't there or is null.
+pub fn Config.is_missing(c: Config, key: str) -> bool {
+    match c.all.get(key) {
+        .Some(v) => v.is_null(),
+        .None => true,
+    }
+}
+
+/// The first of `keys` that is there, unless it is null.
+fn Config.find(c: Config, keys: [str]) -> Option<str> {
+    for key in keys { if c.all.has(key) { return if c.is_missing(key) { .None } else { .Some(key.clone()) } } }
+    .None
+}
+
+/// A whole number that must be there.
+pub fn Config.count(c: Config, keys: [str]) -> u64 fails { Bad } {
+    let n = c.maybe_count(keys)?
+    n ?? fail .BadSetting(keys[0].clone())
+}
+
+pub fn Config.maybe_count(c: Config, keys: [str]) -> Option<u64> fails { Bad } {
+    let .Some(key) = c.find(keys) else { return .None }
+    let .Some(v) = c.all.get(key) else { return .None }
+    let .Some(n) = whole(v) else { fail .BadSetting(key) }
+    if n < 0 || n > std.u32.MAX.to_i64() { fail .BadSetting(key) }
+    .Some(n.to_u64())
+}
+
+pub fn Config.maybe_number(c: Config, keys: [str]) -> Option<f64> fails { Bad } {
+    let .Some(key) = c.find(keys) else { return .None }
+    let .Some(v) = c.all.get(key) else { return .None }
+    let .Some(x) = number(v) else { fail .BadSetting(key) }
+    .Some(x)
+}
+
+pub fn Config.number_or(c: Config, keys: [str], usual: f64) -> f64 fails { Bad } { c.maybe_number(keys)? ?? usual }

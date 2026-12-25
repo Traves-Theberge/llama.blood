@@ -1,0 +1,99 @@
+/// The converter's file formats, with files that are cut, lie about their sizes or have strange values.
+namespace llama_blood_convert.foundation_tests
+
+/// A `safetensors` file with this list and `data` bytes of values.
+fn file(list: str, data: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(list.len())
+    out.push_str(list)
+    for i in 0..data { out.push_byte((i % 251).to_u8()) }
+    out.view_of().to_vec()
+}
+
+/// The whole reading, as the converter does it.
+fn read(f: [u8]) -> Vec<llama_blood_convert.safetensors.Tensor> fails { llama_blood_convert.safetensors.Bad } {
+    let n = llama_blood_convert.safetensors.list_len(f[0..std.num.min(f.len(), 8)], f.len())?
+    llama_blood_convert.safetensors.read(f[8..8 + n], f.len())?
+}
+
+fn refused(f: [u8]) -> bool { (try { read(f)? }) is .Err(_) }
+
+const ONE: str = "{\"__metadata__\":{\"format\":\"pt\"},\"b\":{\"dtype\":\"F16\",\"shape\":[2,3],\"data_offsets\":[4,16]},\"a\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[0,4]}}"
+
+test "tensors are listed by name with their places in the file" {
+    let f = file(ONE, 16)
+    let all = read(f)?
+    assert all.len() == 2
+    let start = 8 + ONE.len()
+    assert all[0].name == "a" && all[0].shape.is_empty() && all[0].from == start && all[0].to == start + 4
+    assert all[1].name == "b" && all[1].shape == [2u64, 3] && all[1].kind == .F16 && all[1].to == f.len()
+}
+
+test "a file that is cut anywhere is refused" {
+    let f = file(ONE, 16)
+    for n in 0..f.len() { assert refused(f[0..n]) }
+}
+
+test "lists that lie are refused" {
+    for (entry, data) in [
+        // Past the end, backwards, and a size that doesn't fit the shape.
+        ("\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]", 4u64),
+        ("\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[8,0]", 8),
+        ("\"dtype\":\"F32\",\"shape\":[3],\"data_offsets\":[0,8]", 8),
+        // Sizes whose product doesn't fit 64 bits, or wraps around to one that does.
+        ("\"dtype\":\"F32\",\"shape\":[4611686018427387904,4],\"data_offsets\":[0,0]", 0),
+        ("\"dtype\":\"U8\",\"shape\":[4294967296,4294967296],\"data_offsets\":[0,0]", 0),
+        ("\"dtype\":\"F32\",\"shape\":[-1],\"data_offsets\":[0,4]", 4),
+        ("\"dtype\":\"F32\",\"shape\":[1.0],\"data_offsets\":[0,4]", 4),
+        ("\"dtype\":\"F32\",\"shape\":[1,1,1,1,1,1,1,1,1],\"data_offsets\":[0,4]", 4),
+        ("\"dtype\":\"F31\",\"shape\":[1],\"data_offsets\":[0,4]", 4),
+        ("\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0]", 4),
+        ("\"dtype\":\"F32\",\"shape\":[1]", 4),
+    ] { assert refused(file("{\"t\":{$entry}}", data)) }
+    assert refused(file("{\"a\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]},\"b\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[3,7]}}", 8))
+    assert refused(file("[]", 0)) && refused(file("{", 0)) && refused(file("{\"t\":3}", 0))
+    let huge = std.bytes.Bytes.new()
+    huge.push_u64_le(std.u64.MAX)
+    huge.push_str("{}")
+    assert refused(huge.view_of())
+}
+
+test "our own loader reads what the writer writes" {
+    let h = llama_blood_convert.writer.Header.new()
+    h.set("general.architecture", .Text("llama"))
+    h.set("general.name", .Text("first"))
+    h.set("llama.block_count", .U32(3))
+    h.set("general.author", .Text(""))
+    h.set("general.name", .Text("second"))
+    h.set("tokenizer.ggml.tokens", .Texts(["a", "bc"]))
+    h.add(llama_blood_convert.writer.Entry { name: "x.weight", shape: [2, 33], kind: 1, bytes: 132 })?
+    h.add(llama_blood_convert.writer.Entry { name: "y.weight", shape: [4], kind: 0, bytes: 16 })?
+    assert (try { h.add(llama_blood_convert.writer.Entry { name: "y.weight", shape: [4], kind: 0, bytes: 16 })? }) is .Err(_)
+    let file = h.bytes()?
+    assert file.len() % llama_blood_convert.writer.ALIGNMENT == 0
+    for _i in 0..192u64 { file.push_byte(0) }
+    let info = llama.blood.loader.open(file.view_of())?
+    assert info.tensor_count == 2
+    assert gguf.get_str(file.view_of(), "general.name") == .Some("second")
+    assert gguf.get_u32(file.view_of(), "llama.block_count") == .Some(3)
+}
+
+test "formats round like llama.cpp's converter" {
+    let out = std.bytes.Bytes.new()
+    // Just below a half, two halves that go to the even value, and something that isn't a number.
+    llama_blood_convert.store.Format.BF16.push(mut out, [std.f32.from_bits(0x3F807FFF), std.f32.from_bits(0x3F808000), std.f32.from_bits(0x3F818000), std.f32.from_bits(0x7F800001)])
+    assert out.view_of() == [0x80u8, 0x3F, 0x80, 0x3F, 0x82, 0x3F, 0xC0, 0x7F]
+    out.clear()
+    let x: Vec<f32> = Vec.filled(32, 0.0f32)
+    x[0] = -127.0
+    x[1] = 2.5
+    x[2] = -2.5
+    x[3] = 0.49
+    llama_blood_convert.store.Format.Q8_0.push(mut out, x)
+    assert out.view_of()[0..7] == [0u8, 0x3C, 129, 3, 253, 0, 0]
+    assert out.len() == 34
+    out.clear()
+    llama_blood_convert.store.Format.Q8_0.push(mut out, Vec.filled(32, 0.0f32))
+    for b in out.view_of() { assert b == 0 }
+    assert llama_blood_convert.store.Format.Q8_0.row_bytes(33).is_none()
+}

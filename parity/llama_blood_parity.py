@@ -2769,6 +2769,36 @@ def cmd_verify_sse(args: argparse.Namespace) -> int:
     return 0 if res["ok"] else 1
 
 
+def file_sha256(path: Path) -> str:
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def cmd_convert_suite(args: argparse.Namespace) -> int:
+    """Converts models with llama-blood-convert and compares the files with those of llama.cpp's converter."""
+    fixture = json.loads((FIXTURES_DIR / "convert.json").read_text(encoding="utf-8"))
+    same = total = 0
+    for model in fixture["models"]:
+        folder = Path(args.models) / model["folder"]
+        for name, want in model["inputs"].items():
+            if not (folder / name).is_file():
+                print(f"missing {folder / name}: download {model['repo']} from Hugging Face", file=sys.stderr)
+                return 1
+            if file_sha256(folder / name) != want:
+                print(f"{folder / name} isn't the version that the reference was made from", file=sys.stderr)
+                return 1
+        for outtype, want in model["outputs"].items():
+            with tempfile.TemporaryDirectory(dir=args.work) as work:
+                out = Path(work) / "out.gguf"
+                subprocess.run([args.tool, str(folder), "--outtype", outtype, "--outfile", str(out)], check=True)
+                got = file_sha256(out)
+            total += 1
+            same += got == want
+            print(f"{model['folder']} {outtype}: {'same bytes' if got == want else 'DIFFERENT'}")
+    print(json.dumps({"passed": same == total, "same": same, "files": total}))
+    return 0 if same == total else 1
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description="llama.blood vs. llama.cpp parity verification harness")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2888,6 +2918,12 @@ def main() -> int:
     sp.add_argument("--tool", required=True, help="Built parity_tool.main binary")
     sp.add_argument("-n", "--max-tokens", type=int, default=32)
     sp.set_defaults(func=cmd_draft_suite)
+
+    sp = sub.add_parser("convert-suite", help="Compare llama-blood-convert's files with those of llama.cpp's converter")
+    sp.add_argument("--models", required=True, help="Directory with the Hugging Face models' directories")
+    sp.add_argument("--tool", required=True, help="Built llama_blood_convert.main binary")
+    sp.add_argument("--work", default=None, help="Where to put the files for a moment (default: the system's temporary directory)")
+    sp.set_defaults(func=cmd_convert_suite)
 
     sp = sub.add_parser("bench-suite", help="Compare speed with llama-bench and with earlier commits (Linux)")
     sp.add_argument("-m", "--model", required=True, action="append", help="Repeat for more models")

@@ -1,0 +1,180 @@
+/// What a file says about where its model comes from, found as llama.cpp's `gguf-py/gguf/metadata.py` finds it.
+namespace llama_blood_convert.metadata
+
+pub enum Bad {
+    /// The model card has a value of a kind that can't be stored.
+    BadCard { key: str },
+    /// `generation_config.json` has one.
+    BadSetting { key: str },
+}
+
+/// A model or data set that this model was made from.
+struct Origin { fields: Vec<(str, str)> }
+
+pub struct About {
+    fields: Map<str, str>,
+    models: Option<Vec<Origin>>,
+    sets: Option<Vec<Origin>>,
+    tags: Vec<str>,
+    languages: Vec<str>,
+}
+
+/// The texts in the order of the file, after the settings for sampling.
+const ORDER: [str; 19] = [
+    "name", "author", "version", "organization", "finetune", "basename", "description", "quantized_by", "size_label", "license",
+    "license.name", "license.link", "url", "doi", "uuid", "repo_url", "source.url", "source.doi", "source.uuid",
+]
+
+/// Where a model card may say each text. Of those for the same text, the first counts.
+const FROM_CARD: [(str, str); 30] = [
+    ("name", "name"), ("author", "author"), ("version", "version"), ("organization", "organization"), ("description", "description"),
+    ("finetune", "finetune"), ("basename", "basename"), ("size_label", "size_label"), ("source.url", "url"), ("source.doi", "doi"),
+    ("source.uuid", "uuid"), ("source.repo_url", "repo_url"),
+    ("name", "model_name"), ("author", "model_author"), ("version", "model_version"), ("organization", "model_organization"),
+    ("description", "model_description"), ("finetune", "model_finetune"), ("basename", "model_basename"), ("size_label", "model_size_label"),
+    ("source.url", "model_url"), ("source.doi", "model_doi"), ("source.uuid", "model_uuid"), ("source.repo_url", "model_repo_url"),
+    ("author", "model_creator"), ("basename", "model_type"),
+    ("license", "license"), ("license.name", "license_name"), ("license.link", "license_link"), ("", ""),
+]
+
+fn About.offer(mut a: About, key: str, v: Option<str>) {
+    if v is .Some(s) { if a.fields.lookup(key).is_none() { a.fields.insert(key.clone(), s.clone()) } }
+}
+
+/// A text of the model card. A list of licences becomes one text.
+fn text(card: llama_blood_convert.card.Card, key: str) -> Option<str> fails { Bad } {
+    let .Some(f) = card.get(key) else { return .None }
+    match f {
+        .Nothing => .None,
+        .Text(s) => .Some(s.clone()),
+        .List(all) => if key == "license" { .Some(std.text.join(all, ",")) } else { fail .BadCard(key.clone()) },
+        .Other => fail .BadCard(key.clone()),
+    }
+}
+
+/// The texts of the first of `keys` that the card has, even if it has none there.
+fn texts(card: llama_blood_convert.card.Card, keys: [str]) -> Option<Vec<str>> fails { Bad } {
+    for key in keys {
+        let .Some(f) = card.get(key) else { continue }
+        return .Some(match f {
+            .Nothing => [],
+            .Text(s) => [s.clone()],
+            .List(all) => all.clone(),
+            .Other => fail .BadCard(key.clone()),
+        })
+    }
+    .None
+}
+
+const HUB: str = "https://huggingface.co/"
+
+fn origin(id: str, params: u64) -> Origin {
+    let o = Origin { fields: [] }
+    let name = id.clone()
+    let is_link = id.starts_with("http://") || id.starts_with("https://") || id.starts_with("ssh://")
+    if is_link {
+        let rest = std.text.replace(id, "http://", "https://")
+        let there: str = if rest.starts_with(HUB) { rest[HUB.len()..rest.len()].clone() } else { "" }
+        let halves = std.text.split(there, "/")
+        if halves.len() != 2 || halves[0].is_empty() || halves[1].is_empty() {
+            o.fields.push(("repo_url", id.clone()))
+            return o
+        }
+        name = std.text.join(halves, "/")
+    }
+    let p = llama_blood_convert.words.parts(name, params)
+    o.fields.push(("name", llama_blood_convert.words.title(p.full)))
+    if p.version is .Some(v) { o.fields.push(("version", v.clone())) }
+    if p.owner is .Some(w) { o.fields.push(("organization", llama_blood_convert.words.title(w))) }
+    if is_link { o.fields.push(("repo_url", id.clone())) } else if p.owner is .Some(w) { o.fields.push(("repo_url", "$HUB$w/${p.full}")) }
+    o
+}
+
+fn origins(card: llama_blood_convert.card.Card, keys: [str], params: u64) -> Option<Vec<Origin>> fails { Bad } {
+    let .Some(ids) = texts(card, keys)? else { return .None }
+    let all: Vec<Origin> = []
+    for id in ids { all.push(origin(id, params)) }
+    .Some(all)
+}
+
+/// Fills what is still missing with what a name says.
+fn About.offer_name(mut a: About, id: str, params: u64) {
+    let p = llama_blood_convert.words.parts(id, params)
+    a.offer("name", .Some(llama_blood_convert.words.title(p.full)))
+    if p.owner is .Some(w) { a.offer("organization", .Some(llama_blood_convert.words.title(w))) }
+    a.offer("basename", p.base)
+    a.offer("finetune", p.tune)
+    a.offer("version", p.version)
+    a.offer("size_label", p.size)
+}
+
+/// `folder` is the name of the model's directory, and `size` its size for people, used if nothing else says it.
+pub fn About.gather(card: llama_blood_convert.card.Card, config: llama.blood.json.Json, folder: str, given: str, params: u64, size: str) -> About fails { Bad } {
+    let a = About { fields: Map.new(), models: .None, sets: .None, tags: [], languages: [] }
+    for (key, there) in FROM_CARD { if !key.is_empty() { a.offer(key, text(card, there)?) } }
+    a.models = origins(card, ["base_model", "base_models", "base_model_sources"], params)?
+    a.sets = origins(card, ["datasets", "dataset", "dataset_sources"], params)?
+    for key in ["tags", "pipeline_tag"] { if texts(card, [key.clone()])? is .Some(all) { for t in all { a.tags.push(t.clone()) } } }
+    for key in ["languages", "language"] { if texts(card, [key.clone()])? is .Some(all) { for t in all { a.languages.push(t.clone()) } } }
+    if config.get("_name_or_path") is .Some(.Text(there)) {
+        let id = there.clone()
+        if std.text.split(id, "/").len() <= 2 { a.offer_name(id, params) }
+    }
+    a.offer_name(folder, params)
+    if !given.is_empty() { a.fields.insert("name", given.clone()) }
+    a.offer("size_label", .Some(size.clone()))
+    a
+}
+
+pub fn About.get(a: About, key: str) -> Option<str> {
+    match a.fields.lookup(key) {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+/// Settings for sampling, and whether each is a whole number.
+const SAMPLING: [(str, str, bool); 11] = [
+    ("top_k", "top_k", true), ("top_p", "top_p", false), ("min_p", "min_p", false), ("xtc_probability", "xtc_probability", false),
+    ("xtc_threshold", "xtc_threshold", false), ("temp", "temperature", false), ("penalty_last_n", "penalty_last_n", true),
+    ("penalty_repeat", "penalty_repeat", false), ("mirostat", "mirostat", true), ("mirostat_tau", "mirostat_tau", false),
+    ("mirostat_eta", "mirostat_eta", false),
+]
+
+/// Adds the settings of `generation_config.json`.
+pub fn set_sampling(mut h: llama_blood_convert.writer.Header, settings: llama.blood.json.Json) fails { Bad } {
+    if settings.get("sequence") is .Some(.Text(s)) { h.set("general.sampling.sequence", .Text(s.clone())) }
+    for (name, there, is_whole) in SAMPLING {
+        let key: str = if name == "penalty_repeat" && !settings.has("penalty_repeat") { "repetition_penalty" } else { there.clone() }
+        let .Some(v) = settings.get(key) else { continue }
+        if v.is_null() { continue }
+        if is_whole {
+            let .Some(n) = llama_blood_convert.config.whole(v) else { fail .BadSetting(key) }
+            if n > std.i32.MAX.to_i64() || n < std.i32.MIN.to_i64() { fail .BadSetting(key) }
+            h.set("general.sampling.$name", .I32(n.to_i32()))
+        } else {
+            let .Some(x) = llama_blood_convert.config.number(v) else { fail .BadSetting(key) }
+            h.set("general.sampling.$name", .F32(x.to_f32()))
+        }
+    }
+}
+
+/// The order of what is known about each origin.
+const ORIGIN: [str; 4] = ["name", "version", "organization", "repo_url"]
+
+fn set_origins(mut h: llama_blood_convert.writer.Header, prefix: str, all: Option<Vec<Origin>>) {
+    let .Some(list) = all else { return }
+    h.set("general.$prefix.count", .U32(list.len().to_u32()))
+    for i in 0..list.len() {
+        for key in ORIGIN { for f in list[i].fields { if f.0 == key { h.set("general.$prefix.$i.$key", .Text(f.1.clone())) } } }
+    }
+}
+
+pub fn About.set(a: About, mut h: llama_blood_convert.writer.Header) {
+    for key in ORDER { if a.fields.lookup(key) is .Some(s) { h.set("general.$key", .Text(s.clone())) } }
+    if a.fields.lookup("source.repo_url") is .Some(s) { h.set("general.source.repo_url", .Text(s.clone())) }
+    set_origins(mut h, "base_model", a.models)
+    set_origins(mut h, "dataset", a.sets)
+    h.set("general.tags", .Texts(a.tags.clone()))
+    h.set("general.languages", .Texts(a.languages.clone()))
+}

@@ -1,0 +1,177 @@
+/// Decides which tensors a Llama model's file gets, in llama.cpp's order, and how each is made.
+namespace llama_blood_convert.plan
+
+pub enum Bad {
+    /// A tensor that llama.cpp has no name for.
+    Unknown { name: str },
+    /// A tensor whose shape doesn't fit the model's settings.
+    BadShape { name: str },
+    /// A mixture whose experts aren't all there.
+    MissingExperts { layer: u64 },
+}
+
+/// A tensor of the model: its file and its place in it.
+pub struct Source { pub part: u64, pub tensor: llama_blood_convert.safetensors.Tensor }
+
+/// A tensor of the new file.
+pub struct Output {
+    pub name: str,
+    /// The outermost dimension first.
+    pub shape: Vec<u64>,
+    pub format: llama_blood_convert.store.Format,
+    /// Which sources it is made of, one after another.
+    pub from: Vec<u64>,
+    /// With how many heads to undo Hugging Face's order of rows, or 0.
+    pub heads: u64,
+    /// Values that are in no file.
+    pub made: Vec<f32>,
+}
+
+pub fn product(shape: [u64]) -> u64 {
+    let n: u64 = 1
+    for d in shape { n *= d }
+    n
+}
+
+/// Whether the tensor belongs to a part for pictures or sound, which goes into a file of its own.
+fn is_for_media(full: str) -> bool {
+    let name: str = if full.starts_with("model.") { full[6..full.len()].clone() } else { full.clone() }
+    for p in ["mlp", "vit.", "vpm.", "siglip2.", "conformer.", "connector.", "merger.", "resampler.", "sound_encoder.", "sound_projection.", "speech_embeddings."] { if name.starts_with(p) { return true } }
+    for p in [
+        "visual.", "vision.", "audio.", "talker.", "vision_", "audio_", "token2wav.", "code2wav.", "projector.", "pre_mm_projector_norm",
+        "image_newline", "view_seperator", "patch_embed", "patch_merger.", "patch_merge_mlp.",
+    ] { if name.contains(p) { return true } }
+    false
+}
+
+/// The name that a tensor goes by, or none if it is left out.
+fn usual_name(name: str) -> Option<str> {
+    let n = std.text.replace(name, "text_model.", "")
+    if is_for_media(n) { return .None }
+    if n.ends_with("e_score_correction_bias") { n = std.text.replace(n, "e_score_correction_bias", "e_score_correction.bias") }
+    n = std.text.replace(n, "language_model.", "")
+    if n.ends_with(".attention.masked_bias") || n.ends_with(".attention.bias") || n.ends_with(".rotary_emb.inv_freq") { return .None }
+    .Some(n)
+}
+
+fn is_number(s: str) -> bool {
+    if s.is_empty() || s.len() > 9 { return false }
+    for b in std.bytes.of_str(s) { if !std.text.is_ascii_digit(b) { return false } }
+    true
+}
+
+/// llama.cpp's name for a tensor of a model with this many layers.
+pub fn new_name(name: str, layers: u64) -> Option<str> {
+    let suffix = ""
+    let key = name.clone()
+    for s in [".weight", ".bias"] {
+        if name.ends_with(s) {
+            suffix = s.clone()
+            key = name[0..name.len() - s.len()].clone()
+        }
+    }
+    if !key.contains("{bid}") { if llama_blood_convert.llama_names.name(key) is .Some(n) { return .Some("$n$suffix") } }
+    let pieces = std.text.split(key, ".")
+    for i in 0..pieces.len() {
+        if !is_number(pieces[i]) { continue }
+        let layer = std.num.parse_u64(pieces[i]) catch { std.Malformed => layers, std.Overflow => layers }
+        if layer >= layers || "$layer" != pieces[i] { continue }
+        let general = pieces.clone()
+        general[i] = "{bid}"
+        if llama_blood_convert.llama_names.name(std.text.join(general, ".")) is .Some(n) { return .Some("${std.text.replace(n, "{bid}", "$layer")}$suffix") }
+    }
+    .None
+}
+
+/// The first number in a tensor's name.
+fn layer_of(name: str) -> Option<u64> {
+    for p in std.text.split(name, ".") { if is_number(p) { return .Some(std.num.parse_u64(p) catch { std.Malformed => 0, std.Overflow => 0 }) } }
+    .None
+}
+
+/// How a tensor is stored in a file that mostly has `main`.
+fn format_for(name: str, shape: [u64], main: llama_blood_convert.store.Format) -> llama_blood_convert.store.Format {
+    if shape.len() <= 1 || name.ends_with("_norm.weight") || name.ends_with(".ffn_gate_inp.weight") || !name.ends_with(".weight") { return .F32 }
+    // Rows that can't be cut into blocks.
+    if main.row_bytes(shape[shape.len() - 1]).is_none() { return .F16 }
+    main
+}
+
+fn output(name: str, move shape: Vec<u64>, main: llama_blood_convert.store.Format, move from: Vec<u64>, heads: u64) -> Output {
+    let format = format_for(name, shape, main)
+    Output { name: name.clone(), shape, format, from, heads, made: [] }
+}
+
+/// The format to use when none is asked for: that of the first matrix, if it is one of the short ones.
+pub fn guess(sources: [Source]) -> llama_blood_convert.store.Format {
+    for s in sources {
+        if usual_name(s.tensor.name).is_none() || s.tensor.shape.len() < 2 { continue }
+        if s.tensor.kind == .BF16 { return .BF16 }
+        if s.tensor.kind == .F16 { return .F16 }
+    }
+    .F16
+}
+
+/// Plans the file. The sources are in the order of their files, and by name in each.
+pub fn llama(sources: [Source], c: llama_blood_convert.config.Config, move slowed: Option<Vec<f32>>, main: llama_blood_convert.store.Format) -> Vec<Output> fails { llama_blood_convert.config.Bad, Bad } {
+    let layers = c.count(["n_layers", "num_hidden_layers", "n_layer", "num_layers"])?
+    let heads = c.count(["n_heads", "num_attention_heads"])?
+    let kv_heads = c.count(["n_kv_heads", "num_key_value_heads"])?
+    let out: Vec<Output> = []
+    if slowed is .Some(x) { out.push(Output { name: "rope_freqs.weight", shape: [x.len()], format: .F32, from: [], heads: 0, made: x.clone() }) }
+    // The experts of each layer until all are there.
+    let waiting: Map<u64, Vec<(str, u64)>> = Map.new()
+    for i in 0..sources.len() {
+        let t: view llama_blood_convert.safetensors.Tensor = sources[i].tensor
+        let .Some(name) = usual_name(t.name) else { continue }
+        if name.contains("block_sparse_moe.experts") {
+            let experts = c.count(["num_local_experts"])?
+            let .Some(layer) = layer_of(name) else { fail .Unknown(name) }
+            let have: Vec<(str, u64)> = waiting.remove(layer) ?? []
+            have.push((name, i))
+            if have.len() < experts * 3 {
+                waiting.insert(layer, have)
+                continue
+            }
+            for w in ["w1", "w2", "w3"] {
+                let from: Vec<u64> = []
+                for x in 0..experts { for (n, k) in have { if n == "model.layers.$layer.block_sparse_moe.experts.$x.$w.weight" { from.push(k) } } }
+                if from.len() != experts || experts == 0 { fail .MissingExperts(layer) }
+                let shape: Vec<u64> = [experts]
+                for d in sources[from[0]].tensor.shape { shape.push(d) }
+                for k in from { if sources[k].tensor.shape != sources[from[0]].tensor.shape { fail .BadShape(sources[k].tensor.name.clone()) } }
+                let merged = "layers.$layer.feed_forward.experts.$w.weight"
+                let .Some(new) = new_name(merged, layers) else { fail .Unknown(merged) }
+                out.push(output(new, shape, main, from, 0))
+            }
+            continue
+        }
+        let turned: u64 = if name.ends_with("q_proj.weight") || name.ends_with("q_proj.bias") { heads } else if name.ends_with("k_proj.weight") || name.ends_with("k_proj.bias") { kv_heads } else { 0 }
+        if turned > 0 { if t.shape.is_empty() || t.shape.len() > 2 || t.shape[0] % (2 * turned) != 0 { fail .BadShape(t.name.clone()) } }
+        let .Some(new) = new_name(name, layers) else { fail .Unknown(t.name.clone()) }
+        out.push(output(new, t.shape.clone(), main, [i], turned))
+    }
+    for layer in waiting.keys() { fail .MissingExperts(layer) }
+    out
+}
+
+/// How many numbers the model has, and how many of its experts only one works at a time, for its size in words.
+pub fn size_label(all: [Output]) -> (u64, str) {
+    let total: u64 = 0
+    let shared: u64 = 0
+    let each: u64 = 0
+    let experts: u64 = 0
+    let merged: u64 = 0
+    for o in all {
+        let n = product(o.shape)
+        total += n
+        if o.name.contains("_exps.") && o.shape.len() >= 3 {
+            let count = o.shape[o.shape.len() - 3]
+            each += n / std.num.max(count, 1)
+            experts += count
+            merged += 1
+        } else { shared += n }
+    }
+    if merged == 0 || experts / merged == 0 { return (total, llama_blood_convert.words.rounded(total)) }
+    (total, "${experts / merged}x${llama_blood_convert.words.rounded(shared + each)}")
+}

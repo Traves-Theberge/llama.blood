@@ -61,6 +61,7 @@ The [getting started guide](docs/GETTING_STARTED.md) explains each step, for Lin
 
 - [cli](tools/cli/README.md)
 - [server](tools/server/README.md)
+- [Convert models from Hugging Face](tools/convert/README.md)
 - [Text diffusion](tools/cli/README.md#text-diffusion)
 - [In the browser](tools/cli/README.md#in-the-browser)
 

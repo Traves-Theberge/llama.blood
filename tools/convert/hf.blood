@@ -1,0 +1,369 @@
+/// Hugging Face's `tokenizer.json`, as far as byte-level BPE needs it.
+///
+/// It is only used to turn one text into tokens, so it is written for exactness and not for speed.
+namespace llama_blood_convert.hf
+
+pub enum Bad {
+    /// The file isn't JSON or misses something.
+    Broken { what: str },
+    /// It does something that this converter can't do yet.
+    Unsupported { what: str },
+}
+
+/// A token that isn't made by merging. Text that has it is cut there first.
+pub struct Added {
+    pub id: u32,
+    pub text: str,
+    pub is_special: bool,
+    pub is_normalized: bool,
+    takes_left: bool,
+    takes_right: bool,
+    is_word: bool,
+}
+
+/// One step that cuts text into words.
+enum Step {
+    /// One pattern, which is the only one in the list.
+    Pattern { rules: Vec<llama.blood.bpe.Rule> },
+    EachDigit,
+    Bytes { adds_space: bool, cuts: bool },
+}
+
+pub struct Hf {
+    pub vocab: Map<str, u32>,
+    pub added: Vec<Added>,
+    /// Whether tokens spell bytes with the letters of `llama.blood.bpe.byte_chars`.
+    pub is_byte_level: bool,
+    steps: Vec<Step>,
+    ranks: Map<str, u64>,
+    whole_words: bool,
+    first: Vec<u32>,
+    last: Vec<u32>,
+}
+
+fn flag(v: llama.blood.json.Json, key: str) -> bool { v.get(key) is .Some(.Bool(true)) }
+
+fn kind_of(v: llama.blood.json.Json) -> str { if v.get("type") is .Some(.Text(s)) { s.clone() } else { "" } }
+
+pub fn token_id(v: llama.blood.json.Json) -> Option<u32> {
+    let .Int(n) = v else { return .None }
+    if n < 0 || n >= std.u32.MAX.to_i64() { return .None }
+    .Some(n.to_u32())
+}
+
+/// Between the halves of a merge. No token has it.
+const GAP: str = "\u{0}"
+
+/// Reads `tokenizer.json` with what `tokenizer_config.json` changes.
+pub fn Hf.read(file: llama.blood.json.Json, config: llama.blood.json.Json) -> Hf fails { Bad } {
+    let .Some(model) = file.get("model") else { fail .Broken("it has no model") }
+    let kind = kind_of(model)
+    // Older files don't say what they are.
+    if kind != "BPE" && !(kind.is_empty() && model.has("merges")) { fail .Unsupported("a vocabulary of the kind \"$kind\"") }
+    let .Some(.Object(entries)) = model.get("vocab") else { fail .Broken("it has no vocabulary") }
+    let t = Hf { vocab: Map.new(), added: [], is_byte_level: false, steps: [], ranks: Map.new(), whole_words: flag(model, "ignore_merges"), first: [], last: [] }
+    for e in entries {
+        let .Some(id) = token_id(e.value) else { fail .Broken("a token has no valid ID") }
+        t.vocab.insert(e.key.clone(), id)
+    }
+    if model.get("merges") is .Some(.List(merges)) {
+        for i in 0..merges.len() {
+            let pair: str = match merges[i] {
+                .Text(s) => {
+                    let halves = std.text.splitn(s.clone(), " ", 2)
+                    if halves.len() != 2 { fail .Broken("a merge isn't a pair") }
+                    "${halves[0]}$GAP${halves[1]}"
+                },
+                .List(two) => {
+                    if two.len() != 2 { fail .Broken("a merge isn't a pair") }
+                    let .Text(a) = two[0] else { fail .Broken("a merge isn't a pair") }
+                    let .Text(b) = two[1] else { fail .Broken("a merge isn't a pair") }
+                    "$a$GAP$b"
+                },
+                _ => fail .Broken("a merge isn't a pair"),
+            }
+            // The last of the same merges counts.
+            t.ranks.insert(pair, i)
+        }
+    }
+    if flag(model, "byte_fallback") { fail .Unsupported("a vocabulary that falls back to bytes") }
+    if file.get("normalizer") is .Some(n) { check_normalizer(n)? }
+    if file.get("pre_tokenizer") is .Some(p) { t.read_steps(p, config)? }
+    if file.get("decoder") is .Some(d) { t.is_byte_level = kind_of(d) == "ByteLevel" }
+    if file.get("added_tokens") is .Some(.List(all)) {
+        for a in all {
+            let .Some(.Text(text)) = a.get("content") else { fail .Broken("an added token has no text") }
+            let .Some(there) = a.get("id") else { fail .Broken("an added token has no ID") }
+            let .Some(id) = token_id(there) else { fail .Broken("an added token has no valid ID") }
+            t.added.push(Added { id, text: text.clone(), is_special: flag(a, "special"), is_normalized: flag(a, "normalized"), takes_left: flag(a, "lstrip"), takes_right: flag(a, "rstrip"), is_word: flag(a, "single_word") })
+        }
+    }
+    t.add_from(config)
+    if file.get("post_processor") is .Some(p) { t.read_ends(p)? }
+    t
+}
+
+/// The test text is composed already and nothing else uses the normaliser, so composing needs no work.
+fn check_normalizer(v: llama.blood.json.Json) fails { Bad } {
+    if v.is_null() { return }
+    match kind_of(v) {
+        "NFC" => {},
+        "Sequence" => if v.get("normalizers") is .Some(.List(all)) { for n in all { check_normalizer(n)? } },
+        k => fail .Unsupported("the normalizer \"$k\""),
+    }
+}
+
+/// A pattern the way our own rules have it: contractions in any case are written out.
+fn plain_pattern(p: str) -> str {
+    std.text.replace(p, "(?i:'s|'t|'re|'ve|'m|'ll|'d)", "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])")
+}
+
+fn Hf.read_steps(mut t: Hf, v: llama.blood.json.Json, config: llama.blood.json.Json) fails { Bad } {
+    if v.is_null() { return }
+    match kind_of(v) {
+        "Sequence" => if v.get("pretokenizers") is .Some(.List(all)) { for p in all { t.read_steps(p, .Null)? } },
+        "Digits" => {
+            if !flag(v, "individual_digits") { fail .Unsupported("numbers as words of their own") }
+            t.steps.push(.EachDigit)
+        },
+        "Split" => {
+            let written = ""
+            if v.get("pattern") is .Some(p) { if p.get("Regex") is .Some(.Text(s)) { written = s.clone() } }
+            let pattern = plain_pattern(written)
+            if pattern.is_empty() { fail .Unsupported("text cut at fixed strings") }
+            let how: str = if v.get("behavior") is .Some(.Text(s)) { s.clone() } else { "" }
+            if how != "Isolated" && !(how == "Removed" && flag(v, "invert")) { fail .Unsupported("cutting text the way \"$how\"") }
+            let .Some(rule) = llama.blood.bpe.rule(pattern) else { fail .Unsupported("the pattern $pattern") }
+            t.steps.push(.Pattern([rule]))
+        },
+        "ByteLevel" => {
+            let adds_space = match config.get("add_prefix_space") {
+                .Some(.Bool(on)) => on,
+                _ => flag(v, "add_prefix_space"),
+            }
+            // Files without the setting are older than it.
+            t.steps.push(.Bytes { adds_space, cuts: !(v.get("use_regex") is .Some(.Bool(false))) })
+        },
+        k => fail .Unsupported("the pre-tokenizer \"$k\""),
+    }
+}
+
+/// Tokens that only `tokenizer_config.json` names. They get the ID of the vocabulary, or a new one.
+fn Hf.add_from(mut t: Hf, config: llama.blood.json.Json) {
+    let more: Vec<(u32, str, bool, bool)> = []
+    if config.get("added_tokens_decoder") is .Some(.Object(fields)) {
+        for f in fields {
+            let id = (std.num.parse_u64(f.key) catch { std.Malformed => 0, std.Overflow => 0 }).to_u32()
+            if f.value.get("content") is .Some(.Text(s)) { more.push((id, s.clone(), flag(f.value, "special"), flag(f.value, "normalized"))) }
+        }
+    }
+    more.sort_by({ a, b => a.0.cmp(b.0) })
+    for name in ["bos_token", "eos_token", "unk_token", "sep_token", "pad_token", "cls_token", "mask_token"] {
+        match config.get(name) {
+            .Some(.Text(s)) => more.push((0, s.clone(), true, false)),
+            .Some(v) => if v.get("content") is .Some(.Text(s)) { more.push((0, s.clone(), true, false)) },
+            .None => {},
+        }
+    }
+    if config.get("additional_special_tokens") is .Some(.List(all)) { for v in all { if v is .Text(s) { more.push((0, s.clone(), true, false)) } } }
+    for (_, text, is_special, is_normalized) in more {
+        if text.is_empty() || t.find_added(text).is_some() { continue }
+        let id: u32 = match t.vocab.lookup(text) {
+            .Some(there) => there,
+            .None => t.next_id(),
+        }
+        t.added.push(Added { id, text: text.clone(), is_special, is_normalized, takes_left: false, takes_right: false, is_word: false })
+    }
+}
+
+fn Hf.next_id(t: Hf) -> u32 {
+    let next = t.vocab.len().to_u32()
+    for a in t.added { if a.id >= next { next = a.id + 1 } }
+    next
+}
+
+pub fn Hf.find_added(t: Hf, text: str) -> Option<u64> {
+    for i in 0..t.added.len() { if t.added[i].text == text { return .Some(i) } }
+    .None
+}
+
+/// Finds the tokens that go before and after every text.
+fn Hf.read_ends(mut t: Hf, v: llama.blood.json.Json) fails { Bad } {
+    if v.is_null() { return }
+    match kind_of(v) {
+        "ByteLevel" => {},
+        "Sequence" => if v.get("processors") is .Some(.List(all)) { for p in all { t.read_ends(p)? } },
+        "TemplateProcessing" => {
+            let .Some(.List(single)) = v.get("single") else { fail .Broken("a template has no tokens") }
+            let seen_text = false
+            for piece in single {
+                if piece.has("Sequence") {
+                    seen_text = true
+                    continue
+                }
+                let name: str = match piece.get("SpecialToken") {
+                    .Some(s) => if s.get("id") is .Some(.Text(n)) { n.clone() } else { fail .Broken("a template has a token without a name") },
+                    .None => fail .Broken("a template has something that isn't a token"),
+                }
+                for id in template_ids(v, name) { if seen_text { t.last.push(id) } else { t.first.push(id) } }
+            }
+        },
+        "RobertaProcessing" => for (key, at_end) in [("cls", false), ("sep", true)] {
+            let .Some(.List(two)) = v.get(key) else { fail .Broken("a post-processor has no $key") }
+            if two.len() != 2 { fail .Broken("a post-processor has no $key") }
+            let .Some(id) = token_id(two[1]) else { fail .Broken("a post-processor has no $key") }
+            if at_end { t.last.push(id) } else { t.first.push(id) }
+        },
+        k => fail .Unsupported("the post-processor \"$k\""),
+    }
+}
+
+fn template_ids(v: llama.blood.json.Json, name: str) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    if v.get("special_tokens") is .Some(all) {
+        if all.get(name) is .Some(one) {
+            if one.get("ids") is .Some(.List(list)) { for n in list { if token_id(n) is .Some(id) { ids.push(id) } } }
+        }
+    }
+    ids
+}
+
+/// The tokens of a text, with those that go around it.
+pub fn Hf.encode(t: Hf, text: str) -> Vec<u32> {
+    let out = t.first.clone()
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let .Some(i) = t.added_at(text, at) else {
+            at += std.text.decode_char(text, at).len
+            continue
+        }
+        let a: view Added = t.added[i]
+        let left = at
+        if a.takes_left { while left > from && is_blank(std.bytes.of_str(text)[left - 1]) { left -= 1 } }
+        t.encode_plain(text[from..left], mut out)
+        out.push(a.id)
+        at += a.text.len()
+        if a.takes_right { while at < text.len() && is_blank(std.bytes.of_str(text)[at]) { at += 1 } }
+        from = at
+    }
+    t.encode_plain(text[from..text.len()], mut out)
+    for id in t.last { out.push(id) }
+    out
+}
+
+fn is_blank(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+/// The longest added token that starts here.
+fn Hf.added_at(t: Hf, text: str, at: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let len: u64 = 0
+    let bytes = std.bytes.of_str(text)
+    for i in 0..t.added.len() {
+        let a: view Added = t.added[i]
+        let n = a.text.len()
+        if n <= len || at + n > bytes.len() || bytes[at..at + n] != std.bytes.of_str(a.text) { continue }
+        if a.is_word && ((at > 0 && std.text.is_ascii_alnum(bytes[at - 1])) || (at + n < bytes.len() && std.text.is_ascii_alnum(bytes[at + n]))) { continue }
+        best = .Some(i)
+        len = n
+    }
+    best
+}
+
+fn Hf.encode_plain(t: Hf, text: str, mut out: Vec<u32>) {
+    if text.is_empty() { return }
+    let words: Vec<str> = [text.clone()]
+    for s in t.steps {
+        let next: Vec<str> = []
+        for w in words { cut(s, w, mut next) }
+        words = next
+    }
+    for w in words { t.merge(w, mut out) }
+}
+
+fn push_cut(rules: [llama.blood.bpe.Rule], w: str, mut out: Vec<str>) {
+    let from: u64 = 0
+    for end in llama.blood.bpe.split(rules, w) {
+        out.push(w[from..end].clone())
+        from = end
+    }
+}
+
+fn cut(s: Step, w: str, mut out: Vec<str>) {
+    match s {
+        .Pattern(rules) => push_cut(rules, w, mut out),
+        .EachDigit => {
+            let from: u64 = 0
+            let at: u64 = 0
+            while at < w.len() {
+                let d = std.text.decode_char(w, at)
+                if llama.blood.unicode.kind_of(d.c) == llama.blood.unicode.NUMBER {
+                    if at > from { out.push(w[from..at].clone()) }
+                    out.push(w[at..at + d.len].clone())
+                    from = at + d.len
+                }
+                at += d.len
+            }
+            if from < w.len() { out.push(w[from..w.len()].clone()) }
+        },
+        .Bytes { adds_space, cuts } => {
+            let spaced: str = if adds_space && !w.starts_with(" ") { " $w" } else { w.clone() }
+            let words: Vec<str> = []
+            if cuts { push_cut([.Gpt2], spaced, mut words) } else { words.push(spaced) }
+            let letters = llama.blood.bpe.byte_chars()
+            for x in words {
+                let spelled: Vec<str> = []
+                for b in std.bytes.of_str(x) { spelled.push(letters[b.to_u64()].clone()) }
+                out.push(std.text.join(spelled, ""))
+            }
+        },
+    }
+}
+
+/// Merges the letters of a word, the best pair first.
+fn Hf.merge(t: Hf, word: str, mut out: Vec<u32>) {
+    if t.whole_words {
+        if t.vocab.lookup(word) is .Some(id) {
+            out.push(id)
+            return
+        }
+    }
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    while at < word.len() {
+        let n = std.text.decode_char(word, at).len
+        // Letters that the vocabulary doesn't have are left out.
+        if t.vocab.lookup(word[at..at + n]).is_some() { parts.push(word[at..at + n].clone()) }
+        at += n
+    }
+    loop {
+        let best = std.u64.MAX
+        let place: u64 = 0
+        for i in 1..parts.len() {
+            if t.ranks.lookup("${parts[i - 1]}$GAP${parts[i]}") is .Some(rank) {
+                if rank < best {
+                    best = rank
+                    place = i - 1
+                }
+            }
+        }
+        if best == std.u64.MAX { break }
+        let next: Vec<str> = []
+        for i in 0..parts.len() { if i == place { next.push("${parts[i]}${parts[i + 1]}") } else if i != place + 1 { next.push(parts[i].clone()) } }
+        parts = next
+    }
+    for p in parts { if t.vocab.lookup(p) is .Some(id) { out.push(id) } }
+}
+
+/// What a token's own text becomes when it is read back.
+pub fn Hf.read_back(t: Hf, text: str, cleans: bool) -> str {
+    let s = text.clone()
+    if t.is_byte_level && llama.blood.bpe.is_spellable(text) {
+        let bytes: Vec<u8> = []
+        for code: u32 in text.chars() { if llama.blood.bpe.char_byte(code) is .Some(b) { bytes.push(b) } }
+        s = std.text.from_utf8_lossy(bytes)
+    }
+    if !cleans { return s }
+    for (from, to) in [(" .", "."), (" ?", "?"), (" !", "!"), (" ,", ","), (" ' ", "'"), (" n't", "n't"), (" 'm", "'m"), (" 's", "'s"), (" 've", "'ve"), (" 're", "'re")] { s = std.text.replace(s, from, to) }
+    s
+}

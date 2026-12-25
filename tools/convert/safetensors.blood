@@ -1,0 +1,120 @@
+/// Reads the list of tensors in a `safetensors` file: 8 bytes with the length of a JSON text, that text, then the tensors' values.
+///
+/// These files are downloaded, so nothing in them is trusted: every range is checked against the file before anything uses it.
+namespace llama_blood_convert.safetensors
+
+/// The longest list that the format allows.
+const MAX_HEADER: u64 = 100000000
+
+const MAX_DIMS: u64 = 8
+
+pub enum Bad {
+    /// The file ends before its list does, or the list is longer than the format allows.
+    Cut,
+    /// The list isn't JSON, or not a list of tensors.
+    NotAList,
+    /// What is wrong with one tensor.
+    Broken { name: str, why: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { F64, F32, F16, BF16, I64, I32, I16, I8, U8, Bool }
+
+pub fn Kind.size(k: Kind) -> u64 {
+    match k {
+        .F64 | .I64 => 8,
+        .F32 | .I32 => 4,
+        .F16 | .BF16 | .I16 => 2,
+        .I8 | .U8 | .Bool => 1,
+    }
+}
+
+fn kind(name: str) -> Option<Kind> {
+    match name {
+        "F64" => .Some(.F64),
+        "F32" => .Some(.F32),
+        "F16" => .Some(.F16),
+        "BF16" => .Some(.BF16),
+        "I64" => .Some(.I64),
+        "I32" => .Some(.I32),
+        "I16" => .Some(.I16),
+        "I8" => .Some(.I8),
+        "U8" => .Some(.U8),
+        "BOOL" => .Some(.Bool),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Tensor {
+    pub name: str,
+    pub kind: Kind,
+    /// The outermost dimension first.
+    pub shape: Vec<u64>,
+    /// Where its values are in the file.
+    pub from: u64,
+    pub to: u64,
+}
+
+/// How long the list is, from the first bytes of a file with `size` bytes.
+pub fn list_len(start: [u8], size: u64) -> u64 fails { Bad } {
+    let r = std.bytes.Reader.new(start)
+    let .Some(len) = r.u64_le() else { fail .Cut }
+    if size < 8 || len > MAX_HEADER || len > size - 8 { fail .Cut }
+    len
+}
+
+/// The tensors that `list` names, sorted by name. The list is all that is between the first 8 bytes and the values.
+pub fn read(list: [u8], size: u64) -> Vec<Tensor> fails { Bad } {
+    let len = list.len()
+    if size < 8 || len > size - 8 { fail .Cut }
+    let text = std.text.from_utf8(list.to_vec()) catch { _ => fail .NotAList }
+    let json = llama.blood.json.Json.parse(text) catch { _ => fail .NotAList }
+    let .Object(fields) = json else { fail .NotAList }
+    let tensors: Vec<Tensor> = Vec.with_capacity(fields.len())
+    for f in fields { if f.key != "__metadata__" { tensors.push(tensor(f.key, f.value, 8 + len, size)?) } }
+    check_apart(tensors)?
+    tensors.sort_by({ a, b => a.name.cmp(b.name) })
+    tensors
+}
+
+/// One tensor of the list, whose values are between `data` and `end`.
+fn tensor(name: str, v: llama.blood.json.Json, data: u64, end: u64) -> Tensor fails { Bad } {
+    let .Some(.Text(dtype)) = v.get("dtype") else { fail .Broken { name: name.clone(), why: "it has no type" } }
+    let .Some(kind) = kind(dtype) else { fail .Broken { name: name.clone(), why: "this program can't read the type $dtype" } }
+    let shape = numbers(v, "shape") ?? fail .Broken { name: name.clone(), why: "its shape isn't a list of sizes" }
+    if shape.len() > MAX_DIMS { fail .Broken { name: name.clone(), why: "it has more than $MAX_DIMS dimensions" } }
+    let range = numbers(v, "data_offsets") ?? fail .Broken { name: name.clone(), why: "it doesn't say where its values are" }
+    if range.len() != 2 || range[0] > range[1] || range[1] > end - data { fail .Broken { name: name.clone(), why: "its values aren't in the file" } }
+    let size = kind.size()
+    for n in shape { size = std.u64.checked_mul(size, n) catch { std.Overflow => fail .Broken { name: name.clone(), why: "it is too large" } } }
+    if range[1] - range[0] != size { fail .Broken { name: name.clone(), why: "its shape doesn't fit its values" } }
+    Tensor { name: name.clone(), kind, shape, from: data + range[0], to: data + range[1] }
+}
+
+/// A field that is a list of numbers that aren't negative.
+fn numbers(v: llama.blood.json.Json, key: str) -> Option<Vec<u64>> {
+    let .Some(.List(items)) = v.get(key) else { return .None }
+    let all: Vec<u64> = []
+    for i in items {
+        match i {
+            .Int(n) => {
+                if n < 0 { return .None }
+                all.push(n.to_u64())
+            },
+            _ => return .None,
+        }
+    }
+    .Some(all)
+}
+
+/// Refuses files whose tensors share values, which the format doesn't allow.
+fn check_apart(tensors: [Tensor]) fails { Bad } {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..tensors.len() { if tensors[i].from < tensors[i].to { order.push((tensors[i].from, i)) } }
+    order.sort_by({ a, b => a.0.cmp(b.0) })
+    for k in 1..order.len() {
+        let t: view Tensor = tensors[order[k].1]
+        if t.from < tensors[order[k - 1].1].to { fail .Broken { name: t.name.clone(), why: "it shares values with another tensor" } }
+    }
+}

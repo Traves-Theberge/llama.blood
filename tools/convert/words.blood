@@ -1,0 +1,242 @@
+/// What a model's name says about it, by the same rules as llama.cpp's `gguf-py/gguf/metadata.py`.
+namespace llama_blood_convert.words
+
+/// The parts of a name such as `HuggingFaceTB/SmolLM2-135M-Instruct`.
+@derive(Eq, Show)
+pub struct Parts {
+    pub full: str,
+    pub owner: Option<str>,
+    pub base: Option<str>,
+    pub tune: Option<str>,
+    pub version: Option<str>,
+    pub size: Option<str>,
+}
+
+/// What a piece of a name may be.
+@derive(Copy)
+struct Kinds { base: bool, size: bool, tune: bool, version: bool, format: bool }
+
+fn Kinds.is_none(k: Kinds) -> bool { !(k.base || k.size || k.tune || k.version || k.format) }
+
+/// How many bytes from `at` are digits.
+fn digits(s: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    while at + n < s.len() && std.text.is_ascii_digit(s[at + n]) { n += 1 }
+    n
+}
+
+pub fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(s) { out.push(if std.text.is_ascii_upper(b) { b + 32 } else { b }) }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn upper(s: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(s) { out.push(if std.text.is_ascii_lower(b) { b - 32 } else { b }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Numbers with dots between them.
+fn is_dotted(s: [u8], from: u64) -> bool {
+    let at = from
+    loop {
+        let n = digits(s, at)
+        if n == 0 { return false }
+        at += n
+        if at == s.len() { return true }
+        if s[at] != 46 { return false }
+        at += 1
+    }
+}
+
+/// `(v|iter)?\d+([.]\d+)*`
+fn is_version(part: str) -> bool {
+    let p = lower(part)
+    let from: u64 = if p.starts_with("iter") { 4 } else if p.starts_with("v") { 1 } else { 0 }
+    is_dotted(std.bytes.of_str(p), from)
+}
+
+/// `i?q\d(_\w)*|b?fp?(16|32)`
+fn is_format(part: str) -> bool {
+    let p = lower(part)
+    if p == "f16" || p == "f32" || p == "fp16" || p == "fp32" || p == "bf16" || p == "bf32" || p == "bfp16" || p == "bfp32" { return true }
+    let s = std.bytes.of_str(p)
+    let at: u64 = if p.starts_with("i") { 1 } else { 0 }
+    if at + 2 > s.len() || s[at] != 113 || !std.text.is_ascii_digit(s[at + 1]) { return false }
+    at += 2
+    while at < s.len() {
+        if at + 2 > s.len() || s[at] != 95 || !(std.text.is_ascii_alnum(s[at + 1]) || s[at + 1] == 95) { return false }
+        at += 2
+    }
+    true
+}
+
+/// `([A]|\d+[x])?\d+([._]\d+)?[KMBT][\d]?`, or a word for a size.
+fn is_size(part: str) -> bool {
+    let p = lower(part)
+    if p == "small" || p == "mini" || p == "medium" || p == "large" || p == "xl" || p == "xxl" { return true }
+    let s = std.bytes.of_str(p)
+    let at: u64 = 0
+    if p.starts_with("a") { at = 1 } else {
+        let n = digits(s, 0)
+        if n > 0 && n < s.len() && s[n] == 120 { at = n + 1 }
+    }
+    let n = digits(s, at)
+    if n == 0 { return false }
+    at += n
+    if at < s.len() && (s[at] == 46 || s[at] == 95) {
+        let more = digits(s, at + 1)
+        if more == 0 { return false }
+        at += 1 + more
+    }
+    if at == s.len() || !(s[at] == 107 || s[at] == 109 || s[at] == 98 || s[at] == 116) { return false }
+    at += 1
+    at == s.len() || (at + 1 == s.len() && std.text.is_ascii_digit(s[at]))
+}
+
+/// A size written the usual way, and whether it is more likely a context length than the size of this model.
+fn tidy_size(part: str, params: u64) -> (str, bool) {
+    let p = std.text.replace(part, "_", ".")
+    let n = p.len()
+    if std.text.is_ascii_digit(std.bytes.of_str(p)[n - 1]) {
+        // As in bloom-7b1.
+        let head: view str = p[0..n - 2]
+        let last: view str = p[n - 1..n]
+        let unit: view str = p[n - 2..n - 1]
+        p = "$head.$last$unit"
+    }
+    let at = p.len() - 1
+    let head: str = p[0..at].clone()
+    let unit: str = p[at..p.len()].clone()
+    if at > 0 && std.text.is_ascii_digit(std.bytes.of_str(head)[at - 1]) && (unit == "k" || unit == "m" || unit == "b" || unit == "t") { unit = upper(unit) }
+    let by: f64 = match unit {
+        "K" => 1e3,
+        "M" => 1e6,
+        "B" => 1e9,
+        "T" => 1e12,
+        _ => 0.0,
+    }
+    if params != 0 && by > 0.0 && is_number(head) {
+        let said = (std.num.parse_f64(head) catch { std.Malformed => 0.0 }) * by
+        if std.f64.abs(said - params.to_f64()) > (7 * params / 8).to_f64() { return ("$head${lower(unit)}", true) }
+    }
+    ("$head$unit", false)
+}
+
+/// Digits, perhaps with a dot between them.
+fn is_number(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let n = digits(b, 0)
+    if n == 0 || n == b.len() { return n > 0 }
+    b[n] == 46 && n + 1 < b.len() && n + 1 + digits(b, n + 1) == b.len()
+}
+
+fn has_digit(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if std.text.is_ascii_digit(b) { return true } }
+    false
+}
+
+fn is_word(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if b < 128 && !std.text.is_ascii_alpha(b) { return false } }
+    true
+}
+
+fn joined(pieces: [str]) -> Option<str> { if pieces.is_empty() { .None } else { .Some(std.text.join(pieces.to_vec(), "-")) } }
+
+/// Takes a model's name apart. `params` is how many numbers the model has, or 0.
+pub fn parts(id: str, params: u64) -> Parts {
+    let full = id.clone()
+    let owner: Option<str> = .None
+    if id.contains(" ") { return Parts { full, owner, base: .None, tune: .None, version: .None, size: .None } }
+    if id.contains("/") {
+        let halves = std.text.splitn(id, "/", 2)
+        full = halves[1].clone()
+        if !halves[0].starts_with(".") { owner = .Some(halves[0].clone()) }
+    }
+    let names: Vec<str> = []
+    for p in std.text.split(full, "-") { if !p.is_empty() { names.push(p.clone()) } }
+    let kinds: Vec<Kinds> = []
+    for i in 0..names.len() {
+        let k = Kinds { base: false, size: false, tune: false, version: false, format: false }
+        let p = lower(names[i])
+        if is_version(p) { k.version = true } else if is_format(p) { k.format = true } else if i > 0 && is_size(p) {
+            let (name, is_length) = tidy_size(names[i], params)
+            names[i] = name
+            if is_length { k.tune = true } else { k.size = true }
+        } else if i > 0 && (p == "chat" || p == "instruct" || p == "vision" || p == "lora") { k.tune = true }
+        kinds.push(k)
+    }
+    // Words for sizes only count when there is no number.
+    let numbered = false
+    for i in 0..names.len() { if kinds[i].size && has_digit(names[i]) { numbered = true } }
+    if numbered { for i in 0..names.len() { if kinds[i].size && is_word(names[i]) { kinds[i].size = false } } }
+    // The name proper goes on until something else, but doesn't end with a version.
+    let at_start = true
+    for i in 0..names.len() {
+        let b = std.bytes.of_str(names[i])[0]
+        if at_start && ((kinds[i].is_none() && (std.text.is_ascii_alpha(b) || b >= 128)) || kinds[i].version) { kinds[i].base = true } else {
+            at_start = false
+            if kinds[i].is_none() { kinds[i].tune = true }
+        }
+    }
+    let last = names.len()
+    while last > 0 && kinds[last - 1].base && kinds[last - 1].version {
+        last -= 1
+        kinds[last].base = false
+    }
+    let base: Vec<str> = []
+    let size: Vec<str> = []
+    let tune: Vec<str> = []
+    let version: Vec<str> = []
+    for i in 0..names.len() {
+        if kinds[i].base { base.push(names[i].clone()) }
+        if kinds[i].size && !size.contains(names[i]) { size.push(names[i].clone()) }
+        if kinds[i].tune { tune.push(names[i].clone()) }
+        if kinds[i].version && !kinds[i].base { version.push(names[i].clone()) }
+    }
+    let vague = size.is_empty() && tune.is_empty() && version.is_empty()
+    Parts { full, owner, base: if vague { .None } else { joined(base) }, tune: joined(tune), version: joined(version), size: joined(size) }
+}
+
+/// A name as a title: `smol-model-v2` becomes `Smol Model v2`.
+pub fn title(id: str) -> str {
+    let out: Vec<str> = []
+    for w in std.text.split_whitespace(std.text.replace(id, "-", " ")) {
+        let s = std.bytes.of_str(w)
+        let is_version = std.text.is_ascii_digit(s[0]) || (s[0] == 118 && is_dotted(s, 1))
+        out.push(if lower(w) == w && !is_version { capitals(w) } else { w.clone() })
+    }
+    std.text.join(out, " ")
+}
+
+/// Every letter that doesn't follow another becomes a capital.
+fn capitals(w: str) -> str {
+    let out: Vec<u8> = []
+    let inside = false
+    for b in std.bytes.of_str(w) {
+        out.push(if !inside && std.text.is_ascii_lower(b) { b - 32 } else { b })
+        inside = std.text.is_ascii_alpha(b) || b >= 128
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A number of parameters for people: 135M, 1.7B.
+pub fn rounded(params: u64) -> str {
+    let n = params.to_f64()
+    let x = n * 1e-3
+    let unit = "K"
+    if n > 1e12 {
+        x = n * 1e-12
+        unit = "T"
+    } else if n > 1e9 {
+        x = n * 1e-9
+        unit = "B"
+    } else if n > 1e6 {
+        x = n * 1e-6
+        unit = "M"
+    }
+    let whole = std.f64.round_ties_even(x).to_u64()
+    let decimals: u64 = if whole == 0 { 2 } else if whole < 10 { 1 } else { 0 }
+    "${std.text.fmt_f64_fixed_ties_even(x, decimals)}$unit"
+}
