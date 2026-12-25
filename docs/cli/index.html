@@ -4,37 +4,46 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https://huggingface.co https://*.hf.co; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
 <title>Command line · llama.blood</title>
-<meta name="description" content="Chat, continue text, write JSON, and read images and audio from the command line.">
+<meta name="description" content="Usage and options of llama-blood-cli.">
 <meta name="theme-color" content="#070203">
 <meta property="og:title" content="Command line · llama.blood">
-<meta property="og:description" content="Chat, continue text, write JSON, and read images and audio from the command line.">
+<meta property="og:description" content="Usage and options of llama-blood-cli.">
 <link rel="icon" href="../../icon.png">
 <link rel="preload" href="../../gothic.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="../../site.css">
+<link rel="stylesheet" href="../../blood.css">
 <script type="module" src="../../site.js"></script>
+<script type="module" src="../../blood.js"></script>
 <body class="docs">
 <a class="skip" href="#main">Skip to the content</a>
-<div class="vein" aria-hidden="true"></div>
-<canvas id="blood" class="band" aria-hidden="true"></canvas>
+<div class="blood" aria-hidden="true"><noscript><svg class="drips" viewBox="0 0 2400 198" height="198" preserveAspectRatio="xMidYMin slice" aria-hidden="true"><path d="M0 0V8Q8 8 14 9C32 11 34 16 34 79C34 106 29 110 29 118A8 8 0 0 0 45 118C45 110 40 106 40 79C40 16 42 11 60 9Q69 8 75 9C93 11 95 16 95 90C95 122 91 126 91 132A6 6 0 0 0 103 132C103 126 99 122 99 90C99 16 101 11 119 9Q153 8 159 9C177 11 179 16 179 105C179 145 174 149 174 156A7 7 0 0 0 188 156C188 149 183 145 183 105C183 16 185 11 203 9Q284 12 290 13C308 15 310 20 310 29C310 31 306 35 306 43A8 8 0 0 0 322 43C322 35 318 31 318 29C318 20 320 15 338 13Q348 11 354 12C372 14 374 19 374 36C374 42 369 46 369 56A10 10 0 0 0 389 56C389 46 384 42 384 36C384 19 386 14 404 12Q424 7 430 8C447 10 449 15 449 86C449 117 442 121 442 132A11 11 0 0 0 464 132C464 121 457 117 457 86C457 15 459 10 476 8Q524 8 530 9C552 11 554 16 554 24C554 24 548 28 548 40A12 12 0 0 0 572 40C572 28 566 24 566 24C566 16 568 11 590 9Q678 8 684 9C708 11 710 16 710 85C710 115 705 119 705 127A8 8 0 0 0 721 127C721 119 716 115 716 85C716 16 718 11 742 9Q826 11 832 12C847 14 849 19 849 96C849 132 844 136 844 144A8 8 0 0 0 860 144C860 136 855 132 855 96C855 19 857 14 872 12Q874 12 880 13C903 15 905 20 905 34C905 38 899 42 899 53A11 11 0 0 0 921 53C921 42 915 38 915 34C915 20 917 15 940 13Q989 10 995 11C1015 13 1017 18 1017 28C1017 29 1014 33 1014 39A6 6 0 0 0 1026 39C1026 33 1023 29 1023 28C1023 18 1025 13 1045 11Q1063 11 1069 12C1087 14 1089 19 1089 96C1089 132 1084 136 1084 143A7 7 0 0 0 1098 143C1098 136 1093 132 1093 96C1093 19 1095 14 1113 12Q1156 12 1162 13C1176 15 1178 20 1178 38C1178 45 1175 49 1175 55A6 6 0 0 0 1187 55C1187 49 1184 45 1184 38C1184 20 1186 15 1200 13Q1225 10 1231 11C1254 13 1256 18 1256 24C1256 24 1252 28 1252 36A8 8 0 0 0 1268 36C1268 28 1264 24 1264 24C1264 18 1266 13 1289 11Q1330 11 1336 12C1354 14 1356 19 1356 42C1356 51 1350 55 1350 66A11 11 0 0 0 1372 66C1372 55 1366 51 1366 42C1366 19 1368 14 1386 12Q1432 9 1438 10C1457 12 1459 17 1459 120C1459 168 1452 172 1452 182A10 10 0 0 0 1472 182C1472 172 1465 168 1465 120C1465 17 1467 12 1486 10Q1524 12 1530 13C1554 15 1556 20 1556 39C1556 46 1550 50 1550 61A11 11 0 0 0 1572 61C1572 50 1566 46 1566 39C1566 20 1568 15 1592 13Q1631 12 1637 13C1654 15 1656 20 1656 37C1656 43 1650 47 1650 59A12 12 0 0 0 1674 59C1674 47 1668 43 1668 37C1668 20 1670 15 1687 13Q1717 10 1723 11C1737 13 1739 18 1739 28C1739 30 1736 34 1736 39A5 5 0 0 0 1746 39C1746 34 1743 30 1743 28C1743 18 1745 13 1759 11Q1808 12 1814 13C1834 15 1836 20 1836 26C1836 26 1832 30 1832 37A7 7 0 0 0 1846 37C1846 30 1842 26 1842 26C1842 20 1844 15 1864 13Q1931 8 1937 9C1960 11 1962 16 1962 77C1962 103 1958 107 1958 113A6 6 0 0 0 1970 113C1970 107 1966 103 1966 77C1966 16 1968 11 1991 9Q2061 7 2067 8C2088 10 2090 15 2090 112C2090 156 2086 160 2086 166A6 6 0 0 0 2098 166C2098 160 2094 156 2094 112C2094 15 2096 10 2117 8Q2155 9 2161 10C2176 12 2178 17 2178 56C2178 71 2173 75 2173 84A9 9 0 0 0 2191 84C2191 75 2186 71 2186 56C2186 17 2188 12 2203 10Q2243 11 2249 12C2273 14 2275 19 2275 88C2275 120 2269 124 2269 133A9 9 0 0 0 2287 133C2287 124 2281 120 2281 88C2281 19 2283 14 2307 12L2400 8V0Z"/></svg><svg class="veins left" width="110" height="100%" aria-hidden="true"><pattern id="left" width="110" height="1200" patternUnits="userSpaceOnUse"><path d="M16 0C16 60 7 90 7 150C7 210 12 240 12 300C12 360 13 390 13 450C13 510 11 540 11 600C11 660 10 690 10 750C10 810 15 840 15 900C15 960 15 990 15 1050C15 1110 16 1140 16 1200H24C24 1140 21 1110 21 1050C21 990 25 960 25 900C25 840 20 810 20 750C20 690 17 660 17 600C17 540 21 510 21 450C21 390 18 360 18 300C18 240 17 210 17 150C17 90 24 60 24 0ZM48 0C48 60 52 90 52 150C52 210 49 240 49 300C49 360 54 390 54 450C54 510 51 540 51 600C51 660 47 690 47 750C47 810 50 840 50 900C50 960 50 990 50 1050C50 1110 48 1140 48 1200H52C52 1140 54 1110 54 1050C54 990 56 960 56 900C56 840 53 810 53 750C53 690 55 660 55 600C55 540 58 510 58 450C58 390 55 360 55 300C55 240 56 210 56 150C56 90 52 60 52 0ZM79 0C79 60 87 90 87 150C87 210 78 240 78 300C78 360 83 390 83 450C83 510 80 540 80 600C80 660 83 690 83 750C83 810 77 840 77 900C77 960 86 990 86 1050C86 1110 79 1140 79 1200H91C91 1140 98 1110 98 1050C98 990 91 960 91 900C91 840 97 810 97 750C97 690 94 660 94 600C94 540 97 510 97 450C97 390 90 360 90 300C90 240 95 210 95 150C95 90 91 60 91 0Z"/></pattern><rect width="110" height="100%" fill="url(#left)"/></svg><svg class="veins right" width="110" height="100%" aria-hidden="true"><pattern id="right" width="110" height="1200" patternUnits="userSpaceOnUse"><path d="M16 0C16 60 11 90 11 150C11 210 12 240 12 300C12 360 15 390 15 450C15 510 12 540 12 600C12 660 11 690 11 750C11 810 10 840 10 900C10 960 11 990 11 1050C11 1110 16 1140 16 1200H22C22 1140 21 1110 21 1050C21 990 16 960 16 900C16 840 21 810 21 750C21 690 18 660 18 600C18 540 23 510 23 450C23 390 20 360 20 300C20 240 21 210 21 150C21 90 22 60 22 0ZM56 0C56 60 55 90 55 150C55 210 49 240 49 300C49 360 56 390 56 450C56 510 52 540 52 600C52 660 50 690 50 750C50 810 54 840 54 900C54 960 48 990 48 1050C48 1110 56 1140 56 1200H60C60 1140 54 1110 54 1050C54 990 60 960 60 900C60 840 54 810 54 750C54 690 56 660 56 600C56 540 60 510 60 450C60 390 55 360 55 300C55 240 61 210 61 150C61 90 60 60 60 0ZM78 0C78 60 82 90 82 150C82 210 81 240 81 300C81 360 86 390 86 450C86 510 84 540 84 600C84 660 88 690 88 750C88 810 80 840 80 900C80 960 84 990 84 1050C84 1110 78 1140 78 1200H90C90 1140 98 1110 98 1050C98 990 94 960 94 900C94 840 96 810 96 750C96 690 92 660 92 600C92 540 98 510 98 450C98 390 91 360 91 300C91 240 92 210 92 150C92 90 90 60 90 0Z"/></pattern><rect width="110" height="100%" fill="url(#right)"/></svg></noscript></div>
 <header class="top">
-  <a class="name" href="../../"><img src="../../drop.webp" width="20" height="36" alt="">llama.blood</a>
-  <nav aria-label="Site"><a href="../../#demo">Wake it</a><a href="../../models/">Models</a><a href="../../docs/getting-started/">Docs</a><a href="https://github.com/Traves-Theberge/llama.blood">GitHub</a></nav>
+  <a class="name" href="../../">llama.blood</a>
+  <nav aria-label="Site">
+    <a class="wide" href="../../#about">About</a><a class="wide" href="../../getting-started/">Get started</a><a class="wide" href="../../#features">Features</a><a class="wide" href="../../#requirements">Requirements</a><a class="wide" href="../../#faq">FAQ</a>
+    <details class="more"><summary>More</summary><div>
+      <a class="slim" href="../../#about">About</a><a class="slim" href="../../getting-started/">Get started</a><a class="slim" href="../../#features">Features</a><a class="slim" href="../../#requirements">Requirements</a><a class="slim" href="../../#faq">FAQ</a>
+      <a href="../../models/">Models</a><a href="../../docs/cli/">Command line</a><a href="../../docs/server/">Server</a><a href="../../vs-llama-cpp/">vs llama.cpp</a><a href="../../vs-ollama/">vs Ollama</a><a href="../../vs-lm-studio/">vs LM Studio</a><a href="https://github.com/Traves-Theberge/llama.blood">GitHub</a>
+    </div></details>
+    <a class="button" href="../../download/">Download</a>
+  </nav>
 </header>
 <main id="main">
 <div class="book">
-<nav class="chapters" aria-label="Documentation"><ul><li><a href="../getting-started/">Getting started</a></li><li><a href="../cli/" aria-current="page">Command line</a></li><li><a href="../server/">Server</a></li><li><a href="../models/">Models and limits</a></li><li><a href="../changelog/">Changelog</a></li></ul></nav>
+<nav class="chapters" aria-label="Documentation"><ul><li><a href="../../docs/cli/" aria-current="page">Command line</a></li><li><a href="../../docs/server/">Server</a></li><li><a href="../../docs/models/">Models and limits</a></li><li><a href="../../docs/changelog/">Changelog</a></li></ul></nav>
 <article>
 <h1 id="llama-blood-cli">llama-blood-cli</h1>
-<p>Runs a GGUF model from the command line.</p>
+<p>Run a GGUF model from the command line.</p>
+<h2 id="usage">Usage</h2>
 <pre><code class="language-sh">./blood.sh build llama_blood_cli.main --release -o &quot;$HOME/llama-blood-cli&quot;
 ~/llama-blood-cli -m model.gguf --chat -p &quot;What is the capital of France?&quot;</code></pre>
-<p>The reply goes to stdout and errors to stderr. The exit code is 0 for success, 1 for a failure and 2 for wrong arguments.</p>
-<h2 id="common-tasks">Common tasks</h2>
+<p>The reply goes to stdout, errors to stderr. <code>--help</code> lists every option.</p>
+<h2 id="examples">Examples</h2>
 <div class="scroll" tabindex="0"><table>
 <thead>
 <tr>
-<th style="text-align: left">To do this</th>
-<th style="text-align: left">Add this</th>
+<th style="text-align: left">Task</th>
+<th style="text-align: left">Arguments</th>
 </tr>
 </thead>
 <tbody>
@@ -47,85 +56,85 @@
 <td style="text-align: left"><code>--chat --system &quot;Be brief.&quot; -p &quot;Hello!&quot;</code></td>
 </tr>
 <tr>
-<td style="text-align: left">Write more (default 32 tokens)</td>
+<td style="text-align: left">Generate up to 500 tokens (default: 32)</td>
 <td style="text-align: left"><code>-n 500</code></td>
 </tr>
 <tr>
-<td style="text-align: left">Always pick the likeliest token</td>
+<td style="text-align: left">Greedy decoding</td>
 <td style="text-align: left"><code>--temp 0</code></td>
 </tr>
 <tr>
-<td style="text-align: left">Repeat a random result</td>
-<td style="text-align: left"><code>-s 42</code>; the same seed picks the same tokens as llama.cpp</td>
+<td style="text-align: left">Fixed seed</td>
+<td style="text-align: left"><code>-s 42</code></td>
 </tr>
 <tr>
-<td style="text-align: left">Force JSON that follows a schema</td>
+<td style="text-align: left">JSON output that follows a schema</td>
 <td style="text-align: left"><code>--json-schema &#39;{&quot;type&quot;: &quot;object&quot;}&#39;</code></td>
 </tr>
 <tr>
-<td style="text-align: left">Follow a GBNF grammar</td>
+<td style="text-align: left">GBNF grammar</td>
 <td style="text-align: left"><code>--grammar-file rules.gbnf</code></td>
 </tr>
 <tr>
-<td style="text-align: left">Ask about a picture or a sound</td>
+<td style="text-align: left">Image or audio input</td>
 <td style="text-align: left"><code>--mmproj mmproj.gguf --image photo.jpg</code>, or <code>--audio speech.wav</code></td>
 </tr>
 <tr>
-<td style="text-align: left">Use an NVIDIA GPU</td>
+<td style="text-align: left">NVIDIA GPU</td>
 <td style="text-align: left"><code>--gpu-layers 99</code></td>
 </tr>
 <tr>
-<td style="text-align: left">Choose the number of threads</td>
-<td style="text-align: left"><code>-t 8</code> (default: half of the CPUs)</td>
+<td style="text-align: left">CPU threads (default: half of the CPUs)</td>
+<td style="text-align: left"><code>-t 8</code></td>
 </tr>
 <tr>
-<td style="text-align: left">Limit the context, to save memory</td>
+<td style="text-align: left">Context size</td>
 <td style="text-align: left"><code>-c 4096</code></td>
 </tr>
 <tr>
-<td style="text-align: left">Keep writing when the context is full</td>
+<td style="text-align: left">Continue when the context is full</td>
 <td style="text-align: left"><code>--context-shift</code></td>
 </tr>
 </tbody>
 </table></div>
 <h2 id="sampling">Sampling</h2>
-<p>The defaults are llama.cpp&#39;s: <code>--temp 0.8</code>, <code>--top-k 40</code>, <code>--top-p 0.95</code> and <code>--min-p 0.05</code>. The same seed picks the same tokens as llama.cpp. There are also:</p>
+<p>The defaults are those of llama.cpp: <code>--temp 0.8</code>, <code>--top-k 40</code>, <code>--top-p 0.95</code>, <code>--min-p 0.05</code>.</p>
 <div class="scroll" tabindex="0"><table>
 <thead>
 <tr>
-<th style="text-align: left">Options</th>
-<th style="text-align: left">For</th>
+<th style="text-align: left">Arguments</th>
+<th style="text-align: left">Sampler</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td style="text-align: left"><code>--repeat-penalty</code>, <code>--frequency-penalty</code>, <code>--presence-penalty</code>, <code>--repeat-last-n</code></td>
-<td style="text-align: left">Less repetition of tokens</td>
+<td style="text-align: left">Repetition penalties</td>
 </tr>
 <tr>
 <td style="text-align: left"><code>--dry-multiplier</code>, <code>--dry-base</code>, <code>--dry-allowed-length</code>, <code>--dry-penalty-last-n</code></td>
-<td style="text-align: left">Less repetition of sequences (DRY)</td>
+<td style="text-align: left">DRY</td>
 </tr>
 <tr>
 <td style="text-align: left"><code>--typical</code>, <code>--top-nsigma</code>, <code>--xtc-probability</code>, <code>--xtc-threshold</code></td>
-<td style="text-align: left">Other ways to drop tokens</td>
+<td style="text-align: left">Locally typical, top-n-sigma, XTC</td>
 </tr>
 <tr>
 <td style="text-align: left"><code>--dynatemp-range</code>, <code>--dynatemp-exp</code></td>
-<td style="text-align: left">A temperature that changes with the text</td>
+<td style="text-align: left">Dynamic temperature</td>
 </tr>
 <tr>
 <td style="text-align: left"><code>--mirostat</code>, <code>--mirostat-ent</code>, <code>--mirostat-lr</code></td>
-<td style="text-align: left">Mirostat 1 or 2, instead of the filters</td>
+<td style="text-align: left">Mirostat 1 and 2</td>
 </tr>
 </tbody>
 </table></div>
-<h2 id="output-for-programs">Output for programs</h2>
+<h2 id="writing-tokens-and-logits">Writing tokens and logits</h2>
 <div class="scroll" tabindex="0"><table>
 <thead>
 <tr>
-<th style="text-align: left">Option</th>
-<th style="text-align: left">Writes</th>
+<th style="text-align: left">Argument</th>
+<th style="text-align: left">Output</th>
 </tr>
 </thead>
 <tbody>
@@ -139,14 +148,13 @@
 </tr>
 </tbody>
 </table></div>
-<p><code>--help</code> lists every option.</p>
 <h2 id="text-diffusion">Text diffusion</h2>
-<p>Models such as Dream and LLaDA fill in masked tokens instead of writing from left to right. They have their own program, with the settings of llama.cpp&#39;s <code>llama-diffusion-cli</code>:</p>
+<p>Dream, LLaDA and similar models have their own program, with the options of <code>llama-diffusion-cli</code>:</p>
 <pre><code class="language-sh">./blood.sh build llama_blood_diffusion.main --release -o &quot;$HOME/llama-blood-diffusion-cli&quot;
 ~/llama-blood-diffusion-cli -m dream.gguf -p &quot;Why is the sky blue?&quot; --length 256 --diffusion-eps 0.001
 ~/llama-blood-diffusion-cli -m llada.gguf -p &quot;Why is the sky blue?&quot; --length 256 --diffusion-block-length 32</code></pre>
 <h2 id="in-the-browser">In the browser</h2>
-<p>The same engine builds to WebAssembly, with a page that runs a model from your disk. Nothing is uploaded. It gives the same bits, but uses one thread and is much slower.</p>
+<p>A WebAssembly build, with a page that runs a model from your disk. Nothing is uploaded. It uses one thread, so it is much slower.</p>
 <pre><code class="language-sh">bash tools/web/build.sh
 python3 -m http.server 8080 --bind 127.0.0.1 -d out/web    # then open http://127.0.0.1:8080</code></pre>
 
@@ -155,12 +163,18 @@ python3 -m http.server 8080 --bind 127.0.0.1 -d out/web    # then open http://12
 </div>
 </main>
 <footer>
-<svg class="drips" viewBox="0 0 2400 158" height="158" preserveAspectRatio="xMidYMin slice" aria-hidden="true"><path d="M0 0V8Q36 12 42 13C60 15 62 20 62 24C62 24 56 28 56 40A12 12 0 0 0 80 40C80 28 74 24 74 24C74 20 76 15 94 13Q178 10 184 11C207 13 209 18 209 24C209 24 205 28 205 35A7 7 0 0 0 219 35C219 28 215 24 215 24C215 18 217 13 240 11Q288 8 294 9C311 11 313 16 313 24C313 24 310 28 310 33A5 5 0 0 0 320 33C320 28 317 24 317 24C317 16 319 11 336 9Q348 10 354 11C379 13 381 18 381 38C381 45 375 49 375 61A12 12 0 0 0 399 61C399 49 393 45 393 38C393 18 395 13 420 11Q492 8 498 9C520 11 522 16 522 34C522 38 519 42 519 47A5 5 0 0 0 529 47C529 42 526 38 526 34C526 16 528 11 550 9Q615 11 621 12C637 14 639 19 639 74C639 99 634 103 634 110A7 7 0 0 0 648 110C648 103 643 99 643 74C643 19 645 14 661 12Q696 9 702 10C716 12 718 17 718 32C718 35 715 39 715 44A5 5 0 0 0 725 44C725 39 722 35 722 32C722 17 724 12 738 10Q821 9 827 10C843 12 845 17 845 28C845 29 842 33 842 38A5 5 0 0 0 852 38C852 33 849 29 849 28C849 17 851 12 867 10Q876 12 882 13C904 15 906 20 906 30C906 32 903 36 903 41A5 5 0 0 0 913 41C913 36 910 32 910 30C910 20 912 15 934 13Q972 10 978 11C992 13 994 18 994 34C994 39 990 43 990 51A8 8 0 0 0 1006 51C1006 43 1002 39 1002 34C1002 18 1004 13 1018 11Q1078 10 1084 11C1102 13 1104 18 1104 39C1104 46 1098 50 1098 62A12 12 0 0 0 1122 62C1122 50 1116 46 1116 39C1116 18 1118 13 1136 11Q1202 7 1208 8C1230 10 1232 15 1232 24C1232 24 1229 28 1229 33A5 5 0 0 0 1239 33C1239 28 1236 24 1236 24C1236 15 1238 10 1260 8Q1289 7 1295 8C1316 10 1318 15 1318 47C1318 58 1314 62 1314 69A7 7 0 0 0 1328 69C1328 62 1324 58 1324 47C1324 15 1326 10 1347 8Q1395 10 1401 11C1423 13 1425 18 1425 25C1425 25 1421 29 1421 38A9 9 0 0 0 1439 38C1439 29 1435 25 1435 25C1435 18 1437 13 1459 11Q1507 9 1513 10C1530 12 1532 17 1532 54C1532 69 1526 73 1526 84A11 11 0 0 0 1548 84C1548 73 1542 69 1542 54C1542 17 1544 12 1561 10Q1627 9 1633 10C1651 12 1653 17 1653 26C1653 26 1648 30 1648 41A11 11 0 0 0 1670 41C1670 30 1665 26 1665 26C1665 17 1667 12 1685 10Q1766 12 1772 13C1790 15 1792 20 1792 33C1792 37 1787 41 1787 50A9 9 0 0 0 1805 50C1805 41 1800 37 1800 33C1800 20 1802 15 1820 13Q1830 8 1836 9C1861 11 1863 16 1863 70C1863 92 1856 96 1856 107A11 11 0 0 0 1878 107C1878 96 1871 92 1871 70C1871 16 1873 11 1898 9Q1927 9 1933 10C1956 12 1958 17 1958 61C1958 79 1954 83 1954 89A6 6 0 0 0 1966 89C1966 83 1962 79 1962 61C1962 17 1964 12 1987 10Q2043 9 2049 10C2067 12 2069 17 2069 62C2069 81 2065 85 2065 92A7 7 0 0 0 2079 92C2079 85 2075 81 2075 62C2075 17 2077 12 2095 10Q2117 12 2123 13C2141 15 2143 20 2143 25C2143 25 2137 29 2137 41A12 12 0 0 0 2161 41C2161 29 2155 25 2155 25C2155 20 2157 15 2175 13Q2204 8 2210 9C2228 11 2230 16 2230 55C2230 70 2225 74 2225 82A8 8 0 0 0 2241 82C2241 74 2236 70 2236 55C2236 16 2238 11 2256 9Q2290 9 2296 10C2320 12 2322 17 2322 77C2322 103 2316 107 2316 117A10 10 0 0 0 2336 117C2336 107 2330 103 2330 77C2330 17 2332 12 2356 10L2400 8V0Z"/></svg>
   <div class="pool">
-    <p class="last">Written in Blood.</p>
-    <p>The engine, this page, and what is running down it.</p>
-    <p><a href="https://github.com/Traves-Theberge/llama.blood">Source</a> <a href="../../docs/changelog/">Changelog</a> <a href="https://github.com/Traves-Theberge/llama.blood/blob/main/LICENSE">MIT License</a> <a href="https://github.com/Traves-Theberge/llama.blood/issues">Report a problem</a></p>
-    <p class="small">llama.blood is an independent project, not part of llama.cpp.</p>
+    <div>
+      <p class="last">Written in Blood.</p>
+      <p>Run GGUF models on your own computer. Free and open source, under the MIT License.</p>
+      <p class="small">An independent project, not part of llama.cpp.</p>
+    </div>
+    <nav aria-label="llama.blood"><h2>llama.blood</h2><ul>
+      <li><a href="../../#about">About</a></li><li><a href="../../download/">Download</a></li><li><a href="../../getting-started/">Get started</a></li><li><a href="../../#features">Features</a></li><li><a href="../../#why">Why llama.blood</a></li><li><a href="../../#faq">FAQ</a></li><li><a href="../../models/">Models</a></li><li><a href="../../docs/changelog/">Changelog</a></li>
+    </ul></nav>
+    <nav aria-label="More"><h2>More</h2><ul>
+      <li><a href="../../vs-llama-cpp/">vs llama.cpp</a></li><li><a href="../../vs-ollama/">vs Ollama</a></li><li><a href="../../vs-lm-studio/">vs LM Studio</a></li><li><a href="https://github.com/Traves-Theberge/llama.blood">GitHub</a></li><li><a href="https://github.com/Traves-Theberge/llama.blood/issues">Contact</a></li><li><a href="../../licensing/">Licensing</a></li><li><a href="../../privacy/">Privacy</a></li><li><a href="../../disclaimer/">Disclaimer</a></li>
+    </ul></nav>
   </div>
 </footer>
 </html>
