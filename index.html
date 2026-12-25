@@ -23,7 +23,7 @@
     <a class="wide" href="#about">About</a><a class="wide" href="getting-started/">Get started</a><a class="wide" href="#features">Features</a><a class="wide" href="#requirements">Requirements</a><a class="wide" href="#faq">FAQ</a>
     <details class="more"><summary>More</summary><div>
       <a class="slim" href="#about">About</a><a class="slim" href="getting-started/">Get started</a><a class="slim" href="#features">Features</a><a class="slim" href="#requirements">Requirements</a><a class="slim" href="#faq">FAQ</a>
-      <a href="models/">Models</a><a href="docs/cli/">Command line</a><a href="docs/server/">Server</a><a href="vs-llama-cpp/">vs llama.cpp</a><a href="vs-ollama/">vs Ollama</a><a href="vs-lm-studio/">vs LM Studio</a><a href="https://github.com/Traves-Theberge/llama.blood">GitHub</a>
+      <a href="models/">Models</a><a href="docs/cli/">Command line</a><a href="docs/server/">Server</a><a href="docs/convert/">Convert models</a><a href="vs-llama-cpp/">vs llama.cpp</a><a href="vs-ollama/">vs Ollama</a><a href="vs-lm-studio/">vs LM Studio</a><a href="https://github.com/Traves-Theberge/llama.blood">GitHub</a>
     </div></details>
     <a class="button" href="download/">Download</a>
   </nav>
@@ -84,7 +84,7 @@
 <section class="part" id="how">
   <h2>How it works</h2>
   <ol class="steps">
-    <li><h3>Load a model</h3><p>Download a model in the GGUF format, for example from Hugging Face. One file holds everything: settings, vocabulary and weights. llama.blood checks it, then reads it into memory.</p></li>
+    <li><h3>Load a model</h3><p>Download a model in the GGUF format, for example from Hugging Face, or <a href="docs/convert/">convert one</a>. One file holds everything: settings, vocabulary and weights. llama.blood checks it, then reads it into memory.</p></li>
     <li><h3>Prepare the hardware</h3><p>By default, it uses half of your CPU's threads. With <code>--gpu-layers 99</code>, it moves as many layers as fit onto an NVIDIA GPU.</p></li>
     <li><h3>Generate text</h3><p>The model reads your prompt, then writes one token at a time, and you see each as soon as it is ready. Settings such as the temperature decide how freely it picks.</p></li>
   </ol>
@@ -156,7 +156,7 @@ $ curl http://127.0.0.1:8080/health
   <details><summary>How much memory do I need?</summary><p>A bit more than the size of the model file. With 4-bit weights, a model with 7 billion parameters takes about 4 GB. The context comes on top: limit it with <code>-c 4096</code>.</p></details>
   <details><summary>What is quantization?</summary><p>Storing a model's weights with fewer bits. 4 bits instead of 16 make a file less than a third of the size, and it runs faster, for a small loss in quality. <code>Q4_K_M</code> is a good first choice.</p></details>
   <details><summary>Do I need a GPU?</summary><p>No. Small models run well on a CPU. An NVIDIA GPU helps with long prompts and larger models.</p></details>
-  <details><summary>Can I convert my own models?</summary><p>Not with llama.blood. Use llama.cpp's <code>convert_hf_to_gguf.py</code>, or download a model that is already in the GGUF format.</p></details>
+  <details><summary>Can I convert my own models?</summary><p>Yes, if it is a Llama, Mistral, Qwen2 or Qwen3 model in the safetensors format. <a href="docs/convert/"><code>llama-blood-convert</code></a> is written in Blood, needs no Python, and writes <code>f32</code>, <code>f16</code>, <code>bf16</code> or <code>q8_0</code>. For everything else, use llama.cpp's <code>convert_hf_to_gguf.py</code>.</p></details>
   <details><summary>Can a model file harm my computer?</summary><p>The loader checks every size in a file, and Blood prevents most memory errors. But neither is a guarantee: Blood is new, its checks have known gaps, and llama.blood hasn't had a security audit.</p></details>
   <details><summary>Is it ready for production?</summary><p>No. llama.blood and Blood are both at an early stage. For production, use <a href="vs-llama-cpp/">llama.cpp</a>.</p></details>
   <details><summary>Is it faster than llama.cpp?</summary><p>No. On a CPU, generation is close, but llama.cpp reads prompts 1.2 to 1.8 times as fast with its default settings.</p></details>
