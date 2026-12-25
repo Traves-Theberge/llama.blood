@@ -29,7 +29,7 @@ TEXTS = [
 QUERIES = ["What is deep?", "ball", "{document}"]
 
 
-WHOLE = {"bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3", "neo-bert", "modern-bert", "eurobert", "gemma-embedding", "llama-embed"}
+WHOLE = {"bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3", "neo-bert", "modern-bert", "eurobert", "gemma-embedding", "gemma-embedding2", "llama-embed"}
 POOLING = {"none": 0, "mean": 1, "cls": 2, "last": 3, "rank": 4}
 
 
@@ -91,7 +91,7 @@ class Reference:
         lc, ctx = self.lc, self.llm.ctx
         lc.llama_memory_clear(lc.llama_get_memory(ctx), True)
         batch = lc.llama_batch_init(1, 0, 1)
-        width = lc.llama_model_n_cls_out(self.llm.model) if self.ranks else lc.llama_model_n_embd(self.llm.model)
+        width = lc.llama_model_n_cls_out(self.llm.model) if self.ranks else lc.llama_model_n_embd_out(self.llm.model)
         rows = []
         for i, t in enumerate(tokens):
             batch.n_tokens = 1

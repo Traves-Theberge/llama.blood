@@ -53,12 +53,25 @@ test "RWKV's longest tokens match llama.cpp" {
     provide { std.sys.Host } { check_model("arch/words-rwkv.gguf", "ref_tokenizer_rwkv.json")? }
 }
 
+test "Gemma 4's vocabulary matches llama.cpp" {
+    provide { std.sys.Host } { check_model("vocab/gemma-4.gguf", "ref_tokenizer_gemma4.json")? }
+}
+
+test "other ways to join pairs match llama.cpp" {
+    // llama.cpp stops the program if a text for "whitespace" has two spaces in a row.
+    provide { std.sys.Host } {
+        for kind in ["gemma4", "sarvam-moe", "domyn-small", "mmbert", "whitespace-lower", "soprano", "kimi-k2", "nemotron-3.5-embed", "first", "gpt-oss", "hybriddna"] {
+            check_model("arch/words-$kind.gguf", "ref_tokenizer_words-$kind.json")?
+        }
+    }
+}
+
 fn check_model(model: str, reference: str) -> ()
 needs { std.sys.Env, std.sys.Fs, std.test.Asserts }
 fails { std.sys.IoError, std.json.Bad, std.Malformed, bllama.tokenizer.TokenizerError } {
     let t = bllama.tokenizer.Tokenizer.load(bllama.testing_tests.model(model)?)?
     let golden = std.json.decode<RefFile>(std.sys.Fs.read_text("parity/fixtures/golden/$reference")?)?
-    assert golden.cases.len() == 356
+    assert golden.cases.len() >= 356
     for case in golden.cases {
         let ids = t.encode(case.text, false)
         std.test.assert_eq(case.text, ids, case.tokens)

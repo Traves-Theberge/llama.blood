@@ -182,12 +182,16 @@ test "RWKV 6 and 7" {
 
 test "layers that keep a matrix for each head" {
     provide { std.sys.Host, bllama.backend.SingleThread } {
-        for name in ["qwen3next", "qwen3next-older", "qwen35", "qwen35-listed", "qwen35moe", "qwen35-q8", "kimi-linear", "kimi-linear-fused", "bailingmoe3", "bailingmoe3-parts"] { arch(name)? }
+        for name in ["qwen3next", "qwen3next-older", "qwen35", "qwen35-listed", "qwen35moe", "clover", "clover-alone", "qwen35-q8", "kimi-linear", "kimi-linear-fused", "bailingmoe3", "bailingmoe3-parts"] { arch(name)? }
     }
 }
 
 test "Maple, SenseNova U1 and LFM3" {
     provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["maple", "sensenova-u1", "lfm3", "lfm3-post"] { arch(name)? } }
+}
+
+test "layers that read more than the last one's result" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["hrm-text", "hrm-text-wide", "limite", "limite-three", "limite-plain"] { arch(name)? } }
 }
 
 fn arch(name: str) -> ()
@@ -295,4 +299,16 @@ test "shift sizes follow llama-server and llama-completion" {
     assert bllama.kv.completion_shift(255, 256, 1, 10, -1, true) == shift(10, 122)
     assert bllama.kv.completion_shift(255, 256, 1, 10, 11, true) == shift(10, 122)
     assert bllama.kv.completion_shift(255, 256, 1, 10, 5, false) == shift(5, 125)
+}
+
+test "Gemma 4 and Gemma 3n" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["gemma4", "gemma4-plain", "gemma4-varied", "gemma4-moe", "gemma4-joined", "gemma3n", "gemma3n-short"] { arch(name)? }
+    }
+}
+
+test "Muse, Ricursive, Beam and Domyn Edge" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["muse-glimmer", "muse-spark", "ricursive", "ricursive-plain", "beam", "domynedge"] { arch(name)? }
+    }
 }

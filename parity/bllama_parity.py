@@ -1180,6 +1180,16 @@ def random_tokenizer_cases(count: int = 300, seed: int = 20261223) -> list[str]:
     return cases
 
 
+def dna_cases() -> list[str]:
+    """Texts with DNA in and outside its tags."""
+    cases = ["<dna>ACGTAC</dna>", "<dna>ACGTACG</dna>", "<dna></dna>", "<dna>", "</dna>", "<dna>acgtac</dna>", "<dna>ACGNNN</dna>", "<dna>ACG TAC</dna>",
+             "a <dna>ACGTACGTACGT</dna> b", "ACGTACGTACGT", "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT", "see ACGTACGTACGTACGTACGTACGT here", "<dna>ACGTAC"]
+    rng = random.Random(6)
+    for _ in range(60):
+        cases.append("".join(rng.choice(["ACGTAC", "A", "C", "G", "T", "N", "x", " ", "a", "acgt", "<dna>", "</dna>", "GATTACAGATTACA", "\n"]) for _ in range(rng.randrange(1, 14))))
+    return cases
+
+
 def cmd_dump_tokenizer(args: argparse.Namespace) -> int:
     import ctypes
 
@@ -1195,8 +1205,11 @@ def cmd_dump_tokenizer(args: argparse.Namespace) -> int:
             raise ValueError(f"Piece for token {token} needs {-n} bytes")
         return buf.raw[:n]
 
+    texts = TOKENIZER_CASES + SPECIAL_CASES + random_tokenizer_cases()
+    if llm.metadata.get("tokenizer.ggml.model") == "hybriddna":
+        texts += dna_cases()
     cases = []
-    for text in TOKENIZER_CASES + SPECIAL_CASES + random_tokenizer_cases():
+    for text in texts:
         raw = text.encode("utf-8")
         ids = llm.tokenize(raw, add_bos=True, special=False)
         case = {"text": text, "tokens": ids, "decoded_hex": b"".join(map(piece, ids)).hex()}
@@ -1836,6 +1849,8 @@ def cmd_text_suite(args: argparse.Namespace) -> int:
     failed = 0
     with tempfile.TemporaryDirectory() as folder:
         only = args.only.split(",") if args.only else ["json", "why", "schema", "grammar", "jinja", "caps", "chat", "split", "tokens"]
+        if args.only and "split" in only and not args.rules:
+            raise SystemExit("ERROR: split needs --rules")
         results = {}
         if "json" in only:
             results["json"] = both("json", text_cases.values(args.seed, args.count * 10), folder)
@@ -1968,11 +1983,11 @@ def cache_script(rng: random.Random, n_ctx: int, full: bool, short: bool) -> lis
 SEES_ALL = {"dream", "llada", "llada-moe", "rnd1"}
 
 # Architectures without logits, for which the vector of each token takes their place.
-ENCODES = {"bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3", "neo-bert", "modern-bert", "eurobert", "gemma-embedding", "llama-embed"}
+ENCODES = {"bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3", "neo-bert", "modern-bert", "eurobert", "gemma-embedding", "gemma-embedding2", "llama-embed"}
 
 
 # Architectures with layers that keep a state instead of keys and values. It can't go back, so that all tokens must be forgotten instead.
-CARRIES = {"lfm3", "kimi-linear", "bailingmoe3", "qwen3next", "qwen35", "qwen35moe", "mamba", "mamba2", "jamba", "falcon-h1", "granitehybrid", "nemotron_h", "nemotron_h_moe", "plamo2", "lfm2", "lfm2moe", "rwkv6", "rwkv6qwen2", "rwkv7", "arwkv7"}
+CARRIES = {"clover_moe", "lfm3", "kimi-linear", "bailingmoe3", "qwen3next", "qwen35", "qwen35moe", "mamba", "mamba2", "jamba", "falcon-h1", "granitehybrid", "nemotron_h", "nemotron_h_moe", "plamo2", "lfm2", "lfm2moe", "rwkv6", "rwkv6qwen2", "rwkv7", "arwkv7"}
 
 
 def architecture(model: str) -> str:
@@ -2129,7 +2144,7 @@ def read_whole(llm: Any, tokens: list[int]) -> Any:
         raise ValueError("llama_decode failed")
     llama_cpp.llama_batch_free(batch)
     if llm.metadata["general.architecture"] in ENCODES:
-        logits = np.ctypeslib.as_array(llama_cpp.llama_get_embeddings(llm.ctx), shape=(len(tokens), llm.n_embd()))
+        logits = np.ctypeslib.as_array(llama_cpp.llama_get_embeddings(llm.ctx), shape=(len(tokens), llama_cpp.llama_model_n_embd_out(llm.model)))
     else:
         logits = np.ctypeslib.as_array(llama_cpp.llama_get_logits(llm.ctx), shape=(len(tokens), llm.n_vocab()))
     return np.array(logits, dtype=np.float32)

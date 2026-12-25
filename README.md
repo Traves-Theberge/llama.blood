@@ -125,13 +125,13 @@ Its logits are bit for bit the same as llama.cpp's too, but it runs on one threa
 
 ## Supported models
 
-- **Architectures:** `llama` (Llama 1 to 3.3, Mistral, SmolLM), `mistral3`, `qwen`, `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3`, `phi3`, `smollm3`, `olmo2` (OLMo 2 and 3), `granite`, `exaone`, `exaone4`, `internlm2`, `ernie4_5`, `hunyuan-dense`, `seed_oss`, `minicpm`, `minicpm3`, `arcee`, `baichuan`, `xverse`, `maincoder`, `pangu-embedded`, `gpt2`, `starcoder`, `starcoder2`, `codeshell`, `falcon`, `gptneox`, `phi2`, `stablelm`, `orion`, `olmo`, `nemotron`, `command-r`, `cohere2`, `chatglm`, `glm4`, `plamo`, `plamo3`, `plm`, `openelm`, `deci`, `apertus`, `nanbeige`, `spark2_5`, `talkie`, `bitnet`, `bloom`, `mpt`, `refact`, `jais` and `jais2`.
-- **Mixtures of experts:** `llama` (Mixtral), `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `hunyuan-moe`, `hy_v3`, `dbrx`, `gpt-oss`, `deepseek` (the first one), `glm4moe`, `minimax-m2`, `ernie4_5-moe`, `exaone-moe`, `dots1`, `bailingmoe`, `bailingmoe2`, `phimoe`, `arctic`, `deepseek2` (DeepSeek 2, 3 and R1), `cohere2moe`, `grok`, `afmoe`, `smallthinker`, `mistral4`, `granite_swa`, `mellum`, `laguna`, `flint`, `maion-coder` and `step35`.
+- **Architectures:** `llama` (Llama 1 to 3.3, Mistral, SmolLM), `mistral3`, `qwen`, `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3`, `phi3`, `smollm3`, `olmo2` (OLMo 2 and 3), `granite`, `exaone`, `exaone4`, `internlm2`, `ernie4_5`, `hunyuan-dense`, `seed_oss`, `minicpm`, `minicpm3`, `arcee`, `baichuan`, `xverse`, `maincoder`, `pangu-embedded`, `gpt2`, `starcoder`, `starcoder2`, `codeshell`, `falcon`, `gptneox`, `phi2`, `stablelm`, `orion`, `olmo`, `nemotron`, `command-r`, `cohere2`, `chatglm`, `glm4`, `plamo`, `plamo3`, `plm`, `openelm`, `deci`, `apertus`, `nanbeige`, `spark2_5`, `talkie`, `bitnet`, `bloom`, `mpt`, `refact`, `jais`, `jais2`, `gemma3n`, `gemma4` (with or without experts), `muse-glimmer`, `ricursive`, `domynedge`, `hrm_text` and `limite`.
+- **Mixtures of experts:** `llama` (Mixtral), `qwen2moe`, `qwen3moe`, `olmoe`, `granitemoe`, `hunyuan-moe`, `hy_v3`, `dbrx`, `gpt-oss`, `deepseek` (the first one), `glm4moe`, `minimax-m2`, `ernie4_5-moe`, `exaone-moe`, `dots1`, `bailingmoe`, `bailingmoe2`, `phimoe`, `arctic`, `deepseek2` (DeepSeek 2, 3 and R1), `cohere2moe`, `grok`, `afmoe`, `smallthinker`, `mistral4`, `granite_swa`, `mellum`, `laguna`, `flint`, `maion-coder`, `step35`, `muse-spark`, `beam` and `clover_moe`.
 - **Text diffusion:** `dream`, `llada`, `llada-moe` and `rnd1`, which fill in masked tokens instead of adding one after another. They have [their own program](#text-diffusion) and run on the CPU only.
 - **RoPE scaling:** linear, YaRN, LongRoPE and Llama 3's frequency factors. Other kinds are refused, not ignored.
 - **Vision models:** SmolVLM and others with the Idefics 3 projector, from an `mmproj` file. Other kinds are refused.
 - **Tensor types:** `F32`, `F16`, `BF16`, `Q8_0`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `Q2_K` to `Q6_K`, every IQ type from `IQ1_S` to `IQ4_XS`, `TQ1_0`, `TQ2_0` and `MXFP4`, mixed freely within a file.
-- **Tokenizer:** SentencePiece (pairs and unigrams), BERT's WordPiece, the tokenizers of PLaMo and RWKV, and byte-level BPE with 91 of llama.cpp's 100 pre-tokenizers. The others, such as Gemma 4's and Kimi K2's, are refused.
+- **Tokenizer:** SentencePiece (pairs and unigrams), BERT's WordPiece, the tokenizers of PLaMo and RWKV, HybridDNA's six bases for each token, and BPE with all 100 of llama.cpp's pre-tokenizers.
 - **Chat templates:** the Jinja template in the model file runs as in llama.cpp. With `--no-jinja`, one of the 55 formats that llama.cpp has built in is used instead.
 
 ## Parity with llama.cpp
@@ -154,7 +154,7 @@ Each model gets 8 prompts (7 for SmolLM2 and Qwen, which can't take an empty one
 | Qwen3-0.6B | Q8_0 | 0.0 | 100% |
 | Gemma-3-270m-it | Q8_0 | 0.0 | 100% |
 | SmolLM2-135M-Instruct | Q2_K, Q3_K_S, Q3_K_M, Q3_K_L, Q5_K_S, Q5_K_M, IQ3_XS, IQ3_M, IQ4_XS | 0.0 | 100% |
-| 211 tiny random models, covering all 133 architectures and every RoPE scaling | F32 | 0.0 | 100% |
+| 244 tiny random models, covering all 144 architectures and every RoPE scaling | F32 | 0.0 | 100% |
 | 24 tiny random models, one for each tensor type | all but F32 | 0.0 | 100% |
 
 What "the same as llama.cpp" means here:
@@ -208,8 +208,8 @@ It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in
 | Part | State |
 | :--- | :--- |
 | GGUF v3 loader | Done |
-| Tokenizers | Done; 18 vocabularies match llama.cpp on every token and thousands of random texts |
-| Transformer for 133 architectures, KV cache, multithreaded CPU backend | Done |
+| Tokenizers | Done; 30 vocabularies match llama.cpp on every token and thousands of random texts |
+| Transformer for 144 architectures, KV cache, multithreaded CPU backend | Done |
 | Streaming CLI | Done |
 | Quantized models | Done; 22 formats |
 | Chat templates | Done; Jinja, and all 55 of llama.cpp's built-in formats |
@@ -237,7 +237,7 @@ The tests read these files from `models/`:
 - `stories15M.gguf`, from the quick start
 - `SmolLM2-135M-Instruct-Q4_K_M.gguf`, from [unsloth/SmolLM2-135M-Instruct-GGUF](https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF)
 - `arch/*.gguf`, tiny random models for every architecture: `python3 parity/make_models.py models/stories15M.gguf models/arch`, with llama.cpp's `gguf-py` on `PYTHONPATH`
-- `vocab/gpt-2.gguf`, `vocab/llama-bpe.gguf`, `vocab/qwen2.gguf`, `vocab/bert-bge.gguf` and `vocab/nomic-bert-moe.gguf`: llama.cpp's [`models/ggml-vocab-*.gguf`](https://github.com/ggml-org/llama.cpp/tree/master/models) without the `ggml-vocab-` prefix
+- `vocab/gpt-2.gguf`, `vocab/llama-bpe.gguf`, `vocab/qwen2.gguf`, `vocab/bert-bge.gguf`, `vocab/nomic-bert-moe.gguf` and `vocab/gemma-4.gguf`: llama.cpp's [`models/ggml-vocab-*.gguf`](https://github.com/ggml-org/llama.cpp/tree/master/models) without the `ggml-vocab-` prefix
 
 | Path | Contents |
 | :--- | :--- |

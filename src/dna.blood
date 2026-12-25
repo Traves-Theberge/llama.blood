@@ -1,0 +1,197 @@
+/// The DNA part of a `hybriddna` vocabulary: between `<dna>` and `</dna>`, every six bases are one token.
+namespace bllama.dna
+
+const OPEN: str = "<dna>"
+const CLOSE: str = "</dna>"
+/// What ends the name of each token for six bases, so that no other token has the same one.
+const MARK: str = "\u{E000}"
+const SIZE: u64 = 6
+
+/// The four bases, then what may fill up the last six of a run.
+const LETTERS: str = "ACGTN"
+
+pub struct Dna {
+    /// Token of each six bases, at their `place`.
+    ids: Vec<u32>,
+    open: u32,
+    close: u32,
+    /// For six characters that aren't all bases.
+    unknown: u32,
+    /// What fills up the last token of a run.
+    filler: str,
+    /// Whether to look for DNA outside of `<dna>` too.
+    finds: bool,
+}
+
+/// Part of a text: one token, or text of the ordinary kind.
+pub enum Run { Text(str), Token(u32) }
+
+/// None if the vocabulary lacks one of the tokens this needs. Its text is then all of the ordinary kind.
+pub fn Dna.new(all: std.SecureMap<str, u32>, finds: bool) -> std.Option<Dna> {
+    let .Some(open) = all.get_cloned_str(OPEN) else { return .None }
+    let .Some(close) = all.get_cloned_str(CLOSE) else { return .None }
+    let .Some(unknown) = all.get_cloned_str("<oov>") else { return .None }
+    let filler = if all.get_cloned_str("ANNNNN$MARK").is_some() { "N" } else { "A" }
+    let ids: Vec<u32> = Vec.filled(15625, unknown)
+    // Each of the 4,096 whole ones, and those that are filled up.
+    for size in 1..=SIZE {
+        if size < SIZE && filler == "A" { continue }
+        let total: u64 = 1
+        for _i in 0..size { total *= 4 }
+        for n in 0..total {
+            let name = ""
+            let left = n
+            for _i in 0..size {
+                name.push(["A", "C", "G", "T"][left % 4])
+                left /= 4
+            }
+            for _i in size..SIZE { name.push(filler) }
+            if all.get_cloned_str("$name$MARK") is .Some(id) { ids[place(name)] = id }
+        }
+    }
+    .Some(Dna { ids, open, close, unknown, filler, finds })
+}
+
+/// Where `Dna.ids` has the token for six of `LETTERS`.
+fn place(name: str) -> u64 {
+    let at: u64 = 0
+    for i in 0..SIZE { at = at * 5 + (LETTERS.find(name[i..i + 1]) ?? 0) }
+    at
+}
+
+/// Shortens the names of the tokens for DNA to what they stand for.
+pub fn Dna.name_pieces(d: Dna, mut pieces: Vec<str>) {
+    for id in d.unknown.to_u64() + 1..pieces.len() {
+        let piece = pieces[id].clone()
+        if piece.len() <= MARK.len() || !piece.ends_with(MARK) { continue }
+        let end = piece.len() - MARK.len()
+        let last = end
+        while last > 0 && piece.byte(last - 1) == 'N' { last -= 1 }
+        pieces[id] = piece[0..if last > 0 { last } else { end }].clone()
+    }
+}
+
+pub fn Dna.runs(d: Dna, text: str) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let open = text.find_sub_in(at, text.len(), OPEN) ?? text.len()
+        let close = text.find_sub_in(at, text.len(), CLOSE) ?? text.len()
+        if open == text.len() && close == text.len() {
+            d.push_text(text[at..].clone(), mut out)
+            break
+        }
+        // What is before an end without a start is DNA too.
+        if close < open {
+            d.push_bases(text[at..close], false, true, mut out)
+            at = close + CLOSE.len()
+            continue
+        }
+        d.push_text(text[at..open].clone(), mut out)
+        let first = open + OPEN.len()
+        if close == text.len() {
+            d.push_bases(text[first..], true, false, mut out)
+            break
+        }
+        d.push_bases(text[first..close], true, true, mut out)
+        at = close + CLOSE.len()
+    }
+    out
+}
+
+fn is_letter(b: u8) -> bool { b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' }
+fn is_base(b: u8) -> bool { b == 'A' || b == 'C' || b == 'G' || b == 'T' }
+fn upper(b: u8) -> u8 { if b >= 'a' && b <= 'z' { b - 32 } else { b } }
+
+/// Whether a letter stands for a base, or for one of several.
+fn is_code(b: u8) -> bool { is_letter(b) && std.bytes.of_str("ACGTRYSWKMBDHVN").contains(upper(b)) }
+
+/// Joins runs such as `ACGTA CGTAC ...`: at least six groups of up to five bases, and twelve bases in all.
+fn joined(text: str) -> str {
+    let out = ""
+    let done: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if !is_base(text.byte(at)) || at > 0 && is_letter(text.byte(at - 1)) {
+            at += 1
+            continue
+        }
+        let end: u64 = 0
+        let group = at
+        let groups: u64 = 1
+        while true {
+            let stop = group
+            while stop < text.len() && stop - group < 5 && is_base(text.byte(stop)) { stop += 1 }
+            if stop == group { break }
+            if groups >= 6 && (stop == text.len() || !is_letter(text.byte(stop))) { end = stop }
+            let next = stop
+            while next < text.len() && (text.byte(next) == ' ' || text.byte(next) == '\t') { next += 1 }
+            if next == stop { break }
+            group = next
+            groups += 1
+        }
+        if end == 0 {
+            at += 1
+            continue
+        }
+        let bases = ""
+        for i in at..end { if is_base(text.byte(i)) { bases.push(text[i..i + 1]) } }
+        if bases.len() >= 12 {
+            out.push(text[done..at])
+            out.push(bases)
+            done = end
+        }
+        at = end
+    }
+    out.push(text[done..])
+    out
+}
+
+/// Text outside of `<dna>`.
+fn Dna.push_text(d: Dna, raw: str, mut out: Vec<Run>) {
+    if raw.is_empty() { return }
+    if !d.finds {
+        out.push(.Text(raw.clone()))
+        return
+    }
+    let text = joined(raw)
+    let done: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at
+        let unsure: u64 = 0
+        while end < text.len() && is_code(text.byte(end)) {
+            if !is_base(upper(text.byte(end))) { unsure += 1 }
+            end += 1
+        }
+        let len = end - at
+        if unsure == 0 && len >= 6 || unsure > 0 && len >= 12 && 5 * unsure <= len {
+            if at > done { out.push(.Text(text[done..at].clone())) }
+            d.push_bases(text[at..end], true, true, mut out)
+            done = end
+        }
+        at = if len == 0 { at + 1 } else { end }
+    }
+    if done < text.len() { out.push(.Text(text[done..].clone())) }
+}
+
+fn Dna.push_bases(d: Dna, content: str, starts: bool, ends: bool, mut out: Vec<Run>) {
+    if starts { out.push(.Token(d.open)) }
+    let codes: Vec<u32> = []
+    for code: u32 in content.chars() { codes.push(code) }
+    let (first, last) = (0u64, codes.len())
+    while first < last && bllama.unicode.kind_of(codes[first]) == bllama.unicode.SPACE { first += 1 }
+    while last > first && bllama.unicode.kind_of(codes[last - 1]) == bllama.unicode.SPACE { last -= 1 }
+    while first < last {
+        let name = ""
+        for i in first..std.num.min(first + SIZE, last) {
+            name.push(match codes[i] { 'A' | 'a' => "A", 'C' | 'c' => "C", 'G' | 'g' => "G", 'T' | 't' => "T", _ => break })
+        }
+        // One that isn't a base can't be part of a name.
+        let known = name.len() == std.num.min(SIZE, last - first)
+        while name.len() < SIZE { name.push(d.filler) }
+        out.push(.Token(if known { d.ids[place(name)] } else { d.unknown }))
+        first += SIZE
+    }
+    if ends { out.push(.Token(d.close)) }
+}

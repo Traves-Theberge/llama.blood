@@ -350,6 +350,17 @@ pub fn log(x: f32) -> f32 {
 }
 
 /// The logarithm of a number from 1 on, to within a few units in the last place. Unlike the others, it isn't glibc's to the bit.
+/// e^x for `x` between -1 and 1, within a few units of the last digit.
+pub fn exp_f64(x: f64) -> f64 {
+    let sum: f64 = 1.0
+    let step: f64 = 24.0
+    while step >= 1.0 {
+        sum = 1.0 + x / step * sum
+        step -= 1.0
+    }
+    sum
+}
+
 pub fn log_f64(x: f64) -> f64 {
     let halvings = 0.0f64
     let x = x

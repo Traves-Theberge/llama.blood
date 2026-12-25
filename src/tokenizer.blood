@@ -37,21 +37,26 @@ pub enum TokenizerError { Unsupported, BadVocab, UnknownToken }
 
 /// More tokens that end a reply: file-level markers used for code completion.
 const PAD_PIECES: [str; 5] = ["<|fim_pad|>", "<fim-pad>", "<fim_pad>", "<PAD>", "[PAD]"]
+// Of gpt-oss: always shown, so not control tokens even if the file says so.
+const SHOWN_PIECES: [str; 4] = ["<|channel|>", "<|message|>", "<|start|>", "<|constrain|>"]
 const REPO_PIECES: [str; 5] = ["<|fim_repo|>", "<|repo_name|>", "<fim-repo>", "<REPO>", "<reponame>"]
-const FILE_PIECES: [str; 1] = ["<|file_sep|>"]
+const FILE_PIECES: [str; 2] = ["<|file_sep|>", "<|plamo:file_separator|>"]
 
 // Pre-tokenizers of models that put a separator between two texts.
 const ADD_SEP: [str; 3] = ["jina-v1-en", "jina-v2-code", "roberta-bpe"]
 
 // Not end markers, but control tokens even if the file says otherwise.
-const BEFORE_PIECES: [str; 8] = [
+const BEFORE_PIECES: [str; 9] = [
     "<|fim_prefix|>", "<fim-prefix>", "<fim_prefix>", "<\u{FF5C}fim\u{2581}begin\u{FF5C}>", "<PRE>", "\u{2581}<PRE>", "<|code_prefix|>", "<|prefix|>",
+    "<|plamo:fim_prefix|>",
 ]
-const AFTER_PIECES: [str; 8] = [
+const AFTER_PIECES: [str; 9] = [
     "<|fim_suffix|>", "<fim-suffix>", "<fim_suffix>", "<\u{FF5C}fim\u{2581}hole\u{FF5C}>", "<SUF>", "\u{2581}<SUF>", "<|code_suffix|>", "<|suffix|>",
+    "<|plamo:fim_suffix|>",
 ]
-const MIDDLE_PIECES: [str; 8] = [
+const MIDDLE_PIECES: [str; 9] = [
     "<|fim_middle|>", "<fim-middle>", "<fim_middle>", "<\u{FF5C}fim\u{2581}end\u{FF5C}>", "<MID>", "\u{2581}<MID>", "<|code_middle|>", "<|middle|>",
+    "<|plamo:fim_middle|>",
 ]
 
 pub struct Tokenizer {
@@ -59,7 +64,7 @@ pub struct Tokenizer {
     priv scores: Vec<f32>,
     priv kinds: Vec<u32>,
     priv ids: std.SecureMap<str, u32>,
-    /// SentencePiece only: the token for each byte.
+    /// The token for each byte, in vocabularies with tokens like `<0x0A>`.
     priv byte_ids: Vec<u32>,
     priv bpe: std.Option<Bpe>,
     priv wordpiece: std.Option<bllama.wordpiece.WordPiece>,
@@ -74,6 +79,7 @@ pub struct Tokenizer {
     priv strips_before: u32,
     pub bos: u32,
     pub eos: u32,
+    priv unknown: u32,
     /// The token between two texts, or `NO_TOKEN`.
     priv sep: u32,
     priv ends: Vec<u32>,
@@ -81,6 +87,8 @@ pub struct Tokenizer {
     priv add_eos: bool,
     priv add_sep: bool,
     priv add_space_prefix: bool,
+    /// Whether a text's first word gets U+2581 before it.
+    priv marks_start: bool,
     /// Whether text made from tokens loses spaces that a tokenizer may have added.
     priv clean_spaces: bool,
     /// Tokens that the model file says must never be picked.
@@ -102,6 +110,11 @@ struct Bpe {
     rules: Vec<bllama.bpe.Rule>,
     /// Whether a word that is a token needs no merging.
     keeps_whole_words: bool,
+    spelling: bllama.splitters.Spelling,
+    /// Whether white space only separates words, and whether they are then written in lower case.
+    drops_space: bool,
+    lowers: bool,
+    dna: std.Option<bllama.dna.Dna>,
     /// Rank of each `left right` pair; lower ranks merge first.
     ranks: std.SecureMap<str, u32>,
     byte_chars: Vec<str>,
@@ -110,7 +123,7 @@ struct Bpe {
 /// Reads the vocabulary of a file already accepted by `bllama.loader.open`.
 pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
     let model = gguf.get_str(file, "tokenizer.ggml.model") ?? ""
-    let is_bpe = model == "gpt2"
+    let is_bpe = model == "gpt2" || model == "gemma4" || model == "hybriddna" || model == "whitespace"
     let is_pairs = model == "llama"
     let is_words = model == "bert"
     let is_plamo = model == "plamo2" || model == "plamo3"
@@ -124,27 +137,43 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
     let ids: std.SecureMap<str, u32> = std.SecureMap.with_key(hash_key(pieces))
     for id in 0..count { ids.insert(pieces[id].clone(), id.to_u32()) }
     let kinds = words(file, "tokenizer.ggml.token_type", .Int32, count)?
+    let pre = if model == "gemma4" { "gemma4" } else { gguf.get_str(file, "tokenizer.ggml.pre") ?? "default" }
+    let bpe: std.Option<Bpe> = .None
+    let bos_by_default = is_pairs || is_words
+    let cleans_by_default = is_words
+    let needs_bos = false
+    if is_bpe {
+        // Wrong rules give slightly wrong tokens, so refuse the ones we don't know.
+        let .Some(rules) = bllama.splitters.rules(pre) else { fail .Unsupported }
+        needs_bos = rules.spelling == .Lines
+        bos_by_default = rules.adds_bos
+        cleans_by_default = rules.cleans_spaces
+        bpe = .Some(load_bpe(file, rules, model, pre, ids)?)
+    }
+    // A token's text can have more than its characters stand for.
+    let spells = if bpe is .Some(b) { is_by_bytes(b.spelling) || b.spelling == .Plain } else { false }
 
     let scores: Vec<f32> = []
     let byte_ids: Vec<u32> = []
-    if !is_bpe && !is_words && !is_rwkv {
-        for bits in words(file, "tokenizer.ggml.scores", .Float32, count)? {
+    if !is_words && !is_rwkv {
+        if !is_bpe { for bits in words(file, "tokenizer.ggml.scores", .Float32, count)? {
             let score = std.f32.from_bits(bits)
             if !score.is_finite() { fail .BadVocab }
             scores.push(score)
-        }
+        } }
         for b in 0..256u64 {
             let name = "<0x"
             name.push(std.enc.hex_str_in([b.to_u8()], .Upper))
             name.push(">")
             let id = ids.get_cloned_str(name) ?? NO_TOKEN
             if is_plamo && id != NO_TOKEN && kinds[id.to_u64()] != KIND_BYTE { id = NO_TOKEN }
+            if is_bpe && spells && !(bpe is .Some(b) && b.spelling == .Plain) { break }
             if is_pairs && id == NO_TOKEN { fail .BadVocab }
             byte_ids.push(id)
         }
     }
 
-    let usual: [u32; 4] = if is_bpe { [11, 11, NO_TOKEN, NO_TOKEN] } else if is_pairs { [1, 2, 0, NO_TOKEN] }
+    let usual: [u32; 4] = if model == "gemma4" { [NO_TOKEN, NO_TOKEN, NO_TOKEN, NO_TOKEN] } else if is_bpe { [11, 11, NO_TOKEN, NO_TOKEN] } else if is_pairs { [1, 2, 0, NO_TOKEN] }
         else if is_words { [101, NO_TOKEN, 100, 102] } else if is_plamo { [1, 2, 0, NO_TOKEN] } else if is_rwkv { [NO_TOKEN, NO_TOKEN, NO_TOKEN, NO_TOKEN] } else { [NO_TOKEN, 1, 2, NO_TOKEN] }
     let bos = named(file, "tokenizer.ggml.bos_token_id", usual[0], count)
     let eos = named(file, "tokenizer.ggml.eos_token_id", usual[1], count)
@@ -179,9 +208,26 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
         }
     }
 
+    if pre == "flint" && is_bpe {
+        for piece in ["<|user|>", "<|observation|>"] {
+            if ids.get_cloned_str(piece) is .Some(id) {
+                kinds[id.to_u64()] = KIND_CONTROL
+                if !ends.contains(id) { ends.push(id) }
+            }
+        }
+    }
+    for piece in SHOWN_PIECES { if ids.get_cloned_str(piece) is .Some(id) { kinds[id.to_u64()] = KIND_USER } }
+    // Between the parts of a reply rather than after it, if there are tokens for that too.
+    if has(ends, pieces, "<|end|>") && (has(ends, pieces, "<|call|>") || has(ends, pieces, "<|calls|>")) && (has(ends, pieces, "<|return|>") || has(ends, pieces, "<|flush|>")) {
+        ends = unend(ends, pieces, mut kinds, "<|end|>", KIND_USER)
+    }
+    if has(ends, pieces, "</s>") && (has(ends, pieces, "<|tool_response>") || has(ends, pieces, "<|plamo:eos|>") || ids.get_cloned_str("<rfl:parameter name=\"").is_some()) {
+        ends = unend(ends, pieces, mut kinds, "</s>", KIND_NORMAL)
+    }
+
     for id in 0..count {
         let piece: view str = pieces[id]
-        if is_bpe && piece.len() > MAX_UNSPELLABLE && is_spelled(kinds[id]) && !bllama.bpe.is_spellable(piece) { fail .BadVocab }
+        if spells && piece.len() > MAX_UNSPELLABLE && is_spelled(kinds[id]) && !bllama.bpe.is_spellable(piece) { fail .BadVocab }
     }
 
     let special: Vec<u32> = []
@@ -204,7 +250,6 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
 
     let strips_before = NO_TOKEN
     let arch = gguf.get_str(file, "general.architecture") ?? ""
-    let pre = gguf.get_str(file, "tokenizer.ggml.pre") ?? "default"
     if pre.contains("jina-v2-") || arch == "nomic-bert-moe" || arch == "jina-bert-v3" {
         strips_before = ids.get_cloned_str("<mask>") ?? NO_TOKEN
     } else if name.contains("modern-bert") {
@@ -219,21 +264,15 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
         for id in words(file, "tokenizer.ggml.suppress_tokens", .Int32, info.count)? { if id.to_u64() < count { suppressed.push(id) } }
     }
 
-    let bpe: std.Option<Bpe> = .None
-    let bos_by_default = is_pairs || is_words
-    let cleans_by_default = is_words
-    if is_bpe {
-        // Wrong rules give slightly wrong tokens, so refuse the ones we don't know.
-        let .Some(rules) = bllama.splitters.rules(pre) else { fail .Unsupported }
-        bos_by_default = rules.adds_bos
-        cleans_by_default = rules.cleans_spaces
-        bpe = .Some(load_bpe(file, rules)?)
-    }
     let adds_space = gguf.get_bool(file, "tokenizer.ggml.add_space_prefix") ?? is_pairs
-    let add_bos = gguf.get_bool(file, "tokenizer.ggml.add_bos_token") ?? bos_by_default
+    let add_bos = gguf.get_bool(file, "tokenizer.ggml.add_bos_token") ?? bos_by_default || needs_bos
     let add_eos = gguf.get_bool(file, "tokenizer.ggml.add_eos_token") ?? model == "t5"
     if (add_bos || is_words) && bos == NO_TOKEN || add_eos && eos == NO_TOKEN && sep == NO_TOKEN { fail .BadVocab }
     if (is_words || model == "t5") && unknown == NO_TOKEN || is_words && sep == NO_TOKEN { fail .BadVocab }
+    if bpe is .Some(b) && b.spelling == .Lower && unknown == NO_TOKEN { fail .BadVocab }
+    if bpe is .Some(b) && b.dna is .Some(d) { d.name_pieces(mut pieces) }
+    let scheme = gguf.get_str(file, "tokenizer.ggml.metaspace.prepend_scheme") ?? "never"
+    if scheme != "never" && scheme != "first" && (scheme != "always" || is_bpe) { fail .Unsupported }
     let wordpiece: std.Option<bllama.wordpiece.WordPiece> = .None
     let unigram: std.Option<bllama.unigram.Unigram> = .None
     if is_words {
@@ -258,9 +297,10 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
         add_eos = false
     }
     Tokenizer {
-        pieces, scores, kinds, ids, byte_ids, bpe, wordpiece, unigram, plamo, rwkv, special, strips, strips_before, bos, eos, sep, ends, add_bos, add_eos,
+        pieces, scores, kinds, ids, byte_ids, bpe, wordpiece, unigram, plamo, rwkv, special, strips, strips_before, bos, eos, unknown, sep, ends, add_bos, add_eos,
         add_sep: gguf.get_bool(file, "tokenizer.ggml.add_sep_token") ?? (is_words || is_bpe && ADD_SEP.to_vec().contains(pre)),
         add_space_prefix: adds_space,
+        marks_start: is_bpe && scheme == "first",
         clean_spaces: gguf.get_bool(file, "tokenizer.ggml.clean_spaces") ?? cleans_by_default,
         suppressed, fim,
     }
@@ -309,13 +349,30 @@ fn marker(file: [u8], ids: std.SecureMap<str, u32>, mut kinds: Vec<u32>, key: st
     .None
 }
 
-fn load_bpe(file: [u8], kind: bllama.splitters.Rules) -> Bpe fails { TokenizerError } {
+fn has(ends: [u32], pieces: [str], name: str) -> bool {
+    for id in ends { if pieces[id.to_u64()] == name { return true } }
+    false
+}
+
+/// `ends` without the token `name`, which gets another kind.
+fn unend(ends: [u32], pieces: [str], mut kinds: Vec<u32>, name: str, kind: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for id in ends {
+        if pieces[id.to_u64()] == name { kinds[id.to_u64()] = kind } else { out.push(id) }
+    }
+    out
+}
+
+fn is_by_bytes(s: bllama.splitters.Spelling) -> bool { s == .Bytes || s == .Unbroken }
+
+fn load_bpe(file: [u8], kind: bllama.splitters.Rules, model: str, pre: str, ids: std.SecureMap<str, u32>) -> Bpe fails { TokenizerError } {
     let rules: Vec<bllama.bpe.Rule> = []
     for pattern in kind.patterns {
         let .Some(rule) = bllama.bpe.rule(pattern) else { fail .Unsupported }
         rules.push(rule)
     }
-    let merges = strings(file, "tokenizer.ggml.merges")?
+    // Kimi K2's words are never merged, so its files can leave these out.
+    let merges = if pre == "kimi-k2" && gguf.find_kv(file, "tokenizer.ggml.merges").is_none() { [] } else { strings(file, "tokenizer.ggml.merges")? }
     let ranks: std.SecureMap<str, u32> = std.SecureMap.with_key(hash_key(merges))
     let rank: u32 = 0
     for merge in merges {
@@ -324,7 +381,12 @@ fn load_bpe(file: [u8], kind: bllama.splitters.Rules) -> Bpe fails { TokenizerEr
     }
     // Ranks are compared as F32, which is exact up to 2^24.
     if rank > 16777216 { fail .BadVocab }
-    Bpe { rules, keeps_whole_words: kind.keeps_whole_words, ranks, byte_chars: bllama.bpe.byte_chars() }
+    let drops_space = model == "whitespace"
+    Bpe {
+        rules, keeps_whole_words: kind.keeps_whole_words, ranks, byte_chars: bllama.bpe.byte_chars(), spelling: kind.spelling,
+        drops_space, lowers: drops_space && (gguf.get_bool(file, "tokenizer.ggml.normalizer.lowercase") ?? pre != "whitespace"),
+        dna: if model == "hybriddna" { bllama.dna.Dna.new(ids, gguf.get_bool(file, "tokenizer.ggml.dna_auto_tags") ?? false) } else { .None },
+    }
 }
 
 /// Whether a BPE token of this kind is decoded character by character.
@@ -448,7 +510,10 @@ pub fn Tokenizer.encode_pair(t: Tokenizer, query: str, document: str) -> Vec<u32
 
 fn Tokenizer.push_text(t: Tokenizer, text: str, special: bool, mut out: Vec<u32>) {
     let after_special = true
+    let at_start = true
     for f in t.fragments(text, special) {
+        let is_first = at_start
+        at_start = false
         if f.token is .Some(id) {
             out.push(id)
             after_special = true
@@ -456,18 +521,28 @@ fn Tokenizer.push_text(t: Tokenizer, text: str, special: bool, mut out: Vec<u32>
         }
         let part: view str = text[f.start..f.start + f.len]
         if t.bpe is .Some(bpe) {
-            let start: u64 = 0
-            for end in bllama.bpe.split(bpe.rules, part) {
-                let word = ""
-                for i in start..end { word.push(bpe.byte_chars[part.byte(i).to_u64()]) }
-                start = end
-                if bpe.keeps_whole_words {
-                    if t.ids.get_cloned_str(word) is .Some(id) {
-                        out.push(id)
-                        continue
+            let written = if bpe.spelling == .Spaces || bpe.spelling == .Lines || bpe.spelling == .Marks { part.to_owned().replace(" ", SPACE) } else { part.to_owned() }
+            if is_first && t.marks_start && !written.starts_with(SPACE) { written = "$SPACE$written" }
+            if bpe.dna is .Some(d) {
+                for run in d.runs(written) {
+                    match run {
+                        .Text(plain) => t.push_words(bpe, plain, mut out),
+                        .Token(id) => out.push(id),
                     }
                 }
-                t.join(word, mut out)
+            } else if bpe.drops_space {
+                let segment = ""
+                for code: u32 in written.chars() {
+                    if bllama.unicode.kind_of(code) != bllama.unicode.SPACE {
+                        segment.push(std.text.from_scalar(std.text.Char(if bpe.lowers { bllama.letters.lower(code) } else { code })))
+                    } else if !segment.is_empty() {
+                        t.push_words(bpe, segment, mut out)
+                        segment = ""
+                    }
+                }
+                if !segment.is_empty() { t.push_words(bpe, segment, mut out) }
+            } else {
+                t.push_words(bpe, written, mut out)
             }
         } else if t.wordpiece is .Some(w) {
             w.push(t.pieces, part, mut out)
@@ -485,6 +560,56 @@ fn Tokenizer.push_text(t: Tokenizer, text: str, special: bool, mut out: Vec<u32>
         }
         after_special = false
     }
+}
+
+/// Splits text of a BPE vocabulary into words and appends the tokens of each.
+fn Tokenizer.push_words(t: Tokenizer, bpe: Bpe, text: str, mut out: Vec<u32>) {
+    let normal = if bpe.spelling == .Lower { in_lower_case(text) }
+        else if bpe.spelling == .Unbroken { text.replace("[\u{200C}", "[").replace("<\u{200C}", "<") } else { text.clone() }
+    let by_bytes = is_by_bytes(bpe.spelling)
+    let start: u64 = 0
+    for end in bllama.bpe.split(bpe.rules, normal) {
+        let part: view str = normal[start..end]
+        start = end
+        let word = ""
+        if by_bytes { for i in 0..part.len() { word.push(bpe.byte_chars[part.byte(i).to_u64()]) } } else { word = part.to_owned() }
+        let whole = bpe.keeps_whole_words
+        if (bpe.spelling == .Lines || bpe.spelling == .Marks) && word.starts_with("\n") { whole = true } else if bpe.spelling == .Marks {
+            if !word.starts_with(SPACE) { word = "$SPACE$word" }
+            let from: u64 = 0
+            while from < word.len() {
+                let next = word.find_sub_in(from + SPACE.len(), word.len(), SPACE) ?? word.len()
+                t.join(word[from..next], mut out)
+                from = next
+            }
+            continue
+        }
+        if whole {
+            if t.ids.get_cloned_str(word) is .Some(id) {
+                out.push(id)
+                continue
+            }
+        }
+        t.join(word, mut out)
+    }
+}
+
+/// Text in lower case, with one space for each run of white space.
+fn in_lower_case(text: str) -> str {
+    let out = ""
+    let after_space = false
+    for code: u32 in text.chars() {
+        let is_space = bllama.unicode.kind_of(code) == bllama.unicode.SPACE
+        if is_space {
+            if !after_space { out.push(" ") }
+        } else if code == 0x130 {
+            out.push("i\u{307}")
+        } else {
+            out.push(std.text.from_scalar(std.text.Char(bllama.letters.lower(code))))
+        }
+        after_space = is_space
+    }
+    out
 }
 
 /// Cuts special tokens out of `text`, longest first.
@@ -557,6 +682,15 @@ fn Tokenizer.join(t: Tokenizer, escaped: str, mut out: Vec<u32>) {
         let piece: view str = escaped[s.start..s.start + s.len]
         if t.ids.get_cloned_str(piece) is .Some(id) {
             out.push(id)
+        } else if t.bpe is .Some(b) && !is_by_bytes(b.spelling) {
+            if b.spelling == .Lower {
+                out.push(t.unknown)
+                continue
+            }
+            for i in 0..piece.len() {
+                let id = t.byte_ids[piece.byte(i).to_u64()]
+                if id != NO_TOKEN { out.push(id) }
+            }
         } else if t.bpe.is_some() {
             // A byte the vocabulary has no token for. Like llama.cpp, keep only ASCII characters.
             for i in 0..piece.len() {
@@ -612,7 +746,15 @@ fn Tokenizer.push_known(t: Tokenizer, id: u32, mut out: std.bytes.Bytes) {
         out.push_str(t.pieces[i])
         return
     }
-    if t.bpe.is_some() {
+    if kind == KIND_BYTE && t.bpe.is_some() {
+        out.push_byte(named_byte(t.pieces[i]))
+        return
+    }
+    if t.bpe is .Some(b) && b.spelling == .Lower {
+        out.push_str(t.pieces[i])
+        return
+    }
+    if t.bpe is .Some(b) && (is_by_bytes(b.spelling) || b.spelling == .Plain) {
         for code: u32 in t.pieces[i].chars() {
             if bllama.bpe.char_byte(code) is .Some(b) {
                 out.push_byte(b)
@@ -632,6 +774,17 @@ fn Tokenizer.push_known(t: Tokenizer, id: u32, mut out: std.bytes.Bytes) {
     out.push_str(t.pieces[i].replace(SPACE, " "))
 }
 
+/// The byte of a token such as `<0x0A>`: what its fourth and fifth characters say, as far as they are digits.
+fn named_byte(piece: str) -> u8 {
+    let value: u32 = 0
+    for i in 3..std.num.min(piece.len(), 5) {
+        let b = piece.byte(i).to_u32()
+        let digit = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 { b - 87 } else { break }
+        value = value * 16 + digit
+    }
+    value.to_u8()
+}
+
 /// The text of `ids`, with the names of control tokens, as llama.cpp's `llama_detokenize` gives it.
 pub fn Tokenizer.text_of(t: Tokenizer, ids: [u32]) -> Vec<u8> { t.spell(ids, true) }
 
@@ -640,10 +793,14 @@ pub fn Tokenizer.plain_text_of(t: Tokenizer, ids: [u32]) -> Vec<u8> { t.spell(id
 
 fn Tokenizer.spell(t: Tokenizer, ids: [u32], named: bool) -> Vec<u8> {
     let out: Vec<u8> = []
+    let at_start = t.marks_start
     for i in 0..ids.len() {
         let piece = std.bytes.Bytes.new()
         if named { t.push_named_piece(ids[i], mut piece) } else { let _ = try { t.push_piece(ids[i], mut piece)? } }
-        let from: u64 = if i == 0 && t.add_space_prefix && !piece.is_empty() && piece.byte(0) == ' ' { 1 } else { 0 }
+        let trims = i == 0 && t.add_space_prefix || at_start
+        let kind = if ids[i].to_u64() < t.kinds.len() { t.kinds[ids[i].to_u64()] } else { KIND_NORMAL }
+        if named || kind != KIND_CONTROL && kind != KIND_UNKNOWN { at_start = false }
+        let from: u64 = if trims && !piece.is_empty() && piece.byte(0) == ' ' { 1 } else { 0 }
         out.push_bytes(piece.view_range(from, piece.len()))
     }
     if t.clean_spaces { without_added_spaces(out) } else { out }

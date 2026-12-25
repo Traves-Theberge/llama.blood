@@ -1,0 +1,177 @@
+/// Gemma 3n's four vectors for each token. Layers read the first one, once it is corrected by all of them, and then correct all four.
+///
+/// Follows llama.cpp's `src/models/gemma3n.cpp`.
+namespace bllama.model
+
+/// Vectors for each token. The files don't say how many there are, nor the next two.
+const STRANDS: u64 = 4
+/// The size of a layer's shortcut around attention.
+const DETOUR: u64 = 64
+/// How many layers only let the strongest twentieth of their gates open.
+const THINNED: u64 = 10
+
+/// Make the other three vectors from the first one, and turn them back in the end.
+struct Strands { split: [bllama.weights.Matrix; 3], merge: [bllama.weights.Matrix; 3] }
+
+fn read_strands(file: [u8], info: gguf.Info, dim: u64) -> Strands fails { ModelError } {
+    // llama.cpp doesn't rearrange matrices that are stored together.
+    let split = bllama.weights.Matrix { interleaved: false, ..bllama.weights.stack(file, info, "altup_proj.weight", dim, dim, STRANDS - 1)? }
+    let merge = bllama.weights.Matrix { interleaved: false, ..bllama.weights.stack(file, info, "altup_unembd_proj.weight", dim, dim, STRANDS - 1)? }
+    Strands {
+        split: [split.rows(0, dim), split.rows(dim, dim), split.rows(2 * dim, dim)],
+        merge: [merge.rows(0, dim), merge.rows(dim, dim), merge.rows(2 * dim, dim)],
+    }
+}
+
+/// How a layer mixes and corrects the four vectors.
+struct Braid {
+    router: bllama.weights.Matrix,
+    router_norm: Norm,
+    predict: bllama.weights.Matrix,
+    correct: bllama.weights.Matrix,
+    /// What the first vector is multiplied by for `Layer.reading`.
+    sight: Vec<f32>,
+    /// The shortcut around attention.
+    shrink: bllama.weights.Matrix,
+    grow: bllama.weights.Matrix,
+    detour_norm: Norm,
+}
+
+fn read_braid(file: [u8], info: gguf.Info, c: Config, l: u64) -> Braid fails { ModelError } {
+    Braid {
+        router: bllama.weights.matrix(file, info, "blk.$l.altup_router.weight", c.dim, STRANDS)?,
+        router_norm: read_norm(file, info, c, "blk.$l.altup_router_norm", c.dim)?,
+        predict: bllama.weights.matrix(file, info, "blk.$l.altup_predict_coef.weight", STRANDS, STRANDS * STRANDS)?,
+        correct: bllama.weights.matrix(file, info, "blk.$l.altup_correct_coef.weight", STRANDS, STRANDS)?,
+        sight: read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$l.altup_correct_scale.weight", c.dim)?)),
+        shrink: bllama.weights.matrix(file, info, "blk.$l.laurel_l.weight", c.dim, DETOUR)?,
+        grow: bllama.weights.matrix(file, info, "blk.$l.laurel_r.weight", DETOUR, c.dim)?,
+        detour_norm: read_norm(file, info, c, "blk.$l.laurel_post_norm", c.dim)?,
+    }
+}
+
+fn length(x: [f32]) -> f32 {
+    let sum: f64 = 0.0
+    for v in x { sum += (v * v).to_f64() }
+    std.f32.sqrt(sum.to_f32())
+}
+
+/// Makes every vector of `x` as long as the one of `like`.
+fn match_lengths(mut x: [f32], like: [f32], dim: u64) {
+    for i in 0..x.len() / dim {
+        let (wanted, own) = (length(like[i * dim..(i + 1) * dim]), length(x[i * dim..(i + 1) * dim]))
+        for d in i * dim..(i + 1) * dim { x[d] = x[d] * wanted / own }
+    }
+}
+
+/// Makes the four vectors from `x`.
+fn Group.split(mut g: Group, file: [u8], s: Strands, c: Config) needs { bllama.backend.ComputeBackend } {
+    let size = g.count * c.dim
+    resize(mut g.strands, STRANDS * size)
+    for i in 0..size { g.strands[i] = g.x[i] }
+    let made = zeros(size)
+    for a in 1..STRANDS {
+        bllama.backend.ComputeBackend.matmul(mut made, mut g.scratch, file, s.split[a - 1], g.x, g.count)
+        match_lengths(mut made, g.x, c.dim)
+        for i in 0..size { g.strands[a * size + i] = made[i] }
+    }
+}
+
+/// Makes one vector of the four again, in `x`.
+fn Group.merge(mut g: Group, file: [u8], s: Strands, c: Config) needs { bllama.backend.ComputeBackend } {
+    let size = g.count * c.dim
+    let made = zeros(size)
+    let first = g.x.clone()
+    for a in 1..STRANDS {
+        let strand = g.strands[a * size..(a + 1) * size].to_vec()
+        bllama.backend.ComputeBackend.matmul(mut made, mut g.scratch, file, s.merge[a - 1], strand, g.count)
+        match_lengths(mut made, first, c.dim)
+        for i in 0..size { g.x[i] += made[i] }
+    }
+    scale(mut g.x, 0.25)
+}
+
+/// How much each of the four vectors matters, given `x`.
+fn Group.route(
+    mut g: Group, file: [u8], b: Braid, c: Config,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) -> Vec<f32> {
+    let seen = g.x.clone()
+    normalize_all(mut seen, file, .Some(b.router_norm), c, c.dim)
+    scale(mut seen, 1.0f32 / c.dim.to_f32())
+    let out = zeros(g.count * STRANDS)
+    multiply(mut out, mut g.scratch, b.router, seen, g.count)
+    for v in mut out { v = bllama.mathf.tanh(v) }
+    out
+}
+
+/// Before a layer: mixes the four vectors, and leaves the first one in `x`.
+fn Group.predict(
+    mut g: Group, file: [u8], b: Braid, c: Config,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let (n, size) = (g.count, g.count * c.dim)
+    let odds = g.route(file, b, c, multiply)
+    let shares = zeros(n * STRANDS * STRANDS)
+    multiply(mut shares, mut g.scratch, b.predict, odds, n)
+    let old = zeros(STRANDS)
+    for i in 0..n {
+        let share = shares[i * STRANDS * STRANDS..(i + 1) * STRANDS * STRANDS]
+        for d in i * c.dim..(i + 1) * c.dim {
+            for a in 0..STRANDS { old[a] = g.strands[a * size + d] }
+            for a in 0..STRANDS {
+                let part = share[a * STRANDS..(a + 1) * STRANDS]
+                // llama.cpp multiplies blocks of rows here if it can, which adds up in another order.
+                g.strands[a * size + d] = (if c.dim % 4 == 0 { bllama.vision.dot_single(old, part) } else { bllama.backend.dot(old, part) }) + old[a]
+            }
+            g.x[d] = g.strands[d]
+        }
+    }
+}
+
+/// The shortcut around attention, from what attention reads.
+fn Group.detour(
+    mut g: Group, file: [u8], b: Braid, c: Config,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let short = zeros(g.count * DETOUR)
+    multiply(mut short, mut g.scratch, b.shrink, g.normed, g.count)
+    resize(mut g.aside, g.count * c.dim)
+    multiply(mut g.aside, mut g.scratch, b.grow, short, g.count)
+    normalize_all(mut g.aside, file, .Some(b.detour_norm), c, c.dim)
+    for i in 0..g.count * c.dim { g.aside[i] += g.normed[i] }
+}
+
+/// After a layer, whose result is in `x`: corrects the four vectors. The other three also get what the layer makes of its short vector.
+fn Group.correct(
+    mut g: Group, file: [u8], b: Braid, r: Reading, c: Config,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let (n, size) = (g.count, g.count * c.dim)
+    let odds = g.route(file, b, c, multiply)
+    let shares = zeros(n * STRANDS)
+    multiply(mut shares, mut g.scratch, b.correct, odds, n)
+    for i in 0..n {
+        for d in i * c.dim..(i + 1) * c.dim {
+            let new = g.x[d] - g.strands[d]
+            for a in 0..STRANDS { g.strands[a * size + d] += new * (shares[i * STRANDS + a] + 1.0f32) }
+            g.x[d] = g.strands[d] * b.sight[d - i * c.dim]
+        }
+    }
+    g.read_aside(file, r, c, multiply)
+    for a in 1..STRANDS { for i in 0..size { g.strands[a * size + i] += g.projected[i] } }
+    for i in 0..size { g.x[i] = g.strands[i] }
+}
+
+/// Closes all gates that aren't well above the average one.
+fn thin(mut gate: [f32]) {
+    let count = gate.len().to_f32()
+    let sum: f64 = 0.0
+    for v in gate { sum += v.to_f64() }
+    let mean = sum.to_f32() / count
+    let squares: f64 = 0.0
+    for v in gate { squares += ((v - mean) * (v - mean)).to_f64() }
+    let spread = std.f32.sqrt(squares.to_f32() * (1.0f32 / (count - 1.0f32)))
+    let least = mean + spread * 1.6448533535003662
+    for v in mut gate { v = if v - least > 0.0 { v - least } else { 0.0 } }
+}

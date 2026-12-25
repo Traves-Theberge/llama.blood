@@ -1,0 +1,192 @@
+/// Models whose layers don't just read what the layer before them says: HRM-Text, which goes through two stacks of layers in turns, and
+/// Limite, whose layers also read what earlier ones read.
+///
+/// Follows llama.cpp's `src/models/hrm-text.cpp` and `src/models/limite.cpp`.
+namespace bllama.model
+
+/// llama.cpp's `LLAMA_MAX_LAYERS`.
+const MAX_LAYERS: u64 = 512
+
+/// The stacks of an HRM. The first one runs `low` times, then the second one once, and so on. Both add what the other one said last to
+/// what they said themselves.
+@derive(Copy)
+pub struct Stacks {
+    /// Layers in each.
+    size: u64,
+    low: u64,
+}
+
+/// Reads the sizes from the file, if the architecture has such stacks. `layers` counts those of every run.
+fn read_stacks(file: [u8], k: Keys, arch: str, layers: u64) -> Option<Stacks> fails { ModelError } {
+    if arch != "hrm_text" { return .None }
+    let s = Stacks { size: k.size(file, "hrm.layers_per_stack")?, low: k.size(file, "hrm.l_cycles")? }
+    let high = k.size(file, "hrm.h_cycles")?
+    if layers > MAX_LAYERS || s.size > MAX_LAYERS || s.low > MAX_LAYERS || high > MAX_LAYERS || s.size * high * (s.low + 1) != layers { fail .Unsupported }
+    .Some(s)
+}
+
+/// Whether run `run` is one of the second stack.
+fn Stacks.is_high(s: Stacks, run: u64) -> bool { run % (s.low + 1) == s.low }
+
+/// The number in the file of the layer that runs as number `at`.
+pub fn Stacks.block(s: Stacks, at: u64) -> u64 { at % s.size + if s.is_high(at / s.size) { s.size } else { 0 } }
+
+/// Gets `x` ready for a stack's run, from what the last one said or for the first from the embeddings and `first`.
+fn Group.next_run(mut g: Group, s: Stacks, run: u64, first: [f32]) {
+    let n = g.x.len()
+    if run == 0 {
+        g.low.truncate(0)
+        for i in 0..n { g.low.push(first[i % first.len()]) }
+    }
+    if run == 0 || s.is_high(run - 1) { g.high = g.x.clone() } else { g.low = g.x.clone() }
+    for i in 0..n { g.x[i] = g.high[i] + g.low[i] }
+}
+
+/// How the layers of a Limite are linked.
+pub struct Links {
+    /// How many earlier vectors a layer mixes, how long what decides about it is, and the layers that read them, `count` for each layer.
+    /// Layers for which that is empty mix nothing.
+    count: u64,
+    hidden: u64,
+    sources: Vec<Vec<u64>>,
+}
+
+/// What a layer of a Limite has besides the usual.
+struct Linked {
+    /// Make the weights for the vectors, first those for what attention reads and then those for what its result is added to.
+    down: Option<bllama.weights.Matrix>,
+    up: bllama.weights.Matrix,
+    up_bias: Option<gguf.Span>,
+    /// How much of its token's own values each head adds to what the values are made from. See `Model.values`.
+    gate: Option<bllama.weights.Matrix>,
+    /// How much of its own value each head takes out of what attention finds, if any.
+    removes: Vec<f32>,
+    /// What the vectors are multiplied by before the results of attention and of the network are added.
+    scales: [f32; 2],
+}
+
+/// -1 in 32 bits.
+const NOWHERE: u64 = 0xFFFFFFFF
+
+/// Reads how the layers are linked, if the architecture does that.
+fn read_links(file: [u8], k: Keys, arch: str, layers: u64) -> Option<Links> fails { ModelError } {
+    if arch != "limite" { return .None }
+    let count = (gguf.get_u32(file, k.name("mudd.tap_count")) ?? 0).to_u64()
+    let sources: Vec<Vec<u64>> = Vec.filled(layers, [])
+    if count == 0 { return .Some(Links { count, hidden: 0, sources }) }
+    if count > MAX_LAYERS || layers * count > MAX_LAYERS { fail .Unsupported }
+    let name = k.name("mudd.tap_indices")
+    let .Some(list) = gguf.get_array_info(file, name) else { fail .MissingKey }
+    if list.count > MAX_LAYERS || list.elem_type != .Int32 && list.elem_type != .Uint32 { fail .Unsupported }
+    for l in 0..layers {
+        for j in 0..count {
+            let at = l * count + j
+            // Those that the list leaves out are -1.
+            let from = if at < list.count { bllama.quant.u32_le(file, list.data_offset + at * 4).to_u64() } else { NOWHERE }
+            if j == 0 && from >= 0x80000000 { break }
+            // llama.cpp ends with a failed assertion.
+            if from > l { fail .Unsupported }
+            sources[l].push(from)
+        }
+    }
+    .Some(Links { count, hidden: k.size(file, "mudd.feed_forward_length")?, sources })
+}
+
+/// The weights of the file's layer `l`.
+fn read_linked(file: [u8], info: gguf.Info, c: Config, links: Links, l: u64) -> Linked fails { ModelError } {
+    let b = "blk.$l"
+    let mixes = !links.sources[l].is_empty()
+    Linked {
+        down: if mixes { .Some(bllama.weights.matrix(file, info, "$b.mudd_down.weight", c.dim, links.hidden)?) } else { .None },
+        up: if mixes { bllama.weights.matrix(file, info, "$b.mudd_up.weight", links.hidden, 2 * links.count)? } else { bllama.weights.NOTHING },
+        up_bias: if mixes { .Some(bllama.weights.norm(file, info, "$b.mudd_up.bias", 2 * links.count)?) } else { .None },
+        gate: if gguf.find_tensor(file, info, "$b.attn_ve_gate.weight").is_some() { .Some(bllama.weights.matrix(file, info, "$b.attn_ve_gate.weight", c.dim, c.sizes[l].kv_heads)?) } else { .None },
+        removes: read_numbers(file, bllama.weights.optional(file, info, "$b.attn_xsa_alpha.weight", c.sizes[l].heads)?),
+        scales: [
+            read_numbers(file, .Some(bllama.weights.norm(file, info, "$b.attn_resid_scale.weight", 1)?))[0],
+            read_numbers(file, .Some(bllama.weights.norm(file, info, "$b.ffn_resid_scale.weight", 1)?))[0],
+        ],
+    }
+}
+
+/// Adds up `count` vectors of `size` values from `all`, each multiplied by its weight.
+fn mix_vectors(all: [f32], weights: [f32], size: u64) -> Vec<f32> {
+    let count = weights.len()
+    let out: Vec<f32> = Vec.with_capacity(size)
+    for d in 0..size {
+        if count == 4 {
+            // llama.cpp has an operation for this.
+            let sum = 0.0f32
+            for j in 0..count { sum = std.f32.fma(all[j * size + d], weights[j], sum) }
+            out.push(sum)
+        } else {
+            let sum = 0.0f64
+            for j in 0..count { sum += (all[j * size + d] * weights[j]).to_f64() }
+            out.push(sum.to_f32())
+        }
+    }
+    out
+}
+
+/// Before layer `l`: mixes what it and earlier layers read into `x`, and what attention's result is added to into `start`.
+fn Group.link(mut g: Group, file: [u8], w: Linked, links: Links, c: Config, l: u64) needs { bllama.backend.ComputeBackend } {
+    if l == 0 { g.past.truncate(0) }
+    g.start = g.x.clone()
+    if links.count == 0 { return }
+    g.past.push(g.x.clone())
+    let .Some(down) = w.down else { return }
+    let n = g.count
+    let normed = g.x.clone()
+    normalize_all(mut normed, file, .Some(Norm { weights: .None, bias: .None, centers: false, eps: c.eps }), c, c.dim)
+    let short = through(file, down, normed, n, links.hidden)
+    for v in mut short { v = bllama.backend.exact_gelu(v) }
+    let weights = through(file, w.up, short, n, 2 * links.count)
+    for i in 0..n {
+        let own = i * 2 * links.count
+        add_bias(mut weights.slice_mut(own, own + 2 * links.count), file, w.up_bias)
+        let all: Vec<f32> = Vec.with_capacity(links.count * c.dim)
+        for from in links.sources[l] { for v in g.past[from][i * c.dim..(i + 1) * c.dim] { all.push(v) } }
+        let (read, rest) = (mix_vectors(all, weights[own..own + links.count], c.dim), mix_vectors(all, weights[own + links.count..own + 2 * links.count], c.dim))
+        for d in 0..c.dim {
+            g.x[i * c.dim + d] = read[d]
+            g.start[i * c.dim + d] = rest[d]
+        }
+    }
+}
+
+/// After the queries, keys and values are there: adds each token's own `values` to its values, and gets `x` ready for attention's result.
+fn Group.add_values(mut g: Group, file: [u8], w: Linked, c: Config, values: [f32]) needs { bllama.backend.ComputeBackend } {
+    if w.gate is .Some(gate) {
+        let heads = g.v.len() / c.value_dim / g.count
+        let opens = through(file, gate, g.normed, g.count, heads)
+        for i in 0..g.v.len() { g.v[i] += values[i] * open_by(opens[i / c.value_dim]) }
+    }
+    for i in 0..g.x.len() { g.x[i] = g.start[i] * w.scales[0] }
+}
+
+/// Takes what looks like a token's own value out of what each of its heads found.
+fn Group.remove_own(mut g: Group, w: Layer, c: Config, removes: [f32], eps: f32) {
+    let size = c.value_dim
+    let sharing = w.heads / w.kv_heads
+    for i in 0..g.count {
+        for k in 0..w.kv_heads {
+            let own = g.v[(i * w.kv_heads + k) * size..(i * w.kv_heads + k + 1) * size].to_vec()
+            let sum = 0.0f64
+            for v in own { sum += (v * v).to_f64() }
+            scale(mut own, 1.0f32 / std.f32.max(std.f32.sqrt(sum.to_f32()), eps))
+            for h in k * sharing..(k + 1) * sharing {
+                let at = (i * w.heads + h) * size
+                let sum = 0.0f64
+                for d in 0..size { sum += (g.attn[at + d] * own[d]).to_f64() }
+                let by = sum.to_f32() * removes[h]
+                for d in 0..size { g.attn[at + d] -= own[d] * by }
+            }
+        }
+    }
+}
+
+/// Limite's `scale * sigmoid((x + shift) / temperature)` for logits. `cap` has these three numbers.
+fn cap_logits(mut x: [f32], cap: [f32; 3]) {
+    let (by, add) = (1.0f32 / cap[2], cap[1] / cap[2])
+    for v in mut x { v = open_by(if add == 0.0 { v * by } else { std.f32.fma(v, by, add) }) * cap[0] }
+}

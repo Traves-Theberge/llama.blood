@@ -38,6 +38,7 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
     let info = bllama.loader.open(file) catch {
         bllama.loader.LoadError.Invalid { status } => {
             seen.add("open: $status")
+            seen.add("unopened: ${gguf.get_str(file, "general.architecture") ?? ""}: $status")
             within(start, limit, "open")
             return
         },
@@ -104,6 +105,8 @@ fn any_settings(mut t: std.Tape) -> bllama.sampler.Settings {
 
 fn use_tokenizer(mut t: std.Tape, mut seen: Tally, file: Vec<u8>, limit: u64) -> std.Option<bllama.tokenizer.Tokenizer>
 needs { Meter, std.test.Asserts } {
+    // The table of all six bases has one size, whatever the file.
+    let limit = if gguf.get_str(file, "tokenizer.ggml.model") == .Some("hybriddna") { limit + 65536 } else { limit }
     let start = Meter.allocated()
     let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch {
         e => {
@@ -170,6 +173,7 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
     let model = bllama.model.Model.load(file, info) catch {
         e => {
             seen.add("model: $e")
+            seen.add("refused: ${gguf.get_str(file, "general.architecture") ?? ""}: $e")
             within(start, limit, "Model.load")
             return
         },
@@ -189,7 +193,7 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
             for _k in 0..1 + t.pick(ctx + 1) { text.push(if t.pick(16) == 15 { t.draw<u32>() } else { t.pick(model.config.vocab).to_u32() }) }
             let result = try {
                 let made = model.read(file, mut session, text)?
-                assert made.len() == text.len() * (if model.config.guesses { model.config.vocab } else { model.config.dim })
+                assert made.len() == text.len() * (if model.config.guesses { model.config.vocab } else { model.config.out_dim })
                 "ok"
             } catch { e => "$e" }
             seen.add("read: $result")
@@ -198,7 +202,7 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
             let result = try {
                 let judge = bllama.model.Judge.load(file, info, model.config)?
                 let states = model.states(file, mut session, [0], true)?
-                let _score = judge.score(file, model.config, bllama.model.average(states, model.config.dim))
+                let _score = judge.score(file, model.config, bllama.model.average(states, model.config.out_dim))
                 "ok"
             } catch { e => "$e" }
             seen.add("judge: $result")

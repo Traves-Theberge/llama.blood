@@ -1,0 +1,157 @@
+/// What layers of the later Gemmas read besides their vectors: a short vector for each layer, made from the token and its embedding.
+namespace bllama.model
+
+@derive(Copy)
+pub struct Extra {
+    /// The size of that vector.
+    pub size: u64,
+    /// Whether tokens have some of their own, which are added.
+    pub has_table: bool,
+    /// Whether llama.cpp leaves numbers as they are and changes what they are divided by. This rounds differently.
+    pub folds: bool,
+}
+
+/// For Gemma 4, only those of its models that are small have this.
+fn read_extra(file: [u8], k: Keys, arch: str, layers: u64) -> Option<Extra> fails { ModelError } {
+    // Gemma 3n's files don't say how large it is.
+    if arch == "gemma3n" { return .Some(Extra { size: 256, has_table: true, folds: false }) }
+    if arch != "gemma4" && arch != "gemma-embedding2" { return .None }
+    let .Some(size) = gguf.get_u32(file, k.name("embedding_length_per_layer_input")) else { fail .MissingKey }
+    if size == 0 && arch == "gemma4" { return .None }
+    let size = size.to_u64()
+    if size == 0 || size > MAX_SIZE / layers { fail .Unsupported }
+    .Some(Extra { size, has_table: arch == "gemma4", folds: arch == "gemma4" })
+}
+
+/// Where the parts of it that aren't different for each layer live.
+struct Extras {
+    extra: Extra,
+    /// Every layer's vector for each token, one after the other.
+    table: Option<bllama.weights.Matrix>,
+    project: bllama.weights.Matrix,
+    norm: Vec<f32>,
+}
+
+fn read_extras(file: [u8], info: gguf.Info, c: Config, e: Extra) -> Extras fails { ModelError } {
+    let all = e.size * c.layers
+    Extras {
+        extra: e,
+        table: if e.has_table { .Some(bllama.weights.matrix(file, info, "per_layer_token_embd.weight", all, c.vocab)?) } else { .None },
+        project: bllama.weights.matrix(file, info, "per_layer_model_proj.weight", c.dim, all)?,
+        norm: read_numbers(file, .Some(bllama.weights.norm(file, info, "per_layer_proj_norm.weight", e.size)?)),
+    }
+}
+
+/// How a layer reads it.
+struct Reading {
+    /// Where the layer's vector starts among those of all layers.
+    start: u64,
+    size: u64,
+    gate: bllama.weights.Matrix,
+    out: bllama.weights.Matrix,
+    norm: Norm,
+}
+
+fn read_reading(file: [u8], info: gguf.Info, c: Config, e: Extra, l: u64) -> Reading fails { ModelError } {
+    Reading {
+        start: l * e.size, size: e.size,
+        gate: bllama.weights.matrix(file, info, "blk.$l.inp_gate.weight", c.dim, e.size)?,
+        out: bllama.weights.matrix(file, info, "blk.$l.proj.weight", e.size, c.dim)?,
+        norm: read_norm(file, info, c, "blk.$l.post_norm", c.dim)?,
+    }
+}
+
+fn Reading.for_batch(r: Reading) -> Reading {
+    let r = r.clone()
+    r.gate.batched = true
+    r.out.batched = true
+    r
+}
+
+/// Makes the vectors of every layer from the embeddings, which are in `x`. If the batch has no `tokens`, the first of the vocabulary
+/// stands in for them.
+fn Group.read_extras(mut g: Group, file: [u8], e: Extras, c: Config, tokens: [u32], batched: bool) needs { bllama.backend.ComputeBackend } {
+    let all = e.extra.size * c.layers
+    let size = e.extra.size
+    resize(mut g.extras, g.count * all)
+    bllama.backend.ComputeBackend.matmul(mut g.extras, mut g.scratch, file, bllama.weights.Matrix { batched, ..e.project }, g.x, g.count)
+    let shrink = 1.0f32 / std.f32.sqrt(c.dim.to_f32())
+    let eps = if e.extra.folds { c.eps / (shrink * shrink) } else { c.eps }
+    if !e.extra.folds { scale(mut g.extras, shrink) }
+    let half = 1.0f32 / std.f32.sqrt(2.0)
+    let weights: Vec<u8> = Vec.with_capacity(size * 4)
+    for w in e.norm { weights.push_u32_le((if e.extra.folds { w * half } else { w }).to_bits()) }
+    for i in 0..g.count * c.layers { bllama.backend.normalize_in_place(mut g.extras.slice_mut(i * size, (i + 1) * size), weights, eps) }
+    let .Some(table) = e.table else { return }
+    let by = std.f32.sqrt(size.to_f32())
+    if e.extra.folds { by /= std.f32.sqrt(2.0) }
+    let row = zeros(all)
+    for i in 0..g.count {
+        let at = table.span.offset + (if tokens.is_empty() { 0u64 } else { tokens[g.first + i].to_u64() }) * table.stride
+        bllama.quant.decode_row(table.kind, file[at..at + table.stride], mut row)
+        for d in 0..all { g.extras[i * all + d] += row[d] * by }
+    }
+    if !e.extra.folds { scale(mut g.extras, half) }
+}
+
+/// What a layer makes of its vector and of `x`, in `projected`.
+fn Group.read_aside(
+    mut g: Group, file: [u8], r: Reading, c: Config,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let n = g.count
+    let all = g.extras.len() / n
+    resize(mut g.gate, n * r.size)
+    multiply(mut g.gate, mut g.scratch, r.gate, g.x, n)
+    bllama.backend.gelu(mut g.gate, c.gelu)
+    for i in 0..n { for d in 0..r.size { g.gate[i * r.size + d] *= g.extras[i * all + r.start + d] } }
+    multiply(mut g.projected, mut g.scratch, r.out, g.gate, n)
+    normalize_all(mut g.projected, file, .Some(r.norm), c, c.dim)
+}
+
+/// How experts work beside a network that every token goes through, with norms of their own.
+pub struct Aside {
+    /// What the router's input, once it is normalized without weights, is multiplied by.
+    sight: Vec<f32>,
+    /// For what the experts read, for what they say and for what the other network says.
+    norm: Norm,
+    result_norm: Norm,
+    network_norm: Norm,
+    /// What the results of each expert's gate, of what it lets through and of its last matrix are multiplied by, if anything.
+    scales: [Vec<f32>; 3],
+}
+
+fn read_aside(file: [u8], info: gguf.Info, c: Config, l: u64) -> Aside fails { ModelError } {
+    let joined = gguf.find_tensor(file, info, "blk.$l.ffn_gate_up_exps.weight").is_some()
+    // llama.cpp refuses these.
+    if joined && gguf.find_tensor(file, info, "blk.$l.ffn_up_exps.scale").is_some() { fail .Unsupported }
+    let both = "blk.$l.ffn_gate_up_exps.scale"
+    let sight = read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$l.ffn_gate_inp.scale", c.dim)?))
+    Aside {
+        sight,
+        norm: read_norm(file, info, c, "blk.$l.pre_ffw_norm_2", c.dim)?,
+        result_norm: read_norm(file, info, c, "blk.$l.post_ffw_norm_2", c.dim)?,
+        network_norm: read_norm(file, info, c, "blk.$l.post_ffw_norm_1", c.dim)?,
+        scales: [
+            read_numbers(file, bllama.weights.optional(file, info, if joined { both } else { "blk.$l.ffn_gate_exps.scale" }, c.experts)?),
+            read_numbers(file, bllama.weights.optional(file, info, if joined { both } else { "blk.$l.ffn_up_exps.scale" }, c.experts)?),
+            read_numbers(file, bllama.weights.optional(file, info, "blk.$l.ffn_down_exps.scale", c.experts)?),
+        ],
+    }
+}
+
+fn Aside.factors(a: Aside, x: u64) -> [f32; 3] {
+    let out = [1.0f32; 3]
+    for i in 0..3u64 { if !a.scales[i].is_empty() { out[i] = a.scales[i][x] } }
+    out
+}
+
+/// What the router reads.
+fn Group.see_apart(g: Group, file: [u8], a: Aside, c: Config) -> Vec<f32> {
+    let seen = g.x.clone()
+    let plain = Norm { weights: .None, bias: .None, centers: false, eps: c.eps }
+    normalize_all(mut seen, file, .Some(plain), c, c.dim)
+    let shrink = 1.0f32 / std.f32.sqrt(c.dim.to_f32())
+    for i in 0..seen.len() { seen[i] = seen[i] * shrink * a.sight[i % c.dim] }
+    seen
+}

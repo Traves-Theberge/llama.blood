@@ -9,7 +9,7 @@ pub fn Model.states(m: Model, file: [u8], mut s: Session, tokens: [u32], all: bo
 needs { bllama.backend.ComputeBackend } fails { ModelError } {
     if m.config.sees_all { s.clear() }
     m.check(s, tokens)?
-    let dim = m.config.dim
+    let dim = m.config.out_dim
     let out: Vec<f32> = Vec.with_capacity(if all { tokens.len() * dim } else { dim })
     let start: u64 = 0
     while start < tokens.len() {
@@ -19,7 +19,8 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         for g in mut s.groups {
             if !all && start + g.first + g.count < tokens.len() { continue }
             g.norm(file, m.output_norm, m.config)
-            for i in (if all { 0u64 } else { g.count - 1 })..g.count { for v in g.normed[i * dim..(i + 1) * dim] { out.push(v) } }
+            let states = if m.config.guesses || m.output.span.len == 0 { g.normed.clone() } else { times(file, m.output, g.normed, g.count, tokens.len() > 1) }
+            for i in (if all { 0u64 } else { g.count - 1 })..g.count { for v in states[i * dim..(i + 1) * dim] { out.push(v) } }
         }
         start = end
     }
@@ -82,7 +83,7 @@ pub fn Judge.load(file: [u8], info: gguf.Info, c: Config) -> Judge fails { Model
     j.softens = arch == "qwen3"
     if gguf.find_tensor(file, info, "cls.output.weight") is .Some(t) {
         if t.dims[1] > MAX_SIZE { fail .BadShape }
-        j.head = .Some(bllama.weights.matrix(file, info, "cls.output.weight", c.dim, t.dims[1])?)
+        j.head = .Some(bllama.weights.matrix(file, info, "cls.output.weight", c.out_dim, t.dims[1])?)
         if !c.guesses { j.head_bias = bllama.weights.optional(file, info, "cls.output.bias", t.dims[1])? }
     }
     if c.guesses { return j }
@@ -95,8 +96,8 @@ pub fn Judge.load(file: [u8], info: gguf.Info, c: Config) -> Judge fails { Model
     }
     if gguf.find_tensor(file, info, "cls.weight") is .Some(t) {
         let rows = t.dims[1]
-        if rows != c.dim && (rows != 1 || j.head.is_some()) { fail .BadShape }
-        j.first = .Some(bllama.weights.matrix(file, info, "cls.weight", c.dim, rows)?)
+        if rows != c.out_dim && (rows != 1 || j.head.is_some()) { fail .BadShape }
+        j.first = .Some(bllama.weights.matrix(file, info, "cls.weight", c.out_dim, rows)?)
         j.first_bias = bllama.weights.optional(file, info, "cls.bias", rows)?
         // llama.cpp doesn't use its bias.
         if gguf.find_tensor(file, info, "cls.norm.weight").is_some() { j.norm = .Some(Norm { weights: .Some(bllama.weights.norm(file, info, "cls.norm.weight", rows)?), bias: .None, centers: c.centers, eps: c.eps }) }
@@ -105,17 +106,17 @@ pub fn Judge.load(file: [u8], info: gguf.Info, c: Config) -> Judge fails { Model
 }
 
 /// `m` times `count` vectors.
-fn times(file: [u8], m: bllama.weights.Matrix, x: [f32], count: u64) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+fn times(file: [u8], m: bllama.weights.Matrix, x: [f32], count: u64, batched: bool) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
     let out = zeros(m.span.len / m.stride * count)
     let scratch: Vec<bllama.quant.Activations> = []
-    bllama.backend.ComputeBackend.matmul(mut out, mut scratch, file, bllama.weights.Matrix { batched: count > 1, ..m }, x, count)
+    bllama.backend.ComputeBackend.matmul(mut out, mut scratch, file, bllama.weights.Matrix { batched, ..m }, x, count)
     out
 }
 
 pub fn Judge.score(j: Judge, file: [u8], c: Config, state: [f32]) -> f32 needs { bllama.backend.ComputeBackend } {
     let scores = state.to_vec()
     if j.first is .Some(first) {
-        scores = times(file, first, scores, 1)
+        scores = times(file, first, scores, 1, false)
         add_bias(mut scores, file, j.first_bias)
         match j.bend {
             .Tanh => for v in mut scores { v = bllama.mathf.tanh(v) },
@@ -129,7 +130,7 @@ pub fn Judge.score(j: Judge, file: [u8], c: Config, state: [f32]) -> f32 needs {
         normalize_all(mut scores, file, j.norm, c, len)
     }
     if j.head is .Some(head) {
-        scores = times(file, head, scores, 1)
+        scores = times(file, head, scores, 1, false)
         add_bias(mut scores, file, j.head_bias)
     }
     if j.softens { bllama.backend.softmax(mut scores, false) }
@@ -168,8 +169,8 @@ pub fn Refiner.load(file: [u8], info: gguf.Info, c: Config) -> Refiner fails { M
 
 /// What `r` makes of each of some vectors.
 pub fn Refiner.refine(r: Refiner, file: [u8], c: Config, vectors: [f32]) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
-    let count = vectors.len() / c.dim
+    let count = vectors.len() / c.out_dim
     let out = vectors.to_vec()
-    for m in r.steps { out = times(file, m, out, count) }
+    for m in r.steps { out = times(file, m, out, count, count > 1) }
     out
 }

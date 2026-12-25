@@ -10,6 +10,7 @@ whose ggml quantizes the weights.
 from __future__ import annotations
 
 import ctypes
+import itertools
 import random
 import sys
 from pathlib import Path
@@ -25,6 +26,9 @@ SWA = {"attention.sliding_window": 7}
 SEES_BOTH = {"attention.causal": False}
 SUMS = {"kv": 4, "centers": True, "norm_bias": True, "embedding_norm": True, "kinds": 2, "pre": [], "post": ["attn_output_norm", "layer_output_norm"], "norms": False,
         "bools": SEES_BOTH}
+MUSE = {"head_dim": 16, "qk_norm": True, "doors": True, "own_output": True}
+GEMMA4 = {"arch": "gemma4", "head_dim": 16, "window_dim": 12, "post": True, "qk_norm": True, "factors": {"rope_freqs": (1.0, 9.0)},
+          "ints": {"attention.sliding_window": 7}, "floats": {"rope.freq_base": 1000000.0, "rope.freq_base_swa": 10000.0, "final_logit_softcapping": 3.0}}
 MODELS: dict[str, dict] = {
     "llama-bias": {"arch": "llama", "bias": "qkvogud"},
     "llama-headdim": {"arch": "llama", "head_dim": 16, "hidden": 77, "own_output": True},
@@ -48,6 +52,28 @@ MODELS: dict[str, dict] = {
                "floats": {"attn_logit_softcapping": 5.0, "final_logit_softcapping": 3.0}},
     "gemma3": {"arch": "gemma3", "head_dim": 16, "kv": 1, "post": True, "qk_norm": True, "layers": 7, "ints": SWA,
                "floats": {"rope.freq_base": 1000000.0, "rope.scaling.factor": 8.0}, "strs": {"rope.scaling.type": "linear"}},
+    # Heads of the layers with a window have another size, and the last layers use the keys and values of earlier ones.
+    "gemma4": {**GEMMA4, "layers": 7, "windows": [True, True, True, False, True, False, True], "lends": 3, "reads": 20, "tail": True},
+    "gemma4-plain": {**GEMMA4, "layers": 4, "windows": [True, False, True, False], "own_output": True, "skips": ["attn_v"]},
+    "gemma4-varied": {**GEMMA4, "windows": [True, False, True], "sizes": [(4, 2, 80), (4, 1, 96), (2, 2, 112)], "fused": True, "tail": True},
+    "gemma4-moe": {**GEMMA4, "windows": [True, False, True], "experts": (8, 3), "aside": True, "beside_all": True, "lead": 1, "scales": True, "tail": True,
+                   "ints": {**GEMMA4["ints"], "expert_feed_forward_length": 36}},
+    "gemma4-joined": {**GEMMA4, "windows": [True, False, False], "experts": (8, 3), "aside": True, "beside_all": True, "joined": True, "reads": 20, "lends": 1,
+                      "ints": {**GEMMA4["ints"], "expert_feed_forward_length": 36}},
+    "gemma3n": {"arch": "gemma3n", "head_dim": 16, "kv": 1, "post": True, "qk_norm": True, "layers": 22, "reads": 256, "braids": True, "vocab": 300, "ints": SWA,
+                "floats": {"rope.freq_base": 1000000.0}},
+    "gemma3n-short": {"arch": "gemma3n", "post": True, "qk_norm": True, "reads": 256, "braids": True, "own_output": True, "ints": SWA},
+    "muse-glimmer": {**MUSE, "arch": "muse-glimmer", "layers": 5, "post": True, "ints": SWA, "floats": {"logit_scale": 0.7, "rope.freq_base_swa": 5000.0}},
+    "muse-spark": {**MUSE, "arch": "muse-spark", "kv": 1, "windows": [True, False, True], "pre": ["attn_norm", "ffn_norm"], "post": ["post_ffw_norm"], "experts": (8, 3), "narrow": 32, "leaning": ".bias",
+                   "bent": True, "ints": {**SWA, "expert_feed_forward_length": 40, "moe_latent_size": 32, "expert_gating_func": 2}, "bools": {"expert_weights_norm": True},
+                   "floats": {"logit_scale": 0.7, "rope.freq_base_swa": 5000.0, "post_norm_epsilon": 1e-5, "final_logit_softcapping": 9.0, "expert_weights_scale": 1.5}},
+    "ricursive": {"arch": "ricursive", "head_dim": 16, "qk_norm": True, "post": True, "doors": True, "lerps": True, "layers": 6, "ints": SWA, "floats": {"embedding_scale": 5.0, "swiglu_clamp": 0.4}},
+    "ricursive-plain": {"arch": "ricursive", "qk_norm": True, "post": True, "own_output": True, "windows": [False, True, True], "ints": SWA, "lists": {"swiglu_clamp": [0.0, 0.5, 0.0]}},
+    "beam": {"arch": "beam", "head_dim": 16, "qk_norm": True, "post": True, "doors": True, "door_bias": True, "windows": [True, False, True, False], "layers": 4, "experts": (8, 3), "lead": 1, "leaning": ".bias",
+             "ints": {**SWA, "expert_feed_forward_length": 40, "leading_dense_block_count": 1, "attention.temperature_length": 20}, "bools": {"expert_weights_norm": True},
+             "floats": {"expert_weights_scale": 1.3, "final_logit_softcapping": 9.0, "attention.temperature_scale": 0.3}},
+    "domynedge": {"arch": "domynedge", "head_dim": 16, "window_dim": 20, "window_turned": 12, "qk_norm": "keys", "post": True, "layers": 4, "windows": [True, False, True, False], "ints": SWA,
+                  "lists": {"attention.rope_pattern": [True, True, False, True]}},
     "gemma3-plain": {"arch": "gemma3", "head_dim": 16, "kv": 1, "post": True, "qk_norm": True},
     "phi3": {"arch": "phi3", "kv": 4, "fused": True, "own_output": True},
     "phi3-short": {"arch": "phi3", "kv": 4, "fused": True, "own_output": True,
@@ -294,6 +320,8 @@ MODELS: dict[str, dict] = {
     "modern-bert-rank": {"arch": "modern-bert", "centers": True, "fused": True, "kv": 4, "merged": True, "embedding_norm": True, "bools": SEES_BOTH, "strs": {"hidden_activation": "silu"},
                          "judge": ("cls.weight", "cls.norm.weight", "cls.output.weight", "cls.output.bias"), "ints": {"pooling_type": 4}},
     "eurobert": {"arch": "eurobert", "bools": SEES_BOTH, "ints": {"pooling_type": 3}},
+    "gemma-embedding2": {"arch": "gemma-embedding2", "head_dim": 16, "window_dim": 12, "kv": 1, "post": True, "qk_norm": True, "layers": 7, "reads": 20, "tail": True, "makes": 32,
+                         "ints": {"attention.sliding_window": 8, "pooling_type": 1}, "floats": {"rope.freq_base": 1000000.0}, "bools": SEES_BOTH},
     "gemma-embedding": {"arch": "gemma-embedding", "head_dim": 16, "kv": 1, "post": True, "qk_norm": True, "layers": 7, "ints": {"attention.sliding_window": 8, "pooling_type": 1},
                         "floats": {"rope.freq_base": 1000000.0}, "refines": 72},
     # Models that read pictures too. "lists" say which parts of a head turn by a token's place in one.
@@ -315,6 +343,21 @@ MODELS: dict[str, dict] = {
                       "lists": {"rope.dimension_sections": [4, 2, 2, 0], "attention.recurrent_layers": [False, True, True, False]}},
     "qwen35moe": {"arch": "qwen35moe", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "experts": (8, 3), "shared": 48, "deltas": (4, 16, 8, 8), "lists": {"rope.dimension_sections": [3, 2, 2, 0]},
                   "ints": {"expert_feed_forward_length": 40, "expert_shared_feed_forward_length": 48, "full_attention_interval": 2}},
+    "clover": {"arch": "clover_moe", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "experts": (8, 3), "shared": 48, "deltas": (4, 16, 4, 2), "joined": True,
+               "ints": {"expert_feed_forward_length": 40, "expert_shared_feed_forward_length": 48, "expert_shared_count": 1, "full_attention_interval": 2}},
+    "clover-alone": {"arch": "clover_moe", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "experts": (8, 3), "deltas": (3, 12, 6, 3), "own_output": True,
+                     "ints": {"expert_feed_forward_length": 40, "expert_shared_count": 0}, "lists": {"attention.recurrent_layers": [False, True, True]}},
+    "hrm-text": {"arch": "hrm_text", "layers": 16, "blocks": 4, "pre": [], "norms": False, "doors": True, "own_output": True, "floats": {"embedding_scale": 6.9},
+                 "ints": {"hrm.layers_per_stack": 2, "hrm.h_cycles": 2, "hrm.l_cycles": 3}},
+    "hrm-text-wide": {"arch": "hrm_text", "layers": 6, "blocks": 2, "pre": [], "norms": False, "doors": True, "fused": True, "head_dim": 16,
+                      "ints": {"hrm.layers_per_stack": 1, "hrm.h_cycles": 3, "hrm.l_cycles": 1}, "bools": {"hrm.prefix_lm": True}},
+    "limite": {"arch": "limite", "layers": 5, "pre": [], "norms": False, "linked": (4, 20), "own_output": True, "head_dim": 16,
+               "ints": {"attention.sliding_window": 7, "mudd.tap_count": 4, "mudd.feed_forward_length": 20}, "floats": {"attention.scale": 3.0, "attention.xsa_epsilon": 1e-6},
+               "lists": {"mudd.tap_indices": [-1, -1, -1, -1, 0, 1, 1, 0, 2, 0, 1, 1, -1, 0, 0, 0, 0, 1, 3, 4], "final_logit_sigmoid_capping": [30.0, 0.5, 4.0]}},
+    "limite-three": {"arch": "limite", "pre": [], "norms": False, "linked": (3, 12), "fused": True, "kv": 4,
+                     "ints": {"attention.sliding_window": 9, "attention.sliding_window_pattern": 2, "mudd.tap_count": 3, "mudd.feed_forward_length": 12}, "floats": {"attention.scale": 1.5},
+                     "lists": {"mudd.tap_indices": [0, 0, 0, 0, 1, 0, 2, 1, 0], "final_logit_sigmoid_capping": [20.0, 0.0, 3.0]}},
+    "limite-plain": {"arch": "limite", "pre": [], "norms": False, "linked": (0, 0), "bare": True, "ints": {"attention.sliding_window": 5}, "floats": {"attention.scale": 2.0}},
     "qwen35-q8": {"arch": "qwen35", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "dim": 64, "hidden": 96, "deltas": (4, 32, 4, 2), "lists": {"rope.dimension_sections": [3, 2, 2, 0]},
                   "ints": {"full_attention_interval": 2}, "kind": GGMLQuantizationType.Q8_0},
     "kimi-linear": {"arch": "kimi-linear", "kv": 1, "head_dim": 24, "turned": 8, "absorbed": True, "experts": (8, 3), "lead": 1, "leaning": ".bias", "squeeze": (0, 32, 16), "kda": (4, 16), "own_output": True, "shared": 40,
@@ -404,6 +447,10 @@ MODELS: dict[str, dict] = {
                      "qk_norm": True, "apart": True, "vocab": 1500, "words": "plamo2"},
     "words-plamo3": {"arch": "plamo3", "fused": True, "merged": True, "post": True, "post_end": "", "qk_norm": True, "vocab": 1500, "words": "plamo3"},
     "words-rwkv": {"arch": "llama", "vocab": 1500, "words": "rwkv"},
+    **{f"words-{kind}": {"arch": "llama", "vocab": 1500, "words": kind} for kind in (
+        "gemma4", "sarvam-moe", "domyn-small", "mmbert", "whitespace", "whitespace-lower", "soprano", "kimi-k2", "nemotron-3.5-embed", "first",
+        "gpt-oss")},
+    "words-hybriddna": {"arch": "llama", "vocab": 6500, "words": "hybriddna"},
     "granite-hybrid-plain": {"arch": "granitehybrid", "scan": (4, 96, 16, 8, 2), "sizes": [(4, 2, 80), (4, 0, 80), (4, 0, 80)]},
     "grovemoe": {"arch": "grovemoe", "head_dim": 16, "qk_norm": True, "experts": (12, 3), "helpers": (4, 24),
                  "ints": {"expert_feed_forward_length": 36, "expert_chunk_feed_forward_length": 24, "experts_per_group": 3}, "floats": {"expert_group_scale": 0.05}},
@@ -470,6 +517,60 @@ def make_words(kind: str, count: int) -> tuple[list[bytes], list[float], list[in
     # Many have the same score, so that it matters which of two equal ways wins.
     scores = [0.0 if t == 6 else -rng.randint(1, 40) / 4 if rng.random() < 0.7 else -rng.random() * 12 for t in types]
     return [t.encode() for t in texts], scores, types
+
+
+def make_pairs(kind: str, count: int) -> tuple[list[bytes], list[int], list[str]]:
+    """A random vocabulary that joins pairs of tokens: texts, types and merges."""
+    rng = random.Random(count + len(kind))
+    by_bytes = kind not in ("gemma4", "sarvam-moe", "domyn-small", "mmbert", "whitespace", "whitespace-lower", "soprano")
+    escapes = kind in ("gemma4", "sarvam-moe", "domyn-small", "mmbert")
+    common = "abehtinouprsdl  \n\n01239.,'<|>[]_-\u00e9\u3042\u65e5\u672c\u4f60\u597d\U0001f600\u0301\u200c\u2581ABOTSH\r\t"
+    plain = {b: chr(b) for b in [*range(0x21, 0x7F), *range(0xA1, 0xAD), *range(0xAE, 0x100)]}
+    spelled = {b: plain.get(b) or chr(256 + sorted(set(range(256)) - set(plain)).index(b)) for b in range(256)}
+
+    def spell(text: str) -> str:
+        return "".join(spelled[b] for b in text.encode()) if by_bytes else text.replace(" ", "\u2581") if escapes else text
+
+    texts = ["<unk>", "<s>", "<|im_end|>", "<pad>", "</s>", "<mask>"]
+    types = [2, 3, 3, 3, 3, 4]
+    if kind == "gpt-oss":
+        texts += ["<|end|>", "<|return|>", "<|call|>", "<|start|>", "<|channel|>", "<|message|>", "<|constrain|>"]
+        types += [3] * 7
+    if kind == "gemma4":
+        texts += ["<|tool_response>", "<eos>", "<turn|>"]
+        types += [3] * 3
+    if by_bytes:
+        texts += [spelled[b] for b in range(256)]
+        types += [1] * 256
+    else:
+        # Some vocabularies lack tokens for a few bytes.
+        texts += [f"<0x{b:02X}>" for b in range(256) if kind == "gemma4" or b % 11]
+        types += [6] * (len(texts) - len(types))
+        texts += [t for t in dict.fromkeys(spell(c) for c in common) if t not in texts]
+        types += [1] * (len(texts) - len(types))
+    if kind == "hybriddna":
+        texts += ["<dna>", "</dna>", "<oov>"] + ["".join(p) + "\ue000" for p in itertools.product("ACGT", repeat=6)]
+        texts += ["".join(p) + "N" * (6 - n) + "\ue000" for n in range(1, 6) for p in itertools.product("ACGT", repeat=n)]
+        types += [1] * (len(texts) - len(types))
+    parts = [spell(c) for c in common] if not by_bytes else [spelled[b] for c in common for b in c.encode()]
+    known, merges = set(texts), []
+    for whole in ("\n\n", "\n\n\n") if escapes else ():
+        texts.append(whole)
+        types.append(1)
+        known.add(whole)
+    while len(texts) < count:
+        # One without line ends inside, as those never meet anything else.
+        a, b = rng.choice(parts), rng.choice(parts)
+        if a + b in known or len(a + b) > 12 or "\n" in a + b or " " in a + b and (len(a) == len(b) == 1 or a.startswith(" ") or b.startswith(" ")):
+            continue
+        known.add(a + b)
+        parts.append(a + b)
+        texts.append(a + b)
+        types.append(1)
+        merges.append(f"{a} {b}")
+    order = list(range(len(merges)))
+    rng.shuffle(order)
+    return [t.encode() for t in texts], types, [merges[i] for i in order]
 
 
 def add_echo(m: dict, i: int, b: str, tensor, norm, plain, rng) -> None:
@@ -647,6 +748,16 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     elif hd * heads != dim and heads:
         w.add_key_length(hd)
         w.add_value_length(vd)
+    if "window_dim" in m:
+        w.add_uint32(f"{m['arch']}.attention.key_length_swa", m["window_dim"])
+        w.add_uint32(f"{m['arch']}.attention.value_length_swa", m["window_dim"])
+        w.add_uint32(f"{m['arch']}.rope.dimension_count_swa", m.get("window_turned", m["window_dim"]))
+    if "window_dim" in m and m["arch"].startswith("gemma"):
+        w.add_uint32(f"{m['arch']}.embedding_length_per_layer_input", m.get("reads", 0))
+    if m.get("lends"):
+        w.add_uint32(f"{m['arch']}.attention.shared_kv_layers", m["lends"])
+    if "makes" in m:
+        w.add_uint32(f"{m['arch']}.embedding_length_out", m["makes"])
     if hd * heads != dim and heads or m.get("turned"):
         w.add_rope_dimension_count(m.get("turned", hd))
     for key, value in m["floats"].items():
@@ -674,7 +785,27 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
 
     # These replace the last tokens. A Phi-3 file must have the first.
     keep = words - len(SPECIAL)
-    if m.get("words"):
+    if m.get("words") in ("plamo2", "plamo3", "rwkv", None):
+        pairs = None
+    else:
+        pairs = make_pairs(m["words"], words)
+    if pairs:
+        kind = m["words"]
+        texts, types, merges = pairs
+        w.add_tokenizer_model({"gemma4": "gemma4", "hybriddna": "hybriddna", "whitespace-lower": "whitespace"}.get(kind, "gpt2"))
+        w.add_tokenizer_pre({"hybriddna": "qwen2", "whitespace-lower": "gpt-2", "first": "gpt-2", "gpt-oss": "gpt-4o"}.get(kind, kind))
+        w.add_token_list(texts)
+        w.add_token_types(types)
+        if kind != "kimi-k2":
+            w.add_token_merges(merges)
+        w.add_unk_token_id(0)
+        w.add_bos_token_id(1)
+        w.add_eos_token_id(2)
+        if kind == "hybriddna":
+            w.add_bool("tokenizer.ggml.dna_auto_tags", True)
+        if kind == "first":
+            w.add_string("tokenizer.ggml.metaspace.prepend_scheme", "first")
+    elif m.get("words"):
         w.add_tokenizer_model(m["words"])
         texts, scores, types = make_words(m["words"], words)
         w.add_token_list(texts)
@@ -708,8 +839,23 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     inner, kv_dim = heads * hd, kv * hd
     if m.get("embedding", True):
         tensor("token_embd.weight", words, dim)
+    if "linked" in m:
+        tensor("value_embd.weight", words, kv_dim)
+    if m.get("blocks"):
+        tensor("hrm.z_l_init", dim)
     if m.get("own_output"):
         tensor("output.weight", words, dim)
+    if "makes" in m:
+        tensor("output.weight", m["makes"], dim, scale=dim**-0.5)
+    if m.get("braids"):
+        for key in ("altup_proj", "altup_unembd_proj"):
+            tensor(f"{key}.weight", 3, dim, dim, scale=dim**-0.5)
+    if m.get("reads"):
+        size = m["reads"]
+        if "makes" not in m:
+            tensor("per_layer_token_embd.weight", words, size * m["layers"], scale=0.3)
+        tensor("per_layer_model_proj.weight", size * m["layers"], dim, scale=dim**-0.5)
+        norm("per_layer_proj_norm", size)
     if m.get("output_bias"):
         tensor("output.bias", VOCAB, scale=0.3)
     if m.get("positions"):
@@ -736,7 +882,7 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     for key, (low, high) in m.get("factors", {}).items():
         w.add_tensor(f"{key}.weight", np.linspace(low, high, m.get("turned", hd) // 2, dtype=np.float32))
     s = dim**-0.5
-    for i in range(m["layers"] + extra):
+    for i in range(m.get("blocks", m["layers"]) + extra):
         b = f"blk.{i}."
         if m.get("echo"):
             add_echo(m, i, b, tensor, norm, lambda key, values: w.add_tensor(key, values.astype(np.float32)), rng)
@@ -746,6 +892,11 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         strong = 40 if m.get("strong") else 1
         if sizes:
             heads, kv, hidden = sizes[i]
+            inner, kv_dim = heads * hd, kv * hd
+        if "window_dim" in m:
+            # EmbeddingGemma 2 has a window in all but every sixth layer.
+            near = m["windows"][i] if "windows" in m else (i + 1) % 6 != 0
+            hd = vd = m["window_dim"] if near else m["head_dim"]
             inner, kv_dim = heads * hd, kv * hd
         if m.get("kda") and i < m["layers"] and not kv:
             add_kda(m, b, tensor, norm, lambda key, values: w.add_tensor(key, values.astype(np.float32)), rng)
@@ -816,7 +967,7 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             norm(f"{b}attn_sub_norm", inner)
             norm(f"{b}ffn_sub_norm", hidden)
         if m.get("qk_norm") and kv:
-            for key, count in (("attn_q_norm", heads), ("attn_k_norm", kv)):
+            for key, count in (("attn_q_norm", heads), ("attn_k_norm", kv))[m["qk_norm"] == "keys":]:
                 norm(f"{b}{key}", *((count, hd) if m.get("apart") else (count * hd,) if m.get("whole") else (hd,)))
                 if m.get("apart_bias"):
                     tensor(f"{b}{key}.bias", count, hd, scale=0.1)
@@ -841,8 +992,10 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             tensor(f"{b}attn_qkv.weight", inner + kv_dim + kv * vd, dim, scale=s)
         else:
             tensor(f"{b}attn_q.weight", inner * (2 if m.get("deltas") else 1), dim, scale=s)
-            tensor(f"{b}attn_k.weight", kv_dim, dim, scale=s)
-            tensor(f"{b}attn_v.weight", kv * vd, dim, scale=s)
+            if not m["layers"] - m.get("lends", 0) <= i < m["layers"] or m.get("braids"):
+                tensor(f"{b}attn_k.weight", kv_dim, dim, scale=s)
+                if "attn_v" not in m.get("skips", ()):
+                    tensor(f"{b}attn_v.weight", kv * vd, dim, scale=s)
         if m.get("sees_pictures"):
             tensor(f"{b}vis_attn_qkv.weight", inner + 2 * kv_dim, dim, scale=s)
             tensor(f"{b}vis_attn_output.weight", dim, inner, scale=s)
@@ -851,7 +1004,7 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             tensor(f"{b}vis_down.weight", dim, hidden, scale=s)
         if hidden and m.get("merged", m["arch"] == "phi3"):
             tensor(f"{b}ffn_up.weight", hidden * 2, dim, scale=s)
-        elif hidden and (not mixed or m.get("beside") or m.get("keeps")):
+        elif hidden and (not mixed or m.get("beside") or m.get("keeps") or m.get("beside_all")):
             # The network beside Arctic's experts is as wide as the vectors.
             wide = dim if m.get("beside") else hidden
             if m.get("gate", True):
@@ -862,11 +1015,56 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         if m.get("doors"):
             if kv or not (m.get("kda") or m.get("short")):
                 tensor(f"{b}attn_gate.weight", heads if m["doors"] == "heads" else inner, dim, scale=s)
+        if "linked" in m:
+            taps, short = m["linked"]
+            if not m.get("bare"):
+                tensor(f"{b}attn_gate.weight", heads, dim, scale=s)
+                tensor(f"{b}attn_ve_gate.weight", kv, dim, scale=s)
+                tensor(f"{b}attn_xsa_alpha.weight", heads)
+            tensor(f"{b}attn_resid_scale.weight", 1, scale=0.2, offset=0.9)
+            tensor(f"{b}ffn_resid_scale.weight", 1, scale=0.2, offset=0.9)
+            if taps and m["lists"]["mudd.tap_indices"][i * taps] >= 0:
+                tensor(f"{b}mudd_down.weight", short, dim, scale=s)
+                tensor(f"{b}mudd_up.weight", 2 * taps, short, scale=short**-0.5)
+                tensor(f"{b}mudd_up.bias", 2 * taps, scale=0.5)
         if m.get("starts"):
             tensor(f"{b}attn_q_norm.weight", heads, 1, scale=0.2, offset=1.0)
             tensor(f"{b}layer_output_scale.weight", 1, scale=0.3)
         if m.get("sinks") == "only":
             tensor(f"{b}attn_sinks.weight", heads)
+        if m.get("reads"):
+            tensor(f"{b}inp_gate.weight", m["reads"], dim, scale=s)
+            tensor(f"{b}proj.weight", dim, m["reads"], scale=s)
+            norm(f"{b}post_norm", dim)
+        if m.get("braids"):
+            tensor(f"{b}altup_router.weight", 4, dim, scale=dim**0.5)
+            norm(f"{b}altup_router_norm", dim)
+            tensor(f"{b}altup_predict_coef.weight", 16, 4, scale=0.3)
+            tensor(f"{b}altup_correct_coef.weight", 4, 4, scale=0.5)
+            norm(f"{b}altup_correct_scale", dim)
+            tensor(f"{b}laurel_l.weight", 64, dim, scale=s)
+            tensor(f"{b}laurel_r.weight", dim, 64, scale=0.125)
+            norm(f"{b}laurel_post_norm", dim)
+        if m.get("bent"):
+            for key in ("attn", "ffn"):
+                norm(f"{b}{key}_resid_alpha", dim)
+                tensor(f"{b}{key}_resid_beta.weight", dim, scale=0.2, offset=0.5)
+            norm(f"{b}ffn_pre_exp_norm", reads)
+            norm(f"{b}ffn_post_exp_norm", reads)
+        if m.get("lerps"):
+            tensor(f"{b}attn_vres_lambda.weight", 1)
+        if m.get("door_bias"):
+            tensor(f"{b}attn_gate.bias", heads, scale=0.5)
+        if m.get("tail"):
+            tensor(f"{b}layer_output_scale.weight", 1, scale=0.2, offset=0.8)
+        if mixed and m.get("aside"):
+            # Its input is divided by the root of its size.
+            tensor(f"{b}ffn_gate_inp.scale", dim, scale=2.0, offset=6.0)
+            for key in ("pre_ffw_norm_2", "post_ffw_norm_1", "post_ffw_norm_2"):
+                norm(f"{b}{key}", dim)
+            if m.get("scales"):
+                for key in ("gate", "up", "down"):
+                    tensor(f"{b}ffn_{key}_exps.scale", experts, scale=0.3, offset=1.0)
         if mixed:
             tensor(f"{b}ffn_gate_inp.weight", experts, dim, scale=s)
             if m.get("joined"):
@@ -892,11 +1090,11 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
                 tensor(f"{b}ffn_down_exps.bias", experts, dim, scale=0.3)
             if "leaning" in m:
                 tensor(f"{b}exp_probs_b{m['leaning']}", experts, scale=0.1)
-        if hidden and (not mixed or m.get("beside") or m.get("keeps")):
+        if hidden and (not mixed or m.get("beside") or m.get("keeps") or m.get("beside_all")):
             tensor(f"{b}ffn_down.weight", dim, dim if m.get("beside") else hidden, scale=s)
         if mixed and m.get("shared"):
             size = m["shared"]
-            if m["arch"] in ("qwen2moe", "qwen3next", "qwen35moe"):
+            if m["arch"] in ("qwen2moe", "qwen3next", "qwen35moe", "clover_moe"):
                 tensor(f"{b}ffn_gate_inp_shexp.weight", 1, dim, scale=s)
             if not m.get("shared_joined") and m.get("gate", True):
                 tensor(f"{b}ffn_gate_shexp.weight", size, dim, scale=s)

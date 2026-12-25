@@ -15,6 +15,8 @@ pub enum Rule {
     Llama3(Style),
     /// Numbers in groups of three digits from the right.
     Digits,
+    /// Kimi K2's: Chinese characters apart from other letters.
+    Kimi,
     Pattern(bllama.regex.Regex),
 }
 
@@ -32,6 +34,7 @@ pub struct Style {
 pub fn rule(pattern: str) -> Option<Rule> {
     if pattern == GPT2 { return .Some(.Gpt2) }
     if pattern == "\\p{AFMoE_digits}" || pattern == "\\d{1,3}(?=(?:\\d{3})*\\b)" { return .Some(.Digits) }
+    if pattern == "\\p{Han}+" { return .Some(.Kimi) }
     if pattern.starts_with(CONTRACTIONS) && pattern.ends_with(LINES) {
         let middle: view str = pattern[CONTRACTIONS.len()..pattern.len() - LINES.len()]
         if middle == "\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+" { return .Some(.Llama3(Style { max_digits: 3, marks: false, joiners: false })) }
@@ -106,6 +109,10 @@ pub fn split(rules: [Rule], text: str) -> Vec<u64> {
                     next.push(pos)
                 },
                 .Digits => split_digits(c, start, mut next),
+                .Kimi => while pos < end {
+                    pos = next_kimi(c, pos)
+                    next.push(pos)
+                },
                 .Pattern(x) => x.split(seen, start, end, mut next),
             }
             start = end
@@ -196,6 +203,11 @@ fn next_llama3(c: Chars, pos: u64, style: Style) -> u64 {
         while is_line_end(c.code_at(end)) { end += 1 }
         return end
     }
+    lines(c, pos)
+}
+
+/// End of the white space at `pos`: after its last line end if it has one.
+fn lines(c: Chars, pos: u64) -> u64 {
     let end = run(c, pos, bllama.unicode.SPACE)
     let i = end
     while i > pos {
@@ -203,6 +215,36 @@ fn next_llama3(c: Chars, pos: u64, style: Style) -> u64 {
         i -= 1
     }
     spaces(c, pos)
+}
+
+/// Whether llama.cpp takes a character for a Chinese one here. `bllama.wordpiece` has slightly different ranges.
+fn is_han(c: u32) -> bool {
+    if c == END { return false }
+    c >= 0x4E00 && c <= 0x9FFF || c >= 0x3400 && c <= 0x4DBF || c >= 0x20000 && c <= 0x2A6DF || c >= 0x2A700 && c <= 0x2EBEF
+        || c >= 0xF900 && c <= 0xFAFF || c >= 0x2F800 && c <= 0x2FA1F
+}
+
+fn Chars.is_other_letter(c: Chars, i: u64) -> bool { c.class_at(i) == bllama.unicode.LETTER && !is_han(c.code_at(i)) }
+
+fn next_kimi(c: Chars, pos: u64) -> u64 {
+    let end = pos
+    while is_han(c.code_at(end)) { end += 1 }
+    if end > pos { return end }
+    let class = c.class_at(pos)
+    if class == bllama.unicode.NUMBER { return std.num.min(run(c, pos, class), pos + 3) }
+    let leads = class != bllama.unicode.LETTER && !is_line_end(c.code_at(pos)) && c.is_other_letter(pos + 1)
+    if leads || c.is_other_letter(pos) {
+        end = pos + 1
+        while c.is_other_letter(end) { end += 1 }
+        return end + contraction(c, end, true)
+    }
+    let start = if c.code_at(pos) == SPACE { pos + 1 } else { pos }
+    if c.class_at(start) == bllama.unicode.OTHER {
+        end = run(c, start, bllama.unicode.OTHER)
+        while is_line_end(c.code_at(end)) { end += 1 }
+        return end
+    }
+    lines(c, pos)
 }
 
 fn is_line_end(code: u32) -> bool { code == 10 || code == 13 }

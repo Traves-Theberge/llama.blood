@@ -117,10 +117,10 @@ fn is_supported(c: bllama.model.Config, w: bllama.model.Layer) -> bool {
     if c.dim % 4 != 0 || c.narrow % 4 != 0 || c.head_dim % 4 != 0 || c.value_dim % 4 != 0 { return false }
     if c.centers && c.dim % 8 != 0 { return false }
     if c.centers || c.centers_queries {
-        if (c.norms_queries && (c.normed_together(c.inner()) % 8 != 0 || c.normed_together(c.kv_heads * c.head_dim) % 8 != 0)) { return false }
+        if (c.norms_queries && (c.normed_together(c.inner(), c.head_dim) % 8 != 0 || c.normed_together(c.kv_heads * c.head_dim, c.head_dim) % 8 != 0)) { return false }
     }
     if w.network is .Some(n) {
-        if !can_multiply([n.up, n.down]) { return false }
+        if !can_multiply([n.up, n.down]) || c.limits_early && n.limit != 0.0 { return false }
         if n.gate is .Some(gate) && !can_multiply([gate]) { return false }
     }
     if w.experts is .Some(e) {
@@ -190,7 +190,7 @@ needs { Accelerator } fails { GpuError } {
 }
 
 fn Board.place_layer(mut b: Board, file: [u8], c: bllama.model.Config, w: bllama.model.Layer) -> LayerAt needs { Accelerator } fails { GpuError } {
-    let (inner, kv_dim) = (w.inner(c), w.kv_heads * c.head_dim)
+    let (inner, kv_dim) = (w.inner(), w.kv_heads * c.head_dim)
     let network: Option<NetworkAt> = .None
     if w.network is .Some(n) {
         let gate: Option<Placed> = .None
@@ -413,7 +413,7 @@ fn scale(x: u64, count: u64, by: f32) needs { Accelerator } fails { GpuError } {
 /// Normalizes the queries, and the keys at `k`, if the model does.
 fn norm_queries(c: bllama.model.Config, w: LayerAt, k: u64, n: u64, d: Desk) needs { Accelerator } fails { GpuError } {
     let (inner, kv_dim) = (w.heads * c.head_dim, w.kv_heads * c.head_dim)
-    let (q_len, k_len) = (c.normed_together(inner), c.normed_together(kv_dim))
+    let (q_len, k_len) = (c.normed_together(inner, c.head_dim), c.normed_together(kv_dim, c.head_dim))
     normalize(d.q, d.q, w.q_norm, n * inner / q_len, q_len, c, d)?
     normalize(k, k, w.k_norm, n * kv_dim / k_len, k_len, c, d)?
     if w.query_scales != 0 { each("mul_vector", n * inner, [d.q, w.query_scales, n * inner, inner])? }
@@ -803,7 +803,7 @@ pub fn Card.run(
     rope: bllama.backend.Rope, batch: bllama.model.Batch, mut logits: [f32],
 ) -> u64 needs { Accelerator } {
     // The kernels round like llama.cpp does for one token at a time.
-    if m.config.sees_all || m.config.carries() { return 0 }
+    if m.config.sees_all || m.config.carries() || m.config.stacks.is_some() || m.config.links.is_some() || m.config.norms_values || m.config.runs_on_cpu() { return 0 }
     let b = card.take()
     let ctx = groups_of_32(batch.ctx)
     if b.model == 0 { b.model = m.id }
@@ -844,7 +844,7 @@ fn Board.run(
         }
         Accelerator.write_floats(d.gaps, gaps)?
         let slopes: Vec<f32> = []
-        for h in 0..c.heads { slopes.push(c.shape(c.heads, c.kv_heads).slope(h)) }
+        for h in 0..c.heads { slopes.push(c.shape(m.layers[0]).slope(h)) }
         Accelerator.write_floats(d.slopes, slopes)?
     }
     if c.warmth != 0.0 {
