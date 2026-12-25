@@ -113,6 +113,12 @@ pub fn Cells.remove(mut c: Cells, from: u64, to: u64) {
     if c.free(from, to) is .Some(i) { c.head = std.num.min(c.head, i) }
 }
 
+/// Drops positions `from..to`, the last ones, which took free cells. The next one gets the cell that `from` had.
+pub fn Cells.take_back(mut c: Cells, from: u64, to: u64) {
+    c.remove(from, to)
+    for i in 0..c.cells.len() { if from > 0 && c.cells[i].pos == .Some(from - 1) { c.head = i + 1 } }
+}
+
 /// Drops the `discard` positions after the first `keep` of `len` and moves the rest down.
 pub fn Cells.shift(mut c: Cells, len: u64, keep: u64, discard: u64) {
     if keep >= len { return }

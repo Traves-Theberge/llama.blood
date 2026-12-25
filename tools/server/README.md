@@ -42,6 +42,11 @@ Errors are JSON: `{"error": {"code": 400, "message": "...", "type": "invalid_req
 | `-a, --alias` | – | Name of the model in replies; the file name if empty |
 | `-t, --threads` | `0` | Threads that do the maths; 0 uses half of the CPUs, and some CPUs always stay free |
 | `--gpu-layers` | `0` | Most layers to run on an NVIDIA GPU, which gives the same results; as many as fit, or 0 for none |
+| `--model-draft` | – | smaller GGUF model that guesses the next tokens; the output stays the same |
+| `--draft-max` | `3` | max tokens that --model-draft guesses at once |
+| `--spec-type` | `none` | guess tokens without a second model: none, or ngram-simple (from repeats in the text) |
+| `--spec-ngram-simple-size-n` | `12` | tokens that must match for ngram-simple |
+| `--spec-ngram-simple-size-m` | `48` | max tokens that ngram-simple guesses at once |
 | `--parallel` | `1` | How many requests to generate at once |
 | `--cache-ram` | `8192` | Most memory in MiB for conversations whose slot another took; 0 keeps none, and -1 keeps as many tokens as one context |
 | `--slot-prompt-similarity` | `0.1` | How much of a prompt a slot must already have to be picked for that, from 0 to 1; 0 picks by age alone |
@@ -68,5 +73,6 @@ Errors are JSON: `{"error": {"code": 400, "message": "...", "type": "invalid_req
 
 - **Replies:** streaming, tool calls, reasoning in `reasoning_content`, log probabilities, several replies at once, grammars and JSON schemas.
 - **Many users:** `--parallel 4` generates four replies at once. Prompts reuse what the server has already read, and `--cache-ram` limits the memory for that.
+- **Guessing ahead:** `--spec-type` or `--model-draft` can make replies faster without changing them. [How it works](../cli/README.md#guessing-ahead). EAGLE-3, Gemma 4 Assistant and DFlash models only work on the command line so far.
 - **Saved conversations:** `--slot-save-path DIR` lets clients save, restore and erase them.
 - **Images and audio:** start with `--mmproj FILE`, then send PNG and JPEG images as `data:` URLs, and WAV, FLAC or MP3 as `input_audio`. The server never downloads images.

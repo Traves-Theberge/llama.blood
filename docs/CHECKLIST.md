@@ -147,10 +147,11 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - Passed 2026-12-24: `parity-suite --tier exact` on all 372 models, on the CPU and with `--gpu-layers 999`, where these architectures had no layers on the GPU: they run on the CPU only. All 241 tests and 13 GPU tests pass, and WebAssembly gives the same tokens for 3 models
   - Fuzzing: 160,000 random and damaged model files are read or refused without a crash (`tests/fuzz_gguf.blood`). It found one that made the loader reserve more memory than the file's size allows
   - Qwen 4 with pictures is untested. No full-size model was tried
-- [x] **The last 3 architectures:** `eagle3`, `gemma4-assistant` and `dflash`, so all 178 run. They are draft models, which guess the next tokens for another model from what its layers made of the text (`src/draft.blood`, `src/flash.blood`, `src/stages.blood`). `dflash` comes with DFlash 2, DSpark, LiliCorr, and the layers of DeepSeek 4, DeepSeek 4.1 and Mistral Large 4
-  - Passed 2026-12-25: `draft-suite` finds every logit and state of the guesses of 34 tiny random draft models identical to llama.cpp's (F32, F16, BF16 and `Q8_0`). `parity-suite --tier exact` still passes on all 373 models. All 244 tests, 13 GPU tests and the checks of the WebAssembly build pass
-  - Fuzzing: 1,200,000 random and damaged draft models are read or refused without a crash (`tests/fuzz_drafts.blood`)
-  - They run on the CPU, and read one token at a time, as in the comparison. The command line and the server don't use them yet. No full-size draft model was tried
+- [x] **Guessing ahead (speculative decoding)** in the command line and the server: `--spec-type ngram-simple` and `--model-draft`
+  - Passed 2026-12-25: `parity-suite --tier exact` on all 373 models, with `--guesses` and without: `max_abs_diff 0.0`
+  - Passed 2026-12-25: 42 runs of `llama-blood-cli` have the same text, tokens and logits with guesses as without: greedy, with a seed and with a full context, for repeats, a smaller model and 4 draft models
+  - Passed 2026-12-25: 240 requests to `llama-blood-server` have the same replies with guesses as without
+  - Difference: of llama.cpp's kinds of guesses without a second model, only `ngram-simple` is there. The server doesn't take EAGLE-3, Gemma 4 Assistant or DFlash models, and doesn't report guesses in its timings
 - [x] **Tokenizers:** the last 9 of llama.cpp's 100 BPE pre-tokenizers, among them those of Gemma 4 and Kimi K2, HybridDNA's tokens for six bases (`src/dna.blood`), and words split at spaces
   - Passed 2026-12-24: `text-suite --only split` finds 51,000 random texts split into the same words, and `--only tokens` finds the same tokens as llama.cpp for 2,004,340 texts in 22 vocabularies, 14 of them small made-up ones: random texts, and every token on its own and between other words
   - llama.cpp itself aborts on two spaces in a row if words are split at spaces and capitals are kept. Only a vocabulary without capitals was compared

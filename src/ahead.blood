@@ -1,0 +1,225 @@
+/// Speculative decoding: guesses the next tokens of a text and lets the model check them all at once, which is faster than one after
+/// the other. A token gets the same bits in a batch as alone, so guesses change how long a text takes but never what it says.
+///
+/// Guesses come from an earlier place in the text with the same words, as in llama.cpp's `common/ngram-map.cpp`, or from a second model.
+namespace llama.blood.ahead
+
+/// How a text's repeats are found: how many of the last tokens must be the same, and the most tokens to take from after them.
+@derive(Copy)
+pub struct Repeats { pub same: u64, pub most: u64 }
+
+pub const REPEATS: Repeats = Repeats { same: 12, most: 48 }
+
+/// A model like any other, only smaller. `read` is what its session has.
+struct Smaller { model: llama.blood.model.Model, session: llama.blood.model.Session, read: Vec<u32> }
+
+/// A text that a session reads, and the guesses after it.
+pub struct Ahead {
+    /// At most one of the first three has something. `known` is what the draft model knows of the text.
+    priv repeats: Option<Repeats>,
+    priv smaller: Vec<Smaller>,
+    priv drafts: Vec<llama.blood.model.Draft>,
+    priv known: Vec<llama.blood.model.Guesses>,
+    priv text: Vec<u32>,
+    /// Guesses that the session has read, how many of them were right so far, and the logits after the token before them and after each.
+    priv guessed: Vec<u32>,
+    priv right: u64,
+    priv rows: Vec<f32>,
+    priv taken: Vec<f32>,
+    /// The most guesses at once, and how many to try next.
+    priv most: u64,
+    priv next: u64,
+    priv on: bool,
+    /// How many tokens were guessed, and how many of those were right.
+    pub tried: u64,
+    pub hits: u64,
+}
+
+fn Ahead.of(most: u64) -> Ahead {
+    Ahead { repeats: .None, smaller: [], drafts: [], known: [], text: [], guessed: [], right: 0, rows: [], taken: [], most, next: std.num.min(most, 4), on: true, tried: 0, hits: 0 }
+}
+
+/// One that never guesses.
+pub fn Ahead.none() -> Ahead { Ahead.of(0) }
+
+pub fn Ahead.repeats(r: Repeats) -> Ahead {
+    let a = Ahead.of(r.most)
+    a.repeats = .Some(r)
+    a
+}
+
+/// With the model in `own`, which guesses up to `most` tokens at once for `target` in `of`. Both read texts of up to `ctx` tokens.
+pub fn Ahead.with_model(own: [u8], target: llama.blood.model.Model, of: [u8], ctx: u64, most: u64) -> Ahead
+fails { llama.blood.model.ModelError } {
+    let arch = gguf.get_str(own, "general.architecture") ?? ""
+    if llama.blood.model.is_draft(arch) {
+        let draft = llama.blood.model.Draft.load(own, llama.blood.loader.open_draft(own) catch { _e => fail .Unsupported }, target, of)?
+        let a = Ahead.of(std.num.min(most, draft.most() ?? most))
+        a.known.push(llama.blood.model.Guesses.new(draft, ctx))
+        a.drafts.push(draft)
+        return a
+    }
+    let model = llama.blood.model.Model.load(own, llama.blood.loader.open(own) catch { _e => fail .Unsupported })?
+    // Its tokens must mean the same.
+    if model.config.vocab != target.config.vocab || !model.config.guesses() { fail .Unsupported }
+    let session = llama.blood.model.Session.new(model.config, ctx)
+    session.stay_on_cpu()
+    let a = Ahead.of(most)
+    a.smaller.push(Smaller { model, session, read: [] })
+    a
+}
+
+/// Gets a new session ready.
+pub fn Ahead.start(mut a: Ahead, mut s: llama.blood.model.Session) {
+    for d in a.drafts { s.tap(d.reads()) }
+}
+
+/// How many tokens of the text the session has read, without guesses.
+pub fn Ahead.len(a: Ahead, s: llama.blood.model.Session) -> u64 { s.pos - (a.guessed.len() - a.right) }
+
+/// Forgets guesses that weren't used, so that the session has nothing else than the text.
+pub fn Ahead.settle(mut a: Ahead, mut s: llama.blood.model.Session) {
+    if a.right < a.guessed.len() { s.take_back(a.len(s)) }
+    a.guessed.clear()
+    a.right = 0
+}
+
+/// Starts again after `text`, which the session has already read. Without `guesses`, nothing after it is guessed: that is for texts
+/// with pictures, which have no tokens for them. Not for models that are made for their target, which must read everything.
+pub fn Ahead.begin(mut a: Ahead, text: [u32], guesses: bool) {
+    a.guessed.clear()
+    a.right = 0
+    a.text = if guesses { text.to_vec() } else { [] }
+    a.on = guesses
+    a.next = std.num.min(a.most, 4)
+    a.tried = 0
+    a.hits = 0
+}
+
+/// `Session.shift` for the text too.
+pub fn Ahead.shift(mut a: Ahead, mut s: llama.blood.model.Session, keep: u64, discard: u64) {
+    a.settle(mut s)
+    s.shift(keep, discard)
+    let rest: Vec<u32> = []
+    for i in 0..a.text.len() { if i < keep || i >= keep + discard { rest.push(a.text[i]) } }
+    a.text = rest
+    // A draft model can't move what it has read.
+    a.drafts.clear()
+}
+
+/// `Model.feed` for the first tokens of a text. Here and below, `own` is the second model's file.
+pub fn Ahead.feed(mut a: Ahead, m: llama.blood.model.Model, file: [u8], own: [u8], mut s: llama.blood.model.Session, tokens: [u32]) -> ()
+needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } {
+    a.settle(mut s)
+    for id in tokens { a.text.push(id) }
+    if !a.drafts.is_empty() {
+        let start: u64 = 0
+        while start < tokens.len() {
+            let end = std.num.min(tokens.len(), start + 32)
+            m.feed(file, mut s, tokens[start..end])?
+            a.follow(file, own, tokens[start..end], s.taken)?
+            start = end
+        }
+    } else { m.feed(file, mut s, tokens)? }
+}
+
+fn Ahead.follow(mut a: Ahead, file: [u8], own: [u8], tokens: [u32], taken: [f32]) -> () needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } {
+    if !a.drafts.is_empty() { a.drafts[0].follow(own, file, mut a.known[0], tokens, taken)? }
+}
+
+/// `Model.forward`, for the next token of the text. `left` is how many more may follow it: no more than that are guessed.
+pub fn Ahead.forward(mut a: Ahead, m: llama.blood.model.Model, file: [u8], own: [u8], mut s: llama.blood.model.Session, id: u32, left: u64) -> ()
+needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } {
+    if a.right < a.guessed.len() && a.guessed[a.right] == id {
+        a.right += 1
+        a.hits += 1
+        a.arrive(file, own, mut s, id)?
+        return
+    }
+    if !a.guessed.is_empty() {
+        // Guesses more after good ones, and fewer after bad ones.
+        a.next = std.num.clamp(if a.right == a.guessed.len() { a.next * 2 } else { a.right + 1 }, 1, std.num.max(a.most, 1))
+    }
+    a.settle(mut s)
+    if id.to_u64() >= m.config.vocab { fail .UnknownToken }
+    let count = if a.on && m.config.guesses() { std.num.min(std.num.min(a.next, left), s.spare(m)) } else { 0 }
+    let guesses = if count == 0 { [] } else { a.guess(file, own, s, id, count)? }
+    a.tried += guesses.len()
+    let all = [id].to_vec()
+    for g in guesses { all.push(g) }
+    a.rows = m.weigh(file, mut s, all)?
+    a.taken = s.taken.clone()
+    a.guessed = guesses
+    a.right = 0
+    a.arrive(file, own, mut s, id)?
+}
+
+/// Takes the results for `id`, which is the token before the guesses or the last right one of them.
+fn Ahead.arrive(mut a: Ahead, file: [u8], own: [u8], mut s: llama.blood.model.Session, id: u32) -> () needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } {
+    let (at, vocab, each) = (a.right, s.logits.len(), a.taken.len() / (a.guessed.len() + 1))
+    for i in 0..vocab { s.logits[i] = a.rows[at * vocab + i] }
+    a.text.push(id)
+    let taken = a.taken[at * each..(at + 1) * each].to_vec()
+    a.follow(file, own, [id], taken)?
+}
+
+/// Up to `count` tokens that may come after `last`, which isn't in the text yet.
+fn Ahead.guess(mut a: Ahead, file: [u8], own: [u8], s: llama.blood.model.Session, last: u32, count: u64) -> Vec<u32>
+needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } {
+    let found: Vec<u32> = []
+    if a.repeats is .Some(r) { found = repeat(a.text, last, r) }
+    else if !a.drafts.is_empty() { found = a.drafts[0].guess(own, file, mut a.known[0], s, last, count)? }
+    else if !a.smaller.is_empty() { found = a.smaller[0].guess(own, a.text, last, count)? }
+    let known = s.logits.len()
+    let good: Vec<u32> = []
+    for id in found {
+        if good.len() == count || id.to_u64() >= known { break }
+        good.push(id)
+    }
+    good
+}
+
+/// What followed the last place in `text` with the same tokens as its end and `last`: `common_ngram_simple_draft`.
+pub fn repeat(text: [u32], last: u32, r: Repeats) -> Vec<u32> {
+    let n = text.len()
+    if r.same == 0 || n <= r.same + r.most + 1 { return [] }
+    let start = n - r.same - 1
+    while start > 0 {
+        // The last token is the rarest match, so it comes first.
+        let same = text[start + r.same - 1] == last
+        let k: u64 = 0
+        while same && k + 1 < r.same {
+            same = text[start + k] == text[n - r.same + 1 + k]
+            k += 1
+        }
+        if same {
+            let from = start + r.same
+            let count = std.num.min(r.most, n - from)
+            return if count < r.same { [] } else { text[from..from + count].to_vec() }
+        }
+        start -= 1
+    }
+    []
+}
+
+fn Smaller.guess(mut w: Smaller, own: [u8], text: [u32], last: u32, count: u64) -> Vec<u32>
+needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } {
+    let common: u64 = 0
+    while common < text.len() && common < w.read.len() && text[common] == w.read[common] { common += 1 }
+    if !w.session.can_continue(common) { common = 0 }
+    w.session.truncate(common)
+    w.read.truncate(common)
+    w.model.feed(own, mut w.session, text[common..])?
+    for id in text[common..] { w.read.push(id) }
+    let guesses: Vec<u32> = []
+    let id = last
+    while guesses.len() < count && w.session.pos < w.session.ctx {
+        w.model.forward(own, mut w.session, id)?
+        w.read.push(id)
+        let best: u64 = 0
+        for t in 1..w.session.logits.len() { if w.session.logits[t] > w.session.logits[best] { best = t } }
+        id = best.to_u32()
+        guesses.push(id)
+    }
+    guesses
+}

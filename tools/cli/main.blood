@@ -36,6 +36,16 @@ struct Args {
     threads: u64,
     @cli.Command(help: "Most layers to run on an NVIDIA GPU, which gives the same results; as many as fit, or 0 for none", default: "0")
     gpu_layers: u64,
+    @cli.Command(help: "smaller GGUF model that guesses the next tokens; the output stays the same", default: "")
+    model_draft: str,
+    @cli.Command(help: "max tokens that --model-draft guesses at once", default: "3")
+    draft_max: u64,
+    @cli.Command(help: "guess tokens without a second model: none, or ngram-simple (from repeats in the text)", default: "none")
+    spec_type: str,
+    @cli.Command(help: "tokens that must match for ngram-simple", default: "12")
+    spec_ngram_simple_size_n: u64,
+    @cli.Command(help: "max tokens that ngram-simple guesses at once", default: "48")
+    spec_ngram_simple_size_m: u64,
     @cli.Command(help: "When the context is full, drop older tokens instead of stopping")
     context_shift: bool,
     @cli.Command(help: "How many prompt tokens a context shift keeps; -1 keeps them all", default: "0")
@@ -197,7 +207,28 @@ fn settings(a: Args, ctx: u64) -> llama.blood.sampler.Settings needs { std.sys.R
     }
 }
 
-fn run(a: Args, file: [u8]) -> ()
+/// What guesses the next tokens, if anything does. `own` is the file of --model-draft.
+fn guesser(a: Args, model: llama.blood.model.Model, file: [u8], own: [u8], ctx: u64) -> llama.blood.ahead.Ahead fails { Failure } {
+    let repeats = match a.spec_type {
+        "none" => false,
+        "ngram-simple" => true,
+        _ => fail Failure { message: "--spec-type must be none or ngram-simple" },
+    }
+    if repeats {
+        if !own.is_empty() { fail Failure { message: "use either --model-draft or --spec-type" } }
+        if a.spec_ngram_simple_size_n == 0 || a.spec_ngram_simple_size_n > 1024 || a.spec_ngram_simple_size_m == 0 || a.spec_ngram_simple_size_m > 1024 {
+            fail Failure { message: "the sizes for ngram-simple must be from 1 to 1024" }
+        }
+        return llama.blood.ahead.Ahead.repeats(llama.blood.ahead.Repeats { same: a.spec_ngram_simple_size_n, most: a.spec_ngram_simple_size_m })
+    }
+    if own.is_empty() { return llama.blood.ahead.Ahead.none() }
+    if a.draft_max == 0 { fail Failure { message: "--draft-max must be at least 1" } }
+    if !model.config.guesses() { fail Failure { message: "this model can't use --model-draft" } }
+    llama.blood.ahead.Ahead.with_model(own, model, file, ctx, a.draft_max) catch { e => fail Failure { message: "cannot use the model in --model-draft: $e" } }
+}
+
+/// `own` is the file of the model that guesses, or empty.
+fn run(a: Args, file: [u8], own: [u8]) -> ()
 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend }
 fails { std.sys.IoError, Failure } {
     let info = llama.blood.loader.open(file) catch { e => fail Failure { message: "cannot load the model: $e" } }
@@ -221,7 +252,11 @@ fails { std.sys.IoError, Failure } {
     if prompt_len > ctx - 4 {
         fail Failure { message: "the prompt has $prompt_len tokens, but the context only has room for ${ctx - 4}" }
     }
-    let session = llama.blood.model.Session.new(model.config, llama.blood.kv.context_size(ctx, prompt_len, a.max_tokens))
+    let cells = llama.blood.kv.context_size(ctx, prompt_len, a.max_tokens)
+    let session = llama.blood.model.Session.new(model.config, cells)
+    let ahead = guesser(a, model, file, own, cells)?
+    if given.is_some() && !own.is_empty() { fail Failure { message: "--model-draft doesn't work with images or sound" } }
+    ahead.start(mut session)
     let logits = std.bytes.Bytes.new()
     if model.config.listens != 0 {
         // One half of the model reads the prompt, and the other one writes from a token of its own on.
@@ -246,8 +281,8 @@ fails { std.sys.IoError, Failure } {
             }
         }
         if start < prompt_len {
-            feed(model, file, mut session, dump.prompt_tokens[start..prompt_len - 1])?
-            step(model, file, mut session, dump.prompt_tokens[prompt_len - 1])?
+            ahead.feed(model, file, own, mut session, dump.prompt_tokens[start..prompt_len - 1]) catch { e => fail Failure { message: "cannot run the model: $e" } }
+            ahead.forward(model, file, own, mut session, dump.prompt_tokens[prompt_len - 1], 0) catch { e => fail Failure { message: "cannot run the model: $e" } }
         }
     }
 
@@ -261,15 +296,18 @@ fails { std.sys.IoError, Failure } {
         if tokenizer.is_end(id) { break }
         std.sys.Stdio.write_out(text.push(tokenizer, id) catch { e => fail Failure { message: "cannot decode token $id: $e" } })?
         if dump.generated_tokens.len() == a.max_tokens { break }
-        if llama.blood.kv.completion_shift(session.pos, ctx, 1, prompt_len, a.keep, tokenizer.add_bos) is .Some(shift) {
+        if llama.blood.kv.completion_shift(ahead.len(session), ctx, 1, prompt_len, a.keep, tokenizer.add_bos) is .Some(shift) {
             // A context with images or sound can't be cut.
             if !a.context_shift || !model.config.shifts || given.is_some() { break }
-            session.shift(shift.keep, shift.discard)
+            ahead.shift(mut session, shift.keep, shift.discard)
         }
-        step(model, file, mut session, id)?
+        // The last token is never read, so guessing it would be useless.
+        let left = a.max_tokens - dump.generated_tokens.len() - 1
+        ahead.forward(model, file, own, mut session, id, left) catch { e => fail Failure { message: "cannot run the model: $e" } }
     }
     std.sys.Stdio.write_out(text.finish())?
     std.sys.Stdio.write_out("\n")?
+    if ahead.tried > 0 { std.sys.Stdio.eprintln("${ahead.hits} of ${ahead.tried} guessed tokens were right") }
 
     if !a.logits_out.is_empty() { std.sys.Fs.write(a.logits_out, logits.into_vec())? }
     if !a.tokens_out.is_empty() { std.sys.write_text(a.tokens_out, std.json.encode(dump))? }
@@ -312,19 +350,20 @@ fn run_on(crew: llama.blood.crew.Crew, a: Args, file: [u8]) -> ()
 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks, llama.blood.gpu.Accelerator } fails { std.sys.IoError, Failure } {
     let card = llama.blood.gpu.Card.new(1, a.gpu_layers, if a.mmproj.is_empty() { 0 } else { std.sys.Fs.stat(a.mmproj)?.len })
     defer card.release()
-    run_with(crew, card, a, file)?
+    let own: Vec<u8> = if a.model_draft.is_empty() { [] } else { std.sys.Fs.read(a.model_draft)? }
+    run_with(crew, card, a, file, own)?
 }
 
 /// `run` with the crew's helpers working beside it.
-fn run_with(crew: llama.blood.crew.Crew, card: llama.blood.gpu.Card, a: Args, file: [u8]) -> ()
+fn run_with(crew: llama.blood.crew.Crew, card: llama.blood.gpu.Card, a: Args, file: [u8], own: [u8]) -> ()
 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks, llama.blood.gpu.Accelerator } fails { std.sys.IoError, Failure } {
     scope {
-        let helpers = fork { crew.help(file) }
+        let helpers = fork { crew.help_both(file, own) }
         defer {
             crew.stop()
             move helpers.join_ok()
         }
-        provide { llama.blood.crew.Shared(crew) } { provide { llama.blood.gpu.GpuBackend(card) } { run(a, file)? } }
+        provide { llama.blood.crew.Shared(crew) } { provide { llama.blood.gpu.GpuBackend(card) } { run(a, file, own)? } }
     }
 }
 

@@ -2306,7 +2306,7 @@ def cmd_parity_suite(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         jobs_path, out_path = Path(tmp) / "jobs.json", Path(tmp) / "logits.f32"
         jobs_path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
-        subprocess.run([args.tool, args.model, str(jobs_path), str(out_path)], check=True)
+        subprocess.run([args.tool, args.model, str(jobs_path), str(out_path), *(["--guesses"] if args.guesses else [])], check=True)
         cand = np.fromfile(out_path, dtype="<f4")
     ref = np.stack(refs)
     if cand.size != ref.size:
@@ -2817,6 +2817,7 @@ def main() -> int:
     sp.add_argument("-n", "--max-tokens", type=int, default=48)
     sp.add_argument("--n-ctx", type=int, default=256)
     sp.add_argument("--tier", choices=sorted(PARITY_TIERS.keys()), default="f32")
+    sp.add_argument("--guesses", action="store_true", help="Let llama.blood read several tokens at a time and take wrong ones back, as with guesses")
     sp.set_defaults(func=cmd_parity_suite)
 
     sp = sub.add_parser("draft-suite", help="Compare the guesses of a draft model with llama.cpp's")

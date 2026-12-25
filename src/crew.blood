@@ -6,10 +6,10 @@
 /// but not unsafe memory access.
 namespace llama.blood.crew
 
-/// Largest vector and most rows per job. Longer vectors stay on the calling thread, and matrices
-/// with more rows take several jobs.
-const MAX_X: u64 = 65536
-const MAX_ROWS: u64 = 65536
+/// Most values of the vectors and most results per job. A longer vector stays on the calling thread, and
+/// whatever else is larger takes several jobs.
+const MAX_X: u64 = 262144
+const MAX_OUT: u64 = 262144
 
 /// Matrices with fewer elements stay on the calling thread.
 const MIN_ELEMENTS: u64 = 65536
@@ -75,7 +75,9 @@ pub struct Crew {
     rows: std.sync.Atomic<u64>,
     chunk_rows: std.sync.Atomic<u64>,
     x_len: std.sync.Atomic<u64>,
-    /// The vector and the results.
+    /// How many vectors there are. The results of the first come first, then those of the second and so on.
+    count: std.sync.Atomic<u64>,
+    /// The vectors and the results.
     x: Vec<Cell>,
     out: Vec<Cell>,
     /// What each chunk of an attention job works on. Nobody ever waits for these locks.
@@ -104,7 +106,7 @@ pub fn Crew.new(size: u64) -> Crew {
         kind: std.sync.Atomic.new(0u32), interleaved: std.sync.Atomic.new(false),
         sizes: [std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)], second: std.sync.Atomic.new(false), offset: std.sync.Atomic.new(0u64),
         row_bytes: std.sync.Atomic.new(0u64), rows: std.sync.Atomic.new(0u64), chunk_rows: std.sync.Atomic.new(0u64),
-        x_len: std.sync.Atomic.new(0u64), x: cells(MAX_X), out: cells(MAX_ROWS), parts: move parts,
+        x_len: std.sync.Atomic.new(0u64), count: std.sync.Atomic.new(1u64), x: cells(MAX_X), out: cells(MAX_OUT), parts: move parts,
         stopping: std.sync.Atomic.new(false), asleep: std.sync.Atomic.new(0u64), bell: std.sync.Channel.new(256),
     }
 }
@@ -150,7 +152,7 @@ pub fn Crew.stop(c: Crew) {
 }
 
 fn Crew.watch(c: Crew, file: [u8], other: [u8]) {
-    let scratch = llama.blood.quant.Activations.new()
+    let scratch: Vec<llama.blood.quant.Activations> = [llama.blood.quant.Activations.new()]
     let last: u64 = 0
     let since = std.perf.now_ns()
     let idle: u64 = 0
@@ -181,10 +183,11 @@ fn Crew.sleep(c: Crew) {
     let _ = c.asleep.fetch_sub(1, .SeqCst)
 }
 
-/// Takes chunks of the current job until none are left. `scratch` holds the rounded vector of job
+/// Takes chunks of the current job until none are left. `scratch` holds the rounded vectors of job
 /// `last`. Returns the job it holds afterwards.
-fn Crew.do_chunks(c: Crew, file: [u8], other: [u8], mut scratch: llama.blood.quant.Activations, last: u64) -> u64 {
+fn Crew.do_chunks(c: Crew, file: [u8], other: [u8], mut scratch: Vec<llama.blood.quant.Activations>, last: u64) -> u64 {
     let held = last
+    let results: Vec<f32> = []
     loop {
         let seen = c.work.value.load(.Acquire)
         let left = seen & CHUNK_MASK
@@ -201,10 +204,11 @@ fn Crew.do_chunks(c: Crew, file: [u8], other: [u8], mut scratch: llama.blood.qua
             continue
         }
         let job = seen >> CHUNK_BITS
+        let count = c.count.load(.Relaxed)
         if job != held {
             let x: Vec<f32> = Vec.with_capacity(c.x_len.load(.Relaxed))
             for i in 0..c.x_len.load(.Relaxed) { x.push(c.x[i].get()) }
-            scratch.set(kind, x)
+            llama.blood.backend.prepare(mut scratch, kind, x, count)
             held = job
         }
         let interleaved = c.interleaved.load(.Relaxed)
@@ -212,10 +216,22 @@ fn Crew.do_chunks(c: Crew, file: [u8], other: [u8], mut scratch: llama.blood.qua
         let offset = c.offset.load(.Relaxed)
         let row_bytes = c.row_bytes.load(.Relaxed)
         let first = (left - 1) * c.chunk_rows.load(.Relaxed)
-        for r in first..std.num.min(first + c.chunk_rows.load(.Relaxed), c.rows.load(.Relaxed)) {
-            let at = offset + r * row_bytes
-            let result = scratch.dot(kind, interleaved, from[at..at + row_bytes])
-            c.out[r].set(result)
+        let rows = c.rows.load(.Relaxed)
+        let end = std.num.min(first + c.chunk_rows.load(.Relaxed), rows)
+        if count == 1 {
+            for r in first..end {
+                let at = offset + r * row_bytes
+                let result = scratch[0].dot(kind, interleaved, from[at..at + row_bytes])
+                c.out[r].set(result)
+            }
+        } else {
+            let some = end - first
+            results.truncate(count * some)
+            results.reserve(count * some - results.len())
+            while results.len() < count * some { results.push(0.0) }
+            llama.blood.backend.multiply_rows(
+                mut results, scratch, kind, interleaved, from[offset + first * row_bytes..offset + end * row_bytes], c.x_len.load(.Relaxed) / count, count)
+            for k in 0..count { for r in 0..some { c.out[k * rows + first + r].set(results[k * some + r]) } }
         }
         let _ = c.finished.value.fetch_add(1, .Release)
     }
@@ -227,42 +243,53 @@ fn cells(n: u64) -> Vec<Cell> {
     v
 }
 
-/// `llama.blood.backend.multiply` for one vector, with the crew's help.
+/// `llama.blood.backend.multiply` with the crew's help.
 pub fn Crew.multiply(
-    c: Crew, mut out: [f32], mut scratch: Vec<llama.blood.quant.Activations>, file: [u8], m: llama.blood.weights.Matrix, x: [f32],
+    c: Crew, mut out: [f32], mut scratch: Vec<llama.blood.quant.Activations>, file: [u8], m: llama.blood.weights.Matrix, x: [f32], count: u64,
 ) {
-    // The helpers only round like llama.cpp does for one vector.
-    let alone = c.size == 1 || m.batched || x.len() > MAX_X || out.len() * x.len() < MIN_ELEMENTS
+    let (rows, cols) = (out.len() / count, x.len() / count)
+    if count > 1 && x.len() > MAX_X && MAX_X / cols >= llama.blood.quant.TILE {
+        let few = MAX_X / cols / llama.blood.quant.TILE * llama.blood.quant.TILE
+        let from: u64 = 0
+        while from < count {
+            let to = std.num.min(count, from + few)
+            c.multiply(mut out[from * rows..to * rows], mut scratch, file, m, x[from * cols..to * cols], to - from)
+            from = to
+        }
+        return
+    }
+    // The helpers don't have llama.cpp's separate kernels for batches.
+    let alone = c.size == 1 || m.batched || x.len() > MAX_X || rows * x.len() < MIN_ELEMENTS
     let second = c.has(file)
     // Another conversation may be using the crew.
     if alone || second.is_none() || c.taken.swap(true, .Acquire) {
-        llama.blood.backend.multiply(mut out, mut scratch, file, m, x, 1)
+        llama.blood.backend.multiply(mut out, mut scratch, file, m, x, count)
         return
     }
     defer c.taken.store(false, .Release)
-    if scratch.is_empty() { scratch.push(llama.blood.quant.Activations.new()) }
-    scratch[0].set(m.kind, x)
+    llama.blood.backend.prepare(mut scratch, m.kind, x, count)
     for i in 0..x.len() { c.x[i].set(x[i]) }
     c.x_len.store(x.len(), .Relaxed)
+    c.count.store(count, .Relaxed)
     c.kind.store(m.kind, .Relaxed)
     c.interleaved.store(m.interleaved, .Relaxed)
     c.second.store(second == .Some(true), .Relaxed)
-    let row_bytes = m.span.len / out.len()
+    let row_bytes = m.span.len / rows
     c.row_bytes.store(row_bytes, .Relaxed)
     let start: u64 = 0
-    while start < out.len() {
-        let rows = std.num.min(out.len() - start, MAX_ROWS)
-        c.run(file, mut scratch[0], m.span.offset + start * row_bytes, rows)
-        for r in 0..rows { out[start + r] = c.out[r].get() }
-        start += rows
+    while start < rows {
+        let some = std.num.min(rows - start, MAX_OUT / count)
+        c.run(file, mut scratch, m.span.offset + start * row_bytes, some, count)
+        for k in 0..count { for r in 0..some { out[k * rows + start + r] = c.out[k * some + r].get() } }
+        start += some
     }
 }
 
-/// `Group.attend` for a single token with the crew's help. Returns false, having done nothing, if that
+/// `Group.attend` for the group's `t`th token with the crew's help. Returns false, having done nothing, if that
 /// wouldn't be worth it or another conversation is using the crew.
 fn Crew.attend(
     c: Crew, file: [u8], mut g: llama.blood.model.Group, w: llama.blood.model.Layer, m: llama.blood.model.Config, mut cache: [llama.blood.backend.HeadCache],
-    r: llama.blood.backend.Reach,
+    r: llama.blood.backend.Reach, t: u64,
 ) -> bool {
     let count = cache.len()
     if c.size == 1 || count < 2 || count > MAX_PARTS || r.cells * w.inner() < MIN_ATTENTION { return false }
@@ -273,7 +300,7 @@ fn Crew.attend(
         c.parts[h].with { mut p =>
             std.mem.swap(mut p.cache, mut cache[h])
             p.q.clear()
-            for i in 0..width { p.q.push(g.q[h * width + i]) }
+            for i in 0..width { p.q.push(g.q[t * w.inner() + h * width + i]) }
             p.out.truncate(wide)
             p.out.reserve(wide - p.out.len())
             while p.out.len() < wide { p.out.push(0.0) }
@@ -290,21 +317,38 @@ fn Crew.attend(
         }
     }
     c.kind.store(ATTENTION, .Relaxed)
-    let scratch = llama.blood.quant.Activations.new()
+    let scratch: Vec<llama.blood.quant.Activations> = []
     c.start(file, mut scratch, count)
     for h in 0..count {
         c.parts[h].with { mut p =>
             std.mem.swap(mut p.cache, mut cache[h])
-            for i in 0..wide { g.attn[h * wide + i] = p.out[i] }
+            for i in 0..wide { g.attn[(t * count + h) * wide + i] = p.out[i] }
         }
     }
     true
 }
 
-/// Runs one job, whose vector and format are already set, and waits for it.
-fn Crew.run(c: Crew, file: [u8], mut scratch: llama.blood.quant.Activations, offset: u64, rows: u64) {
+/// `Group.attend` with the crew's help if that is worth it.
+fn Crew.attend_group(
+    c: Crew, file: [u8], mut g: llama.blood.model.Group, w: llama.blood.model.Layer, m: llama.blood.model.Config, mut cache: [llama.blood.backend.HeadCache],
+    reach: [llama.blood.backend.Reach],
+) {
+    // The helpers don't have llama.cpp's separate kernel for batches.
+    if g.count == 1 || !w.batched {
+        let done: u64 = 0
+        while done < g.count && c.attend(file, mut g, w, m, mut cache, reach[g.first + done], done) { done += 1 }
+        if done == g.count { return }
+    }
+    // This also does the tokens again that are done, which only happens if another conversation takes the crew.
+    g.attend(w, m, cache, reach)
+}
+
+/// Runs one job, whose vectors and format are already set, and waits for it.
+fn Crew.run(c: Crew, file: [u8], mut scratch: Vec<llama.blood.quant.Activations>, offset: u64, rows: u64, count: u64) {
     let chunks = std.num.min(c.size * CHUNKS_PER_THREAD, rows)
     let chunk_rows = (rows + chunks - 1) / chunks
+    // Some kernels for batches take several rows at once.
+    if count > 1 { chunk_rows = (chunk_rows + llama.blood.quant.THREE - 1) / llama.blood.quant.THREE * llama.blood.quant.THREE }
     let used = (rows + chunk_rows - 1) / chunk_rows
     c.offset.store(offset, .Relaxed)
     c.rows.store(rows, .Relaxed)
@@ -313,7 +357,7 @@ fn Crew.run(c: Crew, file: [u8], mut scratch: llama.blood.quant.Activations, off
 }
 
 /// Shares out the chunks of a job that is otherwise ready, and waits for them.
-fn Crew.start(c: Crew, file: [u8], mut scratch: llama.blood.quant.Activations, used: u64) {
+fn Crew.start(c: Crew, file: [u8], mut scratch: Vec<llama.blood.quant.Activations>, used: u64) {
     c.finished.value.store(0, .Relaxed)
     let job = (c.work.value.load(.Relaxed) >> CHUNK_BITS) + 1
     c.work.value.store(job << CHUNK_BITS | used, .SeqCst)
@@ -323,13 +367,13 @@ fn Crew.start(c: Crew, file: [u8], mut scratch: llama.blood.quant.Activations, u
     while c.finished.value.load(.Acquire) != used {}
 }
 
-/// The CPU kernels, with single vectors shared among a crew and batches among `std.tasks` threads.
+/// The CPU kernels, with small batches shared among a crew and the tokens of others among `std.tasks` threads.
 pub layer Shared(crew: Crew): llama.blood.backend.ComputeBackend needs { std.tasks.Tasks } {
     fn matmul(
         mut out: [f32], mut scratch: Vec<llama.blood.quant.Activations>, file: [u8], m: llama.blood.weights.Matrix, x: [f32], count: u64,
     ) -> () {
-        if count == 1 {
-            crew.multiply(mut out, mut scratch, file, m, x)
+        if count < crew.size * 12 {
+            crew.multiply(mut out, mut scratch, file, m, x, count)
         } else {
             let (rows, cols) = (out.len() / count, x.len() / count)
             let few = (count + crew.size * 12 - 1) / (crew.size * 12) * 12
@@ -345,15 +389,12 @@ pub layer Shared(crew: Crew): llama.blood.backend.ComputeBackend needs { std.tas
         mut groups: [llama.blood.model.Group], file: [u8], w: llama.blood.model.Layer, c: llama.blood.model.Config,
         rope: llama.blood.backend.Rope, start: u64,
     ) -> () {
-        if groups.len() == 1 && groups[0].count == 1 {
-            groups[0].project(file, w, c, rope, start) { mut out, mut scratch, m, x, n =>
-                // A token may ask the same helper of its experts twice.
-                if n == 1 { crew.multiply(mut out, mut scratch, file, m, x) } else { llama.blood.backend.multiply(mut out, mut scratch, file, m, x, n) }
-            }
-            return
-        }
         if crew.size == 1 {
             llama.blood.backend.project_in_turn(mut groups, file, w, c, rope, start)
+            return
+        }
+        if groups.len() == 1 {
+            groups[0].project(file, w, c, rope, start) { mut out, mut scratch, m, x, n => crew.multiply(mut out, mut scratch, file, m, x, n) }
             return
         }
         // Each thread takes the next group when it is done with one, but only `size` work at a time.
@@ -368,16 +409,13 @@ pub layer Shared(crew: Crew): llama.blood.backend.ComputeBackend needs { std.tas
         mut groups: [llama.blood.model.Group], file: [u8], w: llama.blood.model.Layer, c: llama.blood.model.Config,
         mut cache: [llama.blood.backend.HeadCache], reach: [llama.blood.backend.Reach],
     ) -> () {
-        if groups.len() == 1 && groups[0].count == 1 {
-            if !crew.attend(file, mut groups[0], w, c, mut cache, reach[0]) { groups[0].attend(w, c, cache, reach) }
-            groups[0].finish(file, w, c) { mut out, mut scratch, m, x, n =>
-                // A token may ask the same helper of its experts twice.
-                if n == 1 { crew.multiply(mut out, mut scratch, file, m, x) } else { llama.blood.backend.multiply(mut out, mut scratch, file, m, x, n) }
-            }
-            return
-        }
         if crew.size == 1 {
             llama.blood.backend.finish_in_turn(mut groups, file, w, c, cache, reach)
+            return
+        }
+        if groups.len() == 1 {
+            crew.attend_group(file, mut groups[0], w, c, mut cache, reach)
+            groups[0].finish(file, w, c) { mut out, mut scratch, m, x, n => crew.multiply(mut out, mut scratch, file, m, x, n) }
             return
         }
         // Each thread takes the next group when it is done with one, but only `size` work at a time.
@@ -394,4 +432,5 @@ pub layer Shared(crew: Crew): llama.blood.backend.ComputeBackend needs { std.tas
         _rope: llama.blood.backend.Rope, _batch: llama.blood.model.Batch, mut _logits: [f32],
     ) -> u64 { 0 }
     fn tower(_t: llama.blood.vision.Tower, _file: [u8], mut _x: [f32]) -> bool { false }
+    fn threads() -> u64 { crew.size }
 }

@@ -6,8 +6,13 @@ What changed in `llama.blood`, newest first. There are no numbered releases yet,
 
 ### Added
 
-- The last 3 architectures, so all 178 of llama.cpp's run: `eagle3`, `gemma4-assistant` and `dflash`, with DFlash 2, DSpark and LiliCorr. They are draft models, which guess the next tokens for another model. The command line and the server don't use them yet.
+- The last 3 architectures, so all 178 of llama.cpp's run: `eagle3`, `gemma4-assistant` and `dflash`, with DFlash 2, DSpark and LiliCorr. They are draft models, which guess the next tokens for another model.
+- Speculative decoding: `--spec-type ngram-simple` and `--model-draft` guess several tokens at once, in the command line and the server. The text stays the same.
 - `draft-suite` in the parity harness, which compares the guesses of draft models with llama.cpp's.
+
+### Changed
+
+- Prompts of 5 to about 200 tokens are read faster on several threads, with the same bits: up to 2.3 times as fast on 8. Batches of up to 32 tokens used only one thread before.
 
 ## 2026-12-24
 

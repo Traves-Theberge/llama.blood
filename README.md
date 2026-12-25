@@ -113,14 +113,14 @@ These steps brought the latest gains in reading prompts. Each was kept only beca
 | A few rows at a time, unpacked once | F32 1.20×, Q8_0 1.08×, Q4_K_M 1.21×, Q6_K 1.23× | Q4_K_M 1.15×, Q6_K 1.14× |
 | Three rows multiplied at once | F32 1.16×, F16 1.19× | F32 1.13×, F16 1.22× |
 | A better layout for Q8_0 | 1.10× to 1.13× | 1.04× to 1.12× |
+| Prompts of 5 to about 200 tokens on all threads | – | Llama 3.2 1B Q4_K_M 1.21× to 2.32×, stories110M Q8_0 1.08× to 1.91× |
 
 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) has the rules, every result, and the ideas that didn't work.
 
 ### What's next
 
 - **Faster `Q4_K_M` and `Q6_K` prompts:** an 8-bit multiply-add made them 1.30 to 1.36 times as fast in a test, with the same bits. It needs a new instruction in Blood, [proposed here](https://github.com/anomalyco/blood/issues/3545).
-- **Better use of 8 threads** for prompts.
-- **Speculative decoding** in the command line and the server. The draft models themselves already run.
+- **Better use of 8 threads** for long prompts.
 - **More kinds of image and audio models.**
 
 [`docs/CHECKLIST.md`](docs/CHECKLIST.md) lists what is done, with the recorded test results.

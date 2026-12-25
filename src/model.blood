@@ -789,6 +789,8 @@ pub struct Session {
     priv id: u64,
     /// How often the cache was changed by anything but `ComputeBackend.layers`.
     priv edits: u64,
+    /// See `stay_on_cpu`.
+    priv stays: bool,
 }
 
 /// What a batch does with the cache, besides what its tokens are.
@@ -903,6 +905,7 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
         rope: c.rope_for(ctx),
         id: std.sync.next_unique_id(),
         edits: 1,
+        stays: false,
     }
 }
 
@@ -929,6 +932,27 @@ pub fn Session.truncate(mut s: Session, len: u64) {
     s.cells.truncate(len)
     s.pos = s.cells.len()
 }
+
+/// Whether tokens that were read can be taken back.
+pub fn Config.guesses(c: Config) -> bool { !c.carries() && !c.sees_all && c.listens == 0 }
+
+/// Takes back all but the first `len` tokens, as if they had never been read. At least one token of the last batch must stay, and that
+/// batch must have been one of `weigh`.
+pub fn Session.take_back(mut s: Session, len: u64) {
+    if !s.window_cells.is_unused() { s.window_cells.take_back(len, s.cells.len()) }
+    s.cells.truncate(len)
+    s.pos = s.cells.len()
+}
+
+/// How many tokens `weigh` can read after another one, if all of those may have to be taken back.
+pub fn Session.spare(s: Session, m: Model) -> u64 {
+    let room = std.num.min(m.room(s), GROUP * 2)
+    let most = if s.window_cells.is_unused() { room } else { s.window_cells.free_run(room) }
+    most - std.num.min(most, 1)
+}
+
+/// For a second model beside the one whose layers run on a GPU.
+pub fn Session.stay_on_cpu(mut s: Session) { s.stays = true }
 
 /// Drops the `discard` tokens after the first `keep` and moves the rest down, making room without
 /// running them again. `llama.blood.kv` has llama.cpp's rules for choosing both numbers.
@@ -1007,9 +1031,14 @@ fn resize(mut v: Vec<f32>, n: u64) {
     while v.len() < n { v.push(0.0) }
 }
 
+/// How many of `n` tokens a group gets. A backend shares a single group's matrices among its threads, but gives each of several groups
+/// to one thread. So there should be a group for every thread, unless that makes them smaller than 8, where matrices take longer per token.
+pub fn group_size(n: u64, threads: u64) -> u64 { if n <= GROUP { GROUP } else { std.num.clamp((n + threads * 8 - 1) / (threads * 8) * 8, 8, GROUP) } }
+
 /// Gets the groups ready for a batch of `n` tokens.
-fn Session.divide(mut s: Session, c: Config, n: u64) {
-    let groups = (n + GROUP - 1) / GROUP
+fn Session.divide(mut s: Session, c: Config, n: u64, threads: u64) {
+    let most = group_size(n, threads)
+    let groups = (n + most - 1) / most
     s.groups.truncate(groups)
     s.groups.reserve(groups - s.groups.len())
     while s.groups.len() < groups {
@@ -1021,8 +1050,8 @@ fn Session.divide(mut s: Session, c: Config, n: u64) {
         })
     }
     for i in 0..groups {
-        let first = i * GROUP
-        let count = std.num.min(GROUP, n - first)
+        let first = i * most
+        let count = std.num.min(most, n - first)
         s.groups[i].first = first
         s.groups[i].count = count
         resize(mut s.groups[i].x, count * c.dim)
@@ -1085,6 +1114,34 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
         m.run(file, mut s, tokens[start..end], [], false)?
         start = end
     }
+}
+
+/// Like `forward` for each of a few tokens in turn, but faster. Returns the logits after each. `s.logits` may be anything after it.
+pub fn Model.weigh(m: Model, file: [u8], mut s: Session, tokens: [u32]) -> Vec<f32>
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
+    let vocab = m.config.vocab
+    if tokens.len() == 1 {
+        m.forward(file, mut s, tokens[0])?
+        return s.logits.clone()
+    }
+    if m.config.sees_all { fail .ReadsWhole }
+    m.check(s, tokens)?
+    if !s.window_cells.is_unused() && s.window_cells.free_run(tokens.len()) < tokens.len() { fail .ContextFull }
+    m.run(file, mut s, tokens, [], false)?
+    let all = zeros(tokens.len() * vocab)
+    for k in 0..s.groups.len() {
+        s.groups[k].norm(file, m.output_norm, m.config)
+        scale(mut s.groups[k].normed, m.config.state_scale)
+        let (first, count) = (s.groups[k].first, s.groups[k].count)
+        let some = zeros(count * m.known())
+        llama.blood.backend.ComputeBackend.matmul(mut some, mut s.groups[k].scratch, file, m.output, s.groups[k].normed, count)
+        for i in 0..count {
+            let from = (first + i) * vocab
+            for t in 0..m.known() { all[from + m.mute + t] = some[i * m.known() + t] }
+            m.finish(file, mut all.slice_mut(from, from + vocab))
+        }
+    }
+    all
 }
 
 /// Like `feed`, but with vectors instead of tokens, such as those of an image. Each has `config.dim` numbers.
@@ -1174,7 +1231,7 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
             }
         }
     }
-    s.divide(c, count)
+    s.divide(c, count, llama.blood.backend.ComputeBackend.threads())
 
     let row_bytes = m.embedding.span.len / c.vocab
     for g in mut s.groups {
@@ -1259,7 +1316,7 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     }
     let room = if judges { s.logits.len() } else { 0 }
     // Only this function can tell what a layer read.
-    let done = if s.tapped.is_empty() { llama.blood.backend.ComputeBackend.layers(m, file, mut s.groups, mut s.cache, s.rope, batch, mut s.logits.slice_mut(0, room)) } else { 0 }
+    let done = if s.tapped.is_empty() && !s.stays { llama.blood.backend.ComputeBackend.layers(m, file, mut s.groups, mut s.cache, s.rope, batch, mut s.logits.slice_mut(0, room)) } else { 0 }
     s.taken = zeros(count * s.tapped.len() * c.dim)
     if done == 0 { s.edits += 1 }
     let batched: Vec<Layer> = []

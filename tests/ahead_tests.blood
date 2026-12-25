@@ -1,0 +1,76 @@
+/// Speculative decoding: guesses change no bit of the results.
+namespace llama.blood.ahead_tests
+
+test "repeats are found like in llama.cpp" {
+    let r = llama.blood.ahead.Repeats { same: 3, most: 4 }
+    // The last place with 7, 8 and 9 counts, not the first.
+    let text: [u32] = [1, 7, 8, 9, 20, 21, 22, 23, 24, 7, 8, 9, 30, 31, 32, 33, 34, 7, 8]
+    assert llama.blood.ahead.repeat(text, 9, r) == [30u32, 31, 32, 33].to_vec()
+    assert llama.blood.ahead.repeat(text, 10, r).is_empty()
+    // A match at the very start doesn't count, and neither does a short text.
+    assert llama.blood.ahead.repeat([7, 8, 9, 30, 31, 32, 33, 34, 7, 8], 9, r).is_empty()
+    assert llama.blood.ahead.repeat([1, 7, 8, 9, 7, 8], 9, r).is_empty()
+}
+
+/// Reads a text and a reply of `tokens`, with a context shift on the way. Returns the bits of all logits, and how many guesses were right.
+fn play(file: [u8], own: [u8], repeats: bool, ctx: u64, tokens: [u32], greedy: bool) -> (Vec<u32>, Vec<u32>, u64)
+needs { llama.blood.backend.ComputeBackend } fails { llama.blood.loader.LoadError, llama.blood.model.ModelError } {
+    let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
+    let s = llama.blood.model.Session.new(model.config, ctx)
+    let a = if repeats { llama.blood.ahead.Ahead.repeats(llama.blood.ahead.Repeats { same: 2, most: 7 }) }
+        else if own.is_empty() { llama.blood.ahead.Ahead.none() }
+        else { llama.blood.ahead.Ahead.with_model(own, model, file, ctx, 5)? }
+    a.start(mut s)
+    let (bits, said): (Vec<u32>, Vec<u32>) = ([], [])
+    let first = 20u64
+    a.feed(model, file, own, mut s, tokens[..first])?
+    for i in first..tokens.len() {
+        let id = tokens[i]
+        if greedy && i > first {
+            let best: u64 = 0
+            for t in 1..s.logits.len() { if s.logits[t] > s.logits[best] { best = t } }
+            id = best.to_u32()
+        }
+        if a.len(s) == ctx { a.shift(mut s, 3, ctx / 2) }
+        a.forward(model, file, own, mut s, id, tokens.len() - i - 1)?
+        said.push(id)
+        for v in s.logits { bits.push(v.to_bits()) }
+    }
+    a.settle(mut s)
+    (bits, said, a.hits)
+}
+
+/// Words that come again and again, with a few others.
+fn words(vocab: u64, n: u64) -> Vec<u32> {
+    let random = llama.blood.mt19937.Random.new(3)
+    let out: Vec<u32> = []
+    for i in 0..n { out.push(if i % 23 == 22 { random.next() % vocab.to_u32() } else { (1 + i % 9 * 5 % (vocab - 1)).to_u32() }) }
+    out
+}
+
+fn compare(name: str, other: str, ctx: u64, right: bool)
+needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, llama.blood.loader.LoadError, llama.blood.model.ModelError } {
+    let file = llama.blood.testing_tests.model(name)?
+    let own: Vec<u8> = if other.is_empty() { [] } else { llama.blood.testing_tests.model(other)? }
+    let vocab = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?.config.vocab
+    let all: u64 = 0
+    provide { llama.blood.backend.SingleThread } {
+        for greedy in [false, true] {
+            let tokens = words(vocab, 120)
+            let (bits, said, _none) = play(file, [], false, ctx, tokens, greedy)?
+            let (same, again, hits) = play(file, own, own.is_empty(), ctx, tokens, greedy)?
+            assert said == again && bits == same
+            all += hits
+        }
+    }
+    // Otherwise only wrong guesses were tested.
+    assert (all > 0) == right
+}
+
+test "guesses from repeats change nothing" { provide { std.sys.Host } { compare("stories15M-q8_0.gguf", "", 70, true)? } }
+
+test "guesses with a sliding window change nothing" { provide { std.sys.Host } { compare("arch/gemma3.gguf", "", 70, true)? } }
+
+test "guesses from another model change nothing" { provide { std.sys.Host } { compare("stories15M-q8_0.gguf", "stories15M-q4_0.gguf", 70, true)? } }
+
+test "a model with a state that can't go back doesn't guess" { provide { std.sys.Host } { compare("arch/mamba.gguf", "", 200, false)? } }

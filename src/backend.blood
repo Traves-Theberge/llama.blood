@@ -30,6 +30,8 @@ pub shareable service ComputeBackend {
     /// Runs all layers of a vision or audio model if this backend does that all by itself, and returns whether it did. If not,
     /// `x` hasn't changed.
     fn tower(t: llama.blood.vision.Tower, file: [u8], mut x: [f32]) -> bool
+    /// How many threads work on a batch.
+    fn threads() -> u64
 }
 
 /// How a vector is divided among attention heads.
@@ -101,47 +103,59 @@ pub fn multiply(
         llama.blood.vision.multiply_batch(mut out, llama.blood.weights.bytes(file, m.span), m.kind, x, cols)
         return
     }
+    prepare(mut scratch, m.kind, x, count)
+    multiply_rows(mut out, scratch, m.kind, m.interleaved, llama.blood.weights.bytes(file, m.span), cols, count)
+}
+
+/// Rounds `count` vectors for `multiply_rows`.
+pub fn prepare(mut scratch: Vec<llama.blood.quant.Activations>, kind: u32, x: [f32], count: u64) {
+    let cols = x.len() / count
     let tiles = count / llama.blood.quant.TILE
     // Whatever doesn't fill a tile goes one vector at a time, after the tiles.
     let alone = tiles * llama.blood.quant.TILE
     while scratch.len() < tiles + count - alone { scratch.push(llama.blood.quant.Activations.new()) }
     for t in 0..tiles {
         let from = t * llama.blood.quant.TILE * cols
-        scratch[t].set_many(m.kind, x[from..from + llama.blood.quant.TILE * cols], llama.blood.quant.TILE)
+        scratch[t].set_many(kind, x[from..from + llama.blood.quant.TILE * cols], llama.blood.quant.TILE)
     }
-    for k in alone..count { scratch[tiles + k - alone].set(m.kind, x[k * cols..(k + 1) * cols]) }
-    let w = llama.blood.weights.bytes(file, m.span)
+    for k in alone..count { scratch[tiles + k - alone].set(kind, x[k * cols..(k + 1) * cols]) }
+}
+
+/// Multiplies some rows of a matrix, `w`, with the `count` vectors of `cols` values that `prepare` rounded. `out` has these rows' results for each vector in turn.
+pub fn multiply_rows(mut out: [f32], scratch: [llama.blood.quant.Activations], kind: u32, interleaved: bool, w: [u8], cols: u64, count: u64) {
+    let rows = out.len() / count
+    let tiles = count / llama.blood.quant.TILE
+    let alone = tiles * llama.blood.quant.TILE
     let row_bytes = w.len() / rows
-    let interleaved = m.interleaved
     // Taking a tile to a few rows before the next tile keeps both in the CPU's first cache. All tiles
     // together would fill it.
-    let unpack = tiles > 1 && llama.blood.quant.is_unpackable(m.kind, interleaved)
+    let unpack = tiles > 1 && llama.blood.quant.is_unpackable(kind, interleaved)
     let few = std.num.max(1u64, ROWS_IN_CACHE / (if unpack { cols * 2 } else { row_bytes }))
     let unpacked = llama.blood.quant.Unpacked.new()
-    let threes = tiles > 0 && llama.blood.quant.takes_three(m.kind)
+    let threes = tiles > 0 && llama.blood.quant.takes_three(kind)
     if threes { few = (few + llama.blood.quant.THREE - 1) / llama.blood.quant.THREE * llama.blood.quant.THREE }
     let start: u64 = 0
     while start < rows {
         let end = std.num.min(rows, start + few)
-        if unpack { unpacked.set(m.kind, w[start * row_bytes..end * row_bytes], row_bytes) }
+        if unpack { unpacked.set(kind, w[start * row_bytes..end * row_bytes], row_bytes) }
         for t in 0..tiles {
             let next = start
             while threes && next + llama.blood.quant.THREE <= end {
-                let twelve = scratch[t].dot_three(m.kind, w[next * row_bytes..(next + llama.blood.quant.THREE) * row_bytes])
+                let twelve = scratch[t].dot_three(kind, w[next * row_bytes..(next + llama.blood.quant.THREE) * row_bytes])
                 for i in 0..llama.blood.quant.THREE * llama.blood.quant.TILE {
                     out[(t * llama.blood.quant.TILE + i % llama.blood.quant.TILE) * rows + next + i / llama.blood.quant.TILE] = twelve[i]
                 }
                 next += llama.blood.quant.THREE
             }
             for r in next..end {
-                let four = if unpack { scratch[t].dot_unpacked(m.kind, unpacked, r - start) }
-                    else { scratch[t].dot_many(m.kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes]) }
+                let four = if unpack { scratch[t].dot_unpacked(kind, unpacked, r - start) }
+                    else { scratch[t].dot_many(kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes]) }
                 for i in 0..llama.blood.quant.TILE { out[(t * llama.blood.quant.TILE + i) * rows + r] = four[i] }
             }
         }
         for k in alone..count {
             for r in start..end {
-                out[k * rows + r] = scratch[tiles + k - alone].dot(m.kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes])
+                out[k * rows + r] = scratch[tiles + k - alone].dot(kind, interleaved, w[r * row_bytes..(r + 1) * row_bytes])
             }
         }
         start = end

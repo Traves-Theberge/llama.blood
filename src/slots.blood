@@ -8,16 +8,22 @@ namespace llama.blood.server
 pub struct Slot {
     pub id: u64,
     pub session: llama.blood.model.Session,
+    /// What guesses the next tokens of a reply.
+    priv ahead: llama.blood.ahead.Ahead,
     priv tokens: Vec<u32>,
     /// When it was last given back, counted in slots given back. 0 means never.
     priv used: u64,
 }
 
-pub fn Slot.new(e: Engine, id: u64) -> Slot { Slot { id, session: llama.blood.model.Session.new(e.model.config, e.ctx), tokens: [], used: 0 } }
+pub fn Slot.new(e: Engine, id: u64) -> Slot { Slot { id, session: llama.blood.model.Session.new(e.model.config, e.ctx), ahead: e.guesser(), tokens: [], used: 0 } }
+
+/// Forgets guesses that the reply didn't use. The session has those too until then.
+fn Slot.settle(mut s: Slot) { s.ahead.settle(mut s.session) }
 
 /// Drops everything after the longest start shared with `prompt`, except that at least one token of
 /// `prompt` is left to run. Returns how many tokens stay.
 fn Slot.rewind(mut s: Slot, prompt: [u32], reuse: bool) -> u64 {
+    s.settle()
     let n = if reuse { std.num.min(shared(s.tokens, prompt), prompt.len() - 1) } else { 0 }
     // A picture is kept whole or not at all.
     while n > 0 && llama.blood.vision.is_inside(prompt[n]) { n -= 1 }
@@ -28,10 +34,11 @@ fn Slot.rewind(mut s: Slot, prompt: [u32], reuse: bool) -> u64 {
 }
 
 /// How many tokens a reply left behind that a later prompt could share.
-pub fn Slot.held(s: Slot) -> u64 { s.session.pos }
+pub fn Slot.held(s: Slot) -> u64 { s.ahead.len(s.session) }
 
 /// Forgets the conversation.
 fn Slot.empty(mut s: Slot) {
+    s.settle()
     s.tokens = []
     s.session.clear()
 }
@@ -199,7 +206,7 @@ fn Rack.oldest(r: Rack) -> std.Option<u64> {
 pub fn Rack.give(mut r: Rack, move slots: Vec<Slot>) {
     let first = true
     for s in move slots {
-        if !first { s.empty() }
+        if !first { s.empty() } else { s.settle() }
         first = false
         r.given += 1
         s.used = r.given

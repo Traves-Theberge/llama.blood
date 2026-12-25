@@ -20,6 +20,16 @@ struct Args {
     threads: u64,
     @cli.Command(help: "Most layers to run on an NVIDIA GPU, which gives the same results; as many as fit, or 0 for none", default: "0")
     gpu_layers: u64,
+    @cli.Command(help: "smaller GGUF model that guesses the next tokens; the output stays the same", default: "")
+    model_draft: str,
+    @cli.Command(help: "max tokens that --model-draft guesses at once", default: "3")
+    draft_max: u64,
+    @cli.Command(help: "guess tokens without a second model: none, or ngram-simple (from repeats in the text)", default: "none")
+    spec_type: str,
+    @cli.Command(help: "tokens that must match for ngram-simple", default: "12")
+    spec_ngram_simple_size_n: u64,
+    @cli.Command(help: "max tokens that ngram-simple guesses at once", default: "48")
+    spec_ngram_simple_size_m: u64,
     @cli.Command(help: "How many requests to generate at once", default: "1")
     parallel: u64,
     @cli.Command(help: "Most memory in MiB for conversations whose slot another took; 0 keeps none, and -1 keeps as many tokens as one context", default: "8192")
@@ -113,7 +123,7 @@ needs {
     std.tasks.Tasks, http.SseHub, llama.blood.gpu.Accelerator,
 } fails { std.sys.IoError, Failure } {
     scope {
-        let helpers = fork { crew.help(engine.file) }
+        let helpers = fork { crew.help_both(engine.file, engine.guessing.file) }
         defer {
             crew.stop()
             move helpers.join_ok()
@@ -177,6 +187,22 @@ fn load(a: Args) -> llama.blood.server.Engine needs { std.sys.Fs, std.sys.Clock,
         engine.add_senses(move mmproj, marker, llama.blood.crew.threads(a.threads, std.tasks.Tasks.width())) catch {
             why => fail Failure { message: "cannot load the model in --mmproj: $why" }
         }
+    }
+    match a.spec_type {
+        "none" => (),
+        "ngram-simple" => {
+            if !a.model_draft.is_empty() { fail Failure { message: "use either --model-draft or --spec-type" } }
+            if a.spec_ngram_simple_size_n == 0 || a.spec_ngram_simple_size_n > 1024 || a.spec_ngram_simple_size_m == 0 || a.spec_ngram_simple_size_m > 1024 {
+                fail Failure { message: "the sizes for ngram-simple must be from 1 to 1024" }
+            }
+            engine.guessing.repeats = .Some(llama.blood.ahead.Repeats { same: a.spec_ngram_simple_size_n, most: a.spec_ngram_simple_size_m })
+        },
+        _ => fail Failure { message: "--spec-type must be none or ngram-simple" },
+    }
+    if !a.model_draft.is_empty() {
+        if a.draft_max == 0 { fail Failure { message: "--draft-max must be at least 1" } }
+        let other = std.sys.Fs.read(a.model_draft)?
+        engine.add_guesser(move other, a.draft_max) catch { why => fail Failure { message: "cannot use the model in --model-draft: $why" } }
     }
     engine.embedder.on = a.embeddings || a.reranking
     engine.embedder.normalize = a.embd_normalize
