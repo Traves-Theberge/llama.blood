@@ -174,6 +174,22 @@ test "Nemotron-H, PLaMo 2 and LFM2" {
     }
 }
 
+test "RWKV 6 and 7" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["rwkv6", "rwkv6-halves", "rwkv6-q8", "rwkv6qwen2", "rwkv6qwen2-plain", "rwkv7", "rwkv7-wide", "arwkv7", "arwkv7-open"] { arch(name)? }
+    }
+}
+
+test "layers that keep a matrix for each head" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["qwen3next", "qwen3next-older", "qwen35", "qwen35-listed", "qwen35moe", "qwen35-q8", "kimi-linear", "kimi-linear-fused", "bailingmoe3", "bailingmoe3-parts"] { arch(name)? }
+    }
+}
+
+test "Maple, SenseNova U1 and LFM3" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["maple", "sensenova-u1", "lfm3", "lfm3-post"] { arch(name)? } }
+}
+
 fn arch(name: str) -> ()
 needs { std.sys.Env, std.sys.Fs, std.test.Asserts, bllama.backend.ComputeBackend }
 fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, bllama.model.ModelError } {
@@ -192,7 +208,7 @@ fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, b
         let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
         // llama.cpp refuses to shift only these and those that keep a state.
         let parts = ["arch/qwen2vl", "arch/qwen3vl", "arch/paddleocr", "arch/hunyuan-vl", "arch/glm4-vision"]
-        let still = name.starts_with("arch/step35") || model.config.sees_all || model.config.scan.is_some()
+        let still = name.starts_with("arch/step35") || name.starts_with("arch/sensenova") || model.config.sees_all || model.config.carries()
         for part in parts { if name.starts_with(part) && name != "arch/hunyuan-vl-plain.gguf" { still = true } }
         assert model.config.shifts != still
         let s = bllama.model.Session.new(model.config, run.ctx)

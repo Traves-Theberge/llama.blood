@@ -57,6 +57,17 @@ pub fn Prefixes.longest(p: Prefixes, pieces: [str], text: [u8]) -> std.Option<u3
     best
 }
 
+/// All tokens that `text` starts with, shortest first, with their lengths in bytes.
+pub fn Prefixes.each(p: Prefixes, pieces: [str], text: [u8], mut found: Vec<(u64, u32)>) {
+    found.clear()
+    let r = Range { from: 0, to: p.order.len() }
+    for i in 0..text.len() {
+        r = p.narrow(pieces, r, i, text[i])
+        if r.from == r.to { break }
+        if p.whole(pieces, r, i + 1) is .Some(id) { found.push((i + 1, id)) }
+    }
+}
+
 pub struct Unigram {
     tokens: Prefixes,
     /// Tokens that users added, which stay as they are.

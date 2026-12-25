@@ -1,0 +1,197 @@
+/// Layers that keep a matrix for each head and correct it with every token, the gated delta nets of Qwen3-Next, Qwen 3.5,
+/// Kimi Linear and Bailing 3.
+///
+/// Follows `build_layer_attn_linear` in llama.cpp's `src/models/qwen3next.cpp` and `qwen35.cpp`, `kimi-linear.cpp`, `bailingmoe3.cpp` and
+/// `ggml_compute_forward_gated_delta_net_one_chunk` in its `ops.cpp`.
+namespace bllama.model
+
+/// What such a layer makes from its vectors, before `delta_batch`.
+pub struct Deltas {
+    /// Together these make a row for each token: queries, keys and values, what the results go through, how much each head learns, and
+    /// how much it forgets.
+    sources: Vec<Source>,
+    /// Whether the first one makes the first two parts for one head of keys after another, as in older files.
+    shuffled: bool,
+    /// Whether the last one makes the last two parts that way.
+    paired: bool,
+}
+
+/// One matrix, or two after another.
+@derive(Copy)
+struct Source { first: Option<bllama.weights.Matrix>, last: bllama.weights.Matrix }
+
+fn source(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Source fails { ModelError } {
+    Source { first: .None, last: bllama.weights.matrix(file, info, name, cols, rows)? }
+}
+
+/// The weights of the file's layer `l` of a Kimi or Bailing, except those for the convolution and the forgetting.
+fn read_forgetting(file: [u8], info: gguf.Info, c: Config, s: Scan, l: u64) -> Deltas fails { ModelError } {
+    let b = "blk.$l"
+    let sources: Vec<Source> = []
+    if gguf.find_tensor(file, info, "$b.attn_qkv.weight").is_some() {
+        sources.push(source(file, info, "$b.attn_qkv.weight", c.dim, 3 * s.inner)?)
+    } else {
+        for part in ["q", "k", "v"] { sources.push(source(file, info, "$b.attn_$part.weight", c.dim, s.inner)?) }
+    }
+    let twice = s.kind == .Kimi
+    for part in ["g", "beta", "f"] {
+        if part == "beta" { sources.push(source(file, info, "$b.ssm_beta.weight", c.dim, s.heads)?) }
+        else if twice {
+            sources.push(Source {
+                first: .Some(bllama.weights.matrix(file, info, "$b.ssm_${part}_a.weight", c.dim, s.state)?),
+                last: bllama.weights.matrix(file, info, "$b.ssm_${part}_b.weight", s.state, s.inner)?,
+            })
+        } else { sources.push(source(file, info, "$b.ssm_${part}_a.weight", c.dim, s.inner)?) }
+    }
+    Deltas { sources, shuffled: false, paired: false }
+}
+
+/// The weights of the file's layer `l`, except those for the convolution and the forgetting.
+fn read_deltas(file: [u8], info: gguf.Info, c: Config, s: Scan, l: u64) -> Deltas fails { ModelError } {
+    let (wide, b) = (s.wide(), "blk.$l")
+    let sources: Vec<Source> = []
+    let paired = gguf.find_tensor(file, info, "$b.ssm_ba.weight").is_some()
+    let shuffled = paired && gguf.find_tensor(file, info, "$b.attn_qkv.weight").is_none()
+    if shuffled {
+        sources.push(source(file, info, "$b.ssm_in.weight", c.dim, wide + s.inner)?)
+    } else if gguf.find_tensor(file, info, "$b.attn_qkv_gate.weight").is_some() {
+        sources.push(source(file, info, "$b.attn_qkv_gate.weight", c.dim, wide + s.inner)?)
+    } else {
+        sources.push(source(file, info, "$b.attn_qkv.weight", c.dim, wide)?)
+        sources.push(source(file, info, "$b.attn_gate.weight", c.dim, s.inner)?)
+    }
+    if paired {
+        sources.push(source(file, info, "$b.ssm_ba.weight", c.dim, 2 * s.heads)?)
+    } else if gguf.find_tensor(file, info, "$b.ssm_beta_alpha.weight").is_some() {
+        sources.push(source(file, info, "$b.ssm_beta_alpha.weight", c.dim, 2 * s.heads)?)
+    } else {
+        sources.push(source(file, info, "$b.ssm_beta.weight", c.dim, s.heads)?)
+        sources.push(source(file, info, "$b.ssm_alpha.weight", c.dim, s.heads)?)
+    }
+    Deltas { sources, shuffled, paired }
+}
+
+/// Makes a row for each token in `mixed` from `normed`.
+fn Group.read_deltas(
+    mut g: Group, d: Deltas, s: Scan,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let (n, rows) = (g.count, s.rows())
+    resize(mut g.mixed, n * rows)
+    let at: u64 = 0
+    for part in d.sources {
+        let m = part.last
+        let count = m.span.len / m.stride
+        let made = zeros(n * count)
+        if part.first is .Some(first) {
+            let short = zeros(n * (first.span.len / first.stride))
+            multiply(mut short, mut g.scratch, first, g.normed, n)
+            multiply(mut made, mut g.scratch, m, short, n)
+        } else { multiply(mut made, mut g.scratch, m, g.normed, n) }
+        for i in 0..n { for r in 0..count { g.mixed[i * rows + at + r] = made[i * count + r] } }
+        at += count
+    }
+}
+
+/// Runs a batch through a layer's convolution and its matrices. See `scan_batch`.
+fn delta_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Scanner, deltas: Deltas, s: Scan, c: Config) {
+    let n: u64 = 0
+    for g in groups { n += g.count }
+    let (wide, rows, before) = (s.wide(), s.rows(), s.recent())
+    let (size, heads, sharing) = (s.state, s.heads, s.heads / s.groups)
+    let lines: Vec<f32> = Vec.with_capacity(before + n * wide)
+    for v in carried.recent { lines.push(v) }
+    let gate: Vec<f32> = Vec.with_capacity(n * s.inner)
+    // How much each head learns from each token, and how much of its matrix it keeps.
+    let learns: Vec<f32> = Vec.with_capacity(n * heads)
+    let each = s.kind != .Delta
+    let keeps: Vec<f32> = Vec.with_capacity(n * if each { s.inner } else { heads })
+    for g in groups {
+        for i in 0..g.count {
+            let row = g.mixed[i * rows..(i + 1) * rows]
+            if deltas.shuffled {
+                let (whole, long) = (2 * size * (1 + sharing), size * sharing)
+                for from in [0u64, size] { for h in 0..s.groups { for v in row[h * whole + from..h * whole + from + size] { lines.push(v) } } }
+                for h in 0..s.groups { for v in row[h * whole + 2 * size..h * whole + 2 * size + long] { lines.push(v) } }
+                for h in 0..s.groups { for v in row[h * whole + 2 * size + long..(h + 1) * whole] { gate.push(v) } }
+            } else {
+                for v in row[0..wide] { lines.push(v) }
+                for v in row[wide..wide + s.inner] { gate.push(v) }
+            }
+            for h in 0..heads {
+                let (learn, forget) = if deltas.paired { (h / sharing * 2 * sharing + h % sharing, (h / sharing * 2 + 1) * sharing + h % sharing) } else { (h, heads + h) }
+                learns.push(1.0f32 / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - row[wide + s.inner + learn])))
+                if !each { keeps.push(bllama.mathf.libm_exp(bllama.mathf.softplus(row[wide + s.inner + forget] + w.step_bias[h]) * w.fade[h])) }
+            }
+            if each {
+                for d in 0..s.inner {
+                    let v = row[wide + s.inner + heads + d] + w.step_bias[d]
+                    let log = if s.kind == .Kimi { bllama.mathf.softplus(v) * w.fade[d / size] }
+                        else { 1.0f32 / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - v * w.fade[d / size])) * s.floor }
+                    keeps.push(bllama.mathf.libm_exp(log))
+                }
+            }
+        }
+    }
+    for i in 0..before { carried.recent[i] = lines[n * wide + i] }
+    let x = convolve(lines, n, w, s)
+    let ones = Vec.filled(wide, 1.0f32)
+    let root = 1.0f32 / std.f32.sqrt(size.to_f32())
+    for i in 0..n {
+        bllama.backend.gate_silu(mut x.slice_mut(i * wide, (i + 1) * wide), ones)
+        // Queries and keys get a length of 1.
+        for h in 0..2 * s.groups {
+            let from = i * wide + h * size
+            bllama.backend.normalize_in_place(mut x.slice_mut(from, from + size), c.ones[0..size * 4], c.eps / size.to_f32())
+            for j in from..from + size { x[j] *= root }
+        }
+    }
+
+    let out = zeros(n * s.inner)
+    let missing = zeros(size)
+    for h in 0..heads {
+        // Neighbours share keys in Qwen3-Next, and Qwen 3.5 goes around.
+        let keys = if deltas.paired { h / sharing } else { h % s.groups }
+        for i in 0..n {
+            let (query, key, value) = (i * wide + keys * size, i * wide + (s.groups + keys) * size, i * wide + 2 * s.groups * size + h * size)
+            let (from, to) = (h * size * size, i * s.inner + h * size)
+            if each { for j in 0..size * size { carried.state[from + j] *= keeps[i * s.inner + h * size + j % size] } }
+            else { for j in from..from + size * size { carried.state[j] *= keeps[i * heads + h] } }
+            for j in 0..size {
+                let row = from + j * size
+                missing[j] = (x[value + j] - bllama.backend.dot(carried.state[row..row + size], x[key..key + size])) * learns[i * heads + h]
+            }
+            for j in 0..size {
+                let row = from + j * size
+                add_scaled(mut carried.state.slice_mut(row, row + size), x[key..key + size], missing[j])
+                out[to + j] = bllama.backend.dot(carried.state[row..row + size], x[query..query + size]) * root
+            }
+        }
+    }
+    if w.norm is .Some(span) {
+        let weights = bllama.weights.bytes(file, span)
+        for p in 0..n * heads {
+            bllama.backend.normalize_in_place(mut out.slice_mut(p * size, (p + 1) * size), weights, c.eps)
+            if !each { bllama.backend.gate_silu(mut gate.slice_mut(p * size, (p + 1) * size), out[p * size..(p + 1) * size]) }
+        }
+        if each {
+            bllama.backend.let_through(mut out, gate, 1, false)
+            gate = out
+        }
+    }
+    for g in mut groups {
+        resize(mut g.mixed, g.count * s.inner)
+        for i in 0..g.count * s.inner { g.mixed[i] = gate[g.first * s.inner + i] }
+    }
+}
+
+/// Adds `by` times `x` to `out`, rounded once.
+fn add_scaled(mut out: [f32], x: [f32], by: f32) {
+    let (all, i) = (std.simd.f32x8.splat(by), 0u64)
+    while i + 8 <= out.len() {
+        let sum = bllama.fma.x8(std.simd.f32x8.load_slice(x, i), all, std.simd.f32x8.load_slice(out, i))
+        std.simd.f32x8.store_slice(sum, mut out, i)
+        i += 8
+    }
+    for j in i..out.len() { out[j] = std.f32.fma(x[j], by, out[j]) }
+}

@@ -131,7 +131,7 @@ Its logits are bit for bit the same as llama.cpp's too, but it runs on one threa
 - **RoPE scaling:** linear, YaRN, LongRoPE and Llama 3's frequency factors. Other kinds are refused, not ignored.
 - **Vision models:** SmolVLM and others with the Idefics 3 projector, from an `mmproj` file. Other kinds are refused.
 - **Tensor types:** `F32`, `F16`, `BF16`, `Q8_0`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `Q2_K` to `Q6_K`, every IQ type from `IQ1_S` to `IQ4_XS`, `TQ1_0`, `TQ2_0` and `MXFP4`, mixed freely within a file.
-- **Tokenizer:** SentencePiece (pairs and unigrams), BERT's WordPiece, and byte-level BPE with 91 of llama.cpp's 100 pre-tokenizers. The others, such as Gemma 4's and Kimi K2's, are refused.
+- **Tokenizer:** SentencePiece (pairs and unigrams), BERT's WordPiece, the tokenizers of PLaMo and RWKV, and byte-level BPE with 91 of llama.cpp's 100 pre-tokenizers. The others, such as Gemma 4's and Kimi K2's, are refused.
 - **Chat templates:** the Jinja template in the model file runs as in llama.cpp. With `--no-jinja`, one of the 55 formats that llama.cpp has built in is used instead.
 
 ## Parity with llama.cpp
@@ -154,7 +154,7 @@ Each model gets 8 prompts (7 for SmolLM2 and Qwen, which can't take an empty one
 | Qwen3-0.6B | Q8_0 | 0.0 | 100% |
 | Gemma-3-270m-it | Q8_0 | 0.0 | 100% |
 | SmolLM2-135M-Instruct | Q2_K, Q3_K_S, Q3_K_M, Q3_K_L, Q5_K_S, Q5_K_M, IQ3_XS, IQ3_M, IQ4_XS | 0.0 | 100% |
-| 185 tiny random models, covering all 121 architectures and every RoPE scaling | F32 | 0.0 | 100% |
+| 211 tiny random models, covering all 133 architectures and every RoPE scaling | F32 | 0.0 | 100% |
 | 24 tiny random models, one for each tensor type | all but F32 | 0.0 | 100% |
 
 What "the same as llama.cpp" means here:
@@ -209,7 +209,7 @@ It fails if `bllama` became more than 15% slower, relative to llama.cpp, than in
 | :--- | :--- |
 | GGUF v3 loader | Done |
 | Tokenizers | Done; 18 vocabularies match llama.cpp on every token and thousands of random texts |
-| Transformer for 121 architectures, KV cache, multithreaded CPU backend | Done |
+| Transformer for 133 architectures, KV cache, multithreaded CPU backend | Done |
 | Streaming CLI | Done |
 | Quantized models | Done; 22 formats |
 | Chat templates | Done; Jinja, and all 55 of llama.cpp's built-in formats |

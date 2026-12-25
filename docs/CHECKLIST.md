@@ -125,9 +125,15 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - Passed 2026-12-24: `parity-suite --tier exact` on all 231 models, on the CPU and with `--gpu-layers 999`, where these 10 had no layers on the GPU: they run on the CPU only. All 217 tests and 13 GPU tests pass, and WebAssembly gives the same tokens for 3 models
   - Fuzzing: 160,000 random and damaged model files are read or refused without a crash (`tests/fuzz_gguf.blood`)
   - A state can't go back, so a prompt that differs from the last one is read again from its start, where `llama-server` has checkpoints. The scans use one thread
-  - Refused: files without a bias for the convolution, on which llama.cpp crashes, Nemotron-H with different experts for each layer, and LFM2 for embeddings. No full-size model was tried, and PLaMo 2's own tokenizer isn't supported yet
+  - Refused: files without a bias for the convolution, on which llama.cpp crashes, Nemotron-H with different experts for each layer, and LFM2 for embeddings. No full-size model was tried
+- [x] **12 more architectures:** `rwkv6`, `rwkv6qwen2`, `rwkv7` and `arwkv7`; `qwen3next`, `qwen35`, `qwen35moe`, `kimi-linear` and `bailingmoe3`; `maple`, `sensenova_u1` and `lfm3`. The first four mix each token with the one before it instead of paying attention (`src/rwkv.blood`), and the next five have layers that correct a matrix for each head with every token (`src/deltas.blood`)
+  - Passed 2026-12-24: `parity-suite --tier exact` on all 257 models, on the CPU and with `--gpu-layers 999`, where the first nine and `lfm3` had no layers on the GPU: they run on the CPU only. The GPU run found that `sensenova_u1` used the norm weights of each half head's first part for both; the other 256 models had passed, and this one passes since the fix, checked again with 5 others. All 223 tests and 13 GPU tests pass, and WebAssembly gives the same tokens for 3 models
+  - Fuzzing: 160,000 random and damaged model files are read or refused without a crash (`tests/fuzz_gguf.blood`). It found one that made bllama reserve 1 MB before it checked that the file was large enough
+  - Of Qwen 3.5 and SenseNova this is only the language model. These layers use one thread. No full-size model was tried
 - [x] **Tokenizers:** `bert` (WordPiece) and `t5` (unigrams, with SentencePiece's rules for normalizing text)
   - Passed 2026-12-24: 356 texts have the same tokens as in llama.cpp, with and without special ones, for the vocabularies of BGE and of XLM-RoBERTa (Nomic Embed 2). `text-suite --only tokens` finds the same tokens for 601,140 more: random ones, and every token on its own and between other words
+- [x] **Tokenizers:** `plamo2`, `plamo3` and `rwkv`
+  - Passed 2026-12-24: 356 texts have the same tokens as in llama.cpp for a small made-up vocabulary of each kind. No real vocabulary was tried
 - [x] **Mixture-of-experts models:** `qwen2moe`, `qwen3moe` and Mixtral's form of `llama`
   - Passed 2026-12-23: `parity-suite --tier exact` reports `max_abs_diff 0.0` over 384 steps for a tiny model of each kind, and context shifts match. No full-size model was tried
 - [x] **More tensor types:** `BF16`, `Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, the IQ types, `TQ1_0`, `TQ2_0` and `MXFP4`

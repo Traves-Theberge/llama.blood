@@ -1,0 +1,222 @@
+/// The vocabularies of PLaMo 2 and 3 and of RWKV.
+///
+/// PLaMo's splits a text into the tokens whose scores add up to the most, like `llm_tokenizer_plamo2` in llama.cpp, which finds the tokens
+/// at each place with a table instead. RWKV's always takes the longest token.
+namespace bllama.plamo
+
+/// What a character that no token covers scores, in ten-thousandths, and the score that stands for none.
+const UNKNOWN: i64 = -10000000
+const NONE: i64 = -20000000
+
+/// A token of a split text, or a character that has none.
+const NO_TOKEN: u32 = 4294967295
+
+pub struct Plamo {
+    tokens: bllama.unigram.Prefixes,
+    /// By token, in ten-thousandths.
+    scores: Vec<i64>,
+    /// The token for each byte.
+    bytes: Vec<u32>,
+    /// Whether some parts of a text are split on their own, as PLaMo 3 does.
+    cuts: bool,
+}
+
+/// `is_byte` tells which tokens stand for a byte. `None` if a byte has no token.
+pub fn Plamo.new(pieces: [str], scores: [f32], is_byte: [bool], cuts: bool) -> std.Option<Plamo> {
+    let bytes = Vec.filled(256, NO_TOKEN)
+    let all: Vec<u32> = []
+    let rounded: Vec<i64> = []
+    for id in 0..pieces.len() {
+        let score = scores[id].to_f64() * 10000.0
+        // Like C's conversion of a number that doesn't fit.
+        let whole = if !scores[id].is_finite() || std.f64.abs(score) >= 2147483648.0 { NONE } else { round(score) }
+        rounded.push(whole)
+        if is_byte[id] {
+            if byte_of(pieces[id]) is .Some(b) { bytes[b] = id.to_u32() }
+        } else {
+            // llama.cpp stops looking for longer tokens at one with this score.
+            if whole == UNKNOWN { return .None }
+            if whole > NONE { all.push(id.to_u32()) }
+        }
+    }
+    // llama.cpp takes token 0 for a missing one.
+    for id in bytes { if id == NO_TOKEN || id == 0 { return .None } }
+    .Some(Plamo { tokens: bllama.unigram.Prefixes.new(pieces, move all), scores: rounded, bytes, cuts })
+}
+
+/// C's `round`, which moves halves away from 0.
+fn round(x: f64) -> i64 {
+    let down = std.f64.trunc(x)
+    let rest = x - down
+    down.to_i64() + (if rest >= 0.5 { 1 } else if rest <= -0.5 { -1 } else { 0 })
+}
+
+/// The byte that a name such as `<0x0A>` stands for.
+pub fn byte_of(name: str) -> std.Option<u64> {
+    if name.len() != 6 || !name.starts_with("<0x") || !name.ends_with(">") { return .None }
+    let value: u64 = 0
+    for i in 3..5u64 {
+        let c = name.byte(i)
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        value = value * 16 + digit.to_u64()
+    }
+    .Some(value)
+}
+
+/// Adds the tokens of `text`.
+pub fn Plamo.push(p: Plamo, pieces: [str], text: str, mut out: Vec<u32>) {
+    let codes: Vec<u32> = []
+    // Where each character starts, and the end.
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    for c: u32 in text.chars() {
+        codes.push(c)
+        starts.push(at)
+        at += width(c)
+    }
+    starts.push(at)
+    let bytes = std.bytes.of_str(text)
+    if !p.cuts {
+        // A mark that says how the text is written is dropped.
+        let from: u64 = if !codes.is_empty() && codes[0] == 0xFEFF { 1 } else { 0 }
+        p.split(pieces, codes, starts, bytes, from, codes.len(), mut out)
+        return
+    }
+    let cuts = parts(codes)
+    let from: u64 = 0
+    for to in 0..codes.len() + 1 {
+        // This one only marks a border.
+        let marks = to < codes.len() && codes[to] == 0xEE00
+        if to == codes.len() || cuts[to] || marks {
+            if from < to { p.split(pieces, codes, starts, bytes, from, to, mut out) }
+            from = if marks { to + 1 } else { to }
+        }
+    }
+}
+
+fn width(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+/// Before which characters PLaMo 3 cuts a text: around its control tokens, long runs of a character and several spaces.
+fn parts(codes: [u32]) -> Vec<bool> {
+    let n = codes.len()
+    let cuts = Vec.filled(n + 1, false)
+    let start: [u32; 8] = [60, 124, 112, 108, 97, 109, 111, 58]
+    let i: u64 = 0
+    while i + 8 <= n {
+        if codes[i..i + 8] != start[0..8] {
+            i += 1
+            continue
+        }
+        let j = i + 8
+        while j < n && j - (i + 8) < 64 && codes[j] != 124 && (codes[j] < 0x1C || codes[j] > 0x1F) && bllama.unicode.kind_of(codes[j]) != bllama.unicode.SPACE { j += 1 }
+        if j + 1 < n && codes[j] == 124 && codes[j + 1] == 62 {
+            cuts[i] = true
+            cuts[j + 2] = true
+            i = j + 2
+        } else { i += 1 }
+    }
+    let i: u64 = 0
+    while i < n {
+        let run: u64 = 1
+        while i + run < n && codes[i + run] == codes[i] && !cuts[i + run] { run += 1 }
+        if codes[i] != 10 && run >= 4 || codes[i] == 32 && run >= 2 {
+            cuts[i] = true
+            cuts[i + run] = true
+        }
+        i += run
+    }
+    cuts
+}
+
+/// The best way on from a character: what it costs, how many characters its token has, and the token.
+@derive(Copy)
+struct Way { cost: i64, len: u64, token: u32 }
+
+/// Splits the characters `from..to`.
+fn Plamo.split(p: Plamo, pieces: [str], codes: [u32], starts: [u64], text: [u8], from: u64, to: u64, mut out: Vec<u32>) {
+    let n = to - from
+    let ways = Vec.filled(n + 1, Way { cost: 1152921504606846976, len: 1, token: NO_TOKEN })
+    ways[n].cost = 0
+    let part = text[starts[from]..starts[to]]
+    let found: Vec<(u64, u32)> = []
+    for back in 0..n {
+        let i = n - 1 - back
+        let at = starts[from + i] - starts[from]
+        p.tokens.each(pieces, part[at..part.len()], mut found)
+        // The longest comes first, so that it wins among equals.
+        for k in 0..found.len() {
+            let (bytes, id) = found[found.len() - 1 - k]
+            let len: u64 = 0
+            while starts[from + i + len] - starts[from] < at + bytes { len += 1 }
+            let cost = ways[i + len].cost - p.scores[id.to_u64()]
+            if cost < ways[i].cost { ways[i] = Way { cost, len, token: id } }
+        }
+        let cost = ways[i + 1].cost - UNKNOWN
+        if cost < ways[i].cost { ways[i] = Way { cost, len: 1, token: NO_TOKEN } }
+    }
+    let i: u64 = 0
+    while i < n {
+        let way = ways[i]
+        if way.token != NO_TOKEN { out.push(way.token) }
+        else { for b in text[starts[from + i]..starts[from + i + 1]] { out.push(p.bytes[b.to_u64()]) } }
+        i += way.len
+    }
+}
+
+/// RWKV's vocabulary. Its tokens can have any bytes, so each stands here as the character with its number.
+pub struct Longest { tokens: bllama.unigram.Prefixes, spelled: Vec<str> }
+
+/// `None` if a byte has no token, with which llama.cpp never stops.
+pub fn Longest.new(pieces: [str]) -> std.Option<Longest> {
+    let spelled: Vec<str> = []
+    let ids: Vec<u32> = []
+    let single = Vec.filled(256, false)
+    for id in 0..pieces.len() {
+        let bytes = unescape(pieces[id])
+        if bytes.len() == 1 { single[bytes[0].to_u64()] = true }
+        if !bytes.is_empty() { ids.push(id.to_u32()) }
+        spelled.push(as_text(bytes))
+    }
+    if single.contains(false) { return .None }
+    let tokens = bllama.unigram.Prefixes.new(spelled, move ids)
+    .Some(Longest { tokens, spelled })
+}
+
+fn as_text(bytes: [u8]) -> str {
+    let text = ""
+    for b in bytes { text.push(std.text.from_scalar(std.text.Char(b.to_u32()))) }
+    text
+}
+
+pub fn Longest.push(l: Longest, text: str, mut out: Vec<u32>) {
+    let whole = as_text(std.bytes.of_str(text))
+    let bytes = std.bytes.of_str(whole)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let .Some(id) = l.tokens.longest(l.spelled, bytes[at..bytes.len()]) else { return }
+        out.push(id)
+        at += l.spelled[id.to_u64()].len()
+    }
+}
+
+/// The bytes of a token, whose name has a backslash before special characters.
+pub fn unescape(name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let escaping = false
+    let digits: u64 = 0
+    let value: u8 = 0
+    for c in std.bytes.of_str(name) {
+        if digits != 0 {
+            value = value << 4 | ((if c >= 'a' { c - 'a' + 10 } else { c.wrapping_sub('0') }) & 15)
+            digits -= 1
+            if digits == 0 { out.push(value) }
+        } else if escaping {
+            escaping = false
+            if c == 'x' {
+                digits = 2
+                value = 0
+            } else { out.push(if c == 't' { 9u8 } else if c == 'n' { 10 } else if c == 'r' { 13 } else { c }) }
+        } else if c == '\\' { escaping = true } else { out.push(c) }
+    }
+    out
+}

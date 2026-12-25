@@ -59,6 +59,27 @@ pub fn norms(file: [u8], info: gguf.Info, name: str, len: u64, count: u64) -> gg
     m.span
 }
 
+/// `norms` for vectors that are each a matrix with one row, which the kernels of Kimi's convolutions are.
+pub fn kernels(file: [u8], info: gguf.Info, name: str, len: u64, count: u64) -> gguf.Span fails { bllama.model.ModelError } {
+    let .Some(t) = gguf.find_tensor(file, info, name) else { fail .MissingTensor }
+    if t.elem_type != bllama.quant.F32 { fail .Unsupported }
+    if t.dims[0] != len || t.dims[1] != 1 || t.dims[2] != count || t.dims[3] != 1 { fail .BadShape }
+    let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
+    span
+}
+
+/// How many vectors a tensor of vectors that are each a matrix has, or 0 if it isn't there.
+pub fn fused_count(info: gguf.Info, file: [u8], name: str) -> u64 { if gguf.find_tensor(file, info, name) is .Some(t) { t.dims[3] } else { 0 } }
+
+/// `count` vectors in a tensor with four dimensions, as RWKV has them.
+pub fn fused(file: [u8], info: gguf.Info, name: str, len: u64, count: u64) -> gguf.Span fails { bllama.model.ModelError } {
+    let .Some(t) = gguf.find_tensor(file, info, name) else { fail .MissingTensor }
+    if t.elem_type != bllama.quant.F32 { fail .Unsupported }
+    if t.dims[0] != len || t.dims[1] != 1 || t.dims[2] != 1 || t.dims[3] != count { fail .BadShape }
+    let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
+    span
+}
+
 /// `norm` for a vector that the file may leave out.
 pub fn optional(file: [u8], info: gguf.Info, name: str, len: u64) -> Option<gguf.Span> fails { bllama.model.ModelError } {
     if gguf.find_tensor(file, info, name).is_none() { return .None }

@@ -1972,7 +1972,7 @@ ENCODES = {"bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3
 
 
 # Architectures with layers that keep a state instead of keys and values. It can't go back, so that all tokens must be forgotten instead.
-CARRIES = {"mamba", "mamba2", "jamba", "falcon-h1", "granitehybrid", "nemotron_h", "nemotron_h_moe", "plamo2", "lfm2", "lfm2moe"}
+CARRIES = {"lfm3", "kimi-linear", "bailingmoe3", "qwen3next", "qwen35", "qwen35moe", "mamba", "mamba2", "jamba", "falcon-h1", "granitehybrid", "nemotron_h", "nemotron_h_moe", "plamo2", "lfm2", "lfm2moe", "rwkv6", "rwkv6qwen2", "rwkv7", "arwkv7"}
 
 
 def architecture(model: str) -> str:

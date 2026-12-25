@@ -64,6 +64,8 @@ pub struct Tokenizer {
     priv bpe: std.Option<Bpe>,
     priv wordpiece: std.Option<bllama.wordpiece.WordPiece>,
     priv unigram: std.Option<bllama.unigram.Unigram>,
+    priv plamo: std.Option<bllama.plamo.Plamo>,
+    priv rwkv: std.Option<bllama.plamo.Longest>,
     /// Control, unknown and user-defined tokens, longest first.
     priv special: Vec<u32>,
     /// Special tokens that swallow the white space after them.
@@ -111,18 +113,21 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
     let is_bpe = model == "gpt2"
     let is_pairs = model == "llama"
     let is_words = model == "bert"
-    if !is_bpe && !is_pairs && !is_words && model != "t5" { fail .Unsupported }
+    let is_plamo = model == "plamo2" || model == "plamo3"
+    let is_rwkv = model == "rwkv"
+    if !is_bpe && !is_pairs && !is_words && !is_plamo && !is_rwkv && model != "t5" { fail .Unsupported }
 
     let pieces = strings(file, "tokenizer.ggml.tokens")?
     let count = pieces.len()
     if count == 0 { fail .BadVocab }
+    if is_plamo || is_rwkv { for id in 0..count { if pieces[id].is_empty() { pieces[id] = "[EMPTY_$id]" } } }
     let ids: std.SecureMap<str, u32> = std.SecureMap.with_key(hash_key(pieces))
     for id in 0..count { ids.insert(pieces[id].clone(), id.to_u32()) }
     let kinds = words(file, "tokenizer.ggml.token_type", .Int32, count)?
 
     let scores: Vec<f32> = []
     let byte_ids: Vec<u32> = []
-    if !is_bpe && !is_words {
+    if !is_bpe && !is_words && !is_rwkv {
         for bits in words(file, "tokenizer.ggml.scores", .Float32, count)? {
             let score = std.f32.from_bits(bits)
             if !score.is_finite() { fail .BadVocab }
@@ -133,13 +138,14 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
             name.push(std.enc.hex_str_in([b.to_u8()], .Upper))
             name.push(">")
             let id = ids.get_cloned_str(name) ?? NO_TOKEN
+            if is_plamo && id != NO_TOKEN && kinds[id.to_u64()] != KIND_BYTE { id = NO_TOKEN }
             if is_pairs && id == NO_TOKEN { fail .BadVocab }
             byte_ids.push(id)
         }
     }
 
     let usual: [u32; 4] = if is_bpe { [11, 11, NO_TOKEN, NO_TOKEN] } else if is_pairs { [1, 2, 0, NO_TOKEN] }
-        else if is_words { [101, NO_TOKEN, 100, 102] } else { [NO_TOKEN, 1, 2, NO_TOKEN] }
+        else if is_words { [101, NO_TOKEN, 100, 102] } else if is_plamo { [1, 2, 0, NO_TOKEN] } else if is_rwkv { [NO_TOKEN, NO_TOKEN, NO_TOKEN, NO_TOKEN] } else { [NO_TOKEN, 1, 2, NO_TOKEN] }
     let bos = named(file, "tokenizer.ggml.bos_token_id", usual[0], count)
     let eos = named(file, "tokenizer.ggml.eos_token_id", usual[1], count)
     let unknown = named(file, "tokenizer.ggml.unknown_token_id", usual[2], count)
@@ -237,8 +243,22 @@ pub fn Tokenizer.load(file: [u8]) -> Tokenizer fails { TokenizerError } {
     } else if model == "t5" {
         unigram = .Some(load_unigram(file, pieces, scores, kinds, unknown, adds_space)?)
     }
+    let plamo: std.Option<bllama.plamo.Plamo> = .None
+    let rwkv: std.Option<bllama.plamo.Longest> = .None
+    if is_plamo {
+        let of_bytes: Vec<bool> = []
+        for kind in kinds { of_bytes.push(kind == KIND_BYTE) }
+        plamo = bllama.plamo.Plamo.new(pieces, scores, of_bytes, model == "plamo3")
+        if plamo.is_none() { fail .BadVocab }
+    } else if is_rwkv {
+        rwkv = bllama.plamo.Longest.new(pieces)
+        if rwkv.is_none() { fail .BadVocab }
+        // llama.cpp never adds these.
+        add_bos = false
+        add_eos = false
+    }
     Tokenizer {
-        pieces, scores, kinds, ids, byte_ids, bpe, wordpiece, unigram, special, strips, strips_before, bos, eos, sep, ends, add_bos, add_eos,
+        pieces, scores, kinds, ids, byte_ids, bpe, wordpiece, unigram, plamo, rwkv, special, strips, strips_before, bos, eos, sep, ends, add_bos, add_eos,
         add_sep: gguf.get_bool(file, "tokenizer.ggml.add_sep_token") ?? (is_words || is_bpe && ADD_SEP.to_vec().contains(pre)),
         add_space_prefix: adds_space,
         clean_spaces: gguf.get_bool(file, "tokenizer.ggml.clean_spaces") ?? cleans_by_default,
@@ -454,6 +474,10 @@ fn Tokenizer.push_text(t: Tokenizer, text: str, special: bool, mut out: Vec<u32>
         } else if t.unigram is .Some(u) {
             // Tokens that users added always win.
             u.push(t.pieces, { id => if t.kinds[id.to_u64()] == KIND_USER { 0.0f64 } else { t.scores[id.to_u64()].to_f64() } }, part, mut out)
+        } else if t.plamo is .Some(p) {
+            p.push(t.pieces, part, mut out)
+        } else if t.rwkv is .Some(l) {
+            l.push(part, mut out)
         } else {
             let escaped = if t.add_space_prefix && after_special { SPACE.clone() } else { "" }
             escaped.push(part.to_owned().replace(" ", SPACE))
@@ -580,7 +604,11 @@ fn Tokenizer.push_known(t: Tokenizer, id: u32, mut out: std.bytes.Bytes) {
     let i = id.to_u64()
     let kind = t.kinds[i]
     if kind == KIND_CONTROL || kind == KIND_UNKNOWN || kind == KIND_UNUSED { return }
-    if kind == KIND_USER {
+    if t.rwkv.is_some() {
+        for b in bllama.plamo.unescape(t.pieces[i]) { out.push_byte(b) }
+        return
+    }
+    if kind == KIND_USER || t.plamo.is_some() && kind != KIND_BYTE {
         out.push_str(t.pieces[i])
         return
     }

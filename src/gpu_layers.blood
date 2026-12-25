@@ -124,6 +124,7 @@ fn is_supported(c: bllama.model.Config, w: bllama.model.Layer) -> bool {
         if n.gate is .Some(gate) && !can_multiply([gate]) { return false }
     }
     if w.experts is .Some(e) {
+        if c.limits_early && e.limit != 0.0 { return false }
         if !can_multiply([e.router, e.gate, e.up, e.down]) { return false }
         if e.shrink is .Some(shrink) && !can_multiply([shrink]) { return false }
         if e.grow is .Some(grow) && !can_multiply([grow]) { return false }
@@ -391,7 +392,11 @@ fn normalize(out: u64, x: u64, w: LevelAt, count: u64, len: u64, _c: bllama.mode
     } else {
         Accelerator.start("measure", (groups(count, 32), 1), (32, 1), [x, d.scales, count, len, bits(eps)])?
     }
-    grid("normalize", len, count, [out, x, d.scales, w.weights, count, len])?
+    if w.size > len {
+        grid("normalize_parts", len, count, [out, x, d.scales, w.weights, count, len, w.size])?
+    } else {
+        grid("normalize", len, count, [out, x, d.scales, w.weights, count, len])?
+    }
     add(out, w.bias, count * len, len)?
 }
 
@@ -798,7 +803,7 @@ pub fn Card.run(
     rope: bllama.backend.Rope, batch: bllama.model.Batch, mut logits: [f32],
 ) -> u64 needs { Accelerator } {
     // The kernels round like llama.cpp does for one token at a time.
-    if m.config.sees_all || m.config.scan.is_some() { return 0 }
+    if m.config.sees_all || m.config.carries() { return 0 }
     let b = card.take()
     let ctx = groups_of_32(batch.ctx)
     if b.model == 0 { b.model = m.id }

@@ -327,6 +327,14 @@ pub fn gate_limited(mut gate: [f32], up: [f32], limit: f32) {
     for i in 0..gate.len() { gate[i] = std.f32.min(gate[i], limit) * std.f32.min(std.f32.max(up[i], -limit), limit) }
 }
 
+/// `gate_limited`, but the gates are limited before the activation function.
+pub fn gate_limited_early(mut gate: [f32], up: [f32], limit: f32) {
+    for i in 0..gate.len() {
+        let g = std.f32.min(gate[i], limit)
+        gate[i] = g / (1.0f32 + bllama.mathf.libm_exp(0.0f32 - g)) * std.f32.min(std.f32.max(up[i], -limit), limit)
+    }
+}
+
 /// Divides a vector by a power of 2 if it has numbers beyond 1024, so that sums of its products fit 16 bits. Returns what to multiply
 /// the products by. See `build_amax_src1_f16` in llama.cpp.
 pub fn level(mut x: [f32]) -> f32 {

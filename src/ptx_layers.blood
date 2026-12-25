@@ -5,7 +5,7 @@ namespace bllama.ptx
 
 /// Every program of this file.
 pub fn layers() -> str {
-    "${powers()}${measure()}${square()}${measure_long()}${normalize()}${by_vector("add_vector", "add")}${by_vector("mul_vector", "mul")}${scale()}${limit()}${tilt()}${square_positive()}${bend_along()}${rotate()}${store()}${move_part()}${score()}${score_tile()}${peak()}${weigh()}${raise()}${total("total", false)}${total("total_beside", true)}${mix()}${mix_tile()}${gate("gate_silu", 4, silu())}${gate("gate_gelu", 4, gelu())}${gate("gate_capped", 4, capped())}${gate("gate_positive", 3, positive())}${gate("gate_limited", 5, limited())}${through("let_through", opened())}${through("let_through_softly", softened())}${measure_level()}"
+    "${powers()}${measure()}${square()}${measure_long()}${normalize(false)}${normalize(true)}${by_vector("add_vector", "add")}${by_vector("mul_vector", "mul")}${scale()}${limit()}${tilt()}${square_positive()}${bend_along()}${rotate()}${store()}${move_part()}${score()}${score_tile()}${peak()}${weigh()}${raise()}${total("total", false)}${total("total_beside", true)}${mix()}${mix_tile()}${gate("gate_silu", 4, silu())}${gate("gate_gelu", 4, gelu())}${gate("gate_capped", 4, capped())}${gate("gate_positive", 3, positive())}${gate("gate_limited", 5, limited())}${through("let_through", opened())}${through("let_through_softly", softened())}${measure_level()}"
 }
 
 /// `%f<to> = exp(%f<x>)` for 32-bit numbers, like `bllama.mathf.exp`. Changes `%f100` to `%f112` and `%r190` to `%r193`.
@@ -88,12 +88,14 @@ fn measure_long() -> str {
     kernel("measure_long", 6, b)
 }
 
-/// The second half: `normalize(out, x, scales, weights, vectors, values)`.
-fn normalize() -> str {
+/// The second half: `normalize(out, x, scales, weights, vectors, values)`. `normalize_parts(..., size)` has different weights for
+/// each `size / values` vectors after each other.
+fn normalize(by_part: bool) -> str {
     let b = "${place("%r5", "%r4")}mad.lo.u32 %r25, %r21, %r5, %r20;\n${address("%d20", "%d0", "%r25", "4")}${address("%d21", "%d1", "%r25", "4")}"
-    b.push("${address("%d22", "%d2", "%r21", "4")}${address("%d23", "%d3", "%r20", "4")}")
+    b.push("${address("%d22", "%d2", "%r21", "4")}")
+    b.push(if by_part { "rem.u32 %r26, %r25, %r6;\n${address("%d23", "%d3", "%r26", "4")}" } else { address("%d23", "%d3", "%r20", "4") })
     b.push("ld.global.f32 %f0, [%d21];\nld.global.f32 %f1, [%d22];\nld.global.f32 %f2, [%d23];\nmul.rn.f32 %f0, %f0, %f1;\nmul.rn.f32 %f0, %f0, %f2;\nst.global.f32 [%d20], %f0;\n")
-    kernel("normalize", 6, b)
+    if by_part { kernel("normalize_parts", 7, b) } else { kernel("normalize", 6, b) }
 }
 
 /// `add_vector(x, y, count, values)` adds the `values` values of `y` to every `values` of the `count` in `x`, and `mul_vector`

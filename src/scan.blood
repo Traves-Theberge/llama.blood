@@ -16,6 +16,10 @@ pub enum Blend {
     Plamo,
     /// LFM2: only the convolution.
     Convolution,
+    /// Qwen3-Next: a matrix for each head, see `deltas.blood`. `Scan.groups` are heads of keys, which heads of values share.
+    Delta,
+    /// Kimi Linear and Bailing 3: the same, but each number of a head is forgotten at its own speed. Every head of values has its own keys.
+    Kimi, Bailing,
 }
 
 /// The sizes of these layers.
@@ -36,6 +40,8 @@ pub struct Scan {
     groups: u64,
     /// Whether what the weights and steps are made from is normalized without weights.
     levels: bool,
+    /// What the logarithm of the part that Bailing's heads keep can't go below.
+    floor: f32,
 }
 
 /// Values of each token that go through the convolution.
@@ -47,12 +53,13 @@ fn Scan.rows(s: Scan) -> u64 {
         .Mamba | .Plamo => 2 * s.inner,
         .Mamba2 => s.inner + s.wide() + s.heads,
         .Convolution => 3 * s.inner,
+        .Delta => s.wide() + s.inner + 2 * s.heads,
+        .Kimi | .Bailing => s.wide() + 2 * s.inner + s.heads,
     }
 }
 
-/// Values that a layer carries for its convolution, and all that it carries.
+/// Values that a layer carries for its convolution.
 fn Scan.recent(s: Scan) -> u64 { (s.kernel - 1) * s.wide() }
-fn Scan.carried(s: Scan) -> u64 { s.recent() + s.inner * s.state }
 
 /// The weights of one such layer.
 pub struct Scanner {
@@ -70,8 +77,10 @@ pub struct Scanner {
     pass: Vec<f32>,
     /// For what the steps, the input weights and the output weights are made from, if they are normalized with weights.
     levels: Option<[gguf.Span; 3]>,
-    /// For the result of each of Mamba 2's groups.
+    /// For the result of each of Mamba 2's groups, or of each head.
     norm: Option<gguf.Span>,
+    /// What makes the rows of those with a matrix for each head. `input` isn't used then.
+    deltas: Option<Deltas>,
 }
 
 /// What a layer keeps from the tokens so far.
@@ -81,8 +90,6 @@ pub struct Carried {
     state: Vec<f32>,
 }
 
-fn Carried.new(s: Scan) -> Carried { Carried { recent: zeros(s.recent()), state: zeros(s.inner * s.state) } }
-
 fn Carried.clear(mut c: Carried) {
     for v in mut c.recent { v = 0.0 }
     for v in mut c.state { v = 0.0 }
@@ -91,14 +98,22 @@ fn Carried.clear(mut c: Carried) {
 pub fn Carried.values(c: Carried) -> u64 { c.recent.len() + c.state.len() }
 
 /// Reads the sizes from the file, if the architecture has such layers.
-fn read_scan(file: [u8], k: Keys, arch: str, dim: u64) -> Option<Scan> fails { ModelError } {
+fn read_scan(file: [u8], k: Keys, arch: str, dim: u64, head_counts: [u64]) -> Option<Scan> fails { ModelError } {
     if !is_in(SCANS, arch) { return .None }
-    if arch.starts_with("lfm2") {
+    if arch.starts_with("lfm") {
         let kernel = k.size(file, "shortconv.l_cache")?
         if kernel < 2 || kernel * dim > MAX_SIZE * 64 { fail .Unsupported }
-        return .Some(Scan { kind: .Convolution, kernel, inner: dim, state: 0, rank: 0, heads: 1, groups: 0, levels: false })
+        return .Some(Scan { kind: .Convolution, kernel, inner: dim, state: 0, rank: 0, heads: 1, groups: 0, levels: false, floor: 0.0 })
     }
-    let kind: Blend = if arch == "mamba" || arch == "jamba" { .Mamba } else if arch == "plamo2" { .Plamo } else { .Mamba2 }
+    if is_in(FORGETS_EACH, arch) {
+        let (kernel, state, heads) = (k.size(file, "ssm.conv_kernel")?, k.size(file, "kda.head_dim")?, head_counts[0])
+        if kernel < 2 || heads == 0 || state * heads > MAX_SIZE || state * state * heads > MAX_SIZE * 16 || 3 * kernel * state * heads > MAX_SIZE * 64 { fail .Unsupported }
+        let bailing = arch == "bailingmoe3"
+        let floor = if bailing { k.float(file, "kda.gate_lower_bound", 0.0) } else { 0.0 }
+        if bailing && (!(floor < 0.0) || !(gguf.get_bool(file, k.name("kda.safe_gate")) ?? true)) { fail .Unsupported }
+        return .Some(Scan { kind: if bailing { .Bailing } else { .Kimi }, kernel, inner: state * heads, state, rank: 0, heads, groups: heads, levels: false, floor })
+    }
+    let kind: Blend = if arch == "mamba" || arch == "jamba" { .Mamba } else if arch == "plamo2" { .Plamo } else if is_in(DELTAS, arch) { .Delta } else { .Mamba2 }
     let inner = k.size(file, "ssm.inner_size")?
     let rank = k.size(file, "ssm.time_step_rank")?
     let s = Scan {
@@ -109,13 +124,15 @@ fn read_scan(file: [u8], k: Keys, arch: str, dim: u64) -> Option<Scan> fails { M
         // llama.cpp doesn't ask PLaMo's files.
         rank: match kind { .Mamba => rank, .Plamo => std.num.max(64, dim / 16), _ => 0 },
         heads: if kind == .Mamba { inner } else { rank },
-        groups: if kind == .Mamba2 { k.size(file, "ssm.group_count")? } else { 0 },
+        groups: if kind == .Mamba2 || kind == .Delta { k.size(file, "ssm.group_count")? } else { 0 },
         levels: arch == "mamba" && (gguf.get_bool(file, k.name("ssm.dt_b_c_rms")) ?? false),
+        floor: 0.0,
     }
     if s.kernel > MAX_SIZE || s.inner > MAX_SIZE || s.state > MAX_SIZE || s.heads > MAX_SIZE || s.rank > MAX_SIZE || s.groups > MAX_SIZE { fail .Unsupported }
     if s.groups * s.state > MAX_SIZE || s.kernel * s.wide() > MAX_SIZE * 64 || s.inner * s.state > MAX_SIZE * 64 { fail .Unsupported }
     // llama.cpp refuses other files or ends with a failed assertion.
     if is_in(["mamba", "jamba", "granitehybrid"], arch) && s.inner != 2 * dim { fail .Unsupported }
+    if kind == .Delta && (s.kernel < 2 || s.inner != s.heads * s.state || s.heads % s.groups != 0 || s.inner * s.state > MAX_SIZE * 16) { fail .Unsupported }
     if s.inner % s.heads != 0 || kind == .Mamba2 && (s.inner % s.groups != 0 || s.heads % s.groups != 0) { fail .Unsupported }
     if kind == .Plamo && gguf.get_u32(file, k.name("ssm.group_count")) != .Some(0) { fail .Unsupported }
     .Some(s)
@@ -125,6 +142,25 @@ fn read_scan(file: [u8], k: Keys, arch: str, dim: u64) -> Option<Scan> fails { M
 fn read_scanner(file: [u8], info: gguf.Info, c: Config, s: Scan, l: u64) -> Scanner fails { ModelError } {
     let wide = s.wide()
     let short = s.kind == .Convolution
+    if s.kind == .Kimi || s.kind == .Bailing {
+        // Finds all three before making room for them, since the sizes are only what the file says.
+        let parts: Vec<gguf.Span> = []
+        for part in ["q", "k", "v"] { parts.push(bllama.weights.kernels(file, info, "blk.$l.ssm_conv1d_$part.weight", s.kernel, s.inner)?) }
+        let kernel = zeros(s.kernel * wide)
+        for p in 0..3u64 {
+            let rows = read_numbers(file, .Some(parts[p]))
+            for t in 0..s.kernel { for i in 0..s.inner { kernel[t * wide + p * s.inner + i] = rows[i * s.kernel + t] } }
+        }
+        return Scanner {
+            input: bllama.weights.NOTHING,
+            output: bllama.weights.matrix(file, info, "blk.$l.attn_output.weight", s.inner, c.dim)?,
+            kernel, kernel_bias: [], mixer: .None, steps: .None, pass: [], levels: .None,
+            step_bias: read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$l.ssm_dt.bias", s.inner)?)),
+            fade: read_numbers(file, .Some(bllama.weights.norms(file, info, "blk.$l.ssm_a", 1, s.heads)?)),
+            norm: .Some(bllama.weights.norm(file, info, "blk.$l.ssm_norm.weight", s.state)?),
+            deltas: .Some(read_forgetting(file, info, c, s, l)?),
+        }
+    }
     let rows = read_numbers(file, .Some(bllama.weights.norms(file, info, if short { "blk.$l.shortconv.conv.weight" } else { "blk.$l.ssm_conv1d.weight" }, s.kernel, wide)?))
     let kernel: Vec<f32> = Vec.with_capacity(rows.len())
     for t in 0..s.kernel { for i in 0..wide { kernel.push(rows[i * s.kernel + t]) } }
@@ -132,7 +168,18 @@ fn read_scanner(file: [u8], info: gguf.Info, c: Config, s: Scan, l: u64) -> Scan
         return Scanner {
             input: bllama.weights.matrix(file, info, "blk.$l.shortconv.in_proj.weight", c.dim, s.rows())?,
             output: bllama.weights.matrix(file, info, "blk.$l.shortconv.out_proj.weight", s.inner, c.dim)?,
-            kernel, kernel_bias: [], mixer: .None, steps: .None, step_bias: [], fade: [], pass: [], levels: .None, norm: .None,
+            kernel, kernel_bias: [], mixer: .None, steps: .None, step_bias: [], fade: [], pass: [], levels: .None, norm: .None, deltas: .None,
+        }
+    }
+    if s.kind == .Delta {
+        return Scanner {
+            input: bllama.weights.NOTHING,
+            output: bllama.weights.matrix(file, info, "blk.$l.ssm_out.weight", s.inner, c.dim)?,
+            kernel, kernel_bias: [], mixer: .None, steps: .None, pass: [], levels: .None,
+            step_bias: read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$l.ssm_dt.bias", s.heads)?)),
+            fade: read_numbers(file, .Some(bllama.weights.norm(file, info, "blk.$l.ssm_a", s.heads)?)),
+            norm: .Some(bllama.weights.norm(file, info, "blk.$l.ssm_norm.weight", s.state)?),
+            deltas: .Some(read_deltas(file, info, c, s, l)?),
         }
     }
     let plamo = s.kind == .Plamo
@@ -173,6 +220,7 @@ fn read_scanner(file: [u8], info: gguf.Info, c: Config, s: Scan, l: u64) -> Scan
         pass: read_numbers(file, .Some(if s.kind == .Mamba2 { bllama.weights.norms(file, info, "blk.$l.ssm_d", 1, s.heads)? } else { bllama.weights.norm(file, info, "blk.$l.ssm_d", s.heads)? })),
         levels,
         norm,
+        deltas: .None,
     }
 }
 
@@ -254,6 +302,10 @@ fn scan_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Scanner,
 needs { bllama.backend.ComputeBackend } {
     if s.kind == .Convolution {
         blend_batch(mut groups, mut carried, w, s)
+        return
+    }
+    if w.deltas is .Some(deltas) {
+        delta_batch(mut groups, mut carried, file, w, deltas, s, c)
         return
     }
     let n: u64 = 0

@@ -40,6 +40,19 @@ test "XLM-RoBERTa's unigrams match llama.cpp" {
     provide { std.sys.Host } { check_model("vocab/nomic-bert-moe.gguf", "ref_tokenizer_t5.json")? }
 }
 
+// These have random vocabularies of their kinds, from `parity/make_models.py`.
+test "PLaMo 2's best paths match llama.cpp" {
+    provide { std.sys.Host } { check_model("arch/words-plamo2.gguf", "ref_tokenizer_plamo2.json")? }
+}
+
+test "PLaMo 3's best paths match llama.cpp" {
+    provide { std.sys.Host } { check_model("arch/words-plamo3.gguf", "ref_tokenizer_plamo3.json")? }
+}
+
+test "RWKV's longest tokens match llama.cpp" {
+    provide { std.sys.Host } { check_model("arch/words-rwkv.gguf", "ref_tokenizer_rwkv.json")? }
+}
+
 fn check_model(model: str, reference: str) -> ()
 needs { std.sys.Env, std.sys.Fs, std.test.Asserts }
 fails { std.sys.IoError, std.json.Bad, std.Malformed, bllama.tokenizer.TokenizerError } {
