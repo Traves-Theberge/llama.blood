@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https://huggingface.co https://*.hf.co; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<title>Getting started · llama.blood</title>
+<meta name="description" content="Build llama.blood, ask a model a question, and start a server.">
+<meta name="theme-color" content="#070203">
+<meta property="og:title" content="Getting started · llama.blood">
+<meta property="og:description" content="Build llama.blood, ask a model a question, and start a server.">
+<link rel="icon" href="../../icon.png">
+<link rel="preload" href="../../gothic.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../../site.css">
+<script type="module" src="../../site.js"></script>
+<body class="docs">
+<a class="skip" href="#main">Skip to the content</a>
+<div class="vein" aria-hidden="true"></div>
+<canvas id="blood" class="band" aria-hidden="true"></canvas>
+<header class="top">
+  <a class="name" href="../../"><img src="../../drop.webp" width="20" height="36" alt="">llama.blood</a>
+  <nav aria-label="Site"><a href="../../#demo">Wake it</a><a href="../../models/">Models</a><a href="../../docs/getting-started/">Docs</a><a href="https://github.com/Traves-Theberge/llama.blood">GitHub</a></nav>
+</header>
+<main id="main">
+<div class="book">
+<nav class="chapters" aria-label="Documentation"><ul><li><a href="../getting-started/" aria-current="page">Getting started</a></li><li><a href="../cli/">Command line</a></li><li><a href="../server/">Server</a></li><li><a href="../models/">Models and limits</a></li><li><a href="../changelog/">Changelog</a></li></ul></nav>
+<article>
+<h1 id="getting-started">Getting started</h1>
+<p>You need Linux or WSL on x86-64, Clang, lld, rsync, and <a href="https://github.com/anomalyco/blood">Blood</a> 0.0.21 in <code>~/.blood/bin</code>. There are no ready-made downloads yet.</p>
+<pre><code class="language-sh"># Get the code and a small chat model (105 MB)
+git clone https://github.com/Traves-Theberge/llama.blood
+cd llama.blood
+mkdir -p models
+curl -fL -o models/SmolLM2-135M-Instruct-Q4_K_M.gguf \
+    https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf
+
+# Build
+./blood.sh build llama_blood_cli.main --release -o &quot;$HOME/llama-blood-cli&quot;
+./blood.sh build llama_blood_server.main --release -o &quot;$HOME/llama-blood-server&quot;</code></pre>
+<p>Ask a question:</p>
+<pre><code class="language-sh">~/llama-blood-cli -m models/SmolLM2-135M-Instruct-Q4_K_M.gguf --chat -p &quot;What is the capital of France?&quot; --temp 0
+# The capital of France is Paris.</code></pre>
+<p>Or start a server, then point any OpenAI client at <code>http://127.0.0.1:8080/v1</code>:</p>
+<pre><code class="language-sh">~/llama-blood-server -m models/SmolLM2-135M-Instruct-Q4_K_M.gguf --port 8080</code></pre>
+<p>To use an NVIDIA GPU, add <code>--gpu-layers 99</code> to either program. You only need NVIDIA&#39;s driver.</p>
+
+<p class="small"><a href="https://github.com/Traves-Theberge/llama.blood/blob/main/README.md">Edit this page on GitHub</a></p>
+</article>
+</div>
+</main>
+<footer>
+<svg class="drips" viewBox="0 0 2400 158" height="158" preserveAspectRatio="xMidYMin slice" aria-hidden="true"><path d="M0 0V8Q36 12 42 13C60 15 62 20 62 24C62 24 56 28 56 40A12 12 0 0 0 80 40C80 28 74 24 74 24C74 20 76 15 94 13Q178 10 184 11C207 13 209 18 209 24C209 24 205 28 205 35A7 7 0 0 0 219 35C219 28 215 24 215 24C215 18 217 13 240 11Q288 8 294 9C311 11 313 16 313 24C313 24 310 28 310 33A5 5 0 0 0 320 33C320 28 317 24 317 24C317 16 319 11 336 9Q348 10 354 11C379 13 381 18 381 38C381 45 375 49 375 61A12 12 0 0 0 399 61C399 49 393 45 393 38C393 18 395 13 420 11Q492 8 498 9C520 11 522 16 522 34C522 38 519 42 519 47A5 5 0 0 0 529 47C529 42 526 38 526 34C526 16 528 11 550 9Q615 11 621 12C637 14 639 19 639 74C639 99 634 103 634 110A7 7 0 0 0 648 110C648 103 643 99 643 74C643 19 645 14 661 12Q696 9 702 10C716 12 718 17 718 32C718 35 715 39 715 44A5 5 0 0 0 725 44C725 39 722 35 722 32C722 17 724 12 738 10Q821 9 827 10C843 12 845 17 845 28C845 29 842 33 842 38A5 5 0 0 0 852 38C852 33 849 29 849 28C849 17 851 12 867 10Q876 12 882 13C904 15 906 20 906 30C906 32 903 36 903 41A5 5 0 0 0 913 41C913 36 910 32 910 30C910 20 912 15 934 13Q972 10 978 11C992 13 994 18 994 34C994 39 990 43 990 51A8 8 0 0 0 1006 51C1006 43 1002 39 1002 34C1002 18 1004 13 1018 11Q1078 10 1084 11C1102 13 1104 18 1104 39C1104 46 1098 50 1098 62A12 12 0 0 0 1122 62C1122 50 1116 46 1116 39C1116 18 1118 13 1136 11Q1202 7 1208 8C1230 10 1232 15 1232 24C1232 24 1229 28 1229 33A5 5 0 0 0 1239 33C1239 28 1236 24 1236 24C1236 15 1238 10 1260 8Q1289 7 1295 8C1316 10 1318 15 1318 47C1318 58 1314 62 1314 69A7 7 0 0 0 1328 69C1328 62 1324 58 1324 47C1324 15 1326 10 1347 8Q1395 10 1401 11C1423 13 1425 18 1425 25C1425 25 1421 29 1421 38A9 9 0 0 0 1439 38C1439 29 1435 25 1435 25C1435 18 1437 13 1459 11Q1507 9 1513 10C1530 12 1532 17 1532 54C1532 69 1526 73 1526 84A11 11 0 0 0 1548 84C1548 73 1542 69 1542 54C1542 17 1544 12 1561 10Q1627 9 1633 10C1651 12 1653 17 1653 26C1653 26 1648 30 1648 41A11 11 0 0 0 1670 41C1670 30 1665 26 1665 26C1665 17 1667 12 1685 10Q1766 12 1772 13C1790 15 1792 20 1792 33C1792 37 1787 41 1787 50A9 9 0 0 0 1805 50C1805 41 1800 37 1800 33C1800 20 1802 15 1820 13Q1830 8 1836 9C1861 11 1863 16 1863 70C1863 92 1856 96 1856 107A11 11 0 0 0 1878 107C1878 96 1871 92 1871 70C1871 16 1873 11 1898 9Q1927 9 1933 10C1956 12 1958 17 1958 61C1958 79 1954 83 1954 89A6 6 0 0 0 1966 89C1966 83 1962 79 1962 61C1962 17 1964 12 1987 10Q2043 9 2049 10C2067 12 2069 17 2069 62C2069 81 2065 85 2065 92A7 7 0 0 0 2079 92C2079 85 2075 81 2075 62C2075 17 2077 12 2095 10Q2117 12 2123 13C2141 15 2143 20 2143 25C2143 25 2137 29 2137 41A12 12 0 0 0 2161 41C2161 29 2155 25 2155 25C2155 20 2157 15 2175 13Q2204 8 2210 9C2228 11 2230 16 2230 55C2230 70 2225 74 2225 82A8 8 0 0 0 2241 82C2241 74 2236 70 2236 55C2236 16 2238 11 2256 9Q2290 9 2296 10C2320 12 2322 17 2322 77C2322 103 2316 107 2316 117A10 10 0 0 0 2336 117C2336 107 2330 103 2330 77C2330 17 2332 12 2356 10L2400 8V0Z"/></svg>
+  <div class="pool">
+    <p class="last">Written in Blood.</p>
+    <p>The engine, this page, and what is running down it.</p>
+    <p><a href="https://github.com/Traves-Theberge/llama.blood">Source</a> <a href="../../docs/changelog/">Changelog</a> <a href="https://github.com/Traves-Theberge/llama.blood/blob/main/LICENSE">MIT License</a> <a href="https://github.com/Traves-Theberge/llama.blood/issues">Report a problem</a></p>
+    <p class="small">llama.blood is an independent project, not part of llama.cpp.</p>
+  </div>
+</footer>
+</html>

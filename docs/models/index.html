@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https://huggingface.co https://*.hf.co; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<title>Models and limits · llama.blood</title>
+<meta name="description" content="Which models llama.blood runs, on which hardware, and its limits.">
+<meta name="theme-color" content="#070203">
+<meta property="og:title" content="Models and limits · llama.blood">
+<meta property="og:description" content="Which models llama.blood runs, on which hardware, and its limits.">
+<link rel="icon" href="../../icon.png">
+<link rel="preload" href="../../gothic.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../../site.css">
+<script type="module" src="../../site.js"></script>
+<body class="docs">
+<a class="skip" href="#main">Skip to the content</a>
+<div class="vein" aria-hidden="true"></div>
+<canvas id="blood" class="band" aria-hidden="true"></canvas>
+<header class="top">
+  <a class="name" href="../../"><img src="../../drop.webp" width="20" height="36" alt="">llama.blood</a>
+  <nav aria-label="Site"><a href="../../#demo">Wake it</a><a href="../../models/">Models</a><a href="../../docs/getting-started/">Docs</a><a href="https://github.com/Traves-Theberge/llama.blood">GitHub</a></nav>
+</header>
+<main id="main">
+<div class="book">
+<nav class="chapters" aria-label="Documentation"><ul><li><a href="../getting-started/">Getting started</a></li><li><a href="../cli/">Command line</a></li><li><a href="../server/">Server</a></li><li><a href="../models/" aria-current="page">Models and limits</a></li><li><a href="../changelog/">Changelog</a></li></ul></nav>
+<article>
+<h1 id="supported-models">Supported models</h1>
+<p><code>llama.blood</code> runs 175 of the 178 architectures that llama.cpp can run.</p>
+<div class="scroll" tabindex="0"><table>
+<thead>
+<tr>
+<th style="text-align: left">Kind</th>
+<th style="text-align: left">Examples</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left">Language models</td>
+<td style="text-align: left">Llama 1 to 4, Mistral, Qwen 1 to 3.5, Gemma 1 to 4, Phi 2 and 3, SmolLM, OLMo, Granite, Falcon, GLM 4, Command R</td>
+</tr>
+<tr>
+<td style="text-align: left">Mixtures of experts</td>
+<td style="text-align: left">Mixtral, DeepSeek 1 to 4.1 and R1, gpt-oss, Qwen MoE, Kimi K3, MiniMax, Grok, DBRX</td>
+</tr>
+<tr>
+<td style="text-align: left">Recurrent and hybrid</td>
+<td style="text-align: left">Mamba 1 and 2, RWKV 6 and 7, Jamba, Falcon-H1, Nemotron-H, LFM2, Qwen3-Next, Kimi Linear</td>
+</tr>
+<tr>
+<td style="text-align: left">Embeddings and reranking</td>
+<td style="text-align: left">BERT, Nomic Embed, Jina 2 and 3, ModernBERT, NeoBERT, EuroBERT, EmbeddingGemma</td>
+</tr>
+<tr>
+<td style="text-align: left">Encoder and decoder</td>
+<td style="text-align: left">T5</td>
+</tr>
+<tr>
+<td style="text-align: left">Text diffusion</td>
+<td style="text-align: left">Dream, LLaDA, RND1</td>
+</tr>
+<tr>
+<td style="text-align: left">Images</td>
+<td style="text-align: left">SmolVLM, and others with the Idefics 3 projector</td>
+</tr>
+<tr>
+<td style="text-align: left">Audio</td>
+<td style="text-align: left">Ultravox</td>
+</tr>
+</tbody>
+</table></div>
+<ul>
+<li><strong>Weights:</strong> <code>F32</code>, <code>F16</code>, <code>BF16</code>, <code>Q8_0</code>, <code>Q5_0</code>, <code>Q5_1</code>, <code>Q4_0</code>, <code>Q4_1</code>, <code>Q2_K</code> to <code>Q6_K</code>, <code>IQ1_S</code> to <code>IQ4_XS</code>, <code>TQ1_0</code>, <code>TQ2_0</code> and <code>MXFP4</code>, mixed freely within a file.</li>
+<li><strong>Tokenizers:</strong> SentencePiece, WordPiece, RWKV, PLaMo, and BPE with all 100 of llama.cpp&#39;s pre-tokenizers.</li>
+<li><strong>Chat templates:</strong> the model&#39;s own Jinja template, or one of llama.cpp&#39;s 55 built-in formats with <code>--no-jinja</code>.</li>
+<li><strong>Context extension:</strong> linear, YaRN, LongRoPE and Llama 3 RoPE scaling.</li>
+</ul>
+<p>Other architectures and weight formats are refused with an error.</p>
+<details>
+<summary>All 175 architectures, by their names in GGUF files</summary>
+<p><code>afmoe</code>, <code>apertus</code>, <code>arcee</code>, <code>arctic</code>, <code>arwkv7</code>, <code>baichuan</code>, <code>bailingmoe</code>, <code>bailingmoe2</code>, <code>bailingmoe3</code>, <code>beam</code>, <code>bert</code>, <code>bitnet</code>, <code>bloom</code>, <code>chameleon</code>, <code>chatglm</code>, <code>clef</code>, <code>clover_moe</code>, <code>codeshell</code>, <code>cogvlm</code>, <code>cohere2</code>, <code>cohere2moe</code>, <code>command-r</code>, <code>dbrx</code>, <code>deci</code>, <code>deepseek</code>, <code>deepseek2</code>, <code>deepseek2-ocr</code>, <code>deepseek32</code>, <code>deepseek4</code>, <code>deepseek41</code>, <code>domynedge</code>, <code>dots1</code>, <code>dots3note</code>, <code>dream</code>, <code>ernie4_5</code>, <code>ernie4_5-moe</code>, <code>eurobert</code>, <code>exaone</code>, <code>exaone-moe</code>, <code>exaone4</code>, <code>falcon</code>, <code>falcon-h1</code>, <code>flint</code>, <code>gemma</code>, <code>gemma-embedding</code>, <code>gemma-embedding2</code>, <code>gemma2</code>, <code>gemma3</code>, <code>gemma3n</code>, <code>gemma4</code>, <code>glm-dsa</code>, <code>glm4</code>, <code>glm4moe</code>, <code>glm5-next</code>, <code>gpt-oss</code>, <code>gpt2</code>, <code>gptneox</code>, <code>granite</code>, <code>granite_swa</code>, <code>granitehybrid</code>, <code>granitemoe</code>, <code>graniteswitch</code>, <code>grok</code>, <code>grovemoe</code>, <code>hrm_text</code>, <code>hunyuan-dense</code>, <code>hunyuan-moe</code>, <code>hunyuan_vl</code>, <code>hy_v3</code>, <code>hy_v4</code>, <code>inkling2</code>, <code>inkling2_loop</code>, <code>internlm2</code>, <code>jais</code>, <code>jais2</code>, <code>jamba</code>, <code>jina-bert-v2</code>, <code>jina-bert-v3</code>, <code>k2-horizon</code>, <code>kimi-k3</code>, <code>kimi-k31</code>, <code>kimi-linear</code>, <code>kokoro</code>, <code>kolibri1</code>, <code>laguna</code>, <code>lfm2</code>, <code>lfm2moe</code>, <code>lfm3</code>, <code>limite</code>, <code>llada</code>, <code>llada-moe</code>, <code>llama</code>, <code>llama-embed</code>, <code>llama4</code>, <code>maincoder</code>, <code>maion-coder</code>, <code>mamba</code>, <code>mamba2</code>, <code>maple</code>, <code>mellum</code>, <code>metis16</code>, <code>mimo2</code>, <code>minicpm</code>, <code>minicpm3</code>, <code>minimax-01</code>, <code>minimax-m2</code>, <code>minimax-m3</code>, <code>mistral-large4</code>, <code>mistral3</code>, <code>mistral4</code>, <code>modern-bert</code>, <code>moshi</code>, <code>mpt</code>, <code>muse-glimmer</code>, <code>muse-spark</code>, <code>nanbeige</code>, <code>nemotron</code>, <code>nemotron_h</code>, <code>nemotron_h_moe</code>, <code>neo-bert</code>, <code>nomic-bert</code>, <code>nomic-bert-moe</code>, <code>olmo</code>, <code>olmo2</code>, <code>olmoe</code>, <code>openelm</code>, <code>orion</code>, <code>paddleocr</code>, <code>pangu-embedded</code>, <code>phi2</code>, <code>phi3</code>, <code>phimoe</code>, <code>plamo</code>, <code>plamo2</code>, <code>plamo3</code>, <code>plm</code>, <code>pockettts</code>, <code>qwen</code>, <code>qwen2</code>, <code>qwen2moe</code>, <code>qwen2vl</code>, <code>qwen3</code>, <code>qwen35</code>, <code>qwen35moe</code>, <code>qwen3moe</code>, <code>qwen3next</code>, <code>qwen3tts</code>, <code>qwen3vl</code>, <code>qwen3vlmoe</code>, <code>qwen4exp</code>, <code>refact</code>, <code>ricursive</code>, <code>rnd1</code>, <code>rwkv6</code>, <code>rwkv6qwen2</code>, <code>rwkv7</code>, <code>seed_oss</code>, <code>sensenova_u1</code>, <code>smallthinker</code>, <code>smollm3</code>, <code>spark2_5</code>, <code>stablelm</code>, <code>starcoder</code>, <code>starcoder2</code>, <code>step35</code>, <code>t5</code>, <code>t5encoder</code>, <code>talkie</code>, <code>tiny-voca</code>, <code>vllm-decision2</code>, <code>wavtokenizer-dec</code>, <code>xing4_0</code>, <code>xverse</code>, <code>zaya1</code>, <code>zonos3</code></p>
+</details>
+<h2 id="limits">Limits</h2>
+<ul>
+<li>Most architectures were checked with tiny random models, which run the same code as the real ones. The full-size models that were checked are in the <a href="#checked-against-llamacpp">table below</a>.</li>
+<li>Of most models that read pictures, only the language part works. Video isn&#39;t supported.</li>
+<li>Models that speak give the same numbers as llama.cpp, but nothing here turns them into sound files yet.</li>
+<li>There is no speculative decoding yet.</li>
+</ul>
+<h2 id="on-a-gpu">On a GPU</h2>
+<p>Add <code>--gpu-layers 99</code> to the command line or the server. It runs as many layers as fit in the GPU&#39;s memory, and gives the same bits as the CPU. You only need NVIDIA&#39;s driver, on 64-bit Linux or WSL: <code>llama.blood</code> writes the GPU programs itself.</p>
+<p>It helps with long prompts and larger models. On a laptop RTX 5070 limited to 30 W, Llama 3.2 1B (<code>Q4_K_M</code>) read prompts about 7 times as fast as on 8 CPU threads, and generated about twice as fast. SmolLM2 135M generated faster on the CPU.</p>
+<p>Every weight format works. Most ordinary transformers do too, as do the layers of image and audio models. Models with recurrent layers, encoders, text diffusion and many of the newest architectures run on the CPU only.</p>
+<h2 id="checked-against-llamacpp">Checked against llama.cpp</h2>
+<p>Each model gets up to 8 prompts and 48 greedy steps per prompt. Both engines get the same tokens, and every logit is compared at every step.</p>
+<div class="scroll" tabindex="0"><table>
+<thead>
+<tr>
+<th style="text-align: left">Models</th>
+<th style="text-align: left">Weights</th>
+<th style="text-align: right">Largest difference</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left">stories15M</td>
+<td style="text-align: left">F32, Q8_0, Q4_0</td>
+<td style="text-align: right">0.0</td>
+</tr>
+<tr>
+<td style="text-align: left">stories110M</td>
+<td style="text-align: left">F16, Q8_0, Q6_K, Q4_K_M</td>
+<td style="text-align: right">0.0</td>
+</tr>
+<tr>
+<td style="text-align: left">SmolLM2 135M Instruct</td>
+<td style="text-align: left">F16, Q4_K_M and 9 others from Q2_K to Q5_K_M</td>
+<td style="text-align: right">0.0</td>
+</tr>
+<tr>
+<td style="text-align: left">Llama 3.2 1B Instruct</td>
+<td style="text-align: left">Q4_K_M</td>
+<td style="text-align: right">0.0</td>
+</tr>
+<tr>
+<td style="text-align: left">Qwen2.5 0.5B Instruct</td>
+<td style="text-align: left">Q4_K_M</td>
+<td style="text-align: right">0.0</td>
+</tr>
+<tr>
+<td style="text-align: left">Qwen3 0.6B</td>
+<td style="text-align: left">Q8_0</td>
+<td style="text-align: right">0.0</td>
+</tr>
+<tr>
+<td style="text-align: left">Gemma 3 270M</td>
+<td style="text-align: left">Q8_0</td>
+<td style="text-align: right">0.0</td>
+</tr>
+<tr>
+<td style="text-align: left">326 tiny random models, for all 175 architectures and every RoPE scaling</td>
+<td style="text-align: left">F32</td>
+<td style="text-align: right">0.0</td>
+</tr>
+<tr>
+<td style="text-align: left">24 tiny random models, one for each tensor type</td>
+<td style="text-align: left">all but F32</td>
+<td style="text-align: right">0.0</td>
+</tr>
+</tbody>
+</table></div>
+<p>Tokenizers, chat templates, samplers, image pixels and sound features are compared with llama.cpp too.</p>
+<h3 id="what-the-same-means">What &quot;the same&quot; means</h3>
+<ul>
+<li>The reference is llama.cpp&#39;s CPU backend on x86-64 with AVX2, from <code>llama-cpp-python</code> 0.3.38, with an <code>F32</code> KV cache and full-size sliding windows (<code>--swa-full</code>).</li>
+<li>It reads one token at a time. llama.cpp&#39;s own results change when it reads several at once, by up to 0.49 for one <code>Q4_K_M</code> logit. Those of <code>llama.blood</code> don&#39;t, however it splits a prompt.</li>
+<li>Embedding and diffusion models read a whole text at once. For them, <code>Q4_K_M</code> and similar formats may differ in the last digits.</li>
+<li>Seeded sampling has two exceptions: llama.cpp leaves the order of exactly equal logits to the C++ library, and its typical sampler gives NaN scores after top-n-sigma.</li>
+</ul>
+<p><a href="https://github.com/Traves-Theberge/llama.blood/blob/main/docs/DEVELOPMENT.md#checking-parity">How to check it yourself</a>.</p>
+
+<p class="small"><a href="https://github.com/Traves-Theberge/llama.blood/blob/main/docs/MODELS.md">Edit this page on GitHub</a></p>
+</article>
+</div>
+</main>
+<footer>
+<svg class="drips" viewBox="0 0 2400 158" height="158" preserveAspectRatio="xMidYMin slice" aria-hidden="true"><path d="M0 0V8Q36 12 42 13C60 15 62 20 62 24C62 24 56 28 56 40A12 12 0 0 0 80 40C80 28 74 24 74 24C74 20 76 15 94 13Q178 10 184 11C207 13 209 18 209 24C209 24 205 28 205 35A7 7 0 0 0 219 35C219 28 215 24 215 24C215 18 217 13 240 11Q288 8 294 9C311 11 313 16 313 24C313 24 310 28 310 33A5 5 0 0 0 320 33C320 28 317 24 317 24C317 16 319 11 336 9Q348 10 354 11C379 13 381 18 381 38C381 45 375 49 375 61A12 12 0 0 0 399 61C399 49 393 45 393 38C393 18 395 13 420 11Q492 8 498 9C520 11 522 16 522 34C522 38 519 42 519 47A5 5 0 0 0 529 47C529 42 526 38 526 34C526 16 528 11 550 9Q615 11 621 12C637 14 639 19 639 74C639 99 634 103 634 110A7 7 0 0 0 648 110C648 103 643 99 643 74C643 19 645 14 661 12Q696 9 702 10C716 12 718 17 718 32C718 35 715 39 715 44A5 5 0 0 0 725 44C725 39 722 35 722 32C722 17 724 12 738 10Q821 9 827 10C843 12 845 17 845 28C845 29 842 33 842 38A5 5 0 0 0 852 38C852 33 849 29 849 28C849 17 851 12 867 10Q876 12 882 13C904 15 906 20 906 30C906 32 903 36 903 41A5 5 0 0 0 913 41C913 36 910 32 910 30C910 20 912 15 934 13Q972 10 978 11C992 13 994 18 994 34C994 39 990 43 990 51A8 8 0 0 0 1006 51C1006 43 1002 39 1002 34C1002 18 1004 13 1018 11Q1078 10 1084 11C1102 13 1104 18 1104 39C1104 46 1098 50 1098 62A12 12 0 0 0 1122 62C1122 50 1116 46 1116 39C1116 18 1118 13 1136 11Q1202 7 1208 8C1230 10 1232 15 1232 24C1232 24 1229 28 1229 33A5 5 0 0 0 1239 33C1239 28 1236 24 1236 24C1236 15 1238 10 1260 8Q1289 7 1295 8C1316 10 1318 15 1318 47C1318 58 1314 62 1314 69A7 7 0 0 0 1328 69C1328 62 1324 58 1324 47C1324 15 1326 10 1347 8Q1395 10 1401 11C1423 13 1425 18 1425 25C1425 25 1421 29 1421 38A9 9 0 0 0 1439 38C1439 29 1435 25 1435 25C1435 18 1437 13 1459 11Q1507 9 1513 10C1530 12 1532 17 1532 54C1532 69 1526 73 1526 84A11 11 0 0 0 1548 84C1548 73 1542 69 1542 54C1542 17 1544 12 1561 10Q1627 9 1633 10C1651 12 1653 17 1653 26C1653 26 1648 30 1648 41A11 11 0 0 0 1670 41C1670 30 1665 26 1665 26C1665 17 1667 12 1685 10Q1766 12 1772 13C1790 15 1792 20 1792 33C1792 37 1787 41 1787 50A9 9 0 0 0 1805 50C1805 41 1800 37 1800 33C1800 20 1802 15 1820 13Q1830 8 1836 9C1861 11 1863 16 1863 70C1863 92 1856 96 1856 107A11 11 0 0 0 1878 107C1878 96 1871 92 1871 70C1871 16 1873 11 1898 9Q1927 9 1933 10C1956 12 1958 17 1958 61C1958 79 1954 83 1954 89A6 6 0 0 0 1966 89C1966 83 1962 79 1962 61C1962 17 1964 12 1987 10Q2043 9 2049 10C2067 12 2069 17 2069 62C2069 81 2065 85 2065 92A7 7 0 0 0 2079 92C2079 85 2075 81 2075 62C2075 17 2077 12 2095 10Q2117 12 2123 13C2141 15 2143 20 2143 25C2143 25 2137 29 2137 41A12 12 0 0 0 2161 41C2161 29 2155 25 2155 25C2155 20 2157 15 2175 13Q2204 8 2210 9C2228 11 2230 16 2230 55C2230 70 2225 74 2225 82A8 8 0 0 0 2241 82C2241 74 2236 70 2236 55C2236 16 2238 11 2256 9Q2290 9 2296 10C2320 12 2322 17 2322 77C2322 103 2316 107 2316 117A10 10 0 0 0 2336 117C2336 107 2330 103 2330 77C2330 17 2332 12 2356 10L2400 8V0Z"/></svg>
+  <div class="pool">
+    <p class="last">Written in Blood.</p>
+    <p>The engine, this page, and what is running down it.</p>
+    <p><a href="https://github.com/Traves-Theberge/llama.blood">Source</a> <a href="../../docs/changelog/">Changelog</a> <a href="https://github.com/Traves-Theberge/llama.blood/blob/main/LICENSE">MIT License</a> <a href="https://github.com/Traves-Theberge/llama.blood/issues">Report a problem</a></p>
+    <p class="small">llama.blood is an independent project, not part of llama.cpp.</p>
+  </div>
+</footer>
+</html>

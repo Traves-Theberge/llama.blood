@@ -1,0 +1,105 @@
+@font-face { font-family: Gothic; src: url(gothic.woff2) format("woff2"); font-display: swap }
+@font-face { font-family: Grenze; src: url(body.woff2) format("woff2"); font-display: swap }
+@font-face { font-family: Grenze; src: url(body-bold.woff2) format("woff2"); font-weight: 600; font-display: swap }
+:root {
+  color-scheme: dark;
+  --night: #070203; --clot: #1a0305; --deep: #3d0408; --blood: #7d090f; --wet: #a90f17;
+  --bone: #efe2d2; --ash: #b8a294; --fresh: #ff6a5e;
+  --edge: max(1.25rem, calc(50vw - 30rem));
+  font: 1.25rem/1.55 Grenze, Georgia, serif; font-variant-numeric: lining-nums;
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+html { scroll-behavior: smooth; scroll-padding-top: 5rem }
+body { margin: 0; background: var(--night); color: var(--bone); overflow-x: clip; overflow-wrap: break-word }
+h1, h2, h3, .last, .name { font-family: Gothic, Georgia, serif; font-weight: 400; line-height: 1.08; text-wrap: balance }
+h1 { font-size: clamp(2.8rem, 7vw, 4.5rem); margin: 0 0 1.5rem }
+h2 { font-size: clamp(2.3rem, 5vw, 3.5rem); margin: 0 0 1rem }
+h3 { font-size: 1.8rem; margin: 2.5rem 0 .75rem }
+p { margin: 0 0 1.25rem; max-width: 62ch; text-wrap: pretty }
+a { color: var(--fresh); text-decoration-thickness: 1px; text-underline-offset: .2em }
+a:hover { color: var(--bone); text-decoration-color: var(--wet); text-decoration-thickness: 3px }
+:focus-visible { outline: 3px solid var(--bone); outline-offset: 3px }
+code, pre { font: .84em/1.6 ui-monospace, "Cascadia Mono", Consolas, monospace }
+pre { background: #0d0304; border-left: 4px solid var(--blood); padding: 1.1rem 1.25rem; overflow-x: auto; margin: 0 0 1.5rem; color: #f3dccb }
+:not(pre) > code { background: #ffffff14; padding: .1em .35em }
+.small { font-size: 1rem; color: var(--ash) }
+.skip { position: absolute; left: -99rem; z-index: 9; background: var(--bone); color: var(--night); padding: .75rem 1rem }
+.skip:focus { left: 0 }
+
+.top { position: absolute; inset: 0 0 auto; z-index: 3; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .25rem 2rem; padding: 1.75rem var(--edge) 1rem }
+.name { display: flex; align-items: center; gap: .6rem; font-size: 1.6rem; color: var(--bone); text-decoration: none }
+.top nav { display: flex; gap: 1.5rem }
+.top nav a { color: var(--bone); padding: .5rem 0; text-decoration: none }
+.top nav a:hover { box-shadow: 0 3px var(--wet) }
+.home .name { visibility: hidden }
+
+/* A vein down the right edge that fills as you read. */
+.vein { position: fixed; z-index: 4; top: 0; right: 0; width: 6px; height: 100%; background: linear-gradient(var(--blood), var(--wet)); border-radius: 0 0 6px 6px; transform: scaleY(0); transform-origin: top; pointer-events: none }
+@supports (animation-timeline: scroll()) { .vein { animation: fill linear both; animation-timeline: scroll() } }
+@keyframes fill { to { transform: scaleY(1) } }
+
+.button { display: inline-block; position: relative; border: 0; font: 1.45rem/1 Gothic, serif; padding: .85rem 1.5rem .95rem; color: #fff3e8; background: var(--blood); text-decoration: none; cursor: pointer;
+  clip-path: polygon(0 6%, 9% 0, 31% 5%, 58% 0, 84% 6%, 100% 1%, 99% 38%, 100% 92%, 80% 100%, 52% 94%, 27% 100%, 1% 95%, 1% 52%) }
+.button::before { content: ""; position: absolute; inset: 0; z-index: -1; background: var(--wet); transform: translateY(-101%); transition: transform .5s cubic-bezier(.5, 0, .2, 1) }
+.button { isolation: isolate; overflow: hidden }
+.button:hover { color: #fff } .button:hover::before { transform: none }
+.button.quiet { background: #2b0b0e }
+.button:focus-visible { outline: 0; box-shadow: inset 0 0 0 3px var(--bone) }
+.button:disabled { opacity: .55; cursor: progress }
+.actions { display: flex; flex-wrap: wrap; gap: .9rem; max-width: none }
+
+.hero { position: relative; min-height: min(100svh, 62rem); display: grid; align-content: center; justify-items: center; text-align: center; padding: 9rem 1.25rem 7rem; }
+/* A heart beats behind the name. */
+.hero::before { content: ""; position: absolute; inset: 0; background: radial-gradient(60rem 34rem at 50% 46%, #7d0c13 0, #35050a 45%, transparent 75%); opacity: .72; animation: heart 2.4s ease-out infinite }
+@keyframes heart { 0%, 48%, 100% { opacity: .72 } 8% { opacity: 1 } 18% { opacity: .8 } 27% { opacity: .95 } }
+.hero > * { position: relative } .hero .actions { justify-content: center }
+.hero h1 { margin: 0 0 1rem } .hero h1 img { display: block; width: min(52rem, 88vw); height: auto; filter: brightness(1.25) drop-shadow(0 0 1px #ff6a5e88) drop-shadow(0 6px 24px #000) }
+.hero .lead { font: clamp(2rem, 4.4vw, 3.1rem)/1.12 Gothic, serif; margin-bottom: .9rem; max-width: none; text-wrap: balance; text-shadow: 0 1px 10px #000 }
+.hero .under { font-size: 1.4rem; line-height: 1.45; max-width: 42ch; text-wrap: balance; text-shadow: 0 1px 10px #000; margin-bottom: 1.75rem }
+#blood { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none }
+#blood.band { height: 17rem; z-index: 0 } .top, main { position: relative } .top { position: absolute }
+
+.tale { padding: 7rem var(--edge) 0 } .tale p { font-size: 1.5rem; line-height: 1.5; max-width: 34em } .tale h2 { max-width: 14em }
+.tale .turn { font: clamp(2.3rem, 5.5vw, 4rem)/1.1 Gothic, serif; color: #e0303a; margin: 3.5rem 0; max-width: 13em; text-wrap: balance }
+.second { padding: 8rem var(--edge) 9rem } .second > * { margin-left: auto; width: min(100%, 34rem) } .second p { font-size: 1.35rem }
+
+.drips { display: block; position: absolute; top: 0; left: 0; width: 100%; fill: var(--from, var(--night)); pointer-events: none }
+.flood, .start { position: relative; padding: 11rem var(--edge) 6rem }
+.flood { background: linear-gradient(#8a0a11, #4d060b 60%, #2b0406) } .flood a { color: #ffc9bd }
+.start { --from: #2b0406; background: var(--night) }
+.inner { max-width: 46rem } .still { margin-top: 5rem } form label { margin-top: 2rem }
+.flood .inner { margin-left: auto } .flood .small, .flood #state { color: #f0cfc2 }
+label { display: block; font-weight: 600; margin-bottom: .4rem }
+textarea, input[type=search] { width: 100%; font: inherit; color: var(--bone); background: #120204; border: 2px solid #b98078; padding: .8rem 1rem; margin-bottom: 1rem; resize: vertical }
+::placeholder { color: var(--ash); opacity: 1 }
+progress { width: 100%; height: 1.5rem; appearance: none; border: 2px solid var(--bone); background: #120204 }
+progress::-webkit-progress-bar { background: #120204 } progress::-webkit-progress-value { background: #d3202a } progress::-moz-progress-bar { background: #d3202a }
+#state { min-height: 1.6em; margin: 1rem 0 }
+#story { white-space: pre-wrap; font-size: 1.5rem; line-height: 1.5; background: #120204; padding: 1.5rem; margin-bottom: 1.5rem; min-height: 8rem }
+
+.scroll { overflow-x: auto; margin: 0 0 2rem }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums lining-nums }
+th, td { text-align: left; vertical-align: top; padding: .65rem 1.25rem .65rem 0; border-bottom: 1px solid var(--deep) }
+thead th { color: var(--ash); font-weight: 400 }
+footer { position: relative; background: linear-gradient(#5d070c, #2a0306); padding: 12rem var(--edge) 4rem }
+.last { font-size: clamp(2.6rem, 8vw, 5.5rem); margin-bottom: 1rem } footer a { color: #ffc9bd; margin-right: 1.25rem } footer .small { color: #e2bfb3 }
+
+.plain, .book { padding: 13rem var(--edge) 6rem }
+.names { list-style: none; padding: 0; margin: 0 0 3rem; columns: 13rem; column-gap: 2rem } .names li { font: 1rem/2 ui-monospace, Consolas, monospace; break-inside: avoid } .names li[hidden] { display: none }
+.plain input { max-width: 32rem; display: block; font-size: 1.5rem } .plain h2 { margin-top: 3rem }
+.book { display: grid; grid-template-columns: 13rem minmax(0, 1fr); gap: 3.5rem }
+.chapters ul { list-style: none; margin: 0; padding: 0; position: sticky; top: 2rem } .chapters a { display: block; padding: .4rem 0; color: var(--ash); text-decoration: none } .chapters a:hover { color: var(--bone) } .chapters [aria-current] { color: var(--bone); font-weight: 600; box-shadow: inset 0 -3px var(--blood) }
+article { min-width: 0 } article h2 { font-size: 2.3rem; margin: 3rem 0 1rem } article li { margin: .35rem 0; max-width: 62ch } article table { font-size: 1.05rem } blockquote { margin: 0 0 1.5rem; padding: 1rem 1.25rem; background: var(--deep) } blockquote p { margin: 0 }
+article summary { font: 600 1.2rem/1.4 Grenze, serif }
+
+@media (max-width: 48rem) {
+  :root { font-size: 1.15rem }
+  .home .top { justify-content: center } .home .name { display: none }
+  .top nav { gap: 1.25rem }
+  .book { grid-template-columns: minmax(0, 1fr) }
+  .book { gap: 2rem } .plain, .book { padding-top: 12rem }
+  .chapters ul { position: static; display: flex; flex-wrap: wrap; gap: 0 1.25rem }
+  .tale { padding-top: 5rem } .second { padding-block: 5rem 6rem }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } .button::before { transition: none } .hero::before { animation: none } }
