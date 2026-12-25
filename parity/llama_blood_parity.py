@@ -2350,15 +2350,20 @@ class Drafter:
 
         self.lc, self.target = lc, target
         self.arch = architecture(path)
-        self.model = lc.llama_model_load_from_file(path.encode(), lc.llama_model_default_params())
+        # Layers at the end of a model that guess further tokens.
+        self.own = self.arch not in ("eagle3", "gemma4-assistant", "dflash")
+        options = lc.llama_model_default_params()
+        options.load_mtp = self.own
+        self.model = lc.llama_model_load_from_file(path.encode(), options)
         if not self.model:
             raise ValueError(f"llama.cpp can't load {path}")
+        self.heads = max(1, lc.llama_model_n_layer_nextn(self.model)) if self.own else 0
         params = lc.llama_context_default_params()
         params.n_ctx = params.n_batch = params.n_ubatch = target.n_ctx()
         params.type_k = params.type_v = 0
         params.flash_attn_type = 0
         params.ctx_other = target.ctx
-        if self.arch == "gemma4-assistant":
+        if self.arch == "gemma4-assistant" or self.own:
             # Only then does a batch take states. 1 stands for LLAMA_CONTEXT_TYPE_MTP.
             params.ctx_type = 1
         self.ctx = lc.llama_init_from_model(self.model, params)
@@ -2376,10 +2381,12 @@ class Drafter:
         for layer in self.reads:
             if layer < layers:
                 lc.llama_set_embeddings_layer_inp(target.ctx, layer, True)
-        if self.arch == "gemma4-assistant" or layers in self.reads:
+        if self.arch == "gemma4-assistant" or self.own or layers in self.reads:
             lc.llama_set_embeddings_nextn(target.ctx, True, False)
         lc.llama_set_embeddings_nextn(self.ctx, True, self.arch != "dflash")
         self.batch = lc.llama_batch_ext_init(self.ctx)
+        if self.heads > 1:
+            self.most = self.heads
         self.clear()
 
     def read_block(self, path: str) -> None:
@@ -2402,6 +2409,10 @@ class Drafter:
 
     def clear(self) -> None:
         self.pos, self.state = 0, None
+        if self.own:
+            import numpy as np  # type: ignore
+
+            self.state = np.zeros(self.dim, dtype=np.float32)
         memory = self.lc.llama_get_memory(self.ctx)
         # The assistant's memory is the target's.
         if memory and self.arch != "gemma4-assistant":
@@ -2424,11 +2435,23 @@ class Drafter:
         if self.lc.llama_process(self.ctx, kind, self.batch) != 0:
             raise ValueError("llama.cpp failed")
 
+    def run_own(self, head: int, tokens: list[int], states: list[Any]) -> tuple[Any, Any]:
+        """Lets one of several layers read tokens and states from `self.pos` on, and returns the logits and the state of the last one."""
+        self.lc.llama_set_nextn_layer_offset(self.ctx, head)
+        made = None, None
+        for i, (token, state) in enumerate(zip(tokens, states)):
+            made = self.step(token, state, self.pos + i)
+        return made
+
+    def forget(self) -> None:
+        """Drops the tokens from `self.pos` on."""
+        self.lc.llama_memory_seq_rm(self.lc.llama_get_memory(self.ctx), 0, self.pos, -1)
+
     def step(self, token: int, state: Any, pos: int) -> tuple[Any, Any]:
         """The logits and the state that a token with a state gives."""
         lc = self.lc
         lc.llama_batch_ext_clear(self.batch)
-        put = lc.llama_batch_ext_set_embd_state if self.arch == "gemma4-assistant" else lc.llama_batch_ext_set_embd_token
+        put = lc.llama_batch_ext_set_embd_state if self.arch == "gemma4-assistant" or self.own else lc.llama_batch_ext_set_embd_token
         if lc.llama_batch_ext_add_token(self.batch, 0, token) != 0 or not put(self.batch, 0, self.vector(state)) \
                 or not lc.llama_batch_ext_set_pos(self.batch, 0, (lc.llama_pos * 4)(pos, pos, pos, 0)) or not lc.llama_batch_ext_set_output_logits(self.batch, 0, True):
             raise ValueError("a token doesn't fit in the batch")
@@ -2452,6 +2475,13 @@ class Drafter:
             self.pos += 1
             return
         lc = self.lc
+        if self.own:
+            for head in range(self.heads):
+                self.forget()
+                self.run_own(head, [token], [self.state])
+            self.state = self.taken()
+            self.pos += 1
+            return
         if self.arch == "dflash":
             lc.llama_batch_ext_clear(self.batch)
             lc.llama_batch_ext_add_embd(self.batch, 0, self.vector(self.taken()))
@@ -2477,6 +2507,17 @@ class Drafter:
             return self.guess_block(last, count)
         token, state = last, self.state
         logits, states = [], []
+        if self.heads > 1:
+            read, before = [last], [self.state]
+            for head in range(min(count, self.heads)):
+                self.forget()
+                row, state = self.run_own(head, read, before)
+                read.append(int(row.argmax()))
+                before.append(state)
+                logits.append(row)
+                states.append(state)
+            self.forget()
+            return logits, states
         for i in range(count):
             row, state = self.step(token, state, self.pos if self.arch == "gemma4-assistant" else self.pos + i)
             token = int(row.argmax())
@@ -2532,7 +2573,7 @@ def cmd_draft_suite(args: argparse.Namespace) -> int:
         part = 0
         while len(generated) < args.max_tokens:
             last = int(np.array(llm._scores[llm.n_tokens - 1]).argmax())
-            logits, states = drafter.guess(last, drafter.most if part % 2 == 0 or drafter.arch != "dflash" else min(3, drafter.most))
+            logits, states = drafter.guess(last, drafter.most if part % 2 == 0 or drafter.arch != "dflash" and drafter.heads < 2 else min(3, drafter.most))
             refs += logits + states
             part += 1
             for i in range(min(1 + part % 3, args.max_tokens - len(generated))):

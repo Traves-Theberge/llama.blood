@@ -584,6 +584,28 @@ MODELS: dict[str, dict] = {
                           "sizes": [(4, 1, 80), (4, 0, 80), (4, 1, 80)], "floats": {"kda.gate_lower_bound": -3.0},
                           "lists": {"rope.dimension_sections": [2, 1, 1, 0], "swiglu_clamp_exp": [0.0, 0.7, 0.0], "swiglu_clamp_shexp": [0.0, 0.0, 0.6]},
                           "ints": {"expert_feed_forward_length": 40, "expert_shared_count": 1, "leading_dense_block_count": 1, "expert_gating_func": 2}},
+    # Their last layers guess what comes after the next token. See `draft-suite`.
+    "glm4moe-ahead": {"arch": "glm4moe", "dim": 64, "head_dim": 16, "hidden": 96, "own_output": True, "experts": (8, 3), "shared": 64, "lead": 1, "extra": 1, "own_ends": True, "leaning": ".bias",
+                      "pre": ["attn_norm", "post_attention_norm"], "bools": {"expert_weights_norm": True},
+                      "ints": {"leading_dense_block_count": 1, "expert_feed_forward_length": 64, "expert_shared_count": 1}, "kind": GGMLQuantizationType.Q8_0},
+    "hy_v3-ahead": {"arch": "hy_v3", "head_dim": 16, "own_output": True, "qk_norm": True, "experts": (8, 3), "shared": 36, "lead": 1, "extra": 3,
+                    "bools": {"expert_weights_norm": True}, "ints": {"expert_feed_forward_length": 36}},
+    "deepseek2-ahead": {"arch": "deepseek2", "kv": 1, "head_dim": 24, "turned": 8, "squeeze": (28, 32, 16), "absorbed": True, "experts": (8, 3), "shared": 36, "lead": 1, "extra": 1,
+                        "leaning": ".bias", "bools": {"expert_weights_norm": True}, "floats": {"expert_weights_scale": 1.8},
+                        "ints": {"leading_dense_block_count": 1, "expert_feed_forward_length": 36, "expert_shared_count": 1, "expert_gating_func": 2}},
+    "mimo2-ahead": {"arch": "mimo2", "head_dim": 16, "value_dim": 12, "own_output": True, "fused": True, "layers": 4, "extra": 2, "sinks": "only",
+                    "windows": [False, True, True, False, True, True], "ints": {"attention.sliding_window": 7, "expert_feed_forward_length": 36},
+                    "floats": {"attention.value_scale": 0.612, "rope.freq_base": 5000000.0}},
+    "qwen35-ahead": {"arch": "qwen35", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "deltas": (4, 40, 2, 2), "layers": 4, "extra": 1,
+                     "lists": {"rope.dimension_sections": [3, 2, 2, 0]}, "ints": {"full_attention_interval": 2}},
+    "qwen35moe-ahead": {"arch": "qwen35moe", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "experts": (8, 3), "shared": 48, "deltas": (4, 16, 8, 8), "layers": 4,
+                        "extra": 1, "own_ends": True, "lists": {"rope.dimension_sections": [3, 2, 2, 0]},
+                        "ints": {"expert_feed_forward_length": 40, "expert_shared_feed_forward_length": 48, "full_attention_interval": 2}},
+    "bailingmoe3-ahead": {"arch": "bailingmoe3", "kv": 1, "head_dim": 24, "turned": 8, "absorbed": True, "experts": (8, 3), "lead": 1, "leaning": ".bias", "squeeze": (28, 32, 16), "kda": (4, 16),
+                          "shared": 56, "doors": "heads", "sizes": [(4, 0, 80), (4, 1, 80), (4, 0, 80), (4, 1, 80)], "extra": 1,
+                          "floats": {"expert_weights_scale": 2.5, "kda.gate_lower_bound": -8.0}, "bools": {"expert_weights_norm": True},
+                          "lists": {"swiglu_clamp_exp": [0.0, 0.7, 0.0, 0.0, 0.5], "swiglu_clamp_shexp": [0.0, 0.0, 0.6, 0.0, 0.4]},
+                          "ints": {"expert_feed_forward_length": 40, "expert_shared_feed_forward_length": 56, "expert_shared_count": 1, "leading_dense_block_count": 1, "expert_gating_func": 2}},
     "maple": {"arch": "maple", "head_dim": 16, "qk_norm": True, "own_output": True, "experts": (8, 3), "layers": 5, "strong": True,
               "floats": {"rope.freq_base": 500000.0, "rope.freq_base_swa": 10000.0},
               "lists": {"attention.sliding_window_pattern": [True, False, True, False, True], "swiglu_clamp_exp": [0.0, 0.0, 7.0, 0.5, 0.0]},
@@ -1673,7 +1695,12 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
                 add_low(m, f"{b}nextn.hc_head", False, tensor, plain, rng)
             else:
                 norm(f"{b}nextn.hnorm", dim)
-            if m["arch"] == "mellum" or m["arch"].startswith("nemotron"):
+            if m.get("own_ends"):
+                tensor(f"{b}nextn.embed_tokens.weight", words, dim)
+                tensor(f"{b}nextn.shared_head_head.weight", words, dim)
+            if m["arch"] == "bailingmoe3":
+                norm(f"{b}layer_output_norm", dim)
+            if m["arch"] == "mellum" or m["arch"].startswith("nemotron") or m.get("own_ends"):
                 norm(f"{b}nextn.shared_head_norm", dim)
             if m["arch"].startswith("nemotron"):
                 norm(f"{b}post_attention_norm", dim)

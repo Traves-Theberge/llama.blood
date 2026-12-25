@@ -49,6 +49,8 @@ python3 parity/llama_blood_parity.py draft-suite -m models/drafts/llama-headdim+
     --target models/arch/llama-headdim.gguf --tool "$HOME/llama-blood-parity"
 ```
 
+For a model that guesses with its own last layers, give the same file as `-m` and `--target`.
+
 ## Measuring speed
 
 Build `llama-bench` from llama.cpp, then run:

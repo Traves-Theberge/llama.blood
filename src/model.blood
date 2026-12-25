@@ -887,7 +887,7 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
     if c.carries() {
         for s in c.sizes {
             let (recent, state) = c.carried(s)
-            carried.push(Carried { recent: zeros(recent), state: zeros(state) })
+            carried.push(Carried { recent: zeros(recent), state: zeros(state), log: [] })
         }
     }
     Session {
@@ -934,12 +934,15 @@ pub fn Session.truncate(mut s: Session, len: u64) {
 }
 
 /// Whether tokens that were read can be taken back.
-pub fn Config.guesses(c: Config) -> bool { !c.carries() && !c.sees_all && c.listens == 0 }
+pub fn Config.guesses(c: Config) -> bool { c.inkling.is_none() && c.press.is_none() && !c.sees_all && c.listens == 0 }
 
 /// Takes back all but the first `len` tokens, as if they had never been read. At least one token of the last batch must stay, and that
 /// batch must have been one of `weigh`.
 pub fn Session.take_back(mut s: Session, len: u64) {
+    if len == s.pos { return }
     if !s.window_cells.is_unused() { s.window_cells.take_back(len, s.cells.len()) }
+    // The log has what came after each token of the batch.
+    for c in mut s.carried { if c.values() != 0 { c.go_back(c.log.len() / c.values() - 1 - (s.pos - len)) } }
     s.cells.truncate(len)
     s.pos = s.cells.len()
 }
@@ -997,7 +1000,9 @@ pub fn Session.save(s: Session, tokens: u64) -> Option<Saved> {
         let (keys, values) = (h.keys.len() / s.ctx * tokens, h.values.len() / s.ctx * tokens)
         cache.push(llama.blood.backend.HeadCache { keys: h.keys[0..keys].to_vec(), values: h.values[0..values].to_vec() })
     }
-    .Some(Saved { tokens, cache, carried: s.carried.clone() })
+    let carried: Vec<Carried> = []
+    for c in s.carried { carried.push(c.without_log()) }
+    .Some(Saved { tokens, cache, carried })
 }
 
 /// Goes back to what `save` copied from a session of the same model and size.
@@ -1009,7 +1014,8 @@ pub fn Session.restore(mut s: Session, saved: Saved) {
         for j in 0..from.keys.len() { s.cache[i].keys[j] = from.keys[j] }
         for j in 0..from.values.len() { s.cache[i].values[j] = from.values[j] }
     }
-    s.carried = saved.carried.clone()
+    s.carried.clear()
+    for c in saved.carried { s.carried.push(c.without_log()) }
     s.pos = saved.tokens
     s.edits += 1
 }
@@ -1130,6 +1136,7 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     if m.config.sees_all { fail .ReadsWhole }
     m.check(s, tokens)?
     if !s.window_cells.is_unused() && s.window_cells.free_run(tokens.len()) < tokens.len() { fail .ContextFull }
+    for c in mut s.carried { c.open_log(tokens.len()) }
     m.run(file, mut s, tokens, [], false)?
     let all = zeros(tokens.len() * vocab)
     for k in 0..s.groups.len() {
@@ -1185,6 +1192,8 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     // Only tokens have values of their own.
     if (m.values.is_some() || c.switches.is_some()) && !vectors.is_empty() { fail .Unsupported }
     if c.listens != 0 && s.heard.is_none() { fail .HeardNothing }
+    // Only `weigh` makes room for notes.
+    for w in mut s.carried { if w.log.len() != count * w.values() { w.log.clear() } }
     let turns = s.cells.settle(s.rope.stretches())
     let window_turns = s.window_cells.settle(c.window_rope.stretches())
     if !turns.is_empty() || !window_turns.is_empty() { s.edits += 1 }

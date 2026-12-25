@@ -30,10 +30,11 @@ The reply goes to stdout and errors to stderr. The exit code is 0 for success, 1
 
 ## Guessing ahead
 
-With `--spec-type ngram-simple` or `--model-draft`, the program guesses several tokens and lets the model check them at once (speculative decoding). The text stays the same, down to the last bit of every logit, also with a seed. Only the time changes, and wrong guesses cost some.
+With `--spec-type` or `--model-draft`, the program guesses several tokens and lets the model check them at once (speculative decoding). The text stays the same, down to the last bit of every logit, also with a seed. Only the time changes, and wrong guesses cost some.
 
 - **`--spec-type ngram-simple`** needs no second model. It guesses what followed the same words earlier, so it helps when a reply repeats parts of the prompt, as in edited code or quotes. `--spec-ngram-simple-size-n` (12) sets how many tokens must match, and `--spec-ngram-simple-size-m` (48) the most to guess.
 - **`--model-draft FILE`** takes a smaller model with the same vocabulary, or one made for the main model: EAGLE-3, Gemma 4 Assistant or DFlash. `--spec-draft-n-max` (3) sets the most to guess. The second model runs on the CPU, and with one of those three, so does the main model.
+- **`--spec-type draft-mtp`** uses the last layers of the model itself, if its file has some for that (multi-token prediction). [Which architectures](../../docs/MODELS.md#limits). `--spec-draft-n-max` sets the most to guess, and the model runs on the CPU. How much faster it makes a full-size model hasn't been measured.
 
 How much it helps depends on the model, the text and the threads. Time for 200 tokens, against no guessing (medians of 8 pairs, AMD Ryzen AI 7 350):
 
@@ -45,7 +46,7 @@ How much it helps depends on the model, the text and the threads. Time for 200 t
 
 So use it with several threads, and try it on your own text first.
 
-At the end, it tells on stderr how many guesses were right. Models with recurrent layers and T5 don't guess.
+At the end, it tells on stderr how many guesses were right. `deepseek4`, `deepseek41`, `inkling2` and T5 models don't guess.
 
 ## Sampling
 

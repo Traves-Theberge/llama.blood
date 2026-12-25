@@ -133,26 +133,36 @@ pub fn Engine.load(move file: Vec<u8>, name: str, ctx: u64, shift: bool, move ch
     let wanted = if ctx == 0 { model.config.train_ctx } else { ctx }
     if wanted > MAX_CTX { fail .Context }
     let shift = shift && model.config.shifts
-    Engine { file, tokenizer, model, templates, built_in, chat, thinks, name: name.clone(), ctx: (wanted + 255) / 256 * 256, shift, embedder, senses: .None, guessing: Guessing { repeats: .None, file: [], most: 0 }, params, size }
+    Engine { file, tokenizer, model, templates, built_in, chat, thinks, name: name.clone(), ctx: (wanted + 255) / 256 * 256, shift, embedder, senses: .None, guessing: Guessing { repeats: .None, file: [], own: false, most: 0 }, params, size }
 }
 
-/// What guesses the next tokens of replies: earlier ones, or the model in `file` if that isn't empty.
-pub struct Guessing { pub repeats: std.Option<llama.blood.ahead.Repeats>, pub file: Vec<u8>, pub most: u64 }
+/// What guesses the next tokens of replies: earlier ones, the model in `file` if that isn't empty, or the last layers of the model itself, if `own`.
+pub struct Guessing { pub repeats: std.Option<llama.blood.ahead.Repeats>, pub file: Vec<u8>, own: bool, pub most: u64 }
 
 /// Lets the smaller model in `file` guess up to `most` tokens at once.
 pub fn Engine.add_guesser(mut e: Engine, move file: Vec<u8>, most: u64) -> () fails { llama.blood.model.ModelError } {
     if !e.model.config.guesses() { fail .Unsupported }
     let _tried = llama.blood.ahead.Ahead.with_model(file, e.model, e.file, 1, most)?
-    e.guessing = Guessing { repeats: .None, file, most }
+    e.guessing = Guessing { repeats: .None, file, own: false, most }
 }
 
+/// Lets the model's own last layers guess up to `most` tokens at once.
+pub fn Engine.guess_with_own(mut e: Engine, most: u64) -> () fails { llama.blood.model.ModelError } {
+    if !e.model.config.guesses() || !llama.blood.ahead.is_kind("draft-mtp", e.file) { fail .Unsupported }
+    let _tried = llama.blood.ahead.Ahead.with_model(e.file, e.model, e.file, 256, most)?
+    e.guessing = Guessing { repeats: .None, file: [], own: true, most }
+}
+
+/// The file of what guesses, if it's a model.
+fn Engine.guess_file(e: Engine) -> [u8] { if e.guessing.own { e.file } else { e.guessing.file } }
+
 /// What llama.cpp calls the ways to guess. Its list always starts with `none`.
-pub fn Engine.guess_kind(e: Engine) -> str { if e.guessing.repeats.is_some() { "none,ngram-simple" } else if e.guessing.file.is_empty() { "none" } else { "none,${llama.blood.ahead.kind_of(e.guessing.file)}" } }
+pub fn Engine.guess_kind(e: Engine) -> str { if e.guessing.repeats.is_some() { "none,ngram-simple" } else if e.guess_file().is_empty() { "none" } else { "none,${llama.blood.ahead.kind_of(e.guess_file())}" } }
 
 fn Engine.guesser(e: Engine) -> llama.blood.ahead.Ahead {
     if e.guessing.repeats is .Some(r) { return llama.blood.ahead.Ahead.repeats(r) }
-    if e.guessing.file.is_empty() { return llama.blood.ahead.Ahead.none() }
-    llama.blood.ahead.Ahead.with_model(e.guessing.file, e.model, e.file, e.ctx, e.guessing.most) catch { _e => llama.blood.ahead.Ahead.none() }
+    if e.guess_file().is_empty() { return llama.blood.ahead.Ahead.none() }
+    llama.blood.ahead.Ahead.with_model(e.guess_file(), e.model, e.file, e.ctx, e.guessing.most) catch { _e => llama.blood.ahead.Ahead.none() }
 }
 
 /// The reply to `GET /v1/models`.
@@ -507,7 +517,7 @@ needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fai
         }
         let end = at + 1
         while end < std.num.min(at + llama.blood.model.BATCH, prompt.len() - 1) && !llama.blood.vision.is_place(prompt[end]) { end += 1 }
-        s.ahead.feed(e.model, e.file, e.guessing.file, mut s.session, prompt[at..end]) catch { why => fail unrunnable(why) }
+        s.ahead.feed(e.model, e.file, e.guess_file(), mut s.session, prompt[at..end]) catch { why => fail unrunnable(why) }
         for id in prompt[at..end] { s.tokens.push(id) }
         at = end
     }
@@ -605,7 +615,7 @@ fn broken(why: llama.blood.grammar.GrammarError) -> ApiError {
 fn Engine.step<L: Listener>(e: Engine, mut s: Slot, id: u32, left: u64, listener: L)
 needs { std.sys.Clock, llama.blood.backend.ComputeBackend } fails { GenerateError } {
     if listener.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
-    s.ahead.forward(e.model, e.file, e.guessing.file, mut s.session, id, left) catch { why => fail unrunnable(why) }
+    s.ahead.forward(e.model, e.file, e.guess_file(), mut s.session, id, left) catch { why => fail unrunnable(why) }
     s.tokens.push(id)
 }
 

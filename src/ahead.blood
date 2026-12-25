@@ -23,7 +23,7 @@ pub fn kind_of(file: [u8]) -> str {
         "eagle3" => "draft-eagle3",
         "gemma4-assistant" => "draft-mtp",
         "dflash" => "draft-dflash",
-        _ => "draft-simple",
+        _ => if llama.blood.loader.can_draft(file) { "draft-mtp" } else { "draft-simple" },
     }
 }
 
@@ -73,11 +73,11 @@ pub fn Ahead.repeats(r: Repeats) -> Ahead {
     a
 }
 
-/// With the model in `own`, which guesses up to `most` tokens at once for `target` in `of`. Both read texts of up to `ctx` tokens.
+/// With the model in `own`, or the last layers of the target itself if that is the same file, which guesses up to `most` tokens at once for `target` in `of`. Both read texts of up to `ctx` tokens.
 pub fn Ahead.with_model(own: [u8], target: llama.blood.model.Model, of: [u8], ctx: u64, most: u64) -> Ahead
 fails { llama.blood.model.ModelError } {
     let arch = gguf.get_str(own, "general.architecture") ?? ""
-    if llama.blood.model.is_draft(arch) {
+    if llama.blood.model.is_draft(arch) || kind_of(own) == "draft-mtp" {
         let draft = llama.blood.model.Draft.load(own, llama.blood.loader.open_draft(own) catch { _e => fail .Unsupported }, target, of)?
         let a = Ahead.of(std.num.min(most, draft.most() ?? most))
         a.known.push(llama.blood.model.Guesses.new(draft, ctx))
@@ -86,7 +86,7 @@ fails { llama.blood.model.ModelError } {
     }
     let model = llama.blood.model.Model.load(own, llama.blood.loader.open(own) catch { _e => fail .Unsupported })?
     // Its tokens must mean the same.
-    if model.config.vocab != target.config.vocab || !model.config.guesses() { fail .Unsupported }
+    if model.config.vocab != target.config.vocab || !model.config.guesses() || model.config.carries() { fail .Unsupported }
     let session = llama.blood.model.Session.new(model.config, ctx)
     session.stay_on_cpu()
     let a = Ahead.of(most)
@@ -144,9 +144,9 @@ pub fn Ahead.keeps(a: Ahead, len: u64) -> u64 {
 /// The session goes on after its first `len` tokens.
 pub fn Ahead.cut(mut a: Ahead, len: u64) {
     if a.drafts.is_empty() || len > a.followed || len == a.followed && !a.lost { return }
-    a.known[0].cut(len)
+    let possible = a.known[0].cut(len)
     a.followed = len
-    a.lost = false
+    a.lost = !possible
 }
 
 /// What a draft model knows of a text.
@@ -160,12 +160,16 @@ pub fn Memory.bytes(m: Memory) -> u64 {
 
 pub fn Ahead.save(a: Ahead) -> Memory {
     let known: Vec<llama.blood.model.Guesses> = []
-    for g in a.known { known.push(g.save()) }
+    for g in a.known { known.push(g.save() ?? return Memory { known: [], followed: 0, lost: true }) }
     Memory { known, followed: a.followed, lost: a.lost }
 }
 
 /// The session goes on with a text that `save` was called for.
 pub fn Ahead.restore(mut a: Ahead, m: Memory) {
+    if m.known.len() < a.known.len() {
+        a.lose()
+        return
+    }
     for i in 0..a.known.len() { a.known[i].restore(m.known[i]) }
     a.followed = m.followed
     a.lost = m.lost

@@ -18,12 +18,18 @@ pub fn open(file: [u8]) -> gguf.Info fails { LoadError } {
     info
 }
 
-/// Like `open`, for a file with a draft model, which can't be used on its own.
+/// Like `open`, for a file with a draft model, which can't be used on its own, or one whose last layers guess further tokens.
 pub fn open_draft(file: [u8]) -> gguf.Info fails { LoadError } {
     let info = checked(file)?
     let arch = gguf.get_str(file, "general.architecture") ?? ""
-    if llama.blood.model.is_draft(arch) { return info }
+    if llama.blood.model.is_draft(arch) || llama.blood.model.has_scouts(file, info) { return info }
     fail .UnsupportedArch
+}
+
+/// Whether `open_draft` accepts the file.
+pub fn can_draft(file: [u8]) -> bool {
+    let _info = open_draft(file) catch { _e => return false }
+    true
 }
 
 /// Like `open`, for a file with a vision model.

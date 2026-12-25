@@ -33,7 +33,7 @@ Other architectures and weight formats are refused with an error.
 - Most architectures were checked with tiny random models, which run the same code as the real ones. The full-size models that were checked are in the [table below](#checked-against-llamacpp).
 - Of most models that read pictures, only the language part works. Video isn't supported.
 - Models that speak give the same numbers as llama.cpp, but nothing here turns them into sound files yet.
-- EAGLE-3, Gemma 4 Assistant and DFlash models work with `--model-draft`, on the command line and in the server. The main model then runs on the CPU. A model's own multi-token prediction layers (MTP) aren't used.
+- EAGLE-3, Gemma 4 Assistant and DFlash models work with `--model-draft`, on the command line and in the server. The main model then runs on the CPU. So it does when a model guesses with its own last layers (multi-token prediction, `--spec-type draft-mtp`). That works for `bailingmoe3`, `cohere2moe`, `deepseek2`, `deepseek32`, `glm-dsa`, `glm4moe`, `hy_v3`, `mellum`, `mimo2`, `nemotron_h_moe`, `qwen35`, `qwen35moe`, `qwen3next` and `step35`, but not yet for `deepseek4`, `glm5-next`, `qwen4exp` and `xing4_0`, which llama.cpp can do. It was checked with tiny random models only.
 
 ## On a GPU
 

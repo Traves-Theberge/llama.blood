@@ -38,9 +38,9 @@ struct Args {
     gpu_layers: u64,
     @cli.Command(help: "smaller GGUF model that guesses the next tokens; the output stays the same", default: "")
     model_draft: str,
-    @cli.Command(help: "max tokens that --model-draft guesses at once", default: "3")
+    @cli.Command(help: "max tokens that --model-draft or draft-mtp guesses at once", default: "3")
     spec_draft_n_max: u64,
-    @cli.Command(help: "how to guess tokens: none, ngram-simple (from repeats in the text), or the draft-... type of the model in --model-draft, which implies it", default: "none")
+    @cli.Command(help: "how to guess tokens: none, ngram-simple (from repeats in the text), draft-mtp (with the last layers of the model itself, if it has some for that), or the draft-... type of the model in --model-draft, which implies it", default: "none")
     spec_type: str,
     @cli.Command(help: "tokens that must match for ngram-simple", default: "12")
     spec_ngram_simple_size_n: u64,
@@ -214,7 +214,10 @@ fn guesser(a: Args, model: llama.blood.model.Model, file: [u8], own: [u8], ctx: 
         "ngram-simple" => true,
         kind => {
             if !kind.starts_with("draft-") { fail Failure { message: "--spec-type must be none, ngram-simple or a type that starts with draft-" } }
-            if a.model_draft.is_empty() { fail Failure { message: "--spec-type $kind needs --model-draft" } }
+            if a.model_draft.is_empty() {
+                if kind != "draft-mtp" { fail Failure { message: "--spec-type $kind needs --model-draft" } }
+                if !llama.blood.ahead.is_kind(kind, own) { fail Failure { message: "the model has no layers for --spec-type draft-mtp" } }
+            }
             if !llama.blood.ahead.is_kind(kind, own) { fail Failure { message: "--spec-type ${a.spec_type} doesn't fit the model in --model-draft" } }
             false
         },
@@ -228,8 +231,8 @@ fn guesser(a: Args, model: llama.blood.model.Model, file: [u8], own: [u8], ctx: 
     }
     if own.is_empty() { return llama.blood.ahead.Ahead.none() }
     if a.spec_draft_n_max == 0 { fail Failure { message: "--spec-draft-n-max must be at least 1" } }
-    if !model.config.guesses() { fail Failure { message: "this model can't use --model-draft" } }
-    llama.blood.ahead.Ahead.with_model(own, model, file, ctx, a.spec_draft_n_max) catch { e => fail Failure { message: "cannot use the model in --model-draft: $e" } }
+    if !model.config.guesses() { fail Failure { message: "this model can't check several tokens at once, as guessing needs" } }
+    llama.blood.ahead.Ahead.with_model(own, model, file, ctx, a.spec_draft_n_max) catch { e => fail Failure { message: "cannot guess tokens with that model: $e" } }
 }
 
 /// `own` is the file of the model that guesses, or empty.
@@ -260,7 +263,7 @@ fails { std.sys.IoError, Failure } {
     let cells = llama.blood.kv.context_size(ctx, prompt_len, a.max_tokens)
     let session = llama.blood.model.Session.new(model.config, cells)
     let ahead = guesser(a, model, file, own, cells)?
-    if given.is_some() && !own.is_empty() { fail Failure { message: "--model-draft doesn't work with images or sound" } }
+    if given.is_some() && !own.is_empty() { fail Failure { message: "--model-draft and --spec-type draft-mtp don't work with images or sound" } }
     ahead.start(mut session)
     let logits = std.bytes.Bytes.new()
     if model.config.listens != 0 {
@@ -368,7 +371,7 @@ needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Task
             crew.stop()
             move helpers.join_ok()
         }
-        provide { llama.blood.crew.Shared(crew) } { provide { llama.blood.gpu.GpuBackend(card) } { run(a, file, own)? } }
+        provide { llama.blood.crew.Shared(crew) } { provide { llama.blood.gpu.GpuBackend(card) } { run(a, file, if a.model_draft.is_empty() && a.spec_type == "draft-mtp" { file } else { own })? } }
     }
 }
 

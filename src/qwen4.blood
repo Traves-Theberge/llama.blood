@@ -223,9 +223,13 @@ fn recall_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Recall
             n += 1
         }
     }
-    for j in 0..reach * wide { carried.state[before + j] = past[n * wide + j] }
     let short = g.longest - 1
-    for j in 0..short { carried.state[before + reach * wide + j] = line[line.len() - short + j] }
+    // After each token, and what the last one leaves stays.
+    for i in (if carried.log.is_empty() { n - 1 } else { 0 })..n {
+        for j in 0..reach * wide { carried.state[before + j] = past[(i + 1) * wide + j] }
+        for j in 0..short { carried.state[before + reach * wide + j] = line[line.len() - n + i + 1 - short + j] }
+        carried.note(i, before, carried.state.len())
+    }
 }
 
 /// Reads the sizes of the index for blocks of tokens, if any layer uses it.

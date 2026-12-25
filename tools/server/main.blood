@@ -22,9 +22,9 @@ struct Args {
     gpu_layers: u64,
     @cli.Command(help: "smaller GGUF model that guesses the next tokens; the output stays the same", default: "")
     model_draft: str,
-    @cli.Command(help: "max tokens that --model-draft guesses at once", default: "3")
+    @cli.Command(help: "max tokens that --model-draft or draft-mtp guesses at once", default: "3")
     spec_draft_n_max: u64,
-    @cli.Command(help: "how to guess tokens: none, ngram-simple (from repeats in the text), or the draft-... type of the model in --model-draft, which implies it", default: "none")
+    @cli.Command(help: "how to guess tokens: none, ngram-simple (from repeats in the text), draft-mtp (with the last layers of the model itself, if it has some for that), or the draft-... type of the model in --model-draft, which implies it", default: "none")
     spec_type: str,
     @cli.Command(help: "tokens that must match for ngram-simple", default: "12")
     spec_ngram_simple_size_n: u64,
@@ -199,7 +199,11 @@ fn load(a: Args) -> llama.blood.server.Engine needs { std.sys.Fs, std.sys.Clock,
         },
         kind => {
             if !kind.starts_with("draft-") { fail Failure { message: "--spec-type must be none, ngram-simple or a type that starts with draft-" } }
-            if a.model_draft.is_empty() { fail Failure { message: "--spec-type $kind needs --model-draft" } }
+            if a.model_draft.is_empty() {
+                if kind != "draft-mtp" { fail Failure { message: "--spec-type $kind needs --model-draft" } }
+                if a.spec_draft_n_max == 0 { fail Failure { message: "--spec-draft-n-max must be at least 1" } }
+                engine.guess_with_own(a.spec_draft_n_max) catch { why => fail Failure { message: "the model has no layers for --spec-type draft-mtp that can be used: $why" } }
+            }
         },
     }
     if !a.model_draft.is_empty() {

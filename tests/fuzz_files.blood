@@ -328,6 +328,10 @@ const ARCHITECTURES: [str; 165] = ["deepseek4", "deepseek41", "hy_v4", "xing4_0"
 ]
 
 /// Those with layers that keep a matrix for each head, and those of them whose heads forget each number at its own speed.
+/// Those whose last layers may guess the next tokens.
+pub const GUESSES: [str; 14] = [
+    "glm4moe", "hy_v3", "cohere2moe", "deepseek2", "deepseek32", "glm-dsa", "mellum", "step35", "mimo2", "qwen35", "qwen35moe", "qwen3next", "bailingmoe3", "nemotron_h_moe",
+]
 const DELTAS: [str; 6] = ["zonos3", "clef", "clover_moe", "qwen3next", "qwen35", "qwen35moe"]
 const FORGETS_EACH: [str; 4] = ["kimi-k3", "kimi-k31", "kimi-linear", "bailingmoe3"]
 
@@ -1138,7 +1142,17 @@ fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
     }
     if arch == "mistral3" && t.bool() { d.set_float(mut t, "$arch.attention.temperature_scale", 0.1) }
     // The last layer isn't used then.
-    if t.pick(6) == 5 { d.set_word(mut t, "$arch.nextn_predict_layers", 1) }
+    let guesses = GUESSES.to_vec().contains(arch)
+    if t.pick(6) == 5 || guesses && t.bool() {
+        d.set_word(mut t, "$arch.nextn_predict_layers", 1)
+        // Except to guess the model's next tokens.
+        if guesses {
+            let b = "blk.${layers - 1}"
+            for name in ["enorm", "hnorm", "shared_head_norm"] { d.norm(mut t, "$b.nextn.$name", dim, arch == "nemotron_h_moe") }
+            if arch == "bailingmoe3" { d.norm(mut t, "$b.layer_output_norm", dim, false) }
+            d.weights(mut t, "$b.nextn.eh_proj.weight", 2 * dim, dim, kinds)
+        }
+    }
     let parallel = t.bool()
     if arch == "gptneox" { d.set_bool(mut t, "$arch.use_parallel_residual", parallel) }
     if arch.starts_with("cohere2") || arch == "talkie" || arch.starts_with("muse-") || arch == "command-r" && t.bool() { d.set_float(mut t, "$arch.logit_scale", 0.25) }
