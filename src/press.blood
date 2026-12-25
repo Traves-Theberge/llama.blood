@@ -160,7 +160,7 @@ fn read_press(file: [u8], k: Keys, layers: u64, unused: u64, heads: u64, head: u
     if !(base > 0.0) || base == 1.0 { fail .Unsupported }
     let packed = llama.blood.backend.Rope { base, first: head - rope.dims, factors: [], magnitude: 1.0, yarn: .None, ..rope.clone() }
     if rope.yarn.is_some() {
-        packed.set_yarn(k.size_or(file, "rope.scaling.original_context_length", train_ctx)?, 32.0, 1.0, 0.0)
+        packed.set_yarn(k.size_or(file, "rope.scaling.original_context_length", train_ctx)?, 32.0, 1.0, 0.0, 1.0)
         // It makes up for all of the longer rotation, up to rounding.
         packed.magnitude = 1.0f32 / std.f32.fma(0.1, llama.blood.mathf.log(1.0f32 / packed.scale), 1.0)
     }

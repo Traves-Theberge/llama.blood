@@ -53,6 +53,16 @@ fn scout_config(file: [u8], info: gguf.Info, k: Keys, c: Config, at: u64, all: u
     let listed = gguf.get_array_info(file, k.name("attention.sliding_window_pattern")).is_some()
     let windowed = arch == "deepseek4" || c.window != 0 && listed && k.flags(file, "attention.sliding_window_pattern", all)?[at]
     let still = arch == "nemotron_h_moe"
+    // Its experts are as many as in the layer with the most, but may be of another size.
+    let crowds: Vec<Crowd> = []
+    if still {
+        let used = k.numbers(file, "expert_used_count", all)?[at]
+        let inside = if k.has(file, "expert_feed_forward_length") { k.numbers(file, "expert_feed_forward_length", all)?[at] } else { 0 }
+        if used == 0 || used > c.experts { fail .Unsupported }
+        if inside == 0 { inside = k.size_at(file, "feed_forward_length", all, 0)? / used }
+        if inside == 0 { fail .Unsupported }
+        crowds.push(Crowd { count: c.experts, used, hidden: inside })
+    }
     // Whether it finds blocks of tokens. The target must have an index of the same kind then.
     let blocks = false
     if arch == "qwen4exp" && k.has(file, "attention.compress_ratios") {
@@ -66,7 +76,7 @@ fn scout_config(file: [u8], info: gguf.Info, k: Keys, c: Config, at: u64, all: u
             block: at, heads, kv_heads, hidden: if hidden == 0 { c.expert_hidden } else { hidden },
             scans: false, part: .None, head_dim: c.head_dim, value_dim: c.value_dim, source: .None,
         }],
-        heads, kv_heads,
+        heads, kv_heads, crowds,
         windowed: [windowed], rotated: [!still],
         window: if windowed { c.window } else { 0 },
         ffn_norm_name: if still { "post_attention_norm" } else { c.ffn_norm_name.clone() },
@@ -90,6 +100,9 @@ fn read_scouts(file: [u8], info: gguf.Info, k: Keys, dim: u64, vocab: u64, targe
     let words = borrow(file, info, "token_embd.weight", dim, vocab, target.embedding, target)?
     // A model without a last matrix uses its embeddings.
     let last = if gguf.find_tensor(file, info, "output.weight").is_none() && words.own { words } else { borrow(file, info, "output.weight", dim, vocab, target.output, target)? }
+    let folds = read_folds(file, info, arch)?
+    if words.own && folds.latent { words.by.fold = folds.whole }
+    if last.own { last.by = if gguf.find_tensor(file, info, "output.weight").is_some() { folds.on(last.by) } else { words.by } }
     let all_scouts: Vec<Scout> = []
     for at in all - count..all {
         let config = scout_config(file, info, k, c, at, all)?
@@ -111,6 +124,8 @@ fn read_scouts(file: [u8], info: gguf.Info, k: Keys, dim: u64, vocab: u64, targe
         let may_own = arch != "mellum" && arch != "bailingmoe3" && arch != "qwen4exp"
         let own_words = "$b.embed_tokens.weight"
         let own_last = "$b.shared_head_head.weight"
+        let model = if c.press is .Some(p) { lone_press(file, info, k, config, p, at, all)? } else { lone_layer(file, info, config)? }
+        for l in 0..model.layers.len() { folds.turn(mut model.layers[l]) }
         all_scouts.push(Scout {
             words: if may_own && gguf.find_tensor(file, info, own_words).is_some() { Lent { by: llama.blood.weights.matrix(file, info, own_words, dim, vocab)?, own: true } } else { words },
             word_norm: read_norm(file, info, c, "$b.enorm", dim)?,
@@ -118,7 +133,7 @@ fn read_scouts(file: [u8], info: gguf.Info, k: Keys, dim: u64, vocab: u64, targe
             join: llama.blood.weights.matrix(file, info, "$b.eh_proj.weight", 2 * dim, dim)?,
             last: if may_own && gguf.find_tensor(file, info, own_last).is_some() { Lent { by: llama.blood.weights.matrix(file, info, own_last, dim, vocab)?, own: true } } else { last },
             last_norm, own_norm,
-            model: if c.press is .Some(p) { lone_press(file, info, k, config, p, at, all)? } else { lone_layer(file, info, config)? },
+            model,
         })
     }
     Draft {
@@ -186,8 +201,7 @@ fn Scout.mix(w: Scout, d: Draft, own: [u8], target: [u8], tokens: [u32], states:
     let (word, streams) = (zeros(d.dim), d.wide / d.dim)
     let file = w.words.file(own, target)
     for i in 0..tokens.len() {
-        let row = w.words.by.span.offset + tokens[i].to_u64() * w.words.by.stride
-        llama.blood.quant.decode_row(w.words.by.kind, file[row..row + w.words.by.stride], mut word)
+        w.words.by.read(file, tokens[i].to_u64(), mut word)
         normalize_all(mut word, own, .Some(w.word_norm), c, d.dim)
         for a in 0..streams {
             for v in word { both.push(v) }

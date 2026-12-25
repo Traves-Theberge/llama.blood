@@ -259,6 +259,10 @@ pub fn Crew.multiply(
     c: Crew, mut out: [f32], mut scratch: Vec<llama.blood.quant.Activations>, file: [u8], m: llama.blood.weights.Matrix, x: [f32], count: u64,
 ) {
     let (rows, cols) = (out.len() / count, x.len() / count)
+    if m.fold.block != 0 {
+        c.multiply(mut out, mut scratch, file, llama.blood.weights.Matrix { fold: llama.blood.weights.FLAT, ..m }, m.fold.apply(file, x, cols), count)
+        return
+    }
     if count > 1 && x.len() > MAX_X && MAX_X / cols >= llama.blood.quant.TILE {
         let few = MAX_X / cols / llama.blood.quant.TILE * llama.blood.quant.TILE
         let from: u64 = 0
@@ -302,6 +306,7 @@ pub fn Crew.multiply(
         for k in 0..count { for r in 0..some { out[k * rows + start + r] = c.out[k * some + r].get() } }
         start += some
     }
+    m.stretch(file, mut out, rows)
 }
 
 /// `Group.attend` for the group's `t`th token with the crew's help. Returns false, having done nothing, if that

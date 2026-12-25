@@ -19,15 +19,119 @@ pub struct Matrix {
     pub batched: bool,
     /// Bytes per row.
     pub stride: u64,
+    /// Where the file has what every result is multiplied by, an F32 number for each `of` rows, or 0 if they aren't.
+    pub scale: u64,
+    pub of: u32,
+    pub fold: Fold,
+}
+
+/// How the rows of a matrix were turned before they were rounded, so that vectors must be turned the same way. That spreads
+/// each number over `block` columns: signs change, and then a Walsh-Hadamard matrix multiplies each block.
+/// llama.cpp has this in `llama_model_base::load_hparams_hadamard` and `llm_graph_context::build_hadamard_input`.
+@derive(Copy)
+pub struct Fold {
+    /// Columns in a block, a power of 2, or 0 if the matrix wasn't turned.
+    pub block: u32,
+    /// Where the file has a 32-bit 1 or -1 for each column, or 0 if no signs change.
+    pub signs: u64,
+    /// If not 1, `heads` vectors of `size` numbers follow each other `repeats` times, but the matrix has the repeats of each together.
+    pub repeats: u32,
+    pub heads: u32,
+    pub size: u32,
+}
+
+pub const FLAT: Fold = Fold { block: 0, signs: 0, repeats: 1, heads: 0, size: 0 }
+
+/// Turns vectors of `cols` numbers for the matrix.
+pub fn Fold.apply(f: Fold, file: [u8], x: [f32], cols: u64) -> Vec<f32> {
+    let scale = 1.0f32 / f.block.to_f32().sqrt()
+    let out: Vec<f32> = Vec.with_capacity(x.len())
+    for i in 0..x.len() {
+        let (row, at) = (i / cols * cols, i % cols)
+        let from = if f.repeats == 1 { at } else {
+            let (size, repeats) = (f.size.to_u64(), f.repeats.to_u64())
+            let head = at / size
+            (head % repeats * f.heads.to_u64() + head / repeats) * size + at % size
+        }
+        out.push(x[row + from] * f.sign(file, at) * scale)
+    }
+    f.spread(mut out)
+    out
+}
+
+/// Turns a row of the matrix back.
+pub fn Fold.undo(f: Fold, file: [u8], mut x: [f32]) {
+    let scale = 1.0f32 / f.block.to_f32().sqrt()
+    for i in 0..x.len() { x[i] = x[i] * scale }
+    f.spread(mut x)
+    for i in 0..x.len() { x[i] = x[i] * f.sign(file, i) }
+}
+
+fn Fold.sign(f: Fold, file: [u8], at: u64) -> f32 {
+    if f.signs != 0 && llama.blood.quant.u32_le(file, f.signs + at * 4) != 1 { -1.0 } else { 1.0 }
+}
+
+/// Multiplies each block by a matrix of ones and minus ones, in steps that add and subtract pairs.
+fn Fold.spread(f: Fold, mut x: [f32]) {
+    let apart: u64 = 1
+    while apart < f.block.to_u64() {
+        let start: u64 = 0
+        while start < x.len() {
+            for i in start..start + apart {
+                let (a, b) = (x[i], x[i + apart])
+                x[i] = a + b
+                x[i + apart] = a - b
+            }
+            start += 2 * apart
+        }
+        apart *= 2
+    }
+}
+
+/// Decodes row `at` of a matrix.
+pub fn Matrix.read(m: Matrix, file: [u8], at: u64, mut out: [f32]) {
+    let from = m.span.offset + at * m.stride
+    llama.blood.quant.decode_row(m.kind, file[from..from + m.stride], mut out)
+    if m.fold.block != 0 { m.fold.undo(file, mut out) }
 }
 
 /// Stands for a matrix that a layer doesn't have.
-pub const NOTHING: Matrix = Matrix { span: gguf.Span { offset: 0, len: 0 }, kind: llama.blood.quant.F32, interleaved: false, batched: false, stride: 0 }
+pub const NOTHING: Matrix = Matrix { span: gguf.Span { offset: 0, len: 0 }, kind: llama.blood.quant.F32, interleaved: false, batched: false, stride: 0, scale: 0, of: 1, fold: FLAT }
 
 /// `count` rows from `first` on, as a matrix that rounds sums like the whole one.
 pub fn Matrix.rows(m: Matrix, first: u64, count: u64) -> Matrix {
     let span = gguf.Span { offset: m.span.offset + first * m.stride, len: count * m.stride }
-    Matrix { span, kind: m.kind, interleaved: m.interleaved, batched: m.batched, stride: m.stride }
+    let scale = if m.scale == 0 { 0 } else { m.scale + first / m.of.to_u64() * 4 }
+    Matrix { span, kind: m.kind, interleaved: m.interleaved, batched: m.batched, stride: m.stride, scale, of: count.to_u32(), fold: m.fold }
+}
+
+/// A matrix without a scale, whose rows have `stride` bytes.
+pub fn Matrix.plain(span: gguf.Span, kind: u32, stride: u64) -> Matrix { Matrix { span, kind, interleaved: false, batched: false, stride, scale: 0, of: 1, fold: FLAT } }
+
+/// Multiplies results of `rows` rows for each vector by the scales of those rows.
+pub fn Matrix.stretch(m: Matrix, file: [u8], mut out: [f32], rows: u64) {
+    if m.scale == 0 { return }
+    for i in 0..out.len() { out[i] = out[i] * llama.blood.quant.f32_le(file, m.scale + i % rows / m.of.to_u64() * 4) }
+}
+
+/// What the names of matrices that may have a scale end with, before `.weight`.
+const SCALED: [str; 23] = [
+    ".attn_q", ".attn_k", ".attn_v", ".attn_output", ".attn_qkv", ".attn_gate", ".ffn_gate", ".ffn_down", ".ffn_up", ".ffn_gate_shexp", ".ffn_down_shexp", ".ffn_up_shexp",
+    ".ffn_gate_exps", ".ffn_down_exps", ".ffn_up_exps", ".ffn_gate_up_exps", ".ssm_in", ".ssm_out", ".ssm_alpha", ".ssm_beta", ".nextn.eh_proj", ".nextn.shared_head_head", "output",
+]
+
+/// Where the scales of a tensor of `count` matrices are, or 0 if it has none. Formats with small numbers have them.
+fn scales(file: [u8], info: gguf.Info, name: str, count: u64) -> u64 fails { llama.blood.model.ModelError } {
+    let base = name.strip_suffix(".weight") ?? return 0
+    let known = base == "output"
+    for end in SCALED { if end != "output" && base.ends_with(end) { known = true } }
+    if !known { return 0 }
+    let own = "$base.scale"
+    let .Some(t) = gguf.find_tensor(file, info, own) else { return 0 }
+    if t.elem_type != llama.blood.quant.F32 { fail .Unsupported }
+    if t.dims[0] != count || t.dims[1] != 1 || t.dims[2] != 1 || t.dims[3] != 1 { fail .BadShape }
+    let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
+    span.offset
 }
 
 /// Finds a tensor and checks it has exactly `cols` by `rows` elements in a format we can read.
@@ -43,8 +147,8 @@ pub fn stack(
     if !llama.blood.quant.is_supported(t.elem_type) { fail .Unsupported }
     if t.dims[0] != cols || t.dims[1] != rows || t.dims[2] != count || t.dims[3] != 1 { fail .BadShape }
     let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
-    if rows == 0 || count == 0 { fail .BadShape }
-    Matrix { span, kind: t.elem_type, interleaved: llama.blood.quant.is_interleaved(t.elem_type, rows), batched: false, stride: span.len / rows / count }
+    if rows == 0 || count == 0 || rows > 0xFFFF_FFFF { fail .BadShape }
+    Matrix { span, kind: t.elem_type, interleaved: llama.blood.quant.is_interleaved(t.elem_type, rows), batched: false, stride: span.len / rows / count, scale: scales(file, info, name, count)?, of: rows.to_u32(), fold: FLAT }
 }
 
 /// Finds a normalization vector, which ggml always stores as F32.

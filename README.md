@@ -18,9 +18,9 @@
 
 It has one rule: **the same numbers as llama.cpp, down to the last bit.**
 
-- **Exact:** 382 test models give the same logits as llama.cpp's CPU backend at every compared step
+- **Exact:** 403 test models give the same logits as llama.cpp's CPU backend at every compared step
 - **Safe with untrusted files:** every length and offset in a model file is checked before use
-- **Many models:** [all 178 architectures of llama.cpp and 22 weight formats](docs/MODELS.md), with images, audio, embeddings and reranking
+- **Many models:** [all 178 architectures of llama.cpp and 29 weight formats](docs/MODELS.md), with images, audio, embeddings and reranking
 - **Drop-in server:** works with OpenAI, Anthropic and llama.cpp clients
 - **Runs on** x86-64 CPUs, NVIDIA GPUs and in the browser
 - **All Blood:** no C or C++ in the engine

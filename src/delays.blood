@@ -47,7 +47,7 @@ fn read_delays(file: [u8], info: gguf.Info, c: Config, l: u64) -> Delays fails {
     Delays {
         kernel,
         kernel_bias: read_numbers(file, .Some(llama.blood.weights.norm(file, info, "$b.ssm_conv1d.bias", all)?)),
-        mixers: llama.blood.weights.Matrix { span, kind: t.elem_type, interleaved: false, batched: false, stride: span.len / (2 * all) },
+        mixers: llama.blood.weights.Matrix.plain(span, t.elem_type, span.len / (2 * all)),
         mixer_bias: read_numbers(file, .Some(llama.blood.weights.norm(file, info, "$b.cca_conv_grp.bias", all)?)),
         warmth: read_numbers(file, .Some(llama.blood.weights.norm(file, info, "$b.cca_temp.weight", c.kv_heads)?)),
         router: Router {

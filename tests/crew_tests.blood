@@ -31,7 +31,7 @@ fn compare(crew: llama.blood.crew.Crew, files: [Vec<u8>; 2], rounds: u64) needs 
                     let x: Vec<f32> = []
                     for i in 0..count * blocks * 256 { x.push(((i * 7 + round * 13) % 97).to_f32() / 48.0 - 1.0) }
                     let m = llama.blood.weights.Matrix { span: gguf.Span { offset: round % 5 * 32, len: blocks * block * rows }, kind,
-                        interleaved: llama.blood.quant.is_interleaved(kind, rows), batched: false, stride: blocks * block }
+                        interleaved: llama.blood.quant.is_interleaved(kind, rows), batched: false, stride: blocks * block, scale: 0, of: 1, fold: llama.blood.weights.FLAT }
                     let alone: Vec<f32> = []
                     let shared: Vec<f32> = []
                     for _r in 0..count * rows {

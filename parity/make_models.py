@@ -72,7 +72,17 @@ MODELS: dict[str, dict] = {
     "qwen3": {"arch": "qwen3", "head_dim": 16, "qk_norm": True, "own_output": True},
     # A reranking model, with a row for "yes" and one for "no".
     "qwen3-rank": {"arch": "qwen3", "head_dim": 16, "qk_norm": True, "own_output": True, "answers": ["yes", "no"], "ints": {"pooling_type": 4}},
+    "llama-scaled": {"arch": "llama", "own_output": True, "scaled": True},
+    "llama-scaled-last": {"arch": "llama", "own_output": True, "scaled": "output"},
+    "llama-scaled-nvfp4": {"arch": "llama", "dim": 128, "hidden": 192, "head_dim": 32, "own_output": True, "scaled": True, "kind": GGMLQuantizationType.NVFP4},
+    "llama-e4m3": {"arch": "llama", "dim": 60, "hidden": 77, "head_dim": 12, "own_output": True, "scaled": True, "kind": GGMLQuantizationType.F8_E4M3},
+    # Weights that were turned before they were rounded: columns in a block, whether signs change, and whether the embeddings are turned too.
+    "llama-folded": {"arch": "llama", "own_output": True, "folded": (16, True, True)},
+    "llama-folded-tied": {"arch": "llama", "folded": (8, True, True)},
+    "llama-folded-q1_0": {"arch": "llama", "dim": 128, "hidden": 256, "head_dim": 32, "own_output": True, "scaled": True, "folded": (128, True, False), "kind": GGMLQuantizationType.Q1_0},
+    "qwen3moe-folded": {"arch": "qwen3moe", "head_dim": 16, "qk_norm": True, "experts": (19, 3), "folded": (8, False, False), "ints": {"expert_feed_forward_length": 40}},
     "llama-moe": {"arch": "llama", "experts": (8, 2)},
+    "qwen2moe-scaled": {"arch": "qwen2moe", "bias": "qkv", "experts": (12, 4), "own_output": True, "shared": 70, "scaled": True, "ints": {"expert_feed_forward_length": 36, "expert_shared_feed_forward_length": 70}},
     "qwen2moe": {"arch": "qwen2moe", "bias": "qkv", "experts": (12, 4), "own_output": True, "shared": 70,
                  "ints": {"expert_feed_forward_length": 36, "expert_shared_feed_forward_length": 70}},
     "qwen3moe": {"arch": "qwen3moe", "head_dim": 16, "qk_norm": True, "experts": (19, 3),
@@ -175,6 +185,7 @@ MODELS: dict[str, dict] = {
     "chatglm": {"arch": "chatglm", "merged": True, "bias": "qkv", "own_output": True, "turned": 6},
     "glm4": {"arch": "glm4", "merged": True, "post": True, "head_dim": 16, "own_output": True, "turned": 8},
     "bitnet": {"arch": "bitnet", "late": True},
+    "bitnet-scaled": {"arch": "bitnet", "late": True, "scaled": True},
     "dbrx": {"arch": "dbrx", "centers": True, "fused": True, "own_output": True, "experts": (6, 2), "pre": ["attn_norm", "attn_output_norm"],
              "floats": {"attention.clamp_kqv": 1.5}},
     # ALiBi's slopes follow another rule if the number of heads isn't a power of 2.
@@ -239,6 +250,16 @@ MODELS: dict[str, dict] = {
                           "final_logit_softcapping": 5.0, "router_logit_softcapping": 30.0, "rope.scaling.factor": 4.0,
                           "rope.scaling.yarn_ext_factor": 1.0, "rope.scaling.yarn_attn_factor": 1.0, "rope.scaling.yarn_beta_slow": 2.0},
                "strs": {"rope.scaling.type": "yarn"}, "ints": {"expert_feed_forward_length": 36, "rope.scaling.original_context_length": 64}},
+    # A part of YaRN, none of it, and YaRN for a scaling that has another name.
+    "grok-part": {"arch": "grok", "post": ["attn_output_norm", "layer_output_norm"], "experts": (8, 2),
+                  "floats": {"rope.scaling.factor": 4.0, "rope.scaling.yarn_ext_factor": 0.4, "rope.scaling.yarn_attn_factor": 1.3},
+                  "strs": {"rope.scaling.type": "yarn"}, "ints": {"rope.scaling.original_context_length": 64}},
+    "grok-none": {"arch": "grok", "post": ["attn_output_norm", "layer_output_norm"], "experts": (8, 2),
+                  "floats": {"rope.scaling.factor": 4.0, "rope.scaling.yarn_ext_factor": 0.0, "rope.scaling.yarn_attn_factor": 1.3},
+                  "strs": {"rope.scaling.type": "yarn"}, "ints": {"rope.scaling.original_context_length": 64}},
+    "grok-linear": {"arch": "grok", "post": ["attn_output_norm", "layer_output_norm"], "experts": (8, 2),
+                    "floats": {"rope.scaling.factor": 4.0, "rope.scaling.yarn_ext_factor": 0.7},
+                    "strs": {"rope.scaling.type": "linear"}, "ints": {"rope.scaling.original_context_length": 64}},
     "cohere2moe": {"arch": "cohere2moe", "centers": True, "pre": ["attn_norm"], "experts": (8, 3), "shared": 40, "lead": 1, "extra": 1, "layers": 6,
                    "floats": {"logit_scale": 0.25}, "bools": {"expert_weights_norm": True},
                    "ints": {**SWA, "leading_dense_block_count": 1, "expert_feed_forward_length": 36, "expert_shared_count": 1,
@@ -375,6 +396,8 @@ MODELS: dict[str, dict] = {
                    "ints": {"expert_feed_forward_length": 40}},
     "qwen3next": {"arch": "qwen3next", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "experts": (8, 3), "shared": 48, "deltas": (4, 16, 4, 2), "own_output": True,
                   "ints": {"expert_feed_forward_length": 40, "expert_shared_feed_forward_length": 48, "full_attention_interval": 2}},
+    "qwen3next-folded": {"arch": "qwen3next", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "experts": (8, 3), "shared": 48, "deltas": (4, 16, 4, 2), "own_output": True,
+                         "folded": (8, True, True), "ints": {"expert_feed_forward_length": 40, "expert_shared_feed_forward_length": 48, "full_attention_interval": 2}},
     "qwen3next-older": {"arch": "qwen3next", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "experts": (8, 3), "shared": 48, "deltas": (4, 32, 4, 2), "older": True, "extra": 1, "layers": 5,
                         "ints": {"expert_feed_forward_length": 40, "expert_shared_feed_forward_length": 48}},
     "qwen35": {"arch": "qwen35", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "deltas": (4, 40, 2, 2), "lists": {"rope.dimension_sections": [3, 2, 2, 0]}, "ints": {"full_attention_interval": 3},
@@ -598,6 +621,8 @@ MODELS: dict[str, dict] = {
                     "floats": {"attention.value_scale": 0.612, "rope.freq_base": 5000000.0}},
     "qwen35-ahead": {"arch": "qwen35", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "deltas": (4, 40, 2, 2), "layers": 4, "extra": 1,
                      "lists": {"rope.dimension_sections": [3, 2, 2, 0]}, "ints": {"full_attention_interval": 2}},
+    "qwen35-ahead-folded": {"arch": "qwen35", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "deltas": (4, 40, 4, 2), "layers": 4, "extra": 1, "folded": (16, True, True),
+                            "lists": {"rope.dimension_sections": [3, 2, 2, 0]}, "ints": {"full_attention_interval": 2}},
     "qwen35moe-ahead": {"arch": "qwen35moe", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "experts": (8, 3), "shared": 48, "deltas": (4, 16, 8, 8), "layers": 4,
                         "extra": 1, "own_ends": True, "lists": {"rope.dimension_sections": [3, 2, 2, 0]},
                         "ints": {"expert_feed_forward_length": 40, "expert_shared_feed_forward_length": 48, "full_attention_interval": 2}},
@@ -658,6 +683,15 @@ MODELS: dict[str, dict] = {
     "nemotron-h-narrow": {"arch": "nemotron_h_moe", "scan": (4, 96, 16, 8, 1), "sizes": [(4, 2, 0), (4, 0, 80), (4, 0, 0), (4, 0, 80)], "pre": ["attn_norm"], "gate": False,
                           "experts": (8, 3), "shared": 70, "leaning": ".bias", "narrow": 24,
                           "ints": {"expert_feed_forward_length": 36, "expert_shared_feed_forward_length": 70, "moe_latent_size": 24}, "floats": {"attention.layer_norm_epsilon": 1e-5}},
+    # Puzzle: every layer has experts of its own number and size, and a token goes through its own number of them.
+    "nemotron-h-puzzle": {"arch": "nemotron_h_moe", "scan": (4, 96, 16, 8, 1), "sizes": [(4, 0, 0), (4, 0, 36), (4, 2, 0), (4, 0, 52), (4, 0, 20), (4, 2, 0)], "pre": ["attn_norm"],
+                          "gate": False, "experts": (8, [0, 3, 0, 1, 4, 0]), "crowds": [0, (8, 36), 0, (5, 52), (6, 20), 0], "shared": 70, "leaning": ".bias", "narrow": 24, "own_output": True,
+                          "lists": {"expert_feed_forward_length": [0, 36, 0, 52, 20, 0]}, "ints": {"expert_shared_feed_forward_length": 70, "moe_latent_size": 24, "expert_shared_count": 1},
+                          "floats": {"attention.layer_norm_epsilon": 1e-5, "expert_weights_scale": 2.5}, "bools": {"expert_weights_norm": True}},
+    # The same without a list of sizes, so they come from the networks' sizes.
+    "nemotron-h-uneven": {"arch": "nemotron_h_moe", "scan": (4, 96, 16, 8, 1), "sizes": [(4, 0, 72), (4, 0, 0), (4, 0, 80), (4, 2, 0)], "pre": ["attn_norm"],
+                          "gate": False, "experts": (8, [2, 0, 4, 0]), "crowds": [(8, 36), 0, (7, 20), 0], "shared": 70, "leaning": ".bias",
+                          "ints": {"expert_shared_feed_forward_length": 70, "expert_shared_count": 1}, "floats": {"attention.layer_norm_epsilon": 1e-5, "expert_weights_scale": 1.5}},
     "plamo2": {"arch": "plamo2", "scan": (4, 96, 16, 6, 0), "sizes": [(4, 0, 80), (4, 2, 80), (4, 0, 80), (4, 1, 80)], "fused": True, "merged": True, "post": True, "post_end": "",
                "qk_norm": True, "apart": True},
     "plamo2-wide": {"arch": "plamo2", "scan": (4, 80, 40, 4, 0), "sizes": [(4, 2, 80), (4, 0, 80), (4, 0, 80)], "head_dim": 16, "own_output": True, "fused": True, "merged": True,
@@ -701,7 +735,13 @@ MODELS: dict[str, dict] = {
 }
 
 KINDS = "Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q2_K Q3_K Q4_K Q5_K Q6_K IQ2_XXS IQ2_XS IQ3_XXS IQ1_S IQ4_NL IQ3_S IQ2_S IQ4_XS " \
-    "IQ1_M F16 BF16 TQ1_0 TQ2_0 MXFP4".split()
+    "IQ1_M F16 BF16 TQ1_0 TQ2_0 MXFP4 NVFP4 Q1_0 Q2_0 F8_E4M3".split()
+
+# What the names of weights that may have a scale end with.
+SCALED = ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_down", "ffn_up", "ffn_gate_shexp", "ffn_down_shexp", "ffn_up_shexp",
+          "ffn_gate_exps", "ffn_down_exps", "ffn_up_exps", "output")
+# The same for weights that may be turned.
+FOLDED = (*SCALED, "attn_qkv", "attn_gate", "ssm_out")
 
 
 def quantize(kind: GGMLQuantizationType, values: np.ndarray) -> np.ndarray:
@@ -1472,12 +1512,20 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     if m["arch"] in ("dream", "llada", "llada-moe", "rnd1"):
         w.add_mask_token_id(keep)
 
+    stretch = np.random.default_rng(len(name))
+    turned: dict[str, int] = {}
+
     def tensor(key: str, *shape: int, scale: float = 1.0, offset: float = 0.0) -> None:
         values = (rng.standard_normal(shape) * scale + offset).astype(np.float32)
         if "kind" in m and len(shape) == 2:
             w.add_tensor(key, quantize(m["kind"], values), raw_dtype=m["kind"])
         else:
             w.add_tensor(key, values)
+        base = key.removesuffix(".weight")
+        if "folded" in m and base != key and base.split(".")[-1] in FOLDED and shape[-1] % m["folded"][0] == 0 and not key.startswith(f"blk.{m['layers']}."):  # llama.cpp only finds those of guessing layers when it guesses
+            turned[key] = shape[-1]
+        if m.get("scaled") and "norm" not in key and base != key and base.split(".")[-1] in (SCALED if m["scaled"] is True else (m["scaled"],)):
+            w.add_tensor(f"{base}.scale", stretch.uniform(0.6, 1.6, shape[0] if len(shape) == 3 else 1).astype(np.float32))
 
     def norm(key: str, *shape: int, end: str = ".weight") -> None:
         tensor(f"{key}{end}", *shape, scale=0.2, offset=1.0)
@@ -1863,6 +1911,8 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
                     tensor(f"{b}ffn_{key}_exps.scale", experts, scale=0.3, offset=1.0)
         if mixed:
             expert_hidden = m["expert_sizes"][i] if "expert_sizes" in m else expert_hidden
+            if "crowds" in m:
+                experts, expert_hidden = m["crowds"][i]
             tensor(f"{b}ffn_gate_inp.weight", experts, dim, scale=s)
             if m.get("joined"):
                 tensor(f"{b}ffn_gate_up_exps.weight", experts, expert_hidden * 2, reads, scale=s * strong)
@@ -1908,6 +1958,23 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         w.add_classifier_output_labels(m["answers"])
         w.add_string("tokenizer.chat_template.rerank", "<|im_start|>Query: {query}\nDocument: {document}<|im_end|>\n")
         tensor("cls.output.weight", len(m["answers"]), dim, scale=0.1)
+    if "folded" in m:
+        block, signs, latent = m["folded"]
+        tied = latent and "output.weight" not in turned
+        w.add_uint32("prism.hadamard.version", 2 if tied else 1)
+        w.add_bool("prism.hadamard.tied_output", tied)
+        w.add_uint32("prism.hadamard.block_size", block)
+        w.add_string("prism.hadamard.transform", "normalized-sylvester-walsh-hadamard")
+        w.add_string("prism.hadamard.axis", "input-last-dimension")
+        w.add_string("prism.hadamard.sign_mode", "explicit" if signs else "identity")
+        w.add_array("prism.hadamard.weight_names", list(turned))
+        w.add_bool("prism.hadamard.gdn_v_grouped", "deltas" in m)
+        if latent:
+            w.add_array("prism.hadamard.inverse_weight_names", ["token_embd.weight"])
+        if signs:
+            widths = sorted({dim, *turned.values()})
+            w.add_array("prism.hadamard.sign_widths", widths)
+            w.add_array("prism.hadamard.sign_values", [int(v) for v in rng.choice([-1, 1], sum(widths))])
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()

@@ -351,8 +351,7 @@ pub fn Guesses.bytes(g: Guesses) -> u64 {
 /// The vector of `token`.
 fn Draft.word(d: Draft, own: [u8], target: [u8], token: u32) -> Vec<f32> {
     let x = zeros(if d.words.own { d.dim } else { d.wide })
-    let row = d.words.by.span.offset + token.to_u64() * d.words.by.stride
-    llama.blood.quant.decode_row(d.words.by.kind, d.words.file(own, target)[row..row + d.words.by.stride], mut x)
+    d.words.by.read(d.words.file(own, target), token.to_u64(), mut x)
     x
 }
 

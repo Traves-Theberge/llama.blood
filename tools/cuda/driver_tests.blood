@@ -103,7 +103,7 @@ fn compare_products() needs { llama.blood.gpu.Accelerator, std.test.Asserts } {
             if cols % 32 != 0 && !whole { continue }
             if cols % 256 != 0 && !whole && llama.blood.ptx.block_size(kind) == .Some(256) { continue }
             let file = rows_of(kind, cols, rows, mut random)
-            let m = llama.blood.weights.Matrix { span: gguf.Span { offset: 0, len: file.len() }, kind, interleaved: llama.blood.quant.is_interleaved(kind, rows), batched: false, stride: file.len() / rows }
+            let m = llama.blood.weights.Matrix { span: gguf.Span { offset: 0, len: file.len() }, kind, interleaved: llama.blood.quant.is_interleaved(kind, rows), batched: false, stride: file.len() / rows, scale: 0, of: 1, fold: llama.blood.weights.FLAT }
             let card = llama.blood.gpu.Card.new(1, 0, 0)
             for count in [1u64, 2, 37] {
                 let x = values(cols * count, mut random)
@@ -336,7 +336,7 @@ fn compare_file(name: str, most: u64) needs { llama.blood.gpu.Accelerator, std.t
 test "a GPU runs Llamas like the CPU" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Driver } {
         let .Some(cuda) = open() else { return }
-        provide { Nvidia(cuda) } { for name in ["stories15M-q8_0.gguf", "arch/llama-bias.gguf", "arch/llama-headdim.gguf", "arch/llama-freqs.gguf", "arch/llama-yarn.gguf"] { compare_file(name, 645)? } }
+        provide { Nvidia(cuda) } { for name in ["stories15M-q8_0.gguf", "arch/llama-bias.gguf", "arch/llama-headdim.gguf", "arch/llama-freqs.gguf", "arch/llama-yarn.gguf", "arch/llama-scaled-last.gguf"] { compare_file(name, 645)? } }
     } }
 }
 

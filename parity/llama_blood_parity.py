@@ -111,7 +111,22 @@ GGML_TYPES: dict[int, tuple[str, int, int]] = {
     13: ("Q5_K", 256, 176),
     14: ("Q6_K", 256, 210),
     16: ("IQ2_XXS", 256, 66),
+    17: ("IQ2_XS", 256, 74),
+    18: ("IQ3_XXS", 256, 104),
+    19: ("IQ1_S", 256, 50),
+    20: ("IQ4_NL", 32, 18),
+    21: ("IQ3_S", 256, 110),
+    22: ("IQ2_S", 256, 82),
+    23: ("IQ4_XS", 256, 136),
+    29: ("IQ1_M", 256, 56),
     30: ("BF16", 1, 2),
+    34: ("TQ1_0", 256, 54),
+    35: ("TQ2_0", 256, 66),
+    39: ("MXFP4", 32, 17),
+    40: ("NVFP4", 64, 36),
+    41: ("Q1_0", 128, 18),
+    42: ("Q2_0", 64, 18),
+    43: ("F8_E4M3", 1, 1),
 }
 
 PARITY_TIERS: dict[str, dict[str, float]] = {
@@ -1105,6 +1120,7 @@ def cmd_dump_ref(args: argparse.Namespace) -> int:
         type_k=0,  # GGML_TYPE_F32
         type_v=0,
         verbose=False,
+        **FROM_THE_FILE,
     )
     prompt_tokens = llm.tokenize(args.prompt.encode("utf-8"), add_bos=True)
     llm.reset()
@@ -1623,7 +1639,7 @@ def cmd_sampler_suite(args: argparse.Namespace) -> int:
     import llama_cpp as lc  # type: ignore
     import numpy as np
 
-    llm = lc.Llama(model_path=args.model, n_ctx=512, type_k=0, type_v=0, verbose=False)
+    llm = lc.Llama(model_path=args.model, n_ctx=512, type_k=0, type_v=0, verbose=False, **FROM_THE_FILE)
     vocab, n = lc.llama_model_get_vocab(llm.model), llm.n_vocab()
     dtype = np.dtype([("id", "<i4"), ("logit", "<f4"), ("p", "<f4")])
     prompt = llm.tokenize(args.prompt.encode("utf-8"), add_bos=True, special=False)
@@ -1690,7 +1706,7 @@ def cmd_dump_server(args: argparse.Namespace) -> int:
     import numpy as np
     from llama_cpp.llama_chat_format import Jinja2ChatFormatter  # type: ignore
 
-    llm = lc.Llama(model_path=args.model, n_ctx=1024, type_k=0, type_v=0, verbose=False)
+    llm = lc.Llama(model_path=args.model, n_ctx=1024, type_k=0, type_v=0, verbose=False, **FROM_THE_FILE)
     vocab, n = lc.llama_model_get_vocab(llm.model), llm.n_vocab()
     dtype = np.dtype([("id", "<i4"), ("logit", "<f4"), ("p", "<f4")])
     template = Jinja2ChatFormatter(llm.metadata["tokenizer.chat_template"], "", "")._environment
@@ -2002,12 +2018,16 @@ def architecture(model: str) -> str:
     return start[at + 12 : at + 12 + size].decode()
 
 
+# llama-cpp-python has values of its own for these. Negative ones let llama.cpp read the file's, as its own programs do.
+FROM_THE_FILE = {"yarn_ext_factor": -1.0, "yarn_attn_factor": -1.0, "yarn_beta_fast": -1.0, "yarn_beta_slow": -1.0}
+
+
 def open_whole(model: str, n_ctx: int) -> Any:
     """The model with full precision for keys and values, set up for `read_whole` if it needs that."""
     from llama_cpp import Llama  # type: ignore
 
     more = {"embedding": True, "pooling_type": 0} if architecture(model) in ENCODES | DECIDES else {}
-    return Llama(model_path=model, n_ctx=n_ctx, logits_all=True, type_k=0, type_v=0, verbose=False, **more)
+    return Llama(model_path=model, n_ctx=n_ctx, logits_all=True, type_k=0, type_v=0, verbose=False, **FROM_THE_FILE, **more)
 
 
 def cmd_dump_cache(args: argparse.Namespace) -> int:

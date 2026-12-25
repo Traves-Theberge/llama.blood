@@ -1,0 +1,193 @@
+/// Weights that were turned before they were rounded, which leaves smaller errors in formats with few bits.
+/// See `llama.blood.weights.Fold`, and `load_hparams_hadamard` in llama.cpp's `llama-model.cpp`.
+namespace llama.blood.model
+
+/// The kinds of matrices in a layer that may be turned.
+const TURNED: [str; 17] = [
+    "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output", "ffn_gate", "ffn_up", "ffn_down", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps",
+    "ffn_gate_up_exps", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "ssm_out",
+]
+
+/// A tensor whose rows are turned, and whether something reads it.
+struct Turned { layer: Option<u64>, from: u64, to: u64, fold: llama.blood.weights.Fold, read: bool }
+
+/// All that is turned in a file.
+struct Folds {
+    all: Vec<Turned>,
+    /// Whether the embeddings are, and how. A last matrix that is the embeddings needs the same.
+    latent: bool,
+    whole: llama.blood.weights.Fold,
+}
+
+/// The layer that a tensor which may be turned belongs to, or nothing for the last matrix.
+fn layer_of(name: str) -> Option<u64> fails { ModelError } {
+    if name == "output.weight" { return .None }
+    let rest = name.strip_prefix("blk.") ?? fail .Unsupported
+    let layer: u64 = 0
+    let digits: u64 = 0
+    while digits < rest.len() {
+        let b = rest.byte(digits)
+        if b < 48 || b > 57 { break }
+        digits += 1
+        if digits > 5 { fail .Unsupported }
+        layer = layer * 10 + (b - 48).to_u64()
+    }
+    if digits == 0 { fail .Unsupported }
+    for kind in TURNED { if rest[digits..] == ".$kind.weight" { return .Some(layer) } }
+    fail .Unsupported
+}
+
+/// Where the file has the signs for vectors of `cols` numbers, if they change.
+fn find_signs(file: [u8], block: u64, cols: u64) -> u64 fails { ModelError } {
+    if (gguf.get_str(file, "prism.hadamard.sign_mode") ?? "") == "identity" { return 0 }
+    let (widths, values) = (list_of(file, "prism.hadamard.sign_widths")?, list_of(file, "prism.hadamard.sign_values")?)
+    let at = values.data_offset
+    let end = at + values.count * 4
+    let found: u64 = 0
+    let seen: Vec<u64> = []
+    for i in 0..widths.count {
+        let width = llama.blood.quant.u32_le(file, widths.data_offset + i * 4).to_u64()
+        if width == 0 || width > MAX_SIZE || width % block != 0 || width * 4 > end - at { fail .BadShape }
+        for w in seen { if w == width { fail .Unsupported } }
+        seen.push(width)
+        if width == cols { found = at }
+        at += width * 4
+    }
+    if at != end || found == 0 { fail .BadShape }
+    found
+}
+
+fn list_of(file: [u8], key: str) -> gguf.ArrayInfo fails { ModelError } {
+    let .Some(list) = gguf.get_array_info(file, key) else { fail .MissingKey }
+    if list.elem_type != .Int32 && list.elem_type != .Uint32 { fail .Unsupported }
+    list
+}
+
+/// What is turned in `file`. Like llama.cpp, it refuses what it wouldn't turn vectors for.
+fn read_folds(file: [u8], info: gguf.Info, arch: str) -> Folds fails { ModelError } {
+    let tied = gguf.get_bool(file, "prism.hadamard.tied_output") ?? false
+    let .Some(version) = gguf.get_u32(file, "prism.hadamard.version") else {
+        if tied || gguf.find_kv(file, "prism.hadamard.version").is_some() { fail .Unsupported }
+        return Folds { all: [], latent: false, whole: llama.blood.weights.FLAT }
+    }
+    let whole = gguf.find_tensor(file, info, "output.weight").is_none()
+    if version != 1 && version != 2 || (version == 2) != tied || tied && !whole { fail .Unsupported }
+    if !is_in(["llama", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "qwen3next"], arch) { fail .Unsupported }
+    let block = (gguf.get_u32(file, "prism.hadamard.block_size") ?? fail .MissingKey).to_u64()
+    if block == 0 || block > MAX_SIZE || block & (block - 1) != 0 { fail .Unsupported }
+    if (gguf.get_str(file, "prism.hadamard.transform") ?? "") != "normalized-sylvester-walsh-hadamard" { fail .Unsupported }
+    if (gguf.get_str(file, "prism.hadamard.axis") ?? "") != "input-last-dimension" { fail .Unsupported }
+    let mode = gguf.get_str(file, "prism.hadamard.sign_mode") ?? ""
+    if mode != "identity" && mode != "explicit" { fail .Unsupported }
+    if mode == "explicit" {
+        let values = list_of(file, "prism.hadamard.sign_values")?
+        for i in 0..values.count {
+            let sign = llama.blood.quant.u32_le(file, values.data_offset + i * 4)
+            if sign != 1 && sign != 0xFFFF_FFFF { fail .Unsupported }
+        }
+    }
+    let grouped = gguf.get_bool(file, "prism.hadamard.gdn_v_grouped") ?? false
+    let all: Vec<Turned> = []
+    let names = names_in(file, info, "prism.hadamard.weight_names")?
+    if names.is_empty() { fail .Unsupported }
+    for name in names {
+        let layer = layer_of(name)?
+        let .Some(t) = gguf.find_tensor(file, info, name) else { fail .MissingTensor }
+        let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
+        for other in all { if other.from == span.offset { fail .Unsupported } }
+        all.push(Turned { layer, from: span.offset, to: span.offset + span.len, fold: fold_for(file, arch, block, t.dims[0], grouped && name.ends_with(".ssm_out.weight"))?, read: false })
+    }
+    let latent = false
+    if gguf.find_kv(file, "prism.hadamard.inverse_weight_names").is_some() {
+        for name in names_in(file, info, "prism.hadamard.inverse_weight_names")? {
+            if name != "token_embd.weight" || latent { fail .Unsupported }
+            latent = true
+        }
+    }
+    if latent && whole != tied || tied && !latent { fail .Unsupported }
+    let turn = llama.blood.weights.FLAT
+    if latent {
+        let .Some(t) = gguf.find_tensor(file, info, "token_embd.weight") else { fail .MissingTensor }
+        turn = fold_for(file, arch, block, t.dims[0], false)?
+    }
+    Folds { all, latent, whole: turn }
+}
+
+/// How rows of `cols` numbers are turned, which for the last matrix of a delta net may move heads too.
+fn fold_for(file: [u8], arch: str, block: u64, cols: u64, moves: bool) -> llama.blood.weights.Fold fails { ModelError } {
+    if cols == 0 || cols > MAX_SIZE || cols % block != 0 { fail .BadShape }
+    let fold = llama.blood.weights.Fold { block: block.to_u32(), signs: find_signs(file, block, cols)?, ..llama.blood.weights.FLAT }
+    if moves {
+        let heads = (gguf.get_u32(file, "$arch.ssm.time_step_rank") ?? fail .MissingKey).to_u64()
+        let keys = (gguf.get_u32(file, "$arch.ssm.group_count") ?? fail .MissingKey).to_u64()
+        if heads == 0 || keys == 0 || heads % keys != 0 || cols % heads != 0 { fail .BadShape }
+        fold.repeats = (heads / keys).to_u32()
+        fold.heads = keys.to_u32()
+        fold.size = (cols / heads).to_u32()
+    }
+    fold
+}
+
+/// A list of names of tensors.
+fn names_in(file: [u8], info: gguf.Info, key: str) -> Vec<str> fails { ModelError } {
+    let .Some(list) = gguf.get_array_info(file, key) else { fail .MissingKey }
+    if list.elem_type != .String || list.count > info.tensor_count { fail .Unsupported }
+    let names: Vec<str> = []
+    let at = list.data_offset
+    for _i in 0..list.count {
+        let .Some(read) = gguf.read_str_span(file, at, gguf.MAX_STR_LEN) else { fail .BadShape }
+        names.push(read.span.to_str(file) ?? fail .BadShape)
+        at = read.next
+    }
+    names
+}
+
+/// `m` with how it is turned, if it is. It may be some of a tensor's rows.
+fn Folds.on(mut f: Folds, m: llama.blood.weights.Matrix) -> llama.blood.weights.Matrix {
+    if m.span.len == 0 { return m }
+    for i in 0..f.all.len() {
+        if m.span.offset >= f.all[i].from && m.span.offset < f.all[i].to {
+            f.all[i].read = true
+            return llama.blood.weights.Matrix { fold: f.all[i].fold, ..m }
+        }
+    }
+    m
+}
+
+/// Notes how each matrix of a layer is turned.
+fn Folds.turn(mut f: Folds, mut w: Layer) {
+    w.q = f.on(w.q)
+    w.k = f.on(w.k)
+    w.v = f.on(w.v)
+    w.attn_out = f.on(w.attn_out)
+    if w.attn_gate is .Some(gate) { w.attn_gate = .Some(f.on(gate)) }
+    if w.network is .Some(n) {
+        let n = n.clone()
+        n.up = f.on(n.up)
+        n.down = f.on(n.down)
+        if n.gate is .Some(gate) { n.gate = .Some(f.on(gate)) }
+        w.network = .Some(n)
+    }
+    if w.experts is .Some(e) {
+        let e = e.clone()
+        e.gate = f.on(e.gate)
+        e.up = f.on(e.up)
+        e.down = f.on(e.down)
+        w.experts = .Some(e)
+    }
+    if w.scanner is .Some(s) {
+        let s = s.clone()
+        s.output = f.on(s.output)
+        if s.deltas is .Some(d) {
+            let d = d.clone()
+            for i in 0..d.sources.len() { d.sources[i].last = f.on(d.sources[i].last) }
+            s.deltas = .Some(d)
+        }
+        w.scanner = .Some(s)
+    }
+}
+
+/// Fails if something turned wasn't read by a model with `layers` layers. Those that guess further tokens come after them.
+fn Folds.check(f: Folds, layers: u64) fails { ModelError } {
+    for t in f.all { if !t.read && (t.layer ?? 0) < layers { fail .Unsupported } }
+}

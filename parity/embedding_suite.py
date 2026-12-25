@@ -42,7 +42,8 @@ class Reference:
         self.lc = lc
         self.ranks = pooling == "rank"
         def load(size: int, kind: int) -> object:
-            return lc.Llama(model_path=model, n_ctx=ctx, n_batch=size, n_ubatch=size, embedding=True, pooling_type=kind, type_k=0, type_v=0, verbose=False)
+            return lc.Llama(model_path=model, n_ctx=ctx, n_batch=size, n_ubatch=size, embedding=True, pooling_type=kind, type_k=0, type_v=0, verbose=False,
+                            yarn_ext_factor=-1.0, yarn_attn_factor=-1.0, yarn_beta_fast=-1.0, yarn_beta_slow=-1.0)
 
         self.llm = load(64, 4 if self.ranks else 0)
         self.whole = self.llm.metadata["general.architecture"] in WHOLE
