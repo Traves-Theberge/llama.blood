@@ -33,7 +33,7 @@ Other architectures and weight formats are refused with an error.
 - Most architectures were checked with tiny random models, which run the same code as the real ones. The full-size models that were checked are in the [table below](#checked-against-llamacpp).
 - Of most models that read pictures, only the language part works. Video isn't supported.
 - Models that speak give the same numbers as llama.cpp, but nothing here turns them into sound files yet.
-- EAGLE-3, Gemma 4 Assistant and DFlash models work with `--model-draft` on the command line, but not in the server yet. A model's own multi-token prediction layers (MTP) aren't used.
+- EAGLE-3, Gemma 4 Assistant and DFlash models work with `--model-draft`, on the command line and in the server. The main model then runs on the CPU. A model's own multi-token prediction layers (MTP) aren't used.
 
 ## On a GPU
 

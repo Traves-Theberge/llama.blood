@@ -44,7 +44,7 @@ Errors are JSON: `{"error": {"code": 400, "message": "...", "type": "invalid_req
 | `--gpu-layers` | `0` | Most layers to run on an NVIDIA GPU, which gives the same results; as many as fit, or 0 for none |
 | `--model-draft` | – | smaller GGUF model that guesses the next tokens; the output stays the same |
 | `--spec-draft-n-max` | `3` | max tokens that --model-draft guesses at once |
-| `--spec-type` | `none` | how to guess tokens: none, ngram-simple (from repeats in the text) or draft-simple (with --model-draft, which implies it) |
+| `--spec-type` | `none` | how to guess tokens: none, ngram-simple (from repeats in the text), or the draft-... type of the model in --model-draft, which implies it |
 | `--spec-ngram-simple-size-n` | `12` | tokens that must match for ngram-simple |
 | `--spec-ngram-simple-size-m` | `48` | max tokens that ngram-simple guesses at once |
 | `--parallel` | `1` | How many requests to generate at once |
@@ -73,6 +73,6 @@ Errors are JSON: `{"error": {"code": 400, "message": "...", "type": "invalid_req
 
 - **Replies:** streaming, tool calls, reasoning in `reasoning_content`, log probabilities, several replies at once, grammars and JSON schemas.
 - **Many users:** `--parallel 4` generates four replies at once. Prompts reuse what the server has already read, and `--cache-ram` limits the memory for that.
-- **Guessing ahead:** `--spec-type` or `--model-draft` can make replies faster without changing them. [How it works](../cli/README.md#guessing-ahead). EAGLE-3, Gemma 4 Assistant and DFlash models only work on the command line so far.
+- **Guessing ahead:** `--spec-type` or `--model-draft` can make replies faster without changing them. [How it works](../cli/README.md#guessing-ahead). A main model with an EAGLE-3, Gemma 4 Assistant or DFlash model runs on the CPU. Those guess nothing after a slot is restored from a file, or after a picture or sound.
 - **Saved conversations:** `--slot-save-path DIR` lets clients save, restore and erase them.
 - **Images and audio:** start with `--mmproj FILE`, then send PNG and JPEG images as `data:` URLs, and WAV, FLAC or MP3 as `input_audio`. The server never downloads images.

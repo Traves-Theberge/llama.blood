@@ -277,6 +277,40 @@ pub fn Guesses.new(d: Draft, ctx: u64) -> Guesses {
     Guesses { pos: 0, ctx, cache, state: [], logits: [], states: [] }
 }
 
+/// Goes back to the first `len` tokens. The next one must have been there before too: it is read together with the state of the one before,
+/// which is gone. There are no guesses until then.
+pub fn Guesses.cut(mut g: Guesses, len: u64) {
+    g.pos = std.num.min(g.pos, len)
+    g.state = []
+}
+
+/// A copy without the room for more tokens.
+pub fn Guesses.save(g: Guesses) -> Guesses {
+    let cache: Vec<llama.blood.backend.HeadCache> = Vec.with_capacity(g.cache.len())
+    for h in g.cache {
+        let (keys, values) = (h.keys.len() / g.ctx * g.pos, h.values.len() / g.ctx * g.pos)
+        cache.push(llama.blood.backend.HeadCache { keys: h.keys[0..keys].to_vec(), values: h.values[0..values].to_vec() })
+    }
+    Guesses { pos: g.pos, ctx: g.ctx, cache, state: g.state.clone(), logits: [], states: [] }
+}
+
+/// Takes over what `save` copied from one for the same models and context.
+pub fn Guesses.restore(mut g: Guesses, saved: Guesses) {
+    for i in 0..g.cache.len() {
+        let from: view llama.blood.backend.HeadCache = saved.cache[i]
+        for j in 0..from.keys.len() { g.cache[i].keys[j] = from.keys[j] }
+        for j in 0..from.values.len() { g.cache[i].values[j] = from.values[j] }
+    }
+    g.pos = saved.pos
+    g.state = saved.state.clone()
+}
+
+pub fn Guesses.bytes(g: Guesses) -> u64 {
+    let all = g.state.len() * 4
+    for h in g.cache { all += (h.keys.len() + h.values.len()) * 4 }
+    all
+}
+
 /// The vector of `token`.
 fn Draft.word(d: Draft, own: [u8], target: [u8], token: u32) -> Vec<f32> {
     let x = zeros(if d.words.own { d.dim } else { d.wide })

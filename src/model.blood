@@ -944,6 +944,9 @@ pub fn Session.take_back(mut s: Session, len: u64) {
     s.pos = s.cells.len()
 }
 
+/// How many of up to `most` tokens `feed` reads in one batch. `taken` only has the last batch.
+pub fn Session.at_once(s: Session, most: u64) -> u64 { if s.window_cells.is_unused() { most } else { s.window_cells.free_run(most) } }
+
 /// How many tokens `weigh` can read after another one, if all of those may have to be taken back.
 pub fn Session.spare(s: Session, m: Model) -> u64 {
     let room = std.num.min(m.room(s), GROUP * 2)
@@ -1110,7 +1113,7 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     let start: u64 = 0
     while start < tokens.len() {
         let most = std.num.min(BATCH, tokens.len() - start)
-        let end = start + (if m.config.window == 0 { most } else { s.window_cells.free_run(most) })
+        let end = start + s.at_once(most)
         m.run(file, mut s, tokens[start..end], [], false)?
         start = end
     }
@@ -1155,7 +1158,7 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     let start: u64 = 0
     while start < count {
         let most = std.num.min(BATCH, count - start)
-        let end = start + (if m.config.window == 0 { most } else { s.window_cells.free_run(most) })
+        let end = start + s.at_once(most)
         m.run(file, mut s, [], vectors[start * dim..end * dim], false)?
         start = end
     }

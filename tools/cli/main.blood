@@ -40,7 +40,7 @@ struct Args {
     model_draft: str,
     @cli.Command(help: "max tokens that --model-draft guesses at once", default: "3")
     spec_draft_n_max: u64,
-    @cli.Command(help: "how to guess tokens: none, ngram-simple (from repeats in the text) or draft-simple (with --model-draft, which implies it)", default: "none")
+    @cli.Command(help: "how to guess tokens: none, ngram-simple (from repeats in the text), or the draft-... type of the model in --model-draft, which implies it", default: "none")
     spec_type: str,
     @cli.Command(help: "tokens that must match for ngram-simple", default: "12")
     spec_ngram_simple_size_n: u64,
@@ -212,11 +212,12 @@ fn guesser(a: Args, model: llama.blood.model.Model, file: [u8], own: [u8], ctx: 
     let repeats = match a.spec_type {
         "none" => false,
         "ngram-simple" => true,
-        "draft-simple" => {
-            if a.model_draft.is_empty() { fail Failure { message: "--spec-type draft-simple needs --model-draft" } }
+        kind => {
+            if !kind.starts_with("draft-") { fail Failure { message: "--spec-type must be none, ngram-simple or a type that starts with draft-" } }
+            if a.model_draft.is_empty() { fail Failure { message: "--spec-type $kind needs --model-draft" } }
+            if !llama.blood.ahead.is_kind(kind, own) { fail Failure { message: "--spec-type ${a.spec_type} doesn't fit the model in --model-draft" } }
             false
         },
-        _ => fail Failure { message: "--spec-type must be none, ngram-simple or draft-simple" },
     }
     if repeats {
         if !own.is_empty() { fail Failure { message: "use either --model-draft or --spec-type" } }

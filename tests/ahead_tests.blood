@@ -80,3 +80,79 @@ test "guesses with a sliding window change nothing" { provide { std.sys.Host } {
 test "guesses from another model change nothing" { provide { std.sys.Host } { compare("stories15M-q8_0.gguf", "stories15M-q4_0.gguf", 70, true)? } }
 
 test "a model with a state that can't go back doesn't guess" { provide { std.sys.Host } { compare("arch/mamba.gguf", "", 200, false)? } }
+
+/// Reads `tokens` and lets the model go on for 40 more. Returns those, and how many tokens were guessed and how many of them were right.
+fn go_on(model: llama.blood.model.Model, file: [u8], own: [u8], mut a: llama.blood.ahead.Ahead, mut s: llama.blood.model.Session, tokens: [u32]) -> (Vec<u32>, u64, u64)
+needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } {
+    let last = tokens.len() - 1
+    a.feed(model, file, own, mut s, tokens[..last])?
+    a.begin(tokens[..last], true)
+    let said: Vec<u32> = []
+    let id = tokens[last]
+    for i in 0..40u64 {
+        a.forward(model, file, own, mut s, id, 40 - i)?
+        let best: u64 = 0
+        for t in 1..s.logits.len() { if s.logits[t] > s.logits[best] { best = t } }
+        id = best.to_u32()
+        said.push(id)
+    }
+    a.settle(mut s)
+    (said, a.tried, a.hits)
+}
+
+test "a draft model guesses the same after going back, moving to another session and starting again" { provide { std.sys.Host } {
+    for (target, draft) in [("qwen3", "qwen3+eagle3-wide"), ("qwen3", "qwen3+dflash-q8"), ("gemma4-plain", "gemma4-plain+assistant-q8")] {
+        let file = llama.blood.testing_tests.model("arch/$target.gguf")?
+        let own = llama.blood.testing_tests.model("drafts/$draft.gguf")?
+        let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
+        let ctx = 200u64
+        provide { llama.blood.backend.SingleThread } {
+            let text = words(model.config.vocab, 60)
+            let sessions: Vec<llama.blood.model.Session> = []
+            let all: Vec<llama.blood.ahead.Ahead> = []
+            for _i in 0..2u64 {
+                sessions.push(llama.blood.model.Session.new(model.config, ctx))
+                all.push(llama.blood.ahead.Ahead.with_model(own, model, file, ctx, 4)?)
+            }
+            for i in 0..2u64 { all[i].start(mut sessions[i]) }
+            let fresh = go_on(model, file, own, mut all[0], mut sessions[0], text)?
+            assert fresh.1 > 0
+            // Its reply is still there.
+            for keep in [50u64, 1, 0, 59] {
+                let stay = go_back(mut all[0], mut sessions[0], keep)
+                let again = go_on_from(model, file, own, mut all[0], mut sessions[0], text, stay)?
+                std.test.assert_eq("$draft kept $stay", "${again.0 == fresh.0} ${again.1} ${again.2}", "true ${fresh.1} ${fresh.2}")
+            }
+            // A shift loses it, until the text goes on from before that.
+            all[0].shift(mut sessions[0], 20, 30)
+            let stay = go_back(mut all[0], mut sessions[0], 20)
+            let again = go_on_from(model, file, own, mut all[0], mut sessions[0], text, stay)?
+            std.test.assert_eq("$draft later $stay", "${again.0 == fresh.0} ${again.1} ${again.2}", "true ${fresh.1} ${fresh.2}")
+            let stay = go_back(mut all[0], mut sessions[0], 40)
+            let .Some(saved) = sessions[0].save(stay) else {
+                // A window that has moved can't be copied.
+                assert model.config.window != 0
+                continue
+            }
+            sessions[1].restore(saved)
+            all[1].restore(all[0].save())
+            let again = go_on_from(model, file, own, mut all[1], mut sessions[1], text, stay)?
+            std.test.assert_eq("$draft later $stay", "${again.0 == fresh.0} ${again.1} ${again.2}", "true ${fresh.1} ${fresh.2}")
+        }
+    }
+} }
+
+/// Keeps up to `len` tokens as the server does, and returns how many.
+fn go_back(mut a: llama.blood.ahead.Ahead, mut s: llama.blood.model.Session, len: u64) -> u64 {
+    let stay = a.keeps(len)
+    if !s.can_continue(stay) { stay = 0 }
+    a.cut(stay)
+    s.truncate(stay)
+    stay
+}
+
+/// `go_on` when the session has the first `stay` tokens.
+fn go_on_from(
+    model: llama.blood.model.Model, file: [u8], own: [u8], mut a: llama.blood.ahead.Ahead, mut s: llama.blood.model.Session, tokens: [u32], stay: u64,
+) -> (Vec<u32>, u64, u64)
+needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } { go_on(model, file, own, mut a, mut s, tokens[stay..])? }

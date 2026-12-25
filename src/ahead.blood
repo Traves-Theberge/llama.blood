@@ -17,6 +17,22 @@ struct Smaller { model: llama.blood.model.Model, session: llama.blood.model.Sess
 @derive(Copy)
 pub struct Score { pub tried: u64, pub hits: u64, pub rounds: u64 }
 
+/// llama.cpp's name for the way in which the model in `file` guesses.
+pub fn kind_of(file: [u8]) -> str {
+    match gguf.get_str(file, "general.architecture") ?? "" {
+        "eagle3" => "draft-eagle3",
+        "gemma4-assistant" => "draft-mtp",
+        "dflash" => "draft-dflash",
+        _ => "draft-simple",
+    }
+}
+
+/// Whether `kind` is a name for how the model in `file` guesses. There are several for DFlash.
+pub fn is_kind(kind: str, file: [u8]) -> bool {
+    let own = kind_of(file)
+    kind == own || own == "draft-dflash" && (kind == "draft-dspark" || kind == "draft-dflash2" || kind == "draft-lilicorr")
+}
+
 /// A text that a session reads, and the guesses after it.
 pub struct Ahead {
     /// At most one of the first three has something. `known` is what the draft model knows of the text.
@@ -24,6 +40,9 @@ pub struct Ahead {
     priv smaller: Vec<Smaller>,
     priv drafts: Vec<llama.blood.model.Draft>,
     priv known: Vec<llama.blood.model.Guesses>,
+    /// How many tokens from the start of the session the draft model has read, or that it missed what the session did with them.
+    priv followed: u64,
+    priv lost: bool,
     priv text: Vec<u32>,
     /// Guesses that the session has read, how many of them were right so far, and the logits after the token before them and after each.
     priv guessed: Vec<u32>,
@@ -42,7 +61,7 @@ pub struct Ahead {
 }
 
 fn Ahead.of(most: u64) -> Ahead {
-    Ahead { repeats: .None, smaller: [], drafts: [], known: [], text: [], guessed: [], right: 0, rows: [], taken: [], most, next: std.num.min(most, 4), on: true, tried: 0, hits: 0, rounds: 0, depths: [] }
+    Ahead { repeats: .None, smaller: [], drafts: [], known: [], followed: 0, lost: false, text: [], guessed: [], right: 0, rows: [], taken: [], most, next: std.num.min(most, 4), on: true, tried: 0, hits: 0, rounds: 0, depths: [] }
 }
 
 /// One that never guesses.
@@ -116,6 +135,48 @@ pub fn Ahead.end(mut a: Ahead, last: u32) { if a.right < a.guessed.len() && a.gu
 /// How often the first guess of a round was right, how often the second was, and so on, since it was last asked. Empty without guesses.
 pub fn Ahead.take_depths(mut a: Ahead) -> Vec<u64> { std.mem.take(mut a.depths) }
 
+/// How many of the first `len` tokens a session can keep, so that a draft model can go on after them: it needs the state of the
+/// last one, which only the session can make again. Call `cut` with what stays.
+pub fn Ahead.keeps(a: Ahead, len: u64) -> u64 {
+    if a.drafts.is_empty() || len > a.followed || len == a.followed && !a.lost { len } else { len - std.num.min(len, 1) }
+}
+
+/// The session goes on after its first `len` tokens.
+pub fn Ahead.cut(mut a: Ahead, len: u64) {
+    if a.drafts.is_empty() || len > a.followed || len == a.followed && !a.lost { return }
+    a.known[0].cut(len)
+    a.followed = len
+    a.lost = false
+}
+
+/// What a draft model knows of a text.
+pub struct Memory { priv known: Vec<llama.blood.model.Guesses>, priv followed: u64, priv lost: bool }
+
+pub fn Memory.bytes(m: Memory) -> u64 {
+    let all: u64 = 0
+    for g in m.known { all += g.bytes() }
+    all
+}
+
+pub fn Ahead.save(a: Ahead) -> Memory {
+    let known: Vec<llama.blood.model.Guesses> = []
+    for g in a.known { known.push(g.save()) }
+    Memory { known, followed: a.followed, lost: a.lost }
+}
+
+/// The session goes on with a text that `save` was called for.
+pub fn Ahead.restore(mut a: Ahead, m: Memory) {
+    for i in 0..a.known.len() { a.known[i].restore(m.known[i]) }
+    a.followed = m.followed
+    a.lost = m.lost
+}
+
+/// The session has a text that a draft model hasn't read.
+pub fn Ahead.lose(mut a: Ahead) {
+    a.cut(0)
+    a.lost = true
+}
+
 /// `Session.shift` for the text too.
 pub fn Ahead.shift(mut a: Ahead, mut s: llama.blood.model.Session, keep: u64, discard: u64) {
     a.settle(mut s)
@@ -124,7 +185,8 @@ pub fn Ahead.shift(mut a: Ahead, mut s: llama.blood.model.Session, keep: u64, di
     for i in 0..a.text.len() { if i < keep || i >= keep + discard { rest.push(a.text[i]) } }
     a.text = rest
     // A draft model can't move what it has read.
-    a.drafts.clear()
+    a.followed = std.num.min(a.followed, keep)
+    a.lost = true
 }
 
 /// `Model.feed` for the first tokens of a text. Here and below, `own` is the second model's file.
@@ -135,16 +197,19 @@ needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelErro
     if !a.drafts.is_empty() {
         let start: u64 = 0
         while start < tokens.len() {
-            let end = std.num.min(tokens.len(), start + 32)
+            let end = start + s.at_once(std.num.min(tokens.len() - start, 32))
             m.feed(file, mut s, tokens[start..end])?
-            a.follow(file, own, tokens[start..end], s.taken)?
+            a.follow(file, own, s, tokens[start..end], s.taken)?
             start = end
         }
     } else { m.feed(file, mut s, tokens)? }
 }
 
-fn Ahead.follow(mut a: Ahead, file: [u8], own: [u8], tokens: [u32], taken: [f32]) -> () needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } {
-    if !a.drafts.is_empty() { a.drafts[0].follow(own, file, mut a.known[0], tokens, taken)? }
+/// Lets a draft model read tokens that the session has just read. It can't if it missed some before them.
+fn Ahead.follow(mut a: Ahead, file: [u8], own: [u8], s: llama.blood.model.Session, tokens: [u32], taken: [f32]) -> () needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } {
+    if a.drafts.is_empty() || a.lost || a.followed + tokens.len() != a.len(s) { return }
+    a.drafts[0].follow(own, file, mut a.known[0], tokens, taken)?
+    a.followed += tokens.len()
 }
 
 /// `Model.forward`, for the next token of the text. `left` is how many more may follow it: no more than that are guessed.
@@ -185,7 +250,7 @@ fn Ahead.arrive(mut a: Ahead, file: [u8], own: [u8], mut s: llama.blood.model.Se
     for i in 0..vocab { s.logits[i] = a.rows[at * vocab + i] }
     a.text.push(id)
     let taken = a.taken[at * each..(at + 1) * each].to_vec()
-    a.follow(file, own, [id], taken)?
+    a.follow(file, own, s, [id], taken)?
 }
 
 /// Up to `count` tokens that may come after `last`, which isn't in the text yet.
@@ -193,7 +258,14 @@ fn Ahead.guess(mut a: Ahead, file: [u8], own: [u8], s: llama.blood.model.Session
 needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } {
     let found: Vec<u32> = []
     if a.repeats is .Some(r) { found = repeat(a.text, last, r) }
-    else if !a.drafts.is_empty() { found = a.drafts[0].guess(own, file, mut a.known[0], s, last, count)? }
+    else if !a.drafts.is_empty() {
+        if a.lost || a.followed != s.pos { return [] }
+        found = a.drafts[0].guess(own, file, mut a.known[0], s, last, count) catch {
+            // Some need room for more tokens than they return.
+            llama.blood.model.ModelError.ContextFull => return [],
+            _ => ?,
+        }
+    }
     else if !a.smaller.is_empty() { found = a.smaller[0].guess(own, a.text, last, count)? }
     let known = s.logits.len()
     let good: Vec<u32> = []

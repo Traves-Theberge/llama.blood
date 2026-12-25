@@ -141,14 +141,13 @@ pub struct Guessing { pub repeats: std.Option<llama.blood.ahead.Repeats>, pub fi
 
 /// Lets the smaller model in `file` guess up to `most` tokens at once.
 pub fn Engine.add_guesser(mut e: Engine, move file: Vec<u8>, most: u64) -> () fails { llama.blood.model.ModelError } {
-    // These would have to read every prompt from the start.
-    if !e.model.config.guesses() || llama.blood.model.is_draft(gguf.get_str(file, "general.architecture") ?? "") { fail .Unsupported }
+    if !e.model.config.guesses() { fail .Unsupported }
     let _tried = llama.blood.ahead.Ahead.with_model(file, e.model, e.file, 1, most)?
     e.guessing = Guessing { repeats: .None, file, most }
 }
 
 /// What llama.cpp calls the ways to guess. Its list always starts with `none`.
-pub fn Engine.guess_kind(e: Engine) -> str { if e.guessing.repeats.is_some() { "none,ngram-simple" } else if e.guessing.file.is_empty() { "none" } else { "none,draft-simple" } }
+pub fn Engine.guess_kind(e: Engine) -> str { if e.guessing.repeats.is_some() { "none,ngram-simple" } else if e.guessing.file.is_empty() { "none" } else { "none,${llama.blood.ahead.kind_of(e.guessing.file)}" } }
 
 fn Engine.guesser(e: Engine) -> llama.blood.ahead.Ahead {
     if e.guessing.repeats is .Some(r) { return llama.blood.ahead.Ahead.repeats(r) }
@@ -508,7 +507,7 @@ needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fai
         }
         let end = at + 1
         while end < std.num.min(at + llama.blood.model.BATCH, prompt.len() - 1) && !llama.blood.vision.is_place(prompt[end]) { end += 1 }
-        e.model.feed(e.file, mut s.session, prompt[at..end]) catch { why => fail unrunnable(why) }
+        s.ahead.feed(e.model, e.file, e.guessing.file, mut s.session, prompt[at..end]) catch { why => fail unrunnable(why) }
         for id in prompt[at..end] { s.tokens.push(id) }
         at = end
     }

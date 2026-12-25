@@ -99,6 +99,7 @@ pub fn Slot.from_file(mut s: Slot, e: Engine, mark: [u8; 32], bytes: [u8]) -> bo
     }
     let .Some(state) = llama.blood.model.Saved.read(e.model.config, n, bytes[HEAD + n * 4..]) else { return false }
     s.session.restore(state)
+    s.ahead.lose()
     s.tokens = tokens
     true
 }
