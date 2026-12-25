@@ -768,6 +768,10 @@ pub struct Session {
     pub ctx: u64,
     /// Scores for the next token, valid after `forward`.
     pub logits: Vec<f32>,
+    /// See `tap`.
+    priv tapped: Vec<u64>,
+    /// What each token had in the tapped layers, one token after the other. The next batch replaces it.
+    pub taken: Vec<f32>,
     /// See `Model.hear`.
     priv heard: Option<Heard>,
     priv cells: llama.blood.kv.Cells,
@@ -893,12 +897,17 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
         cache,
         carried,
         heard: .None,
+        tapped: [],
+        taken: [],
         groups: [],
         rope: c.rope_for(ctx),
         id: std.sync.next_unique_id(),
         edits: 1,
     }
 }
+
+/// From now on, collects what `layers` read, for a draft model, in `taken`. One more than there are stands for the last state.
+pub fn Session.tap(mut s: Session, layers: [u64]) { s.tapped = layers.to_vec() }
 
 /// Forgets every token.
 pub fn Session.clear(mut s: Session) {
@@ -1249,7 +1258,9 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
         w.choose(mut s.groups, mut s.cache[last], tokens, batch.sights[0])
     }
     let room = if judges { s.logits.len() } else { 0 }
-    let done = llama.blood.backend.ComputeBackend.layers(m, file, mut s.groups, mut s.cache, s.rope, batch, mut s.logits.slice_mut(0, room))
+    // Only this function can tell what a layer read.
+    let done = if s.tapped.is_empty() { llama.blood.backend.ComputeBackend.layers(m, file, mut s.groups, mut s.cache, s.rope, batch, mut s.logits.slice_mut(0, room)) } else { 0 }
+    s.taken = zeros(count * s.tapped.len() * c.dim)
     if done == 0 { s.edits += 1 }
     let batched: Vec<Layer> = []
     if c.sees_all && count > 1 { for w in m.layers { batched.push(w.for_batch()) } }
@@ -1261,6 +1272,7 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
         let w: view Layer = if batched.is_empty() { m.layers[l] } else { batched[l] }
         let kind: u64 = if w.windowed { 1 } else { 0 }
         let sight: view Sight = batch.sights[kind]
+        s.take(l, c.dim)
         if c.stacks is .Some(t) && l % t.size == 0 { for g in mut s.groups { g.next_run(t, l / t.size, m.first_low) } }
         if c.links is .Some(links) && w.linked is .Some(linked) { for g in mut s.groups { g.link(file, linked, links, c, l) } }
         if w.recaller is .Some(recaller) && c.recalls is .Some(r) && c.hyper is .Some(h) { recall_batch(mut s.groups, mut s.carried[l], file, recaller, r, tokens, h.count, c) }
@@ -1312,8 +1324,35 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     }
     if m.last_score is .Some(span) { for g in mut s.groups { if c.banks != 0 { g.mix_bank(file, span, c) } else { g.gather(file, span, c) } } }
     if m.strands is .Some(t) { for g in mut s.groups { g.merge(file, t, c) } }
+    if s.tapped.contains(c.layers) {
+        if c.shows == .Some(true) {
+            for i in 0..s.groups.len() {
+                let raw = s.groups[i].x.clone()
+                normalize_all(mut s.groups[i].x, file, m.output_norm, c, c.dim)
+                s.take_group(i, c.layers, c.dim)
+                s.groups[i].x = raw
+            }
+        } else { s.take(c.layers, c.dim) }
+    }
     s.pos = s.cells.len()
     done > c.layers
+}
+
+/// Notes what layer `l` reads, if that is tapped.
+fn Session.take(mut s: Session, l: u64, dim: u64) {
+    if !s.tapped.contains(l) { return }
+    for i in 0..s.groups.len() { s.take_group(i, l, dim) }
+}
+
+fn Session.take_group(mut s: Session, at: u64, l: u64, dim: u64) {
+    let each = s.tapped.len()
+    for t in 0..each {
+        if s.tapped[t] != l { continue }
+        for i in 0..s.groups[at].count {
+            let to = ((s.groups[at].first + i) * each + t) * dim
+            for d in 0..dim { s.taken[to + d] = s.groups[at].x[i * dim + d] }
+        }
+    }
 }
 
 /// Normalizes each vector of `x` into `normed`, or copies it if there is no norm.

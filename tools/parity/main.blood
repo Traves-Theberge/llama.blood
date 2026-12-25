@@ -12,7 +12,12 @@ struct Args {
     logits_out: str,
     @cli.Command(help: "Most layers to run on an NVIDIA GPU", default: "0")
     gpu_layers: u64,
+    @cli.Command(help: "A draft model, whose guesses after each part of the sequences are written instead", default: "")
+    draft: str,
 }
+
+/// How many tokens a draft model guesses at a time.
+const GUESSED: u64 = 4
 
 
 /// The tokenizer disagrees with llama.cpp about `prompt`.
@@ -53,28 +58,30 @@ fails {
 } {
     let card = llama.blood.gpu.Card.new(1, a.gpu_layers, 0)
     defer card.release()
-    run_with(crew, card, a, file)?
+    let own: Vec<u8> = if a.draft.is_empty() { [] } else { std.sys.Fs.read(a.draft)? }
+    run_with(crew, card, a, file, own)?
     if a.gpu_layers > 0 { std.sys.Stdio.eprintln("${card.layers()} layers on the GPU") }
 }
 
 /// `run` with the crew's helpers working beside it.
-fn run_with(crew: llama.blood.crew.Crew, card: llama.blood.gpu.Card, a: Args, file: [u8]) -> ()
+fn run_with(crew: llama.blood.crew.Crew, card: llama.blood.gpu.Card, a: Args, file: [u8], own: [u8]) -> ()
 needs { std.sys.Fs, std.tasks.Tasks, llama.blood.gpu.Accelerator }
 fails {
     Mismatch, std.sys.IoError, std.Malformed, std.json.Bad,
     llama.blood.loader.LoadError, llama.blood.tokenizer.TokenizerError, llama.blood.model.ModelError,
 } {
     scope {
-        let helpers = fork { crew.help(file) }
+        let helpers = fork { crew.help_both(file, own) }
         defer {
             crew.stop()
             move helpers.join_ok()
         }
-        provide { llama.blood.crew.Shared(crew) } { provide { llama.blood.gpu.GpuBackend(card) } { run(a, file)? } }
+        provide { llama.blood.crew.Shared(crew) } { provide { llama.blood.gpu.GpuBackend(card) } { run(a, file, own)? } }
     }
 }
 
-fn run(a: Args, file: [u8]) -> ()
+/// `own` is the file of the draft model, if there is one.
+fn run(a: Args, file: [u8], own: [u8]) -> ()
 needs { std.sys.Fs, llama.blood.backend.ComputeBackend }
 fails {
     Mismatch, std.sys.IoError, std.Malformed, std.json.Bad,
@@ -85,6 +92,12 @@ fails {
     let model = llama.blood.model.Model.load(file, info)?
     let input = std.json.decode<Jobs>(std.sys.Fs.read_text(a.jobs)?)?
     let out = std.bytes.Bytes.new()
+    if !a.draft.is_empty() {
+        let draft = llama.blood.model.Draft.load(own, llama.blood.loader.open_draft(own)?, model, file)?
+        for job in input.jobs { guess(model, draft, file, own, job, mut out)? }
+        std.sys.Fs.write(a.logits_out, out.into_vec())?
+        return
+    }
     for job in input.jobs {
         if tokenizer.encode(job.prompt, false) != job.prompt_tokens {
             fail Mismatch { prompt: job.prompt.clone() }
@@ -113,4 +126,27 @@ fails {
         }
     }
     std.sys.Fs.write(a.logits_out, out.into_vec())?
+}
+
+/// Writes the logits and the states of each guess. The generated tokens are read a few at a time, with guesses before each part.
+fn guess(model: llama.blood.model.Model, draft: llama.blood.model.Draft, file: [u8], own: [u8], job: Job, mut out: std.bytes.Bytes) -> ()
+needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } {
+    let s = llama.blood.model.Session.new(model.config, 256)
+    s.tap(draft.reads())
+    let known = llama.blood.model.Guesses.new(draft, 256)
+    let (at, part): (u64, u64) = (0, 0)
+    let unread = job.prompt_tokens.clone()
+    while at < job.generated_tokens.len() {
+        for id in unread {
+            model.forward(file, mut s, id)?
+            draft.follow(own, file, mut known, [id], s.taken)?
+        }
+        let _guesses = draft.guess(own, file, mut known, s, job.generated_tokens[at], if draft.most() is .Some(most) { if part % 2 == 0 { most } else { std.num.min(most, 3) } } else { GUESSED })?
+        for v in known.logits { out.push_u32_le(v.to_bits()) }
+        for v in known.states { out.push_u32_le(v.to_bits()) }
+        part += 1
+        let end = std.num.min(at + 1 + part % 3, job.generated_tokens.len())
+        unread = job.generated_tokens[at..end].to_vec()
+        at = end
+    }
 }

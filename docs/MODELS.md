@@ -1,6 +1,6 @@
 # Supported models
 
-`llama.blood` runs 175 of the 178 architectures that llama.cpp can run.
+`llama.blood` runs all 178 architectures that llama.cpp can run.
 
 | Kind | Examples |
 | :--- | :--- |
@@ -10,6 +10,7 @@
 | Embeddings and reranking | BERT, Nomic Embed, Jina 2 and 3, ModernBERT, NeoBERT, EuroBERT, EmbeddingGemma |
 | Encoder and decoder | T5 |
 | Text diffusion | Dream, LLaDA, RND1 |
+| Draft models | EAGLE-3, Gemma 4 Assistant, DFlash and DSpark |
 | Images | SmolVLM, and others with the Idefics 3 projector |
 | Audio | Ultravox |
 
@@ -21,9 +22,9 @@
 Other architectures and weight formats are refused with an error.
 
 <details>
-<summary>All 175 architectures, by their names in GGUF files</summary>
+<summary>All 178 architectures, by their names in GGUF files</summary>
 
-`afmoe`, `apertus`, `arcee`, `arctic`, `arwkv7`, `baichuan`, `bailingmoe`, `bailingmoe2`, `bailingmoe3`, `beam`, `bert`, `bitnet`, `bloom`, `chameleon`, `chatglm`, `clef`, `clover_moe`, `codeshell`, `cogvlm`, `cohere2`, `cohere2moe`, `command-r`, `dbrx`, `deci`, `deepseek`, `deepseek2`, `deepseek2-ocr`, `deepseek32`, `deepseek4`, `deepseek41`, `domynedge`, `dots1`, `dots3note`, `dream`, `ernie4_5`, `ernie4_5-moe`, `eurobert`, `exaone`, `exaone-moe`, `exaone4`, `falcon`, `falcon-h1`, `flint`, `gemma`, `gemma-embedding`, `gemma-embedding2`, `gemma2`, `gemma3`, `gemma3n`, `gemma4`, `glm-dsa`, `glm4`, `glm4moe`, `glm5-next`, `gpt-oss`, `gpt2`, `gptneox`, `granite`, `granite_swa`, `granitehybrid`, `granitemoe`, `graniteswitch`, `grok`, `grovemoe`, `hrm_text`, `hunyuan-dense`, `hunyuan-moe`, `hunyuan_vl`, `hy_v3`, `hy_v4`, `inkling2`, `inkling2_loop`, `internlm2`, `jais`, `jais2`, `jamba`, `jina-bert-v2`, `jina-bert-v3`, `k2-horizon`, `kimi-k3`, `kimi-k31`, `kimi-linear`, `kokoro`, `kolibri1`, `laguna`, `lfm2`, `lfm2moe`, `lfm3`, `limite`, `llada`, `llada-moe`, `llama`, `llama-embed`, `llama4`, `maincoder`, `maion-coder`, `mamba`, `mamba2`, `maple`, `mellum`, `metis16`, `mimo2`, `minicpm`, `minicpm3`, `minimax-01`, `minimax-m2`, `minimax-m3`, `mistral-large4`, `mistral3`, `mistral4`, `modern-bert`, `moshi`, `mpt`, `muse-glimmer`, `muse-spark`, `nanbeige`, `nemotron`, `nemotron_h`, `nemotron_h_moe`, `neo-bert`, `nomic-bert`, `nomic-bert-moe`, `olmo`, `olmo2`, `olmoe`, `openelm`, `orion`, `paddleocr`, `pangu-embedded`, `phi2`, `phi3`, `phimoe`, `plamo`, `plamo2`, `plamo3`, `plm`, `pockettts`, `qwen`, `qwen2`, `qwen2moe`, `qwen2vl`, `qwen3`, `qwen35`, `qwen35moe`, `qwen3moe`, `qwen3next`, `qwen3tts`, `qwen3vl`, `qwen3vlmoe`, `qwen4exp`, `refact`, `ricursive`, `rnd1`, `rwkv6`, `rwkv6qwen2`, `rwkv7`, `seed_oss`, `sensenova_u1`, `smallthinker`, `smollm3`, `spark2_5`, `stablelm`, `starcoder`, `starcoder2`, `step35`, `t5`, `t5encoder`, `talkie`, `tiny-voca`, `vllm-decision2`, `wavtokenizer-dec`, `xing4_0`, `xverse`, `zaya1`, `zonos3`
+`afmoe`, `apertus`, `arcee`, `arctic`, `arwkv7`, `baichuan`, `bailingmoe`, `bailingmoe2`, `bailingmoe3`, `beam`, `bert`, `bitnet`, `bloom`, `chameleon`, `chatglm`, `clef`, `clover_moe`, `codeshell`, `cogvlm`, `cohere2`, `cohere2moe`, `command-r`, `dbrx`, `deci`, `deepseek`, `deepseek2`, `deepseek2-ocr`, `deepseek32`, `deepseek4`, `deepseek41`, `dflash`, `domynedge`, `dots1`, `dots3note`, `dream`, `eagle3`, `ernie4_5`, `ernie4_5-moe`, `eurobert`, `exaone`, `exaone-moe`, `exaone4`, `falcon`, `falcon-h1`, `flint`, `gemma`, `gemma-embedding`, `gemma-embedding2`, `gemma2`, `gemma3`, `gemma3n`, `gemma4`, `gemma4-assistant`, `glm-dsa`, `glm4`, `glm4moe`, `glm5-next`, `gpt-oss`, `gpt2`, `gptneox`, `granite`, `granite_swa`, `granitehybrid`, `granitemoe`, `graniteswitch`, `grok`, `grovemoe`, `hrm_text`, `hunyuan-dense`, `hunyuan-moe`, `hunyuan_vl`, `hy_v3`, `hy_v4`, `inkling2`, `inkling2_loop`, `internlm2`, `jais`, `jais2`, `jamba`, `jina-bert-v2`, `jina-bert-v3`, `k2-horizon`, `kimi-k3`, `kimi-k31`, `kimi-linear`, `kokoro`, `kolibri1`, `laguna`, `lfm2`, `lfm2moe`, `lfm3`, `limite`, `llada`, `llada-moe`, `llama`, `llama-embed`, `llama4`, `maincoder`, `maion-coder`, `mamba`, `mamba2`, `maple`, `mellum`, `metis16`, `mimo2`, `minicpm`, `minicpm3`, `minimax-01`, `minimax-m2`, `minimax-m3`, `mistral-large4`, `mistral3`, `mistral4`, `modern-bert`, `moshi`, `mpt`, `muse-glimmer`, `muse-spark`, `nanbeige`, `nemotron`, `nemotron_h`, `nemotron_h_moe`, `neo-bert`, `nomic-bert`, `nomic-bert-moe`, `olmo`, `olmo2`, `olmoe`, `openelm`, `orion`, `paddleocr`, `pangu-embedded`, `phi2`, `phi3`, `phimoe`, `plamo`, `plamo2`, `plamo3`, `plm`, `pockettts`, `qwen`, `qwen2`, `qwen2moe`, `qwen2vl`, `qwen3`, `qwen35`, `qwen35moe`, `qwen3moe`, `qwen3next`, `qwen3tts`, `qwen3vl`, `qwen3vlmoe`, `qwen4exp`, `refact`, `ricursive`, `rnd1`, `rwkv6`, `rwkv6qwen2`, `rwkv7`, `seed_oss`, `sensenova_u1`, `smallthinker`, `smollm3`, `spark2_5`, `stablelm`, `starcoder`, `starcoder2`, `step35`, `t5`, `t5encoder`, `talkie`, `tiny-voca`, `vllm-decision2`, `wavtokenizer-dec`, `xing4_0`, `xverse`, `zaya1`, `zonos3`
 
 </details>
 
@@ -32,7 +33,7 @@ Other architectures and weight formats are refused with an error.
 - Most architectures were checked with tiny random models, which run the same code as the real ones. The full-size models that were checked are in the [table below](#checked-against-llamacpp).
 - Of most models that read pictures, only the language part works. Video isn't supported.
 - Models that speak give the same numbers as llama.cpp, but nothing here turns them into sound files yet.
-- There is no speculative decoding yet.
+- Draft models give the same guesses as llama.cpp, but the command line and the server don't use them to generate faster yet.
 
 ## On a GPU
 
@@ -55,7 +56,8 @@ Each model gets up to 8 prompts and 48 greedy steps per prompt. Both engines get
 | Qwen2.5 0.5B Instruct | Q4_K_M | 0.0 |
 | Qwen3 0.6B | Q8_0 | 0.0 |
 | Gemma 3 270M | Q8_0 | 0.0 |
-| 326 tiny random models, for all 175 architectures and every RoPE scaling | F32 | 0.0 |
+| 327 tiny random models, for 175 architectures and every RoPE scaling | F32 | 0.0 |
+| 34 tiny random draft models, for the other 3 architectures | F32, F16, BF16, Q8_0 | 0.0 |
 | 24 tiny random models, one for each tensor type | all but F32 | 0.0 |
 
 Tokenizers, chat templates, samplers, image pixels and sound features are compared with llama.cpp too.

@@ -2,6 +2,13 @@
 
 What changed in `llama.blood`, newest first. There are no numbered releases yet, so entries are grouped by date. [`docs/CHECKLIST.md`](docs/CHECKLIST.md) has the test results behind them.
 
+## 2026-12-25
+
+### Added
+
+- The last 3 architectures, so all 178 of llama.cpp's run: `eagle3`, `gemma4-assistant` and `dflash`, with DFlash 2, DSpark and LiliCorr. They are draft models, which guess the next tokens for another model. The command line and the server don't use them yet.
+- `draft-suite` in the parity harness, which compares the guesses of draft models with llama.cpp's.
+
 ## 2026-12-24
 
 ### Changed

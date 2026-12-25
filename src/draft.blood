@@ -1,0 +1,414 @@
+/// Small models that guess what a larger one, the target, will say next. They read what its layers made of the text so far, and some
+/// use its embeddings, its last matrix or its cache. The target then checks all guesses at once, which is faster than saying them.
+///
+/// Follows llama.cpp's `src/models/eagle3.cpp`, `src/models/gemma4-assistant.cpp` and `common/speculative.cpp`. `flash.blood` has DFlash.
+namespace llama.blood.model
+
+/// Architectures that `Model.load` refuses and `Draft.load` reads.
+pub const DRAFTS: [str; 3] = ["eagle3", "gemma4-assistant", "dflash"]
+
+/// Targets whose last state, for models that read it, is what the last layer made, and those that normalize it first.
+const SHOWS_RAW: [str; 3] = ["gpt-oss", "mimo2", "step35"]
+const SHOWS_NORMED: [str; 14] = [
+    "gemma4", "qwen35", "qwen35moe", "qwen3next", "nemotron_h", "nemotron_h_moe", "deepseek2", "deepseek32", "glm-dsa", "glm4moe", "hy_v3", "mellum", "cohere2moe",
+    "bailingmoe3",
+]
+
+/// A matrix in the draft's own file or in the target's.
+@derive(Copy)
+struct Lent { by: llama.blood.weights.Matrix, own: bool }
+
+fn Lent.file(l: Lent, own: [u8], target: [u8]) -> [u8] { if l.own { own } else { target } }
+
+/// How large a layer is, and how it looks at others.
+struct Build { heads: u64, kv_heads: u64, head_dim: u64, scale: f32, eps: f32, rope: llama.blood.backend.Rope }
+
+fn Build.shape(b: Build) -> llama.blood.backend.Heads {
+    llama.blood.backend.Heads { count: b.heads, kv_count: b.kv_heads, dim: b.head_dim, value_dim: b.head_dim, scale: b.scale, cap: 0.0, squeeze: 0.0, tilt: 0.0 }
+}
+
+pub struct Draft {
+    kind: Kind,
+    /// Numbers in its own vectors, and in the target's.
+    dim: u64,
+    wide: u64,
+    vocab: u64,
+    /// The layers of the target whose input it reads. One more than there are stands for the last state.
+    reads: Vec<u64>,
+    words: Lent,
+    last: Lent,
+    last_norm: gguf.Span,
+    /// The token that each logit is for, if there are fewer than tokens.
+    names: Vec<u64>,
+    eps: f32,
+}
+
+enum Kind { Eagle(Eagle), Helper(Helper), Flash(Flash) }
+
+/// A single layer that reads a token together with what the target made of the one before.
+struct Eagle {
+    build: Build,
+    /// Makes one vector of those that the target's layers read, normalized first if there is `fuse_norm`.
+    fuse: llama.blood.weights.Matrix,
+    fuse_norm: Option<gguf.Span>,
+    word_norm: gguf.Span,
+    state_norm: gguf.Span,
+    /// Whether the layer adds to the normalized state instead of the plain one.
+    adds_normed: bool,
+    looks: [llama.blood.weights.Matrix; 4],
+    net_norm: gguf.Span,
+    net: [llama.blood.weights.Matrix; 3],
+}
+
+/// Layers without keys of their own, which look at those of the target's last two layers.
+struct Helper {
+    before: llama.blood.weights.Matrix,
+    after: llama.blood.weights.Matrix,
+    layers: Vec<Help>,
+    /// Caches that the target has for each layer.
+    each: u64,
+    table: Vec<u16>,
+}
+
+struct Help {
+    build: Build,
+    windowed: bool,
+    /// The layer whose keys and values it uses.
+    source: u64,
+    norm: gguf.Span,
+    q: llama.blood.weights.Matrix,
+    q_norm: gguf.Span,
+    out: llama.blood.weights.Matrix,
+    late_norm: gguf.Span,
+    net_norm: gguf.Span,
+    net: [llama.blood.weights.Matrix; 3],
+    net_late_norm: gguf.Span,
+    scale: f32,
+}
+
+/// What a draft model knows of a text.
+pub struct Guesses {
+    /// Tokens whose keys are in `cache`.
+    pos: u64,
+    ctx: u64,
+    cache: Vec<llama.blood.backend.HeadCache>,
+    /// What it has of the last token, or nothing before the first.
+    state: Vec<f32>,
+    /// The logits for every guess of the last `Draft.guess`, and the state that came with each.
+    pub logits: Vec<f32>,
+    pub states: Vec<f32>,
+}
+
+/// The network of a layer: gates, what they let through, and the way back.
+fn read_net(file: [u8], info: gguf.Info, b: str, dim: u64, hidden: u64) -> [llama.blood.weights.Matrix; 3] fails { ModelError } {
+    [
+        llama.blood.weights.matrix(file, info, "$b.ffn_gate.weight", dim, hidden)?,
+        llama.blood.weights.matrix(file, info, "$b.ffn_up.weight", dim, hidden)?,
+        llama.blood.weights.matrix(file, info, "$b.ffn_down.weight", hidden, dim)?,
+    ]
+}
+
+/// Whether what `Session.taken` gives means the same as in llama.cpp for all layers.
+fn Config.shows_layers(c: Config) -> bool {
+    !(c.sees_all || c.voices || c.distances != 0 || c.inkling.is_some() || c.press.is_some() || c.hyper.is_some() || c.passes.is_some() || c.stacks.is_some() || c.routes || c.banks != 0)
+}
+
+/// Reads the tokens that logits are for.
+fn read_names(file: [u8], info: gguf.Info, vocab: u64) -> Vec<u64> fails { ModelError } {
+    let names: Vec<u64> = []
+    let .Some(t) = gguf.find_tensor(file, info, "d2t") else { return names }
+    // 27 stands for whole numbers of 64 bits.
+    if t.elem_type != 27 { fail .Unsupported }
+    if t.dims[1] != 1 || t.dims[2] != 1 || t.dims[3] != 1 || t.dims[0] == 0 || t.dims[0] > MAX_SIZE { fail .BadShape }
+    let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
+    let bytes = llama.blood.weights.bytes(file, span)
+    for i in 0..t.dims[0] {
+        let id = llama.blood.quant.u32_le(bytes, i * 8).to_u64() | llama.blood.quant.u32_le(bytes, i * 8 + 4).to_u64() << 32
+        if id >= vocab { fail .Unsupported }
+        names.push(id)
+    }
+    names
+}
+
+/// The layers in `target_layers`.
+fn read_targets(file: [u8], k: Keys, target: Model, wide: u64) -> Vec<u64> fails { ModelError } {
+    let name = k.name("target_layers")
+    let .Some(list) = gguf.get_array_info(file, name) else { fail .MissingKey }
+    if list.count == 0 || list.count > 512 { fail .Unsupported }
+    let reads = k.numbers(file, "target_layers", list.count)?
+    if !target.config.shows_layers() { fail .Unsupported }
+    for l in reads { if l > target.config.layers || l == target.config.layers && target.config.shows.is_none() { fail .Unsupported } }
+    if list.count * wide > MAX_SIZE { fail .Unsupported }
+    reads
+}
+
+/// Loads the draft model in `file` for `target`, whose file is `of`.
+pub fn Draft.load(file: [u8], info: gguf.Info, target: Model, of: [u8]) -> Draft fails { ModelError } {
+    let arch = gguf.get_str(file, "general.architecture") ?? ""
+    let k = Keys { arch: arch.clone(), kind: arch.clone() }
+    let dim = k.size(file, "embedding_length")?
+    let vocab = target.config.vocab
+    let .Some(words) = gguf.get_array_info(file, "tokenizer.ggml.tokens") else { fail .MissingKey }
+    if words.count != vocab { fail .Unsupported }
+    let eps = k.float(file, "attention.layer_norm_rms_epsilon", -1.0)
+    if !(eps >= 0.0) { fail .MissingKey }
+    match arch {
+        "eagle3" => read_eagle(file, info, k, dim, vocab, eps, target)?,
+        "dflash" => read_flash(file, info, k, dim, vocab, eps, target)?,
+        "gemma4-assistant" => read_helper(file, info, k, dim, vocab, eps, target, of)?,
+        _ => fail .Unsupported,
+    }
+}
+
+/// `name` in the draft's file, or if that hasn't got it, the target's matrix for the same.
+fn borrow(file: [u8], info: gguf.Info, name: str, dim: u64, rows: u64, theirs: llama.blood.weights.Matrix, target: Model) -> Lent fails { ModelError } {
+    if gguf.find_tensor(file, info, name).is_some() { return Lent { by: llama.blood.weights.matrix(file, info, name, dim, rows)?, own: true } }
+    if target.config.dim != dim { fail .BadShape }
+    if theirs.span.len / theirs.stride != rows { fail .BadShape }
+    Lent { by: theirs, own: false }
+}
+
+fn read_eagle(file: [u8], info: gguf.Info, k: Keys, dim: u64, vocab: u64, eps: f32, target: Model) -> Draft fails { ModelError } {
+    let (heads, wide) = (k.size(file, "attention.head_count")?, k.size(file, "target_hidden_size")?)
+    let kv_heads = k.size_or(file, "attention.head_count_kv", heads)?
+    let head_dim = k.size_or(file, "attention.key_length", dim / heads)?
+    // llama.cpp stops for any other number of layers.
+    if k.size(file, "block_count")? != 1 || wide != target.config.dim { fail .Unsupported }
+    if heads > 1024 || heads % kv_heads != 0 || head_dim == 0 || head_dim % 2 != 0 || heads * head_dim > MAX_SIZE || k.size_or(file, "attention.value_length", dim / heads)? != head_dim { fail .Unsupported }
+    let turned = k.size_or(file, "rope.dimension_count", head_dim)?
+    if turned != head_dim { fail .Unsupported }
+    let rope = read_rope(file, info, k, turned, k.size(file, "context_length")?)?
+    rope.split = false
+    let reads = read_targets(file, k, target, wide)?
+    if reads.len() != 3 { fail .Unsupported }
+    let names = read_names(file, info, vocab)?
+    let (inner, shared, b) = (heads * head_dim, kv_heads * head_dim, "blk.0")
+    let kind = Eagle {
+        build: Build { heads, kv_heads, head_dim, scale: 1.0f32 / std.f32.sqrt(head_dim.to_f32()), eps, rope },
+        fuse: llama.blood.weights.matrix(file, info, "fc.weight", 3 * wide, dim)?,
+        fuse_norm: if gguf.get_bool(file, k.name("norm_before_fc")) ?? false { .Some(llama.blood.weights.norm(file, info, "enc.output_norm.weight", 3 * wide)?) } else { .None },
+        word_norm: llama.blood.weights.norm(file, info, "$b.attn_norm.weight", dim)?,
+        state_norm: llama.blood.weights.norm(file, info, "$b.attn_norm_2.weight", dim)?,
+        adds_normed: gguf.get_bool(file, k.name("norm_before_residual")) ?? false,
+        looks: [
+            llama.blood.weights.matrix(file, info, "$b.attn_q.weight", 2 * dim, inner)?, llama.blood.weights.matrix(file, info, "$b.attn_k.weight", 2 * dim, shared)?,
+            llama.blood.weights.matrix(file, info, "$b.attn_v.weight", 2 * dim, shared)?, llama.blood.weights.matrix(file, info, "$b.attn_output.weight", inner, dim)?,
+        ],
+        net_norm: llama.blood.weights.norm(file, info, "$b.ffn_norm.weight", dim)?,
+        net: read_net(file, info, b, dim, k.size(file, "feed_forward_length")?)?,
+    }
+    Draft {
+        kind: .Eagle(move kind), dim, wide, vocab, reads,
+        words: borrow(file, info, "token_embd.weight", dim, vocab, target.embedding, target)?,
+        last: borrow(file, info, "output.weight", dim, if names.is_empty() { vocab } else { names.len() }, target.output, target)?,
+        last_norm: llama.blood.weights.norm(file, info, "output_norm.weight", dim)?,
+        names, eps,
+    }
+}
+
+fn read_helper(file: [u8], info: gguf.Info, k: Keys, dim: u64, vocab: u64, eps: f32, target: Model, of: [u8]) -> Draft fails { ModelError } {
+    let layers = k.size(file, "block_count")?
+    let c: view Config = target.config
+    let wide = k.size(file, "embedding_length_out")?
+    if (gguf.get_str(of, "general.architecture") ?? "") != "gemma4" || layers > 512 || k.size(file, "nextn_predict_layers")? != layers || wide == dim || wide != c.dim { fail .Unsupported }
+    let (heads, hidden) = (k.sizes(file, "attention.head_count", layers)?, k.sizes(file, "feed_forward_length", layers)?)
+    let kv_heads = if k.has(file, "attention.head_count_kv") { k.sizes(file, "attention.head_count_kv", layers)? } else { heads.clone() }
+    let windowed = k.flags(file, "attention.sliding_window_pattern", layers)?
+    let (head_dim, window_dim) = (k.size(file, "attention.key_length")?, k.size(file, "attention.key_length_swa")?)
+    if k.size(file, "attention.value_length")? != head_dim || k.size(file, "attention.value_length_swa")? != window_dim { fail .Unsupported }
+    if k.size(file, "attention.sliding_window")? != c.window || k.size_or(file, "rope.dimension_count", head_dim)? != head_dim || k.size_or(file, "rope.dimension_count_swa", window_dim)? != window_dim { fail .Unsupported }
+    let rope = read_rope(file, info, k, head_dim, k.size(file, "context_length")?)?
+    rope.split = true
+    let window_rope = llama.blood.backend.Rope { dims: window_dim, base: k.float(file, "rope.freq_base_swa", 10000.0), scale: 1.0, factors: [], ..rope.clone() }
+    if rope.yarn.is_some() || windowed.contains(false) && rope.factors.is_empty() { fail .Unsupported }
+    let own: Vec<Help> = []
+    for l in 0..layers {
+        let b = "blk.$l"
+        let size = if windowed[l] { window_dim } else { head_dim }
+        // Those layers of the target may themselves use the keys of earlier ones.
+        let from = c.layers - (if windowed[l] { 2 } else { 1 })
+        let source = target.layers[from].source ?? from
+        let w: view Layer = target.layers[source]
+        if w.windowed != windowed[l] || w.head_dim != size || kv_heads[l] != w.kv_heads || heads[l] % w.kv_heads != 0 || heads[l] > 1024 || heads[l] * size > MAX_SIZE { fail .Unsupported }
+        own.push(Help {
+            build: Build { heads: heads[l], kv_heads: w.kv_heads, head_dim: size, scale: 1.0, eps, rope: if windowed[l] { window_rope.clone() } else { rope.clone() } },
+            windowed: windowed[l], source,
+            norm: llama.blood.weights.norm(file, info, "$b.attn_norm.weight", dim)?,
+            q: llama.blood.weights.matrix(file, info, "$b.attn_q.weight", dim, heads[l] * size)?,
+            q_norm: llama.blood.weights.norm(file, info, "$b.attn_q_norm.weight", size)?,
+            out: llama.blood.weights.matrix(file, info, "$b.attn_output.weight", heads[l] * size, dim)?,
+            late_norm: llama.blood.weights.norm(file, info, "$b.post_attention_norm.weight", dim)?,
+            net_norm: llama.blood.weights.norm(file, info, "$b.ffn_norm.weight", dim)?,
+            net: read_net(file, info, b, dim, hidden[l])?,
+            net_late_norm: llama.blood.weights.norm(file, info, "$b.post_ffw_norm.weight", dim)?,
+            scale: read_floats(file, info, "$b.layer_output_scale.weight", 1, 1)?[0],
+        })
+    }
+    let kind = Helper {
+        before: llama.blood.weights.matrix(file, info, "nextn.pre_projection.weight", 2 * wide, dim)?,
+        after: llama.blood.weights.matrix(file, info, "nextn.post_projection.weight", dim, wide)?,
+        layers: own, each: c.kv_heads, table: llama.blood.backend.gelu_table(),
+    }
+    Draft {
+        kind: .Helper(move kind), dim, wide, vocab, reads: [c.layers],
+        words: Lent { by: target.embedding, own: false },
+        last: Lent { by: llama.blood.weights.matrix(file, info, "token_embd.weight", dim, vocab)?, own: true },
+        last_norm: llama.blood.weights.norm(file, info, "output_norm.weight", dim)?,
+        names: [], eps,
+    }
+}
+
+/// The layers whose input `Session.tap` has to collect.
+pub fn Draft.reads(d: Draft) -> Vec<u64> { d.reads.clone() }
+
+/// The most tokens that it guesses at once, if there is a limit.
+pub fn Draft.most(d: Draft) -> Option<u64> { if d.kind is .Flash(f) { .Some(f.most()) } else { .None } }
+
+/// Room for a text of up to `ctx` tokens and the guesses after it.
+pub fn Guesses.new(d: Draft, ctx: u64) -> Guesses {
+    let cache: Vec<llama.blood.backend.HeadCache> = []
+    if d.kind is .Eagle(e) { for _h in 0..e.build.kv_heads { cache.push(llama.blood.backend.HeadCache { keys: zeros(ctx * e.build.head_dim), values: zeros(ctx * e.build.head_dim) }) } }
+    if d.kind is .Flash(f) { cache = f.caches(ctx) }
+    Guesses { pos: 0, ctx, cache, state: [], logits: [], states: [] }
+}
+
+/// The vector of `token`.
+fn Draft.word(d: Draft, own: [u8], target: [u8], token: u32) -> Vec<f32> {
+    let x = zeros(if d.words.own { d.dim } else { d.wide })
+    let row = d.words.by.span.offset + token.to_u64() * d.words.by.stride
+    llama.blood.quant.decode_row(d.words.by.kind, d.words.file(own, target)[row..row + d.words.by.stride], mut x)
+    x
+}
+
+/// The logits for the state of one token.
+fn Draft.judge(d: Draft, own: [u8], target: [u8], normed: [f32]) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
+    let some = times(d.last.file(own, target), d.last.by, normed, 1, false)
+    if d.names.is_empty() { return some }
+    let all: Vec<f32> = Vec.filled(d.vocab, std.f32.NEG_INFINITY)
+    for i in 0..d.names.len() { all[d.names[i]] = some[i] }
+    all
+}
+
+/// Reads `tokens`, which the target has read too. `taken` is `Session.taken` for them.
+pub fn Draft.follow(d: Draft, own: [u8], target: [u8], mut g: Guesses, tokens: [u32], taken: [f32]) -> ()
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
+    let each = d.reads.len() * d.wide
+    if taken.len() != tokens.len() * each { fail .BadShape }
+    if tokens.len() > g.ctx - g.pos { fail .ContextFull }
+    match d.kind {
+        .Eagle(e) => {
+            for i in 0..tokens.len() {
+                // A token is read together with what is known of the one before.
+                if !g.state.is_empty() {
+                    let _said = e.step(d, own, target, mut g, tokens[i], g.state.clone(), g.pos)
+                    g.pos += 1
+                }
+                let all = taken[i * each..(i + 1) * each].to_vec()
+                if e.fuse_norm is .Some(norm) { all = rooted(own, norm, all, each, d.eps) }
+                g.state = times(own, e.fuse, all, 1, false)
+            }
+        },
+        .Flash(f) => { for i in 0..tokens.len() { f.follow(d, own, mut g, taken[i * each..(i + 1) * each]) } },
+        .Helper(_h) => { if !tokens.is_empty() { g.state = taken[(tokens.len() - 1) * each..].to_vec() } },
+    }
+}
+
+/// Guesses `count` tokens after `last`, which the target has chosen but not read. `s` is what the target has read.
+pub fn Draft.guess(d: Draft, own: [u8], target: [u8], mut g: Guesses, s: Session, last: u32, count: u64) -> Vec<u32>
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
+    let guesses: Vec<u32> = []
+    g.logits.clear()
+    g.states.clear()
+    if g.state.is_empty() { return guesses }
+    if last.to_u64() >= d.vocab { fail .UnknownToken }
+    if d.kind is .Flash(f) { return f.guess(d, own, target, mut g, last, std.num.min(count, f.most()))? }
+    if count > g.ctx - g.pos { fail .ContextFull }
+    let (token, state) = (last, g.state.clone())
+    for i in 0..count {
+        let (normed, next) = match d.kind {
+            .Eagle(e) => {
+                let x = e.step(d, own, target, mut g, token, state, g.pos + i)
+                (rooted(own, d.last_norm, x, d.dim, d.eps), x)
+            },
+            .Helper(h) => {
+                let normed = h.step(d, own, target, s, token, state)
+                let next = times(own, h.after, normed, 1, false)
+                (normed, next)
+            },
+            .Flash(_f) => return guesses,
+        }
+        let logits = d.judge(own, target, normed)
+        let best: u64 = 0
+        for t in 1..logits.len() { if logits[t] > logits[best] { best = t } }
+        token = best.to_u32()
+        guesses.push(token)
+        for v in logits { g.logits.push(v) }
+        for v in next { g.states.push(v) }
+        state = next
+    }
+    guesses
+}
+
+/// What a network adds to `x`. `table` is for `Bent.Gelu`.
+fn run_net(file: [u8], net: [llama.blood.weights.Matrix; 3], x: [f32], count: u64, many: bool, bend: Bent, table: [u16]) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
+    let (gate, up) = (times(file, net[0], x, count, many), times(file, net[1], x, count, many))
+    match bend {
+        .Silu => { let wide = gate.len() / count; for i in 0..count { llama.blood.backend.gate_silu(mut gate.slice_mut(i * wide, (i + 1) * wide), up[i * wide..(i + 1) * wide]) } },
+        .Gelu => llama.blood.backend.gate_gelu(mut gate, up, table),
+        .Capped => llama.blood.backend.gate_capped(mut gate, up),
+    }
+    times(file, net[2], gate, count, many)
+}
+
+/// Runs the pair of `token` and `state` at position `pos`, and returns the state before it is normalized.
+fn Eagle.step(e: Eagle, d: Draft, own: [u8], target: [u8], mut g: Guesses, token: u32, state: [f32], pos: u64) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
+    let b: view Build = e.build
+    let size = b.head_dim
+    let both = rooted(own, e.word_norm, d.word(own, target, token), d.dim, d.eps)
+    let known = rooted(own, e.state_norm, state, d.dim, d.eps)
+    for v in known { both.push(v) }
+    let (q, k, v) = (times(own, e.looks[0], both, 1, false), times(own, e.looks[1], both, 1, false), times(own, e.looks[2], both, 1, false))
+    llama.blood.backend.rotate(mut q, pos.to_i64(), size, b.rope)
+    llama.blood.backend.rotate(mut k, pos.to_i64(), size, b.rope)
+    for h in 0..b.kv_heads {
+        for i in 0..size {
+            g.cache[h].keys[pos * size + i] = k[h * size + i]
+            g.cache[h].values[pos * size + i] = v[h * size + i]
+        }
+    }
+    let found = zeros(b.heads * size)
+    llama.blood.backend.attend(mut found, q, g.cache, b.shape(), [], [llama.blood.backend.Reach { cells: pos + 1, holes: [], gaps: [], spot: .None }])
+    let x = times(own, e.looks[3], found, 1, false)
+    if e.adds_normed { add_to(mut x, known) } else { add_to(mut x, state) }
+    let made = run_net(own, e.net, rooted(own, e.net_norm, x, d.dim, d.eps), 1, false, .Silu, [])
+    add_to(mut made, x)
+    made
+}
+
+/// Runs `token`, together with the state that came with it, and returns its normalized state.
+fn Helper.step(h: Helper, d: Draft, own: [u8], target: [u8], s: Session, token: u32, state: [f32]) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
+    let both = d.word(own, target, token)
+    scale(mut both, std.f32.sqrt(d.wide.to_f32()))
+    for v in state { both.push(v) }
+    let x = times(own, h.before, both, 1, false)
+    // All guesses are made as if they were the next token.
+    let pos = s.pos
+    for w in h.layers {
+        let b: view Build = w.build
+        let q = times(own, w.q, rooted(own, w.norm, x, d.dim, d.eps), 1, false)
+        q = rooted(own, w.q_norm, q, b.head_dim, d.eps)
+        llama.blood.backend.rotate(mut q, pos.to_i64(), b.head_dim, b.rope)
+        let reach = if w.windowed { llama.blood.backend.Reach { cells: s.window_cells.end(), holes: s.window_cells.hidden(pos), gaps: [], spot: .None } }
+            else { llama.blood.backend.Reach { cells: s.cells.end(), holes: s.cells.holes(), gaps: [], spot: .None } }
+        let found = zeros(b.heads * b.head_dim)
+        let from = w.source * h.each
+        llama.blood.backend.attend(mut found, q, s.cache[from..from + b.kv_heads], b.shape(), [], [reach])
+        let added = rooted(own, w.late_norm, times(own, w.out, found, 1, false), d.dim, d.eps)
+        add_to(mut added, x)
+        let made = rooted(own, w.net_late_norm, run_net(own, w.net, rooted(own, w.net_norm, added, d.dim, d.eps), 1, false, .Gelu, h.table), d.dim, d.eps)
+        add_to(mut made, added)
+        scale(mut made, w.scale)
+        x = made
+    }
+    rooted(own, d.last_norm, x, d.dim, d.eps)
+}

@@ -18,9 +18,9 @@
 
 It has one rule: **the same numbers as llama.cpp, down to the last bit.**
 
-- **Exact:** 372 test models give the same logits as llama.cpp's CPU backend at every compared step
+- **Exact:** 373 test models give the same logits as llama.cpp's CPU backend at every compared step
 - **Safe with untrusted files:** every length and offset in a model file is checked before use
-- **Many models:** [175 architectures and 22 weight formats](docs/MODELS.md), with images, audio, embeddings and reranking
+- **Many models:** [all 178 architectures of llama.cpp and 22 weight formats](docs/MODELS.md), with images, audio, embeddings and reranking
 - **Drop-in server:** works with OpenAI, Anthropic and llama.cpp clients
 - **Runs on** x86-64 CPUs, NVIDIA GPUs and in the browser
 - **All Blood:** no C or C++ in the engine
@@ -118,10 +118,9 @@ These steps brought the latest gains in reading prompts. Each was kept only beca
 
 ### What's next
 
-- **The remaining architectures** that llama.cpp can run: 3 of 178.
 - **Faster `Q4_K_M` and `Q6_K` prompts:** an 8-bit multiply-add made them 1.30 to 1.36 times as fast in a test, with the same bits. It needs a new instruction in Blood, [proposed here](https://github.com/anomalyco/blood/issues/3545).
 - **Better use of 8 threads** for prompts.
-- **Speculative decoding**, with draft models.
+- **Speculative decoding** in the command line and the server. The draft models themselves already run.
 - **More kinds of image and audio models.**
 
 [`docs/CHECKLIST.md`](docs/CHECKLIST.md) lists what is done, with the recorded test results.

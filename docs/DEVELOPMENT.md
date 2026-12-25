@@ -41,6 +41,14 @@ python3 parity/llama_blood_parity.py parity-suite -m models/SmolLM2-135M-Instruc
 
 `max_abs_diff 0.0` means that every logit has the same bits.
 
+A draft model guesses for another model, its target. `make_drafts.py` makes tiny ones and names each file after its target, and `draft-suite` compares their guesses:
+
+```sh
+python3 parity/make_drafts.py models/stories15M.gguf models/drafts   # with llama.cpp's gguf-py on PYTHONPATH
+python3 parity/llama_blood_parity.py draft-suite -m models/drafts/llama-headdim+dflash-f16.gguf \
+    --target models/arch/llama-headdim.gguf --tool "$HOME/llama-blood-parity"
+```
+
 ## Measuring speed
 
 Build `llama-bench` from llama.cpp, then run:

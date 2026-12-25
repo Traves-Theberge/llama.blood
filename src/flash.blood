@@ -1,0 +1,681 @@
+/// DFlash: draft models that guess a whole block of tokens at once. They read the last token and a mask for each guess, and every place of
+/// the block sees all others. Their caches hold what the target's layers made of the text, not what they made of it themselves.
+///
+/// Follows llama.cpp's `src/models/dflash.cpp`, `dflash2.cpp`, `dspark.cpp`, `lilicorr.cpp` and `common/speculative.cpp`.
+namespace llama.blood.model
+
+pub struct Flash {
+    layers: Spine,
+    /// The same for all layers.
+    build: Build,
+    /// Makes one vector of those that the target's layers read, which is normalized then.
+    fuse: llama.blood.weights.Matrix,
+    fuse_norm: gguf.Span,
+    /// What stands for a token that is to be guessed, and how many places a block has at most.
+    mask: u32,
+    block: u64,
+    /// Whether the first guess is at the second place, not at that of the last token.
+    waits: bool,
+    /// What the tokens' vectors and what attention finds are multiplied by, or 0 for nothing.
+    word_scale: f32,
+    found_scale: f32,
+    /// What logits are multiplied by and what they stay below, or 0 for neither.
+    last_scale: f32,
+    last_cap: f32,
+    bend: Bent,
+    table: Vec<u16>,
+    /// How many positions a windowed layer sees, counting its own. The whole block sees what its first place does if `alike`.
+    window: u64,
+    alike: bool,
+    /// Whether a place of the block doesn't see those after it.
+    causal: bool,
+    /// Vectors that `Weave` adds up, and numbers in each that share a weight.
+    taps: u64,
+    group: u64,
+    head: FlashHead,
+}
+
+/// What a network does to its gates.
+@derive(Copy, Eq)
+enum Bent { Silu, Gelu, Capped }
+
+/// How guesses are chosen from the logits.
+enum FlashHead { Each, Lattice(Lattice), Markov(Markov), Scorer(Scorer) }
+
+/// A layer.
+struct Beam {
+    windowed: bool,
+    turns: bool,
+    norm: gguf.Span,
+    q: llama.blood.weights.Matrix,
+    k: llama.blood.weights.Matrix,
+    /// The keys, normalized without weights, are the values too if there is none.
+    v: Option<llama.blood.weights.Matrix>,
+    out: llama.blood.weights.Matrix,
+    q_norm: gguf.Span,
+    k_norm: gguf.Span,
+    late_norm: Option<gguf.Span>,
+    net_norm: gguf.Span,
+    net: [llama.blood.weights.Matrix; 3],
+    net_late_norm: Option<gguf.Span>,
+    scale: Option<f32>,
+    sinks: Vec<f32>,
+    look_weave: Option<Weave>,
+    net_weave: Option<Weave>,
+}
+
+/// Mixes each vector with those before it, once before a part of a layer and once after.
+@derive(Copy)
+struct Weave { base: gguf.Span, by: llama.blood.weights.Matrix }
+
+/// DFlash 2: the likeliest tokens of each place, and how well each goes with those of the place before.
+struct Lattice { top: u64, rank: u64, before: llama.blood.weights.Matrix, after: llama.blood.weights.Matrix, gate: llama.blood.weights.Matrix }
+
+/// DSpark: adds to the logits of a place what the token before it makes likely, and may say how sure it is.
+struct Markov {
+    rank: u64,
+    word: llama.blood.weights.Matrix,
+    bias: llama.blood.weights.Matrix,
+    sure: Option<llama.blood.weights.Matrix>,
+    sure_add: Option<gguf.Span>,
+    /// Carries a state from place to place.
+    joint: Option<Mapping>,
+}
+
+/// LiliCorr: a small transformer that reads the likeliest tokens of all places, and scores each pair of neighbours.
+struct Scorer {
+    wide: u64,
+    top: u64,
+    heads: u64,
+    eps: f32,
+    scale: f32,
+    /// Not there if the tokens' vectors are as wide as its own.
+    token: Option<Mapping>,
+    pass: Mapping,
+    feature_norm: gguf.Span,
+    feature_add: gguf.Span,
+    feature: [Mapping; 2],
+    slot: Vec<f32>,
+    rank: Vec<f32>,
+    /// What is added to the scores of each head, for every pair of tokens.
+    tilt: Vec<f32>,
+    context: Mapping,
+    layers: Vec<ScorerLayer>,
+    out_norm: gguf.Span,
+    context_norm: gguf.Span,
+    join: Mapping,
+    leaves: Mapping,
+    enters: Mapping,
+    context_leaves: Mapping,
+}
+
+struct ScorerLayer { norm: gguf.Span, looks: Mapping, out: Mapping, net_norm: gguf.Span, up: Mapping, down: Mapping }
+
+fn read_flash(file: [u8], info: gguf.Info, k: Keys, dim: u64, vocab: u64, eps: f32, target: Model) -> Draft fails { ModelError } {
+    let layers = k.size(file, "block_count")?
+    // It counts the target's numbers as if they were its own.
+    if layers > 512 || dim != target.config.dim { fail .Unsupported }
+    let staged = (gguf.get_u32(file, k.name("hyper_connection.count")) ?? 0) != 0
+    let dense = !staged && k.has(file, "attention.kv_lora_rank")
+    let other = staged || dense
+    let heads = k.sizes(file, "attention.head_count", layers)?[0]
+    let kv_heads = if k.has(file, "attention.head_count_kv") { k.sizes(file, "attention.head_count_kv", layers)?[0] } else { heads }
+    let head_dim = k.size_or(file, "attention.key_length", dim / heads)?
+    if heads > 1024 || heads % kv_heads != 0 || head_dim == 0 || head_dim % 2 != 0 || heads * head_dim > MAX_SIZE || k.size_or(file, "attention.value_length", dim / heads)? != head_dim { fail .Unsupported }
+    let turned = k.size_or(file, "rope.dimension_count", head_dim)?
+    if turned > head_dim || turned % 2 != 0 || other && kv_heads != 1 || !other && turned != head_dim { fail .Unsupported }
+    let rope = read_rope(file, info, Keys { arch: k.arch.clone(), kind: if dense { "mistral-large4" } else { k.kind.clone() } }, turned, k.size(file, "context_length")?)?
+    rope.split = !other
+    if other { rope.factors.clear() }
+    if staged { rope = llama.blood.backend.Rope { first: head_dim - turned, magnitude: 1.0, scale: 1.0, yarn: .None, ..rope } }
+    if k.has(file, "rope.dimension_sections") {
+        let sections = k.numbers(file, "rope.dimension_sections", 4)?
+        // Text has the same position in each part, but all of a head has to turn.
+        if sections[0] != 0 || sections[1] != 0 || sections[2] != 0 || sections[3] != 0 {
+            if other || sections[0] != head_dim / 2 || sections[1] != 0 || sections[2] != 0 || sections[3] != 0 { fail .Unsupported }
+            rope.factors.clear()
+        }
+    }
+    let reads = read_targets(file, k, target, dim)?
+    let names = read_names(file, info, vocab)?
+    let mask = gguf.get_u32(file, "tokenizer.ggml.mask_token_id") ?? 0xFFFFFFFFu32
+    if mask.to_u64() >= vocab { fail .MissingKey }
+    let block = k.size_or(file, "block_size", 16)?
+    if block > 1024 { fail .Unsupported }
+    let (taps, group) = (k.size_or(file, "conv_kernel_size", 1)?, k.size_or(file, "conv_group_size", 1)?)
+    let head = if gguf.find_tensor(file, info, "markov_w1.weight").is_some() { FlashHead.Markov(read_markov(file, info, dim, vocab, names.len(), dense)?) }
+        else if gguf.find_tensor(file, info, "selector_hidden.weight").is_some() { FlashHead.Lattice(read_lattice(file, info, k, dim, vocab)?) }
+        else if gguf.find_kv(file, "lilicorr.hidden_size").is_some() { FlashHead.Scorer(read_scorer(file, info, dim, block, layers)?) } else { FlashHead.Each }
+    let weaves = k.has(file, "conv_kernel_size") && k.has(file, "conv_group_size") && match head { .Lattice(_h) => true, .Scorer(_h) => true, _ => false }
+    if head is .Lattice(_h) && !weaves || weaves && (dim % group != 0 || taps * dim > MAX_SIZE) { fail .Unsupported }
+    // Only the plain layers go with these, and only their logits are given names.
+    if other && (!names.is_empty() || match head { .Lattice(_h) => true, .Scorer(_h) => true, _ => false }) { fail .Unsupported }
+    let anchored = gguf.get_bool(file, k.name("sample_from_anchor")) ?? true
+    let waits = if head is .Markov(_h) { !anchored } else { true }
+    if waits && block < 2 { fail .Unsupported }
+    let window = if k.has(file, "attention.sliding_window") { (gguf.get_u32(file, k.name("attention.sliding_window")) ?? 0).to_u64() } else { 0 }
+    let windowed = if window != 0 && !other { k.flags(file, "attention.sliding_window_pattern", layers)? } else { Vec.filled(layers, false) }
+    let turns = if k.has(file, "attention.rope_pattern") { k.numbers(file, "attention.rope_pattern", layers)? } else { Vec.filled(layers, 1u64) }
+    let (inner, shared) = (heads * head_dim, kv_heads * head_dim)
+    let own_scale = k.float(file, "attention.scale", 0.0)
+    let build = Build { heads, kv_heads, head_dim, scale: if own_scale != 0.0 && !other { own_scale } else { 1.0f32 / std.f32.sqrt(head_dim.to_f32()) }, eps, rope }
+    let beams: Vec<Beam> = []
+    let hidden = if staged { 1 } else { k.sizes(file, "feed_forward_length", layers)?[0] }
+    for l in 0..(if other { 0 } else { layers }) {
+        let b = "blk.$l"
+        beams.push(Beam {
+            windowed: windowed[l], turns: turns[l] != 0,
+            norm: llama.blood.weights.norm(file, info, "$b.attn_norm.weight", dim)?,
+            q: llama.blood.weights.matrix(file, info, "$b.attn_q.weight", dim, inner)?,
+            k: llama.blood.weights.matrix(file, info, "$b.attn_k.weight", dim, shared)?,
+            v: if gguf.find_tensor(file, info, "$b.attn_v.weight").is_some() { .Some(llama.blood.weights.matrix(file, info, "$b.attn_v.weight", dim, shared)?) } else { .None },
+            out: llama.blood.weights.matrix(file, info, "$b.attn_output.weight", inner, dim)?,
+            q_norm: llama.blood.weights.norm(file, info, "$b.attn_q_norm.weight", head_dim)?,
+            k_norm: llama.blood.weights.norm(file, info, "$b.attn_k_norm.weight", head_dim)?,
+            late_norm: llama.blood.weights.optional(file, info, "$b.post_attention_norm.weight", dim)?,
+            net_norm: llama.blood.weights.norm(file, info, "$b.ffn_norm.weight", dim)?,
+            net: read_net(file, info, b, dim, hidden)?,
+            net_late_norm: llama.blood.weights.optional(file, info, "$b.post_ffw_norm.weight", dim)?,
+            scale: if gguf.find_tensor(file, info, "$b.layer_output_scale.weight").is_some() { .Some(read_floats(file, info, "$b.layer_output_scale.weight", 1, 1)?[0]) } else { .None },
+            sinks: read_numbers(file, llama.blood.weights.optional(file, info, "$b.attn_sinks.weight", heads)?),
+            look_weave: if weaves { .Some(read_weave(file, info, "$b.attn", dim, taps, group)?) } else { .None },
+            net_weave: if weaves { .Some(read_weave(file, info, "$b.ffn", dim, taps, group)?) } else { .None },
+        })
+    }
+    let bend = match gguf.get_str(file, k.name("hidden_activation")) ?? "silu" { "silu" => Bent.Silu, "gelu" => Bent.Gelu, "gelu_pytorch_tanh" => Bent.Gelu, "swigluoai" => Bent.Capped, _ => fail .Unsupported }
+    let stages = if staged { Spine.Stages(read_stages(file, info, k, dim, vocab, eps, build, target)?) }
+        else if dense { Spine.Dense(read_dense(file, info, k, dim, block, build)?) } else { Spine.Beams(beams) }
+    if other && window == 0 { fail .Unsupported }
+    let alike = match stages { .Stages(t) => t.newer, .Dense(_t) => true, .Beams(_t) => false }
+    let cap = k.float(file, "final_logit_softcapping", 0.0)
+    if cap < 0.0 { fail .Unsupported }
+    let paired = match head { .Lattice(_h) => true, _ => false }
+    let kind = Flash {
+        layers: move stages,
+        build,
+        fuse: llama.blood.weights.matrix(file, info, "fc.weight", reads.len() * dim, dim)?,
+        fuse_norm: llama.blood.weights.norm(file, info, "enc.output_norm.weight", dim)?,
+        mask, block, waits,
+        word_scale: if other { 0.0 } else { k.float(file, "embedding_scale", 0.0) }, found_scale: k.float(file, "attention.value_scale", 0.0),
+        last_scale: if paired { k.float(file, "logit_scale", 0.0) } else { 0.0 }, last_cap: if paired || dense { cap } else { 0.0 },
+        bend, table: if bend == .Gelu { llama.blood.backend.gelu_table() } else { [] },
+        window: if alike { window + 1 } else { window }, alike, causal: gguf.get_bool(file, k.name("attention.causal")) ?? false, taps, group, head,
+    }
+    Draft {
+        kind: .Flash(move kind), dim, wide: dim, vocab, reads,
+        words: borrow(file, info, "token_embd.weight", dim, vocab, target.embedding, target)?,
+        last: borrow(file, info, "output.weight", dim, if names.is_empty() { vocab } else { names.len() }, target.output, target)?,
+        last_norm: llama.blood.weights.norm(file, info, "output_norm.weight", dim)?,
+        names, eps,
+    }
+}
+
+fn read_weave(file: [u8], info: gguf.Info, name: str, dim: u64, taps: u64, group: u64) -> Weave fails { ModelError } {
+    Weave { base: llama.blood.weights.cube(file, info, "${name}_conv_base", dim, taps, 2)?, by: llama.blood.weights.matrix(file, info, "${name}_conv_proj.weight", dim, 2 * taps * (dim / group))? }
+}
+
+fn read_lattice(file: [u8], info: gguf.Info, k: Keys, dim: u64, vocab: u64) -> Lattice fails { ModelError } {
+    let (top, rank) = (k.size(file, "selector_top_k")?, k.size(file, "selector_rank")?)
+    if top > vocab || dim < top * (top + 1) || !k.has(file, "block_size") { fail .Unsupported }
+    Lattice {
+        top, rank,
+        before: llama.blood.weights.matrix(file, info, "selector_predecessor.weight", rank, vocab)?,
+        after: llama.blood.weights.matrix(file, info, "selector_successor.weight", rank, vocab)?,
+        gate: llama.blood.weights.matrix(file, info, "selector_hidden.weight", dim, rank)?,
+    }
+}
+
+fn read_markov(file: [u8], info: gguf.Info, dim: u64, vocab: u64, named: u64, dense: bool) -> Markov fails { ModelError } {
+    let .Some(t) = gguf.find_tensor(file, info, "markov_w1.weight") else { fail .MissingTensor }
+    let rank = t.dims[0]
+    if rank == 0 || rank > MAX_SIZE || !gguf.find_kv(file, "dflash.block_size").is_some() { fail .Unsupported }
+    // Only the layers of Mistral Large 4 give it what this needs.
+    let joins = gguf.find_tensor(file, info, "joint_proj.weight").is_some()
+    if joins && !dense { fail .Unsupported }
+    Markov {
+        rank,
+        word: llama.blood.weights.matrix(file, info, "markov_w1.weight", rank, vocab)?,
+        bias: llama.blood.weights.matrix(file, info, "markov_w2.weight", rank, if named == 0 { vocab } else { named })?,
+        sure: if gguf.find_tensor(file, info, "conf_proj.weight").is_some() { .Some(llama.blood.weights.matrix(file, info, "conf_proj.weight", dim + rank, 1)?) } else { .None },
+        sure_add: llama.blood.weights.optional(file, info, "conf_proj.bias", 1)?,
+        joint: if joins { .Some(read_mapping(file, info, "joint_proj", dim + 2 * rank, 3 * rank)?) } else { .None },
+    }
+}
+
+fn read_scorer(file: [u8], info: gguf.Info, dim: u64, block: u64, layers: u64) -> Scorer fails { ModelError } {
+    let k = Keys { arch: "lilicorr", kind: "lilicorr" }
+    let (wide, top, heads, count) = (k.size(file, "hidden_size")?, k.size(file, "candidate_topk")?, k.size(file, "num_heads")?, k.size(file, "num_layers")?)
+    let (factor, net) = (k.size(file, "factor_dim")?, k.size(file, "mlp_hidden_size")?)
+    if !k.has(file, "vector_eps") || !k.has(file, "logit_scale") || !gguf.find_kv(file, "dflash.block_size").is_some() { fail .MissingKey }
+    if block < 2 || top > 1024 || wide % heads != 0 || top * (top + 1) > dim || count > layers || gguf.find_kv(file, "dflash.selector_top_k").is_some() { fail .Unsupported }
+    let nodes = (block - 1) * top
+    if nodes > 8192 { fail .Unsupported }
+    let own: Vec<ScorerLayer> = []
+    for i in 0..count {
+        let b = "blk.${layers + i}"
+        own.push(ScorerLayer {
+            norm: llama.blood.weights.norm(file, info, "$b.attn_norm.weight", wide)?,
+            looks: read_mapping(file, info, "lilicorr.layers.$i.attn.in_proj", wide, 3 * wide)?,
+            out: read_mapping(file, info, "$b.attn_output", wide, wide)?,
+            net_norm: llama.blood.weights.norm(file, info, "$b.ffn_norm.weight", wide)?,
+            up: read_mapping(file, info, "$b.ffn_up", wide, net)?,
+            down: read_mapping(file, info, "$b.ffn_down", net, wide)?,
+        })
+    }
+    let f = "blk.${layers + count}"
+    Scorer {
+        wide, top, heads, eps: k.float(file, "vector_eps", 0.0), scale: k.float(file, "logit_scale", 0.0),
+        token: if wide != dim { .Some(read_mapping(file, info, "lilicorr.token_proj", dim, wide)?) } else { .None },
+        pass: read_mapping(file, info, "lilicorr.pass_hidden_proj", dim, wide)?,
+        feature_norm: llama.blood.weights.norm(file, info, "$f.ffn_norm.weight", FEATURES)?,
+        feature_add: llama.blood.weights.norm(file, info, "$f.ffn_norm.bias", FEATURES)?,
+        feature: [read_mapping(file, info, "$f.ffn_up", FEATURES, wide)?, read_mapping(file, info, "$f.ffn_down", wide, wide)?],
+        slot: read_floats(file, info, "lilicorr.slot_embedding.weight", wide, block - 1)?,
+        rank: read_floats(file, info, "lilicorr.rank_embedding.weight", wide, top)?,
+        tilt: read_numbers(file, .Some(llama.blood.weights.cube(file, info, "lilicorr.attention_bias.bias", nodes, nodes, heads)?)),
+        context: read_mapping(file, info, "lilicorr.context_proj", dim, wide)?,
+        layers: own,
+        out_norm: llama.blood.weights.norm(file, info, "lilicorr.output_norm.weight", wide)?,
+        context_norm: llama.blood.weights.norm(file, info, "lilicorr.anchor_norm.weight", wide)?,
+        join: read_mapping(file, info, "lilicorr.factor_input_proj", 3 * wide, wide)?,
+        leaves: read_mapping(file, info, "lilicorr.out_head", wide, factor)?,
+        enters: read_mapping(file, info, "lilicorr.in_head", wide, factor)?,
+        context_leaves: read_mapping(file, info, "lilicorr.anchor_out_head", wide, factor)?,
+    }
+}
+
+/// What is known of each candidate besides its vector.
+const FEATURES: u64 = 5
+
+/// The most guesses of a block.
+fn Flash.most(f: Flash) -> u64 { if f.waits { f.block - 1 } else { f.block } }
+
+/// Caches for `ctx` places.
+fn Flash.caches(f: Flash, ctx: u64) -> Vec<llama.blood.backend.HeadCache> {
+    let cache: Vec<llama.blood.backend.HeadCache> = []
+    let size = ctx * f.build.head_dim
+    let count = match f.layers { .Beams(all) => all.len() * f.build.kv_heads, .Stages(t) => t.layers.len(), .Dense(t) => t.layers.len() }
+    for _i in 0..count { cache.push(llama.blood.backend.HeadCache { keys: zeros(size), values: zeros(size) }) }
+    cache
+}
+
+/// Takes in what the target made of its token at `g.pos`.
+fn Flash.follow(f: Flash, d: Draft, own: [u8], mut g: Guesses, taken: [f32]) -> () needs { llama.blood.backend.ComputeBackend } {
+    let x = rooted(own, f.fuse_norm, times(own, f.fuse, taken, 1, false), d.dim, d.eps)
+    let pos = g.pos
+    match f.layers {
+        .Beams(all) => { for l in 0..all.len() { f.hold(all[l], d, own, mut g, l, x, 1, pos) } },
+        .Stages(t) => { for l in 0..t.layers.len() { t.hold(f, own, mut g, l, x, 1, pos) } },
+        .Dense(t) => { for l in 0..t.layers.len() { t.hold(f, d, own, mut g, l, x, 1, pos) } },
+    }
+    g.state = x
+    g.pos += 1
+}
+
+/// Writes the keys and values for the `n` vectors of `x`, the first of which is at `pos`, to the cache of layer `l`.
+fn Flash.hold(f: Flash, w: Beam, d: Draft, own: [u8], mut g: Guesses, l: u64, x: [f32], n: u64, pos: u64) -> () needs { llama.blood.backend.ComputeBackend } {
+    let b: view Build = f.build
+    let size = b.head_dim
+    let raw = times(own, w.k, x, n, n > 1)
+    let values = if w.v is .Some(v) { times(own, v, x, n, n > 1) } else { evened(raw, size, d.eps) }
+    let keys = rooted(own, w.k_norm, raw, size, d.eps)
+    let each = b.kv_heads * size
+    for i in 0..n {
+        if w.turns { llama.blood.backend.rotate(mut keys.slice_mut(i * each, (i + 1) * each), (pos + i).to_i64(), size, b.rope) }
+        for h in 0..b.kv_heads {
+            let (from, to) = (i * each + h * size, (pos + i) * size)
+            for j in 0..size {
+                g.cache[l * b.kv_heads + h].keys[to + j] = keys[from + j]
+                g.cache[l * b.kv_heads + h].values[to + j] = values[from + j]
+            }
+        }
+    }
+}
+
+/// `rooted` without weights.
+fn evened(x: [f32], len: u64, eps: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(x.len())
+    for i in 0..x.len() / len {
+        let some = x[i * len..(i + 1) * len]
+        let sum: f64 = 0.0
+        for v in some { sum += (v * v).to_f64() }
+        let by = 1.0f32 / std.f32.sqrt((sum / len.to_f64()).to_f32() + eps)
+        for v in some { out.push(v * by) }
+    }
+    out
+}
+
+/// Each vector of `x`, mixed with those before it. `weights` is what `w` made of all of them, and `late` whether this is after a part of a layer.
+fn Flash.mix_places(f: Flash, own: [u8], w: Weave, x: [f32], weights: [f32], dim: u64, late: bool) -> Vec<f32> {
+    let n = x.len() / dim
+    let groups = dim / f.group
+    let side = if late { 1u64 } else { 0 }
+    let base = llama.blood.weights.bytes(own, w.base)
+    let out = zeros(x.len())
+    for i in 0..n {
+        let turn = i * groups * f.taps * 2 + side * groups * f.taps
+        for t in 0..std.num.min(f.taps, n) {
+            for j in 0..dim {
+                let weight = weights[turn + t * groups + j / f.group] + llama.blood.quant.f32_le(base, ((side * f.taps + t) * dim + j) * 4)
+                let term = weight * (if i >= t { x[(i - t) * dim + j] } else { 0.0f32 })
+                out[i * dim + j] = if t == 0 { term } else { out[i * dim + j] + term }
+            }
+        }
+    }
+    out
+}
+
+/// What each of the `n` places from `pos` on sees.
+fn Flash.reach(f: Flash, windowed: bool, pos: u64, n: u64) -> Vec<llama.blood.backend.Reach> {
+    let reach: Vec<llama.blood.backend.Reach> = []
+    for i in 0..n {
+        let own = if f.alike { pos } else { pos + i }
+        let holes: Vec<u64> = []
+        if windowed && own >= f.window { for t in 0..own - f.window + 1 { holes.push(t) } }
+        if f.causal { for t in own + 1..pos + n { holes.push(t) } }
+        reach.push(llama.blood.backend.Reach { cells: pos + n, holes, gaps: [], spot: .None })
+    }
+    reach
+}
+
+/// Runs the vectors of a block, the first of which is at `pos`, through all layers.
+fn Flash.run(f: Flash, beams: [Beam], d: Draft, own: [u8], mut g: Guesses, words: [f32], pos: u64) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
+    let b: view Build = f.build
+    let (dim, size) = (d.dim, b.head_dim)
+    let n = words.len() / dim
+    let (many, inner) = (n > 1, b.heads * size)
+    let x = words.to_vec()
+    for l in 0..beams.len() {
+        let w: view Beam = beams[l]
+        let now = rooted(own, w.norm, x, dim, d.eps)
+        let weights: Vec<f32> = []
+        if w.look_weave is .Some(m) {
+            weights = times(own, m.by, now, n, many)
+            now = f.mix_places(own, m, now, weights, dim, false)
+        }
+        let q = rooted(own, w.q_norm, times(own, w.q, now, n, many), size, d.eps)
+        f.hold(w, d, own, mut g, l, now, n, pos)
+        if w.turns { for i in 0..n { llama.blood.backend.rotate(mut q.slice_mut(i * inner, (i + 1) * inner), (pos + i).to_i64(), size, b.rope) } }
+        let reach = f.reach(w.windowed, pos, n)
+        let found = zeros(n * inner)
+        let held = g.cache[l * b.kv_heads..(l + 1) * b.kv_heads]
+        if many { llama.blood.backend.attend_batch(mut found, q, held, b.shape(), w.sinks, reach) } else { llama.blood.backend.attend(mut found, q, held, b.shape(), w.sinks, reach) }
+        let made = times(own, w.out, found, n, many)
+        if f.found_scale != 0.0 { scale(mut made, f.found_scale) }
+        if w.look_weave is .Some(m) { made = f.mix_places(own, m, made, weights, dim, true) }
+        if w.late_norm is .Some(norm) { made = rooted(own, norm, made, dim, d.eps) }
+        add_to(mut made, x)
+        now = rooted(own, w.net_norm, made, dim, d.eps)
+        if w.net_weave is .Some(m) {
+            weights = times(own, m.by, now, n, many)
+            now = f.mix_places(own, m, now, weights, dim, false)
+        }
+        now = run_net(own, w.net, now, n, many, f.bend, f.table)
+        if w.net_weave is .Some(m) { now = f.mix_places(own, m, now, weights, dim, true) }
+        if w.net_late_norm is .Some(norm) { now = rooted(own, norm, now, dim, d.eps) }
+        add_to(mut now, made)
+        if w.scale is .Some(by) { scale(mut now, by) }
+        x = now
+    }
+    x
+}
+
+/// The logits for each of the `n` states in `normed`.
+fn Flash.judge(f: Flash, d: Draft, own: [u8], target: [u8], normed: [f32], n: u64) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
+    let some = times(d.last.file(own, target), d.last.by, normed, n, n > 1)
+    if f.last_scale != 0.0 { scale(mut some, f.last_scale) }
+    if f.last_cap > 0.0 {
+        scale(mut some, 1.0f32 / f.last_cap)
+        for v in mut some { v = llama.blood.mathf.tanh(v) }
+        scale(mut some, f.last_cap)
+    }
+    named(move some, d, std.f32.NEG_INFINITY)
+}
+
+/// Rows with a number for each token instead of each of the draft's own names, with `rest` for tokens that have none.
+fn named(move some: Vec<f32>, d: Draft, rest: f32) -> Vec<f32> {
+    let each = d.names.len()
+    if each == 0 { return some }
+    let all: Vec<f32> = Vec.filled(some.len() / each * d.vocab, rest)
+    for i in 0..some.len() { all[i / each * d.vocab + d.names[i % each]] = some[i] }
+    all
+}
+
+/// The places of the `count` largest numbers, largest first.
+fn largest(x: [f32], count: u64) -> Vec<u64> {
+    let best: Vec<u64> = []
+    for i in 0..x.len() {
+        if best.len() == count && !(x[i] > x[best[count - 1]]) { continue }
+        if best.len() == count { best.truncate(count - 1) }
+        best.push(i)
+        let at = best.len() - 1
+        while at > 0 && x[i] > x[best[at - 1]] {
+            best[at] = best[at - 1]
+            at -= 1
+        }
+        best[at] = i
+    }
+    best
+}
+
+/// Row `at` of a matrix.
+fn row_of(file: [u8], m: llama.blood.weights.Matrix, at: u64, len: u64) -> Vec<f32> {
+    let x = zeros(len)
+    let from = m.span.offset + at * m.stride
+    llama.blood.quant.decode_row(m.kind, file[from..from + m.stride], mut x)
+    x
+}
+
+/// Guesses `count` tokens after `last`.
+fn Flash.guess(f: Flash, d: Draft, own: [u8], target: [u8], mut g: Guesses, last: u32, count: u64) -> Vec<u32> needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
+    // The scorer reads a whole block.
+    let n = if f.head is .Scorer(_h) { f.block } else if f.waits { count + 1 } else { count }
+    let pos = g.pos
+    if n > g.ctx - pos { fail .ContextFull }
+    let x: Vec<f32> = Vec.with_capacity(n * d.dim)
+    for i in 0..n {
+        let word = if i > 0 && f.layers is .Dense(t) { row_of(own, t.masks, i - 1, d.dim) } else { d.word(own, target, if i == 0 { last } else { f.mask }) }
+        for v in word { x.push(v) }
+    }
+    if f.word_scale != 0.0 { scale(mut x, f.word_scale) }
+    let made = match f.layers { .Beams(all) => f.run(all, d, own, mut g, x, pos), .Stages(t) => t.run(f, own, mut g, x, pos), .Dense(t) => t.run(f, d, own, mut g, x, pos) }
+    let normed = rooted(own, d.last_norm, made, d.dim, d.eps)
+    let logits = f.judge(d, own, target, normed, n)
+    let guesses: Vec<u32> = []
+    match f.head {
+        .Each => {},
+        .Lattice(h) => {
+            g.states = h.pair_up(d, own, logits, normed, last)
+            guesses = walk(g.states, h.top)
+        },
+        .Markov(h) => g.states = h.chain(d, own, mut logits, if f.layers is .Stages(_t) { made } else { normed }, last, if f.waits { 1 } else { 0 }),
+        .Scorer(h) => {
+            g.states = h.score(d, own, target, logits, normed, g.state)
+            guesses = walk(g.states, h.top)
+        },
+    }
+    if guesses.is_empty() { for i in (if f.waits { 1u64 } else { 0 })..n { guesses.push(largest(logits[i * d.vocab..(i + 1) * d.vocab], 1)[0].to_u32()) } }
+    guesses.truncate(count)
+    g.logits = logits
+    guesses
+}
+
+/// Goes from place to place along the best pairs. A row has `top` tokens, and then for each of the place before the scores of all of them.
+fn walk(rows: [f32], top: u64) -> Vec<u32> {
+    let each = top + top * top
+    let guesses: Vec<u32> = []
+    let before: u64 = 0
+    for i in 1..rows.len() / each {
+        let row = rows[i * each..(i + 1) * each]
+        before = largest(row[top + before * top..top + (before + 1) * top], 1)[0]
+        guesses.push(row[before].to_u32())
+    }
+    guesses
+}
+
+/// The rows for `walk`.
+fn Lattice.pair_up(h: Lattice, d: Draft, own: [u8], logits: [f32], normed: [f32], last: u32) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
+    let (n, top) = (logits.len() / d.vocab, h.top)
+    let gate = times(own, h.gate, normed, n, n > 1)
+    let rows = zeros(n * (top + top * top))
+    let before: Vec<u64> = [last.to_u64()]
+    for i in 0..n {
+        let some = logits[i * d.vocab..(i + 1) * d.vocab]
+        let best = largest(some, top)
+        // ggml swaps them, to show that their order means nothing.
+        if top > 1 { let first = best[0]; best[0] = best[1]; best[1] = first }
+        if i > 0 {
+            let row = i * (top + top * top)
+            for a in 0..top { rows[row + a] = best[a].to_f32() }
+            let after: Vec<Vec<f32>> = []
+            for id in best { after.push(row_of(own, h.after, id, h.rank)) }
+            for p in 0..top {
+                // There is just one token before the first guess.
+                let from = row_of(own, h.before, before[if before.len() == 1 { 0 } else { p }], h.rank)
+                for j in 0..h.rank { from[j] *= gate[i * h.rank + j] }
+                for a in 0..top { rows[row + top + p * top + a] = product(after[a], from, top, before.len() > 1) + some[best[a]] }
+            }
+            before = best
+        }
+    }
+    rows
+}
+
+/// Adds to the logits of each place from `first` on, and returns how sure it is of each, if it says so. It judges by `felt`.
+fn Markov.chain(h: Markov, d: Draft, own: [u8], mut logits: [f32], felt: [f32], last: u32, first: u64) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
+    let n = logits.len() / d.vocab
+    let sure: Vec<f32> = []
+    if first == 1 && h.sure.is_some() { sure.push(sigmoid(logits[0])) }
+    let (before, state) = (last.to_u64(), zeros(h.rank))
+    for i in first..n {
+        let word = row_of(own, h.word, before, h.rank)
+        if h.joint is .Some(m) {
+            let all = state.clone()
+            for v in word { all.push(v) }
+            for v in felt[i * d.dim..(i + 1) * d.dim] { all.push(v) }
+            let made = m.map(own, all, 1, false)
+            for r in 0..h.rank {
+                let new = llama.blood.mathf.tanh(made[h.rank + r])
+                state[r] = new + sigmoid(made[r]) * (state[r] - new)
+                word[r] = llama.blood.mathf.tanh(made[2 * h.rank + r])
+            }
+        }
+        add_to(mut logits[i * d.vocab..(i + 1) * d.vocab], named(move times(own, h.bias, word, 1, false), d, 0.0))
+        if h.sure is .Some(by) {
+            let both = felt[i * d.dim..(i + 1) * d.dim].to_vec()
+            for v in word { both.push(v) }
+            let score = times(own, by, both, 1, false)
+            add_bias(mut score, own, h.sure_add)
+            sure.push(sigmoid(score[0]))
+        }
+        // Of equal ones ggml takes the last.
+        before = 0
+        for t in 1..d.vocab { if logits[i * d.vocab + t] >= logits[i * d.vocab + before] { before = t } }
+    }
+    sure
+}
+
+fn sigmoid(x: f32) -> f32 { 1.0f32 / (1.0f32 + llama.blood.mathf.libm_exp(0.0f32 - x)) }
+
+fn silu_all(mut x: Vec<f32>, wide: u64) {
+    let ones: Vec<f32> = Vec.filled(wide, 1.0f32)
+    for i in 0..x.len() / wide { llama.blood.backend.gate_silu(mut x.slice_mut(i * wide, (i + 1) * wide), ones) }
+}
+
+fn all_units(x: [f32], len: u64, least: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(x.len())
+    for i in 0..x.len() / len { for v in unit(x[i * len..(i + 1) * len], least) { out.push(v) } }
+    out
+}
+
+/// The rows for `walk`. `state` is what `Flash.follow` made of the target's last token.
+fn Scorer.score(h: Scorer, d: Draft, own: [u8], target: [u8], logits: [f32], normed: [f32], state: [f32]) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
+    let (n, top, wide) = (logits.len() / d.vocab, h.top, h.wide)
+    let slots = n - 1
+    let nodes = slots * top
+    let (names, features, words): (Vec<u64>, Vec<f32>, Vec<f32>) = ([], [], [])
+    for s in 0..slots {
+        let odds = logits[(s + 1) * d.vocab..(s + 2) * d.vocab].to_vec()
+        let best = largest(odds, top)
+        llama.blood.backend.softmax(mut odds, false)
+        let first = llama.blood.mathf.log(odds[best[0]])
+        for a in 0..top {
+            let sure = llama.blood.mathf.log(odds[best[a]])
+            let some = [sure, odds[best[a]], sure - first, a.to_f32() * (if top == 1 { 0.0f32 } else { 1.0f32 / (top - 1).to_f32() }), if a == 0 { 1.0f32 } else { 0.0f32 }].to_vec()
+            llama.blood.backend.center(mut some, 0.00001)
+            weigh_all(mut some, own, .Some(Norm { weights: .Some(h.feature_norm), bias: .None, centers: false, eps: 0.0 }), FEATURES, false)
+            add_bias(mut some, own, .Some(h.feature_add))
+            for v in some { features.push(v) }
+            names.push(best[a])
+            for v in d.word(own, target, best[a].to_u32()) { words.push(v) }
+        }
+    }
+    let x = if h.token is .Some(m) { m.map(own, words, nodes, nodes > 1) } else { words }
+    let pass = h.pass.map(own, normed[d.dim..], slots, slots > 1)
+    let known = h.feature[0].map(own, features, nodes, nodes > 1)
+    silu_all(mut known, wide)
+    known = h.feature[1].map(own, known, nodes, nodes > 1)
+    for i in 0..nodes { for j in 0..wide {
+        let at = i * wide + j
+        x[at] = x[at] + pass[i / top * wide + j] + known[at] + (h.slot[i / top * wide + j] + h.rank[i % top * wide + j])
+    } }
+    for w in h.layers {
+        let made = w.out.map(own, h.look(w, d, own, x, nodes), nodes, nodes > 1)
+        add_to(mut x, made)
+        made = w.up.map(own, rooted(own, w.net_norm, x, wide, d.eps), nodes, nodes > 1)
+        let hidden = made.len() / nodes
+        silu_all(mut made, hidden)
+        add_to(mut x, w.down.map(own, made, nodes, nodes > 1))
+    }
+    x = rooted(own, h.out_norm, x, wide, d.eps)
+    let context = rooted(own, h.context_norm, h.context.map(own, state, 1, false), wide, d.eps)
+    let both: Vec<f32> = Vec.with_capacity(3 * x.len())
+    for i in 0..nodes {
+        let one = x[i * wide..(i + 1) * wide]
+        for v in one { both.push(v) }
+        for v in context { both.push(v) }
+        for j in 0..wide { both.push(one[j] * context[j]) }
+    }
+    let joined = h.join.map(own, both, nodes, nodes > 1)
+    silu_all(mut joined, wide)
+    let leaves = h.leaves.map(own, joined, nodes, nodes > 1)
+    let len = leaves.len() / nodes
+    leaves = all_units(leaves, len, h.eps)
+    let enters = all_units(h.enters.map(own, joined, nodes, nodes > 1), len, h.eps)
+    let start = all_units(h.context_leaves.map(own, context, 1, false), len, h.eps)
+    let each = top + top * top
+    let rows = zeros(n * each)
+    for s in 0..slots { for a in 0..top {
+        let at = s * top + a
+        let to = enters[at * len..(at + 1) * len]
+        rows[(s + 1) * each + a] = names[at].to_f32()
+        if s == 0 { rows[each + top + a] = product(to, start, top, false) * h.scale }
+        else { for p in 0..top {
+            let from = (s - 1) * top + p
+            rows[(s + 1) * each + top + p * top + a] = product(to, leaves[from * len..(from + 1) * len], top, top > 1) * h.scale
+        } }
+    } }
+    rows
+}
+
+/// What each vector finds in all of them.
+fn Scorer.look(h: Scorer, w: ScorerLayer, d: Draft, own: [u8], x: [f32], nodes: u64) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
+    let (wide, size) = (h.wide, h.wide / h.heads)
+    let all = w.looks.map(own, rooted(own, w.norm, x, wide, d.eps), nodes, nodes > 1)
+    let by = 1.0f32 / std.f32.sqrt(size.to_f32())
+    let found = zeros(nodes * wide)
+    for a in 0..h.heads { for i in 0..nodes {
+        let q = all[i * 3 * wide + a * size..i * 3 * wide + (a + 1) * size]
+        let scores = zeros(nodes)
+        for t in 0..nodes {
+            let from = t * 3 * wide + wide + a * size
+            scores[t] = product(q, all[from..from + size], nodes, nodes > 1) * by + h.tilt[(a * nodes + i) * nodes + t]
+        }
+        llama.blood.backend.softmax(mut scores, false)
+        for t in 0..nodes {
+            let from = t * 3 * wide + 2 * wide + a * size
+            for j in 0..size { found[i * wide + a * size + j] = std.f32.fma(all[from + j], scores[t], found[i * wide + a * size + j]) }
+        }
+    } }
+    found
+}
