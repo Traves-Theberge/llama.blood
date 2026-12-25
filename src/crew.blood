@@ -21,6 +21,9 @@ const MIN_ATTENTION: u64 = 8192
 /// Chunks per thread. More than one, because some CPUs mix fast and slow cores.
 const CHUNKS_PER_THREAD: u64 = 4
 
+/// Fewest elements per chunk if there is one for every thread, because taking a chunk takes time too.
+const MIN_CHUNK: u64 = 32768
+
 /// How long a helper watches for work before it sleeps.
 const WATCH_NS: u64 = 500000
 
@@ -46,6 +49,9 @@ struct Part {
     first: u64,
     reach: llama.blood.backend.Reach,
 }
+
+/// What the thread that calls the crew works with, and which vectors those are.
+struct Own { scratch: Vec<llama.blood.quant.Activations>, held: u64 }
 
 /// The bits of an F32 that several threads can reach.
 struct Cell { bits: std.sync.Atomic<u32> }
@@ -77,6 +83,10 @@ pub struct Crew {
     x_len: std.sync.Atomic<u64>,
     /// How many vectors there are. The results of the first come first, then those of the second and so on.
     count: std.sync.Atomic<u64>,
+    /// The number of the vectors in `x`. They keep it while matrices of the same format follow each other with the same vectors,
+    /// such as those of the queries, keys and values, so that no thread rounds them again.
+    vectors: std.sync.Atomic<u64>,
+    own: std.sync.Mutex<Own>,
     /// The vectors and the results.
     x: Vec<Cell>,
     out: Vec<Cell>,
@@ -106,7 +116,7 @@ pub fn Crew.new(size: u64) -> Crew {
         kind: std.sync.Atomic.new(0u32), interleaved: std.sync.Atomic.new(false),
         sizes: [std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)], second: std.sync.Atomic.new(false), offset: std.sync.Atomic.new(0u64),
         row_bytes: std.sync.Atomic.new(0u64), rows: std.sync.Atomic.new(0u64), chunk_rows: std.sync.Atomic.new(0u64),
-        x_len: std.sync.Atomic.new(0u64), count: std.sync.Atomic.new(1u64), x: cells(MAX_X), out: cells(MAX_OUT), parts: move parts,
+        x_len: std.sync.Atomic.new(0u64), count: std.sync.Atomic.new(1u64), vectors: std.sync.Atomic.new(0u64), own: std.sync.Mutex.new(Own { scratch: [], held: 0 }), x: cells(MAX_X), out: cells(MAX_OUT), parts: move parts,
         stopping: std.sync.Atomic.new(false), asleep: std.sync.Atomic.new(0u64), bell: std.sync.Channel.new(256),
     }
 }
@@ -121,8 +131,9 @@ pub fn threads(asked: u64, cpus: u64) -> u64 {
 }
 
 pub fn Crew.release(move c: Crew) {
-    let Crew { bell, parts, .. } = move c
+    let Crew { bell, parts, own, .. } = move c
     bell.release()
+    let _ = std.sync.Mutex.into_inner(move own)
     parts.drain_with { move p => let _ = std.sync.Mutex.into_inner(move p) }
 }
 
@@ -183,8 +194,8 @@ fn Crew.sleep(c: Crew) {
     let _ = c.asleep.fetch_sub(1, .SeqCst)
 }
 
-/// Takes chunks of the current job until none are left. `scratch` holds the rounded vectors of job
-/// `last`. Returns the job it holds afterwards.
+/// Takes chunks of the current job until none are left. `scratch` holds the rounded vectors
+/// number `last`. Returns the number of those it holds afterwards.
 fn Crew.do_chunks(c: Crew, file: [u8], other: [u8], mut scratch: Vec<llama.blood.quant.Activations>, last: u64) -> u64 {
     let held = last
     let results: Vec<f32> = []
@@ -203,13 +214,13 @@ fn Crew.do_chunks(c: Crew, file: [u8], other: [u8], mut scratch: Vec<llama.blood
             let _ = c.finished.value.fetch_add(1, .Release)
             continue
         }
-        let job = seen >> CHUNK_BITS
+        let vectors = c.vectors.load(.Relaxed)
         let count = c.count.load(.Relaxed)
-        if job != held {
+        if vectors != held {
             let x: Vec<f32> = Vec.with_capacity(c.x_len.load(.Relaxed))
             for i in 0..c.x_len.load(.Relaxed) { x.push(c.x[i].get()) }
             llama.blood.backend.prepare(mut scratch, kind, x, count)
-            held = job
+            held = vectors
         }
         let interleaved = c.interleaved.load(.Relaxed)
         let from: view [u8] = if c.second.load(.Relaxed) { other } else { file }
@@ -267,11 +278,19 @@ pub fn Crew.multiply(
         return
     }
     defer c.taken.store(false, .Release)
-    llama.blood.backend.prepare(mut scratch, m.kind, x, count)
-    for i in 0..x.len() { c.x[i].set(x[i]) }
-    c.x_len.store(x.len(), .Relaxed)
-    c.count.store(count, .Relaxed)
-    c.kind.store(m.kind, .Relaxed)
+    let same = c.kind.load(.Relaxed) == m.kind && c.count.load(.Relaxed) == count && c.x_len.load(.Relaxed) == x.len()
+    let i: u64 = 0
+    while same && i < x.len() {
+        same = c.x[i].get().to_bits() == x[i].to_bits()
+        i += 1
+    }
+    if !same {
+        for i in 0..x.len() { c.x[i].set(x[i]) }
+        c.x_len.store(x.len(), .Relaxed)
+        c.count.store(count, .Relaxed)
+        c.kind.store(m.kind, .Relaxed)
+        let _ = c.vectors.fetch_add(1, .Relaxed)
+    }
     c.interleaved.store(m.interleaved, .Relaxed)
     c.second.store(second == .Some(true), .Relaxed)
     let row_bytes = m.span.len / rows
@@ -279,7 +298,7 @@ pub fn Crew.multiply(
     let start: u64 = 0
     while start < rows {
         let some = std.num.min(rows - start, MAX_OUT / count)
-        c.run(file, mut scratch, m.span.offset + start * row_bytes, some, count)
+        c.run(file, m.span.offset + start * row_bytes, some, count)
         for k in 0..count { for r in 0..some { out[k * rows + start + r] = c.out[k * some + r].get() } }
         start += some
     }
@@ -317,8 +336,7 @@ fn Crew.attend(
         }
     }
     c.kind.store(ATTENTION, .Relaxed)
-    let scratch: Vec<llama.blood.quant.Activations> = []
-    c.start(file, mut scratch, count)
+    c.start(file, count)
     for h in 0..count {
         c.parts[h].with { mut p =>
             std.mem.swap(mut p.cache, mut cache[h])
@@ -344,8 +362,9 @@ fn Crew.attend_group(
 }
 
 /// Runs one job, whose vectors and format are already set, and waits for it.
-fn Crew.run(c: Crew, file: [u8], mut scratch: Vec<llama.blood.quant.Activations>, offset: u64, rows: u64, count: u64) {
-    let chunks = std.num.min(c.size * CHUNKS_PER_THREAD, rows)
+fn Crew.run(c: Crew, file: [u8], offset: u64, rows: u64, count: u64) {
+    let worth = rows * c.x_len.load(.Relaxed) / MIN_CHUNK
+    let chunks = std.num.min(std.num.clamp(worth, c.size, c.size * CHUNKS_PER_THREAD), rows)
     let chunk_rows = (rows + chunks - 1) / chunks
     // Some kernels for batches take several rows at once.
     if count > 1 { chunk_rows = (chunk_rows + llama.blood.quant.THREE - 1) / llama.blood.quant.THREE * llama.blood.quant.THREE }
@@ -353,17 +372,17 @@ fn Crew.run(c: Crew, file: [u8], mut scratch: Vec<llama.blood.quant.Activations>
     c.offset.store(offset, .Relaxed)
     c.rows.store(rows, .Relaxed)
     c.chunk_rows.store(chunk_rows, .Relaxed)
-    c.start(file, mut scratch, used)
+    c.start(file, used)
 }
 
 /// Shares out the chunks of a job that is otherwise ready, and waits for them.
-fn Crew.start(c: Crew, file: [u8], mut scratch: Vec<llama.blood.quant.Activations>, used: u64) {
+fn Crew.start(c: Crew, file: [u8], used: u64) {
     c.finished.value.store(0, .Relaxed)
     let job = (c.work.value.load(.Relaxed) >> CHUNK_BITS) + 1
     c.work.value.store(job << CHUNK_BITS | used, .SeqCst)
     let asleep = c.asleep.load(.SeqCst)
     for _i in 0..asleep { let _ = c.bell.try_send(()) }
-    let _held = c.do_chunks(file, file, mut scratch, job)
+    c.own.with { mut o => o.held = c.do_chunks(file, file, mut o.scratch, o.held) }
     while c.finished.value.load(.Acquire) != used {}
 }
 

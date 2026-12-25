@@ -13,6 +13,7 @@ What changed in `llama.blood`, newest first. There are no numbered releases yet,
 ### Changed
 
 - Prompts of 5 to about 200 tokens are read faster on several threads, with the same bits: up to 2.3 times as fast on 8. Batches of up to 32 tokens used only one thread before.
+- Small models generate text faster on several threads, with the same bits: stories15M Q8_0 1.16 times as fast on 8, larger models about 1.03 to 1.05.
 
 ## 2026-12-24
 
