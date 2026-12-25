@@ -105,6 +105,9 @@ pub struct Carried {
     state: Vec<f32>,
     /// Both of them after each token of the last batch, if it had room for that. See `Session.take_back`.
     log: Vec<f32>,
+    /// If `recent` has a row of so many numbers for each of the last tokens, which takes the place of the oldest one, `log` has the row that
+    /// was there before, and then `state`. Otherwise 0.
+    row: u64,
 }
 
 fn Carried.clear(mut c: Carried) {
@@ -112,15 +115,25 @@ fn Carried.clear(mut c: Carried) {
     for v in mut c.state { v = 0.0 }
 }
 
-fn Carried.without_log(c: Carried) -> Carried { Carried { recent: c.recent.clone(), state: c.state.clone(), log: [] } }
+fn Carried.without_log(c: Carried) -> Carried { Carried { recent: c.recent.clone(), state: c.state.clone(), log: [], row: c.row } }
 
 /// Makes room to note what a batch of `n` tokens leaves after each.
-fn Carried.open_log(mut c: Carried, n: u64) { resize(mut c.log, n * c.values()) }
+fn Carried.open_log(mut c: Carried, n: u64) { resize(mut c.log, n * c.noted()) }
+
+/// How many numbers `log` has for each token.
+fn Carried.noted(c: Carried) -> u64 { if c.row != 0 { c.row + c.state.len() } else { c.values() } }
+
+/// Notes row `at` of `recent` before token `i` takes its place.
+fn Carried.note_row(mut c: Carried, i: u64, at: u64) {
+    if c.log.is_empty() { return }
+    let to = i * c.noted()
+    for j in 0..c.row { c.log[to + j] = c.recent[at * c.row + j] }
+}
 
 /// Notes numbers `from..to` of the state as they are after token `i` of the batch.
 fn Carried.note(mut c: Carried, i: u64, from: u64, to: u64) {
     if c.log.is_empty() { return }
-    let at = i * c.values() + c.recent.len()
+    let at = i * c.noted() + (if c.row != 0 { c.row } else { c.recent.len() })
     for j in from..to { c.log[at + j] = c.state[j] }
 }
 
@@ -131,8 +144,19 @@ fn Carried.note_recent(mut c: Carried, i: u64, recent: [f32]) {
     for j in 0..recent.len() { c.log[at + j] = recent[j] }
 }
 
-/// Goes back to what was noted after token `i`.
-fn Carried.go_back(mut c: Carried, i: u64) {
+/// Goes back to what was noted after token `i` of the batch. `pos` tokens were read until its end.
+fn Carried.go_back(mut c: Carried, i: u64, pos: u64) {
+    if c.row != 0 {
+        let (each, room) = (c.noted(), c.recent.len() / c.row)
+        let n = c.log.len() / each
+        for back in 0..n - 1 - i {
+            let to = (pos - 1 - back) % room * c.row
+            let from = (n - 1 - back) * each
+            for j in 0..c.row { c.recent[to + j] = c.log[from + j] }
+        }
+        for j in 0..c.state.len() { c.state[j] = c.log[i * each + c.row + j] }
+        return
+    }
     let (at, before) = (i * c.values(), c.recent.len())
     for j in 0..before { c.recent[j] = c.log[at + j] }
     for j in 0..c.state.len() { c.state[j] = c.log[at + before + j] }

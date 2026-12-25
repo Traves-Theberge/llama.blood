@@ -208,6 +208,9 @@ pub fn Press.carried(p: Press, l: u64, head: u64) -> (u64, u64) {
     (if p.overlaps(l) { 2 * r * 4 * (head + p.index.size) } else { r * 2 * head }, last)
 }
 
+/// How many of those values each token has, or 0.
+fn Press.row(p: Press, l: u64, head: u64) -> u64 { if !p.packs(l) { 0 } else if p.overlaps(l) { 4 * (head + p.index.size) } else { 2 * head } }
+
 /// What mixes streams: a matrix, a number to multiply each kind of result by, and what to add.
 struct Streams { mix: llama.blood.weights.Matrix, scales: Vec<f32>, base: Vec<f32> }
 
@@ -286,8 +289,9 @@ fn read_table(file: [u8], info: gguf.Info, name: str, used: u64, vocab: u64, exp
     table
 }
 
-fn read_tight(file: [u8], info: gguf.Info, c: Config, p: Press, l: u64) -> Tight fails { ModelError } {
-    let (b, dim, size, r) = ("blk.$l", c.dim, c.sizes[l], p.ratios[l])
+/// Layer `l`, which is in block `at` of the file.
+fn read_tight(file: [u8], info: gguf.Info, c: Config, p: Press, l: u64, at: u64) -> Tight fails { ModelError } {
+    let (b, dim, size, r) = ("blk.$at", c.dim, c.sizes[l], p.ratios[l])
     let (head, inner) = (size.head_dim, size.heads * size.head_dim)
     let (parts, own) = ((2 + STREAMS) * STREAMS, p.index.heads * p.index.size)
     let (pack, index_pack): (Option<Presser>, Option<Presser>) = (.None, .None)
@@ -352,7 +356,7 @@ fn read_tight(file: [u8], info: gguf.Info, c: Config, p: Press, l: u64) -> Tight
 
 fn read_pressed(file: [u8], info: gguf.Info, c: Config, p: Press) -> Pressed fails { ModelError } {
     let layers: Vec<Tight> = []
-    for l in 0..p.ratios.len() { layers.push(read_tight(file, info, c, p, l)?) }
+    for l in 0..p.ratios.len() { layers.push(read_tight(file, info, c, p, l, l)?) }
     let grams: Option<llama.blood.weights.Matrix> = .None
     if p.newer is .Some(n) && n.grams is .Some(g) {
         let .Some(t) = gguf.find_tensor(file, info, "per_layer_token_embd.weight") else { fail .MissingTensor }
@@ -633,6 +637,7 @@ fn Tight.look(
         if r != 0 && !said.is_empty() {
             let room = s.carried[l].recent.len() / each
             let to = pos % room * each
+            s.carried[l].note_row(i, pos % room)
             for part in 0..said.len() {
                 for d in 0..sizes[part] { s.carried[l].recent[to + d] = said[part][i * sizes[part] + d] }
                 to += sizes[part]
@@ -792,11 +797,12 @@ fn Tight.recall_tokens(w: Tight, file: [u8], mut x: Vec<f32>, table: llama.blood
     }
 }
 
-/// Runs every layer over the vectors of a batch, and leaves what the last norm reads. `tokens` is empty if they aren't of tokens.
-fn Pressed.write(w: Pressed, file: [u8], mut x: Vec<f32>, tokens: [u32], mut s: Session, sight: Sight, start: u64, p: Press, c: Config) needs { llama.blood.backend.ComputeBackend } {
-    let (dim, n) = (c.dim, x.len() / c.dim)
-    let all: Vec<f32> = Vec.with_capacity(x.len() * STREAMS)
-    for i in 0..n { for _a in 0..STREAMS { for v in x[i * dim..(i + 1) * dim] { all.push(v) } } }
+/// Runs every layer over the vectors of a batch, and leaves what the last norm reads. `tokens` is empty if they aren't of tokens. Returns the streams, which `x` may
+/// have already: see `Config.reads_streams`.
+fn Pressed.write(w: Pressed, file: [u8], mut x: Vec<f32>, tokens: [u32], mut s: Session, sight: Sight, start: u64, p: Press, c: Config) -> Vec<f32> needs { llama.blood.backend.ComputeBackend } {
+    let (dim, n) = (c.dim, sight.places.len())
+    let all: Vec<f32> = Vec.with_capacity(n * dim * STREAMS)
+    if c.reads_streams { for v in x { all.push(v) } } else { for i in 0..n { for _a in 0..STREAMS { for v in x[i * dim..(i + 1) * dim] { all.push(v) } } } }
     let lines: Vec<Vec<Option<u64>>> = []
     if p.newer is .Some(newer) && newer.grams is .Some(g) {
         // A token is kept as its number plus 1, and anything else as 0.
@@ -807,7 +813,10 @@ fn Pressed.write(w: Pressed, file: [u8], mut x: Vec<f32>, tokens: [u32], mut s: 
             for v in line[line.len() - g.longest..] { last.push(if v == 0.0 { .None } else { .Some(v.to_u64() - 1) }) }
             lines.push(last)
         }
-        for i in 0..g.longest - 1 { s.carried[0].state[i] = line[line.len() + 1 - g.longest + i] }
+        for i in 0..n {
+            for j in 0..g.longest - 1 { s.carried[0].state[j] = line[i + 1 + j] }
+            s.carried[0].note(i, 0, g.longest - 1)
+        }
     }
     let finds = Finds { picks: Vec.filled(n, []), blocks: Vec.filled(n, .None) }
     // 4.1 reads streams as the part before said.
@@ -829,4 +838,5 @@ fn Pressed.write(w: Pressed, file: [u8], mut x: Vec<f32>, tokens: [u32], mut s: 
     }
     // llama.cpp does this one in separate steps.
     x = collect_apart(all, if w.head is .Some(last) { last.weigh(file, all, n, false, p, c).read } else { before }, dim)
+    all
 }

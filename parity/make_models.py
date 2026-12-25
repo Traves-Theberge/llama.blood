@@ -601,6 +601,9 @@ MODELS: dict[str, dict] = {
     "qwen35moe-ahead": {"arch": "qwen35moe", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "experts": (8, 3), "shared": 48, "deltas": (4, 16, 8, 8), "layers": 4,
                         "extra": 1, "own_ends": True, "lists": {"rope.dimension_sections": [3, 2, 2, 0]},
                         "ints": {"expert_feed_forward_length": 40, "expert_shared_feed_forward_length": 48, "full_attention_interval": 2}},
+    "deepseek4-ahead": pressed(layers=4, press=(20, 2, 6, 3, 64, [4, 0, 128, 4]), extra=1),
+    "qwen4exp-ahead": {**QWEN4, "layers": 4, "compress": [0, 4, 0, 4], "compress_ahead": 4, "hashes": (2, 3, 2, 3), "own_output": True, "extra": 1,
+                       "lists": {**QWEN4["lists"], "attention.recurrent_layers": [True, False, True, False, False]}},
     "bailingmoe3-ahead": {"arch": "bailingmoe3", "kv": 1, "head_dim": 24, "turned": 8, "absorbed": True, "experts": (8, 3), "lead": 1, "leaning": ".bias", "squeeze": (28, 32, 16), "kda": (4, 16),
                           "shared": 56, "doors": "heads", "sizes": [(4, 0, 80), (4, 1, 80), (4, 0, 80), (4, 1, 80)], "extra": 1,
                           "floats": {"expert_weights_scale": 2.5, "kda.gate_lower_bound": -8.0}, "bools": {"expert_weights_norm": True},
@@ -1050,7 +1053,7 @@ def add_last_words(m: dict, w: GGUFWriter, words: int, tensor, plain, rng) -> No
     w.add_uint32(f"{arch}.hyper_connection.low_rank", low)
     every = m["compress"]
     if isinstance(every, list):
-        w.add_array(f"{arch}.attention.compress_ratios", every + [0] * m.get("extra", 0))
+        w.add_array(f"{arch}.attention.compress_ratios", every + [m.get("compress_ahead", 0)] * m.get("extra", 0))
     else:
         w.add_uint32(f"{arch}.attention.compress_ratios", every)
     add_low(m, "output_hc", False, tensor, plain, rng)
@@ -1166,7 +1169,7 @@ def add_press(m: dict, i: int, b: str, words: int, tensor, norm, plain, rng) -> 
     """A layer of a DeepSeek 4 or 4.1."""
     dim, heads, hd, hidden, shared = m["dim"], m["heads"], m["head_dim"], m["ints"]["expert_feed_forward_length"], m["shared"]
     rank, groups, short, count, size, ratios = m["press"]
-    (experts, used), s, ratio = m["experts"], dim**-0.5, ratios[i]
+    (experts, used), s, ratio = m["experts"], dim**-0.5, (ratios + [0])[i]
     newer = m.get("newer")
     for key, length in {"attn_norm": dim, "ffn_norm": dim, "attn_q_a_norm": rank, "attn_kv_a_norm": hd}.items():
         norm(f"{b}{key}", length)
@@ -1580,6 +1583,10 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             continue
         if "press" in m:
             add_press(m, i, b, words, tensor, norm, lambda key, values, kind=np.float32: w.add_tensor(key, values.astype(kind)), rng)
+            if i >= m["layers"]:
+                tensor(f"{b}nextn.eh_proj.weight", m["dim"], 2 * m["dim"])
+                for key in ("enorm", "hnorm"):
+                    norm(f"{b}nextn.{key}", m["dim"])
             continue
         if m.get("echo"):
             add_echo(m, i, b, tensor, norm, lambda key, values: w.add_tensor(key, values.astype(np.float32)), rng)

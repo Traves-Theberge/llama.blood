@@ -8,8 +8,8 @@ What changed in `llama.blood`, newest first. There are no numbered releases yet,
 
 - The last 3 architectures, so all 178 of llama.cpp's run: `eagle3`, `gemma4-assistant` and `dflash`, with DFlash 2, DSpark and LiliCorr. They are draft models, which guess the next tokens for another model.
 - Speculative decoding: `--spec-type ngram-simple` and `--model-draft` guess several tokens at once, in the command line and the server. The text stays the same. The second model can also be an EAGLE-3, Gemma 4 Assistant or DFlash model made for the main one. The server reports guesses in `timings`, `/slots` and `/metrics`, like `llama-server`. `--spec-draft-n-max`, llama.cpp's name, replaces `--draft-max`, which was there for a few hours.
-- `--spec-type draft-mtp`: models of 14 architectures guess the next tokens with their own last layers (multi-token prediction), in the command line and the server. The guesses are llama.cpp's, bit for bit, and the text stays the same.
-- Models with recurrent layers, such as Mamba, RWKV and Qwen3.5, can guess ahead too.
+- `--spec-type draft-mtp`: models of 18 architectures, all that llama.cpp can do it for, guess the next tokens with their own last layers (multi-token prediction), in the command line and the server. The guesses are llama.cpp's, bit for bit, and the text stays the same.
+- Models with recurrent layers, such as Mamba, RWKV and Qwen3.5, and DeepSeek 4 can guess ahead too.
 - `draft-suite` in the parity harness, which compares the guesses of draft models with llama.cpp's, also for models that guess for themselves.
 
 ### Changed

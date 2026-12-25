@@ -112,8 +112,8 @@ test "fuzz: damaged drafts" {
 test "fuzz: models that guess for themselves" {
     provide { std.sys.Host, llama.blood.backend.SingleThread } {
         let wanted: Vec<str> = []
-        // The random files never have a whole last layer for the other two, so those are only refused here.
-        for arch in llama.blood.fuzz_files.GUESSES { if arch != "mimo2" && arch != "nemotron_h_moe" { wanted.push("$arch: ok") } }
+        // The random files never have a whole last layer for the first two, so those are only refused here, and hardly ever for the third.
+        for arch in llama.blood.fuzz_files.GUESSES { if arch != "mimo2" && arch != "nemotron_h_moe" && arch != "bailingmoe3" { wanted.push("$arch: ok") } }
         fuzz("own layers", [0], false, true, wanted)?
         fuzz("own layers with mistakes", [100, 30, 10], false, true, [])?
         fuzz("damaged own layers", [0], true, true, [])?

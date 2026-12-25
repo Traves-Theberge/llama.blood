@@ -2412,7 +2412,7 @@ class Drafter:
         if self.own:
             import numpy as np  # type: ignore
 
-            self.state = np.zeros(self.dim, dtype=np.float32)
+            self.state = np.zeros(self.lc.llama_model_n_embd_out(self.model), dtype=np.float32)
         memory = self.lc.llama_get_memory(self.ctx)
         # The assistant's memory is the target's.
         if memory and self.arch != "gemma4-assistant":
@@ -2464,7 +2464,8 @@ class Drafter:
         import numpy as np  # type: ignore
 
         lc = self.lc
-        parts = [self.copy(lc.llama_get_embeddings_nextn(self.target.ctx) if layer == self.layers else lc.llama_get_embeddings_layer_inp(self.target.ctx, layer), self.wide)
+        parts = [self.copy(lc.llama_get_embeddings_nextn(self.target.ctx), lc.llama_model_n_embd_out(self.target.model)) if layer == self.layers
+                 else self.copy(lc.llama_get_embeddings_layer_inp(self.target.ctx, layer), self.wide)
                  for layer in (self.reads or [self.layers])]
         return np.concatenate(parts)
 

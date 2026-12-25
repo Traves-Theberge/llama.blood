@@ -81,9 +81,20 @@ fn Draft.streams(mut d: Draft, mut t: std.Tape, a: str, vocab: u64) {
     let blocky = t.pick(4) == 3
     let kinds: Vec<u32> = if blocky { [llama.blood.quant.F32, llama.blood.quant.Q8_0, llama.blood.quant.Q4_0] } else { [llama.blood.quant.F32, llama.blood.quant.F16] }
     let b = d.basis(mut t, a, vocab, blocky, kinds)
-    if a == "qwen4exp" { d.qwen4(mut t, a, b, blocky, kinds) }
+    let ahead = a != "hy_v4" && a != "deepseek41" && t.pick(3) == 0
+    if ahead { d.ahead(mut t, a, b, kinds) }
+    if a == "qwen4exp" { d.qwen4(mut t, a, b, blocky, ahead, kinds) }
     else if a.starts_with("deepseek") { d.pressed(mut t, a, b, vocab, kinds) }
     else { d.mixed(mut t, a, b, blocky, kinds) }
+}
+
+/// Makes the last layer one that guesses the model's next tokens, or one that isn't used.
+fn Draft.ahead(mut d: Draft, mut t: std.Tape, a: str, b: Basis, kinds: [u32]) {
+    d.set_word(mut t, "$a.nextn_predict_layers", 1)
+    let n = "blk.${b.layers - 1}.nextn"
+    d.norm(mut t, "$n.enorm", b.dim, false)
+    if a != "qwen4exp" { for name in ["hnorm", "shared_head_norm"] { d.norm(mut t, "$n.$name", b.dim, false) } }
+    d.weights(mut t, "$n.eh_proj.weight", 2 * b.dim, b.dim, kinds)
 }
 
 /// Hunyuan 4, Xing 4 and GLM 5 Next.
@@ -200,7 +211,7 @@ fn Draft.low(mut d: Draft, mut t: std.Tape, name: str, sizes: (u64, u64, u64), w
     if writes { d.weights(mut t, "${name}_inject.weight", count * dim, count, kinds) }
 }
 
-fn Draft.qwen4(mut d: Draft, mut t: std.Tape, a: str, b: Basis, blocky: bool, kinds: [u32]) {
+fn Draft.qwen4(mut d: Draft, mut t: std.Tape, a: str, b: Basis, blocky: bool, ahead: bool, kinds: [u32]) {
     let plain: Vec<u32> = [llama.blood.quant.F32, llama.blood.quant.F16]
     let (dim, count, low) = (b.dim, 2 + t.pick(3), if blocky { 32u64 } else { 1 + t.pick(9) })
     let sizes = (dim, count, low)
@@ -226,6 +237,11 @@ fn Draft.qwen4(mut d: Draft, mut t: std.Tape, a: str, b: Basis, blocky: bool, ki
     d.set_words(mut t, "$a.attention.recurrent_layers", INT32, states)
     if t.pick(3) != 0 { d.set_words(mut t, "$a.attention.compress_ratios", UINT32, ratios) }
     d.low(mut t, "output_hc", sizes, false, kinds)
+    if ahead {
+        let n = "blk.${b.layers - 1}.nextn"
+        d.tensor(mut t, "$n.hnorm.weight", dim, count, llama.blood.quant.F32)
+        d.low(mut t, "$n.hc_head", sizes, false, kinds)
+    }
     let recalls = t.pick(3) != 0
     if recalls {
         // Together they have to make up a vector.

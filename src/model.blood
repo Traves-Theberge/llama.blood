@@ -887,8 +887,14 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
     if c.carries() {
         for s in c.sizes {
             let (recent, state) = c.carried(s)
-            carried.push(Carried { recent: zeros(recent), state: zeros(state), log: [] })
+            carried.push(Carried { recent: zeros(recent), state: zeros(state), log: [], row: c.carried_row(s) })
         }
+    }
+    // A layer that guesses for DeepSeek 4 keeps nothing there.
+    if c.press.is_some() {
+        let all: u64 = 0
+        for k in carried { all += k.values() }
+        if all == 0 { carried.clear() }
     }
     Session {
         pos: 0,
@@ -934,7 +940,7 @@ pub fn Session.truncate(mut s: Session, len: u64) {
 }
 
 /// Whether tokens that were read can be taken back.
-pub fn Config.guesses(c: Config) -> bool { c.inkling.is_none() && c.press.is_none() && !c.sees_all && c.listens == 0 }
+pub fn Config.guesses(c: Config) -> bool { c.inkling.is_none() && !c.sees_all && c.listens == 0 }
 
 /// Takes back all but the first `len` tokens, as if they had never been read. At least one token of the last batch must stay, and that
 /// batch must have been one of `weigh`.
@@ -942,7 +948,7 @@ pub fn Session.take_back(mut s: Session, len: u64) {
     if len == s.pos { return }
     if !s.window_cells.is_unused() { s.window_cells.take_back(len, s.cells.len()) }
     // The log has what came after each token of the batch.
-    for c in mut s.carried { if c.values() != 0 { c.go_back(c.log.len() / c.values() - 1 - (s.pos - len)) } }
+    for c in mut s.carried { if c.values() != 0 { c.go_back(c.log.len() / c.noted() - 1 - (s.pos - len), s.pos) } }
     s.cells.truncate(len)
     s.pos = s.cells.len()
 }
@@ -1157,7 +1163,7 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
 /// Like `feed`, but with vectors instead of tokens, such as those of an image. Each has `config.dim` numbers.
 pub fn Model.feed_vectors(m: Model, file: [u8], mut s: Session, vectors: [f32]) -> ()
 needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
-    let dim = m.config.dim
+    let dim = m.config.dim * m.config.read_at_once()
     if m.config.sees_all { fail .ReadsWhole }
     if vectors.len() % dim != 0 { fail .BadShape }
     let count = vectors.len() / dim
@@ -1188,12 +1194,12 @@ fn Model.room(m: Model, s: Session) -> u64 {
 fn Model.run(m: Model, file: [u8], mut s: Session, tokens: [u32], vectors: [f32], judges: bool) -> bool
 needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     let c: view Config = m.config
-    let count = tokens.len() + vectors.len() / c.dim
+    let count = tokens.len() + vectors.len() / (c.dim * c.read_at_once())
     // Only tokens have values of their own.
     if (m.values.is_some() || c.switches.is_some()) && !vectors.is_empty() { fail .Unsupported }
     if c.listens != 0 && s.heard.is_none() { fail .HeardNothing }
     // Only `weigh` makes room for notes.
-    for w in mut s.carried { if w.log.len() != count * w.values() { w.log.clear() } }
+    for w in mut s.carried { if w.log.len() != count * w.noted() { w.log.clear() } }
     let turns = s.cells.settle(s.rope.stretches())
     let window_turns = s.window_cells.settle(c.window_rope.stretches())
     if !turns.is_empty() || !window_turns.is_empty() { s.edits += 1 }
@@ -1247,6 +1253,11 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
 
     let row_bytes = m.embedding.span.len / c.vocab
     for g in mut s.groups {
+        if c.reads_streams {
+            let each = c.dim * c.shows_streams
+            g.strands = vectors[g.first * each..(g.first + g.count) * each].to_vec()
+            continue
+        }
         if tokens.is_empty() {
             for i in 0..g.count * c.dim { g.x[i] = vectors[g.first * c.dim + i] }
             if c.scales_vectors { scale(mut g.x, c.embedding_scale) }
@@ -1316,8 +1327,9 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     }
     if m.pressed is .Some(w) && c.press is .Some(p) {
         let all: Vec<f32> = []
-        for g in s.groups { for i in 0..g.count * c.dim { all.push(g.x[i]) } }
-        w.write(file, mut all, tokens, mut s, batch.sights[1], start, p, c)
+        if c.reads_streams { for g in s.groups { for v in g.strands { all.push(v) } } } else { for g in s.groups { for i in 0..g.count * c.dim { all.push(g.x[i]) } } }
+        let streams = w.write(file, mut all, tokens, mut s, batch.sights[1], start, p, c)
+        s.taken = if s.tapped.contains(c.layers) { streams } else { [] }
         for g in mut s.groups { for i in 0..g.count * c.dim { g.x[i] = all[g.first * c.dim + i] } }
         s.pos = s.cells.len()
         return false
@@ -1329,7 +1341,7 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     let room = if judges { s.logits.len() } else { 0 }
     // Only this function can tell what a layer read.
     let done = if s.tapped.is_empty() && !s.stays { llama.blood.backend.ComputeBackend.layers(m, file, mut s.groups, mut s.cache, s.rope, batch, mut s.logits.slice_mut(0, room)) } else { 0 }
-    s.taken = zeros(count * s.tapped.len() * c.dim)
+    s.taken = zeros(count * s.tapped.len() * c.dim * c.shows_streams)
     if done == 0 { s.edits += 1 }
     let batched: Vec<Layer> = []
     if c.sees_all && count > 1 { for w in m.layers { batched.push(w.for_batch()) } }
@@ -1394,7 +1406,11 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     if m.last_score is .Some(span) { for g in mut s.groups { if c.banks != 0 { g.mix_bank(file, span, c) } else { g.gather(file, span, c) } } }
     if m.strands is .Some(t) { for g in mut s.groups { g.merge(file, t, c) } }
     if s.tapped.contains(c.layers) {
-        if c.shows == .Some(true) {
+        if c.shows_streams != 1 {
+            // Nothing else is tapped then.
+            let each = c.dim * c.shows_streams
+            for g in s.groups { for i in 0..g.count * each { s.taken[g.first * each + i] = g.strands[i] } }
+        } else if c.shows == .Some(true) {
             for i in 0..s.groups.len() {
                 let raw = s.groups[i].x.clone()
                 normalize_all(mut s.groups[i].x, file, m.output_norm, c, c.dim)
@@ -1406,6 +1422,9 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     s.pos = s.cells.len()
     done > c.layers
 }
+
+/// How many vectors for each token `Model.feed_vectors` gets.
+fn Config.read_at_once(c: Config) -> u64 { if c.reads_streams { c.shows_streams } else { 1 } }
 
 /// Notes what layer `l` reads, if that is tapped.
 fn Session.take(mut s: Session, l: u64, dim: u64) {

@@ -80,11 +80,11 @@ test "guesses with a sliding window change nothing" { provide { std.sys.Host } {
 test "guesses from another model change nothing" { provide { std.sys.Host } { compare("stories15M-q8_0.gguf", "stories15M-q4_0.gguf", 70, true)? } }
 
 test "guesses change nothing for models with a state" { provide { std.sys.Host } {
-    for name in ["mamba", "rwkv7", "jamba", "lfm2", "qwen35", "kimi-linear", "zaya1"] { compare("arch/$name.gguf", "", 200, true)? }
+    for name in ["mamba", "rwkv7", "jamba", "lfm2", "qwen35", "kimi-linear", "zaya1", "deepseek4", "deepseek41"] { compare("arch/$name.gguf", "", 200, true)? }
 } }
 
 test "guesses from a model's own last layers change nothing" { provide { std.sys.Host } {
-    for name in ["glm4moe-ahead", "hy_v3-ahead", "mimo2-ahead", "qwen35-ahead", "bailingmoe3-ahead"] { compare_own("arch/$name.gguf")? }
+    for name in ["glm4moe-ahead", "hy_v3-ahead", "mimo2-ahead", "qwen35-ahead", "bailingmoe3-ahead", "glm5-next", "xing4_0", "qwen4exp-ahead", "deepseek4-ahead"] { compare_own("arch/$name.gguf")? }
 } }
 
 /// `compare` for a model that is its own second model. Tiny random ones guess nothing right, so that isn't checked.
@@ -122,7 +122,7 @@ needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelErro
 }
 
 test "a draft model guesses the same after going back, moving to another session and starting again" { provide { std.sys.Host } {
-    for (target, draft) in [("qwen3", "qwen3+eagle3-wide"), ("qwen3", "qwen3+dflash-q8"), ("gemma4-plain", "gemma4-plain+assistant-q8"), ("glm4moe-ahead", ""), ("hy_v3-ahead", ""), ("qwen35-ahead", "")] {
+    for (target, draft) in [("qwen3", "qwen3+eagle3-wide"), ("qwen3", "qwen3+dflash-q8"), ("gemma4-plain", "gemma4-plain+assistant-q8"), ("glm4moe-ahead", ""), ("hy_v3-ahead", ""), ("qwen35-ahead", ""), ("qwen4exp-ahead", ""), ("deepseek4-ahead", "")] {
         let file = llama.blood.testing_tests.model("arch/$target.gguf")?
         let own = if draft.is_empty() { file } else { llama.blood.testing_tests.model("drafts/$draft.gguf")? }
         let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?

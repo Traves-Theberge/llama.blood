@@ -520,6 +520,10 @@ pub struct Config {
     pub long_after: u64,
     /// Whether the last state that `Session.tap` collects is normalized, for models that show it.
     pub shows: Option<bool>,
+    /// How many vectors that state has: 1, or one for each stream.
+    pub shows_streams: u64,
+    /// Whether `Model.feed_vectors` gets that many for each token too.
+    pub reads_streams: bool,
 }
 
 /// Values in all of a token's queries.
@@ -1488,6 +1492,8 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
         long_factors,
         long_after: k.size_or(file, "rope.scaling.original_context_length", train_ctx)?,
         shows: if is_in(SHOWS_RAW, arch) { .Some(false) } else if is_in(SHOWS_NORMED, arch) { .Some(true) } else { .None },
+        shows_streams: if arch == "deepseek4" { STREAMS } else if arch == "qwen4exp" && low_hyper is .Some(h) { h.count } else { 1 },
+        reads_streams: false,
     }
 }
 

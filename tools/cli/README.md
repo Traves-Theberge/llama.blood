@@ -46,7 +46,7 @@ How much it helps depends on the model, the text and the threads. Time for 200 t
 
 So use it with several threads, and try it on your own text first.
 
-At the end, it tells on stderr how many guesses were right. `deepseek4`, `deepseek41`, `inkling2` and T5 models don't guess.
+At the end, it tells on stderr how many guesses were right. `inkling2` and T5 models don't guess.
 
 ## Sampling
 
