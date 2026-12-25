@@ -825,7 +825,7 @@ pub fn plain_odds(logits: [f32], id: u32, n: u64) -> Odds {
 
 /// An item to sort, from low to high keys.
 @derive(Copy)
-struct Keyed { key: f32, at: u64 }
+pub struct Keyed { pub key: f32, pub at: u64 }
 
 /// GNU's `std::sort` on `v[from..to]`. Which of two equal items comes first depends on every step of it.
 fn gnu_sort(mut v: Vec<Keyed>, from: u64, to: u64) {
@@ -884,7 +884,7 @@ fn split(mut v: Vec<Keyed>, from: u64, to: u64, depth: u64) {
 }
 
 /// GNU's `std::partial_sort`: puts the `n` lowest of `v[from..to]` first, in order.
-fn partial_sort(mut v: Vec<Keyed>, from: u64, n: u64, to: u64) {
+pub fn partial_sort(mut v: Vec<Keyed>, from: u64, n: u64, to: u64) {
     if n == 0 { return }
     if n >= 2 {
         for back in 0..=(n - 2) / 2 {

@@ -320,6 +320,14 @@ MODELS: dict[str, dict] = {
     "modern-bert-rank": {"arch": "modern-bert", "centers": True, "fused": True, "kv": 4, "merged": True, "embedding_norm": True, "bools": SEES_BOTH, "strs": {"hidden_activation": "silu"},
                          "judge": ("cls.weight", "cls.norm.weight", "cls.output.weight", "cls.output.bias"), "ints": {"pooling_type": 4}},
     "eurobert": {"arch": "eurobert", "bools": SEES_BOTH, "ints": {"pooling_type": 3}},
+    "t5": {"arch": "t5", "kv": 4, "layers": 3, "norms": False, "own_output": True, "talk": {"enc": 3, "dec": 2},
+           "ints": {"attention.relative_buckets_count": 32, "decoder_block_count": 2, "decoder_start_token_id": 0}},
+    "t5-relu": {"arch": "t5", "heads": 1, "kv": 1, "head_dim": 34, "layers": 2, "norms": False, "talk": {"enc": 2, "dec": 2}, "talk_gated": False, "each_near": True,
+                "ints": {"attention.relative_buckets_count": 12}},
+    "t5-q8": {"arch": "t5", "dim": 64, "hidden": 96, "kv": 4, "head_dim": 16, "layers": 3, "norms": False, "talk": {"enc": 3, "dec": 1}, "kind": GGMLQuantizationType.Q8_0,
+              "ints": {"attention.relative_buckets_count": 32, "decoder_block_count": 1}},
+    "t5encoder": {"arch": "t5encoder", "kv": 4, "norms": False, "talk": {"enc": 3}, "ints": {"attention.relative_buckets_count": 32}},
+    "t5encoder-relu": {"arch": "t5encoder", "heads": 1, "kv": 1, "head_dim": 48, "norms": False, "talk": {"enc": 3}, "talk_gated": False, "ints": {"attention.relative_buckets_count": 32}},
     "gemma-embedding2": {"arch": "gemma-embedding2", "head_dim": 16, "window_dim": 12, "kv": 1, "post": True, "qk_norm": True, "layers": 7, "reads": 20, "tail": True, "makes": 32,
                          "ints": {"attention.sliding_window": 8, "pooling_type": 1}, "floats": {"rope.freq_base": 1000000.0}, "bools": SEES_BOTH},
     "gemma-embedding": {"arch": "gemma-embedding", "head_dim": 16, "kv": 1, "post": True, "qk_norm": True, "layers": 7, "ints": {"attention.sliding_window": 8, "pooling_type": 1},
@@ -358,6 +366,64 @@ MODELS: dict[str, dict] = {
                      "ints": {"attention.sliding_window": 9, "attention.sliding_window_pattern": 2, "mudd.tap_count": 3, "mudd.feed_forward_length": 12}, "floats": {"attention.scale": 1.5},
                      "lists": {"mudd.tap_indices": [0, 0, 0, 0, 1, 0, 2, 1, 0], "final_logit_sigmoid_capping": [20.0, 0.0, 3.0]}},
     "limite-plain": {"arch": "limite", "pre": [], "norms": False, "linked": (0, 0), "bare": True, "ints": {"attention.sliding_window": 5}, "floats": {"attention.scale": 2.0}},
+    # "indexer": its heads, their size, how many tokens it finds, and which layers have one.
+    "deepseek32": {"arch": "deepseek32", "kv": 1, "head_dim": 24, "turned": 8, "squeeze": (28, 32, 16), "absorbed": True, "own_output": True, "experts": (8, 3),
+                   "shared": 36, "lead": 1, "extra": 1, "leaning": ".bias", "indexer": (3, 64, 7, None), "bools": {"expert_weights_norm": True},
+                   "floats": {"expert_weights_scale": 2.5, "rope.scaling.factor": 40.0, "rope.scaling.yarn_log_multiplier": 0.1},
+                   "strs": {"rope.scaling.type": "yarn"},
+                   "ints": {"leading_dense_block_count": 1, "expert_feed_forward_length": 36, "expert_shared_count": 1, "expert_gating_func": 2,
+                            "rope.scaling.original_context_length": 32}},
+    "deepseek32-one": {"arch": "deepseek32", "kv": 1, "head_dim": 24, "turned": 24 - 8, "squeeze": (28, 32, 16), "absorbed": True, "experts": (8, 3),
+                       "shared": 72, "indexer": (1, 128, 24, None),
+                       "ints": {"expert_feed_forward_length": 36, "expert_shared_count": 2, "expert_gating_func": 1}},
+    "glm-dsa": {"arch": "glm-dsa", "kv": 1, "head_dim": 24, "turned": 8, "squeeze": (28, 32, 16), "absorbed": True, "own_output": True, "experts": (8, 3), "layers": 6,
+                "shared": 36, "lead": 2, "extra": 1, "leaning": ".bias", "indexer": (4, 64, 9, [True, False, True, True, False, False]), "floats": {"expert_weights_scale": 2.5, "rope.freq_base": 1000000.0},
+                "ints": {"leading_dense_block_count": 2, "expert_feed_forward_length": 36, "expert_shared_count": 1}},
+    "glm-dsa-older": {"arch": "glm-dsa", "kv": 1, "head_dim": 24, "turned": 8, "squeeze": (28, 32, 16), "absorbed": True, "experts": (8, 3),
+                      "shared": 36, "indexer": (2, 64, 5, None), "floats": {"rope.scaling.factor": 8.0}, "strs": {"rope.scaling.type": "yarn"},
+                      "ints": {"expert_feed_forward_length": 36, "expert_shared_count": 1, "rope.scaling.original_context_length": 64}},
+    "minimax-m3": {"arch": "minimax-m3", "head_dim": 16, "turned": 8, "own_output": True, "qk_norm": True, "experts": (8, 3), "shared": 72, "lead": 1, "leaning": ".bias",
+                   "floats": {"expert_weights_scale": 2.0}, "blocks_found": (2, 32),
+                   "ints": {"leading_dense_block_count": 1, "expert_feed_forward_length": 36, "expert_shared_count": 2, "expert_gating_func": 2,
+                            "attention.indexer.head_count": 2, "attention.indexer.key_length": 32, "attention.indexer.top_k": 16,
+                            "attention.indexer.block_size": 128, "attention.indexer.local_blocks": 1}},
+    # "routed_values": how many networks make values, and how many of them each token uses.
+    "k2-horizon": {"arch": "k2-horizon", "own_output": True, "qk_norm": True, "apart": True, "doors": True, "experts": (8, 3), "shared": 40, "lead": 1, "leaning": ".bias",
+                   "routed_values": (5, 2), "ints": {"leading_dense_block_count": 1, "expert_shared_count": 1, "attention.group_norm_groups": 4,
+                                                     "attention.value_expert_count": 5, "attention.value_expert_used_count": 2},
+                   "lists": {"expert_feed_forward_length": [0, 36, 40]}, "expert_sizes": [0, 36, 40], "floats": {"expert_weights_scale": 1.5}, "bools": {"expert_weights_norm": True},
+                   },
+    "k2-horizon-plain": {"arch": "k2-horizon"},
+    # "near": the ranks and sizes of the shorter vectors in layers with a window.
+    "dots3note": {"arch": "dots3note", "kv": 1, "head_dim": 24, "turned": 8, "squeeze": (28, 32, 16), "absorbed": True, "own_output": True, "experts": (8, 3), "layers": 5,
+                  "shared": 72, "lead": 1, "extra": 1, "leaning": ".bias", "doors": "heads", "indexer": (3, 64, 9, [True, False, False, True, False]),
+                  "windows": [False, True, True, False, True], "near": (20, 18, 12), "sizes": [(4, 1, 80), (3, 1, 80), (3, 1, 80), (4, 1, 80), (3, 1, 80)],
+                  "bools": {"expert_weights_norm": True}, "floats": {"expert_weights_scale": 2.5, "rope.freq_base_swa": 5000.0, "rope.freq_base": 100000.0},
+                  "ints": {"leading_dense_block_count": 1, "expert_feed_forward_length": 36, "expert_shared_count": 2, "expert_gating_func": 2, "attention.sliding_window": 8}},
+    # "sharp": the queries of each head grow with a token's place. "sources": whose keys each layer uses.
+    "mistral-large4": {"arch": "mistral-large4", "kv": 1, "head_dim": 24, "turned": 8, "squeeze": (0, 32, 16), "absorbed": True, "own_output": True, "experts": (8, 3), "layers": 6,
+                       "shared": 36, "lead": 1, "indexer": (3, 64, 9, [True, False, True, True, False, False]), "sharp": True, "sources": [0, 1, 1, 3, 0, 5],
+                       "factors": {"rope_freqs": (1.0, 4.0)}, "floats": {"expert_weights_scale": 1.5, "attention.layer_norm_epsilon": 0.00001, "final_logit_softcapping": 20.0},
+                       "lists": {"attention.rope_pattern": [1, 0, 0, 1, 1, 0], "attention.kv_source_map": [0, 1, 1, 3, 0, 5]},
+                       "ints": {"leading_dense_block_count": 1, "expert_feed_forward_length": 36, "expert_shared_count": 1, "expert_gating_func": 2}},
+    "mistral-large4-plain": {"arch": "mistral-large4", "kv": 1, "head_dim": 24, "turned": 8, "squeeze": (0, 32, 16), "absorbed": True, "own_output": True, "experts": (8, 3),
+                             "shared": 72, "indexer": (2, 128, 30, None), "sharp": True, "factors": {"rope_freqs": (1.0, 4.0)}, "bools": {"expert_weights_norm": True},
+                             "floats": {"attention.layer_norm_epsilon": 0.00001, "rope.scaling.factor": 8.0, "rope.scaling.yarn_log_multiplier": 1.0}, "strs": {"rope.scaling.type": "yarn"},
+                             "ints": {"expert_feed_forward_length": 36, "expert_shared_count": 2, "expert_gating_func": 1, "rope.scaling.original_context_length": 32}},
+    "zaya1": {"arch": "zaya1", "kv": 2, "head_dim": 16, "experts": (5, 1), "delays": 24, "ints": {"ssm.conv_kernel": 2, "router_hidden_size": 24, "expert_feed_forward_length": 40}},
+    "zaya1-wide": {"arch": "zaya1", "heads": 2, "kv": 2, "head_dim": 34, "experts": (3, 1), "delays": 37, "own_output": True, "layers": 4,
+                   "ints": {"ssm.conv_kernel": 2, "router_hidden_size": 37, "expert_feed_forward_length": 54}, "floats": {"rope.freq_base": 1000000.0}},
+    "zaya1-q8": {"arch": "zaya1", "dim": 64, "hidden": 96, "kv": 2, "head_dim": 32, "experts": (4, 1), "delays": 32, "kind": GGMLQuantizationType.Q8_0,
+                 "ints": {"ssm.conv_kernel": 2, "router_hidden_size": 32, "expert_feed_forward_length": 64}},
+    # Models that score options.
+    "decision2": {"arch": "vllm-decision2", "head_dim": 16, "qk_norm": True, "head": 40},
+    "decision2-odd": {"arch": "vllm-decision2", "heads": 1, "kv": 1, "head_dim": 16, "qk_norm": True, "head": 27, "own_output": True},
+    "clef": {"arch": "clef", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "deltas": (4, 40, 2, 2), "lists": {"rope.dimension_sections": [3, 2, 2, 0]},
+             "ints": {"full_attention_interval": 3}, "head": (48, 64, 4, 2, 2)},
+    "clef-odd": {"arch": "clef", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "deltas": (4, 16, 4, 2), "own_output": True,
+                 "lists": {"rope.dimension_sections": [3, 2, 2, 0]}, "ints": {"full_attention_interval": 2}, "head": (30, 41, 1, 1, 3)},
+    "clef-heads": {"arch": "clef", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "deltas": (4, 16, 4, 2),
+                   "lists": {"rope.dimension_sections": [3, 2, 2, 0]}, "ints": {"full_attention_interval": 2}, "head": (54, 40, 3, 0, 1)},
     "qwen35-q8": {"arch": "qwen35", "head_dim": 16, "qk_norm": True, "pre": ["attn_norm"], "post": ["post_attention_norm"], "dim": 64, "hidden": 96, "deltas": (4, 32, 4, 2), "lists": {"rope.dimension_sections": [3, 2, 2, 0]},
                   "ints": {"full_attention_interval": 2}, "kind": GGMLQuantizationType.Q8_0},
     "kimi-linear": {"arch": "kimi-linear", "kv": 1, "head_dim": 24, "turned": 8, "absorbed": True, "experts": (8, 3), "lead": 1, "leaning": ".bias", "squeeze": (0, 32, 16), "kda": (4, 16), "own_output": True, "shared": 40,
@@ -573,6 +639,104 @@ def make_pairs(kind: str, count: int) -> tuple[list[bytes], list[int], list[str]
     return [t.encode() for t in texts], types, [merges[i] for i in order]
 
 
+def add_talk(m: dict, tensor, norm, plain, rng) -> None:
+    """T5's stacks: one reads a text and the other, if there is one, writes about it."""
+    dim, inner, s = m["dim"], m["heads"] * m["head_dim"], m["dim"] ** -0.5
+    for side, count in m["talk"].items():
+        norm(f"{side}.output_norm", dim)
+        for i in range(count):
+            b = f"{side}.blk.{i}."
+            if i == 0 or m.get("each_near"):
+                plain(f"{b}attn_rel_b.weight", rng.standard_normal((m["ints"]["attention.relative_buckets_count"], m["heads"])) * 0.7)
+            for name in ("attn", "cross_attn")[: 2 if side == "dec" else 1]:
+                norm(f"{b}{name}_norm", dim)
+                for key in "qkv":
+                    tensor(f"{b}{name}_{key}.weight", inner, dim, scale=s)
+                tensor(f"{b}{name}_o.weight", dim, inner, scale=s)
+            norm(f"{b}ffn_norm", dim)
+            for key in ("ffn_gate", "ffn_up") if m.get("talk_gated", True) else ("ffn_up",):
+                tensor(f"{b}{key}.weight", m["hidden"], dim, scale=s)
+            tensor(f"{b}ffn_down.weight", dim, m["hidden"], scale=s)
+
+
+def add_head(m: dict, tensor, norm, w, rng) -> None:
+    """What scores options in the models that answer questions."""
+    dim, s = m["dim"], m["dim"] ** -0.5
+
+    def level(key: str, size: int) -> None:
+        norm(key, size)
+        tensor(f"{key}.bias", size, scale=0.1)
+
+    def mapping(key: str, rows: int, cols: int) -> None:
+        tensor(f"{key}.weight", rows, cols, scale=cols**-0.5)
+        w.add_tensor(f"{key}.bias", (rng.standard_normal(rows) * 0.1).astype(np.float32))
+
+    w.add_layer_norm_eps(1e-5)
+    if m["arch"] == "vllm-decision2":
+        wide = m["head"]
+        level("decision.option_norm", dim)
+        level("decision.query_norm", dim)
+        for key in ("key", "query", "query_mlp"):
+            tensor(f"decision.{key}.weight", wide, dim, scale=s)
+        mapping("decision.option_mlp", wide, dim)
+        tensor("decision.scorer_out.weight", 1, wide)
+        return
+    wide, hidden, heads, reading, joint = m["head"]
+    for key, value in {"routing_block_count": reading, "block_count": joint, "head_count": heads}.items():
+        w.add_uint32(f"{m['arch']}.decision.{key}", value)
+    for i in range(reading + joint):
+        b = f"dec.blk.{i}."
+        level(f"{b}cross_attn_norm_kv" if i < reading else f"{b}attn_norm", wide)
+        level(f"{b}cross_attn_norm", wide)
+        level(f"{b}ffn_norm", wide)
+        for name in ("cross_attn",) if i < reading else ("attn", "cross_attn"):
+            for key in "qkvo":
+                mapping(f"{b}{name}_{key}", wide, wide)
+        mapping(f"{b}ffn_up", hidden, wide)
+        mapping(f"{b}ffn_down", wide, hidden)
+    level("decision.hidden_norm", dim)
+    for key in ("option_summary_norm", "field_norm", "option_norm"):
+        level(f"decision.{key}", wide)
+    for key in ("memory", "question", "option_question", "global", "option_context", "option_lexical"):
+        tensor(f"decision.proj_{key}.weight", wide, dim, scale=s)
+    tensor("decision.scales", 3, offset=1.0)
+    w.add_tensor("token_types.weight", (rng.standard_normal((3, wide)) * 0.5).astype(np.float32))
+    mapping("decision.scorer", wide, 4 * wide)
+    mapping("decision.scorer_out", 1, wide)
+
+
+def add_delays(m: dict, i: int, b: str, tensor, norm, plain, rng) -> None:
+    """A layer of ZAYA1. `delays` is the size of its router's vectors."""
+    dim, heads, kv, size, wide, s = m["dim"], m["heads"], m["kv"], m["head_dim"], m["delays"], m["dim"] ** -0.5
+    parts, (experts, _), hidden = heads + kv, m["experts"], m["ints"]["expert_feed_forward_length"]
+    norm(f"{b}attn_norm", dim)
+    for key, count in (("q", heads), ("k", kv), ("v", kv)):
+        tensor(f"{b}attn_{key}.weight", count * size, dim, scale=s)
+    plain(f"{b}ssm_conv1d.weight", rng.standard_normal((parts * size, 2)) * 0.7)
+    plain(f"{b}ssm_conv1d.bias", rng.standard_normal(parts * size) * 0.1)
+    plain(f"{b}cca_conv_grp.weight", rng.standard_normal((2, parts, size, size)) * size**-0.5)
+    plain(f"{b}cca_conv_grp.bias", rng.standard_normal(parts * size) * 0.1)
+    plain(f"{b}cca_temp.weight", 1 + rng.standard_normal(kv) * 0.2)
+    tensor(f"{b}attn_output.weight", dim, heads * size, scale=s)
+    norm(f"{b}ffn_norm", dim)
+    for part in ("attn", "ffn"):
+        norm(f"{b}{part}_res_scale_hs", dim)
+        norm(f"{b}{part}_resid_scale", dim)
+        plain(f"{b}{part}_resid_scale.bias", rng.standard_normal(dim) * 0.05)
+    tensor(f"{b}ffn_gate_inp.weight", wide, dim, scale=s)
+    plain(f"{b}ffn_gate_inp.bias", rng.standard_normal(wide) * 0.1)
+    if i:
+        norm(f"{b}ffn_router_eda", wide)
+    norm(f"{b}ffn_router_norm", wide)
+    for key in ("fc1", "fc2"):
+        tensor(f"{b}ffn_router_{key}.weight", wide, wide, scale=wide**-0.5)
+        plain(f"{b}ffn_router_{key}.bias", rng.standard_normal(wide) * 0.1)
+    tensor(f"{b}ffn_router_out.weight", experts + 1, wide, scale=2 * wide**-0.5)
+    plain(f"{b}exp_probs_b.bias", rng.standard_normal(experts + 1) * 0.1)
+    plain(f"{b}ffn_gate_up_exps.weight", rng.standard_normal((experts, 2 * hidden, dim)) * s)
+    plain(f"{b}ffn_down_exps.weight", rng.standard_normal((experts, dim, hidden)) * s)
+
+
 def add_echo(m: dict, i: int, b: str, tensor, norm, plain, rng) -> None:
     """Writes a layer of RWKV 6 or 7. `echo` is the size of a head and the ranks of the short vectors."""
     dim, hidden, s = m["dim"], m["hidden"], m["dim"] ** -0.5
@@ -748,6 +912,10 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     elif hd * heads != dim and heads:
         w.add_key_length(hd)
         w.add_value_length(vd)
+    if "near" in m:
+        for key, value in {"kv_lora_rank": m["near"][0], "key_length_mla": m["near"][1], "value_length_mla": m["near"][2],
+                           "key_length": m["near"][0] + m["turned"], "value_length": m["near"][0]}.items():
+            w.add_uint32(f"{m['arch']}.attention.{key}_swa", value)
     if "window_dim" in m:
         w.add_uint32(f"{m['arch']}.attention.key_length_swa", m["window_dim"])
         w.add_uint32(f"{m['arch']}.attention.value_length_swa", m["window_dim"])
@@ -770,6 +938,12 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         w.add_bool(f"{m['arch']}.{key}", value)
     for key, value in m.get("lists", {}).items():
         w.add_array(f"{m['arch']}.{key}", value)
+    if "indexer" in m:
+        count, size, most, owns = m["indexer"]
+        for key, value in {"head_count": count, "key_length": size, "top_k": most}.items():
+            w.add_uint32(f"{m['arch']}.attention.indexer.{key}", value)
+        if owns:
+            w.add_array(f"{m['arch']}.attention.indexer.types", [int(v) for v in owns])
     if m.get("windows"):
         w.add_array(f"{m['arch']}.attention.sliding_window_pattern", m["windows"])
 
@@ -882,12 +1056,24 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     for key, (low, high) in m.get("factors", {}).items():
         w.add_tensor(f"{key}.weight", np.linspace(low, high, m.get("turned", hd) // 2, dtype=np.float32))
     s = dim**-0.5
-    for i in range(m.get("blocks", m["layers"]) + extra):
+    if "talk" in m:
+        add_talk(m, tensor, norm, lambda key, values: w.add_tensor(key, values.astype(np.float32)), rng)
+    if "delays" in m:
+        norm("res_scale_in", dim)
+        w.add_tensor("res_scale_in.bias", (rng.standard_normal(dim) * 0.1).astype(np.float32))
+    if "head" in m:
+        add_head(m, tensor, norm, w, rng)
+    for i in range(0 if "talk" in m else m.get("blocks", m["layers"]) + extra):
         b = f"blk.{i}."
+        if "delays" in m:
+            add_delays(m, i, b, tensor, norm, lambda key, values: w.add_tensor(key, values.astype(np.float32)), rng)
+            continue
         if m.get("echo"):
             add_echo(m, i, b, tensor, norm, lambda key, values: w.add_tensor(key, values.astype(np.float32)), rng)
             continue
         mixed = experts and (sizes is None or sizes[i][2] or i >= m["layers"]) and i >= m.get("lead", 0) and (i + 1) % m.get("every", 1) == 0
+        if "near" in m and i >= m["layers"]:
+            mixed = False
         reads = m.get("narrow", dim)
         strong = 40 if m.get("strong") else 1
         if sizes:
@@ -898,6 +1084,13 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             near = m["windows"][i] if "windows" in m else (i + 1) % 6 != 0
             hd = vd = m["window_dim"] if near else m["head_dim"]
             inner, kv_dim = heads * hd, kv * hd
+        if "near" in m:
+            if i >= m["layers"] or m["windows"][i]:
+                rank, hd, unpacked = m["near"]
+            else:
+                (_, rank, unpacked), hd = m["squeeze"], m["head_dim"]
+            inner, kv_dim = heads * hd, kv * hd
+            norm(f"{b}attn_k_norm", m["turned"])
         if m.get("kda") and i < m["layers"] and not kv:
             add_kda(m, b, tensor, norm, lambda key, values: w.add_tensor(key, values.astype(np.float32)), rng)
         if m.get("deltas"):
@@ -963,6 +1156,12 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
                 norm(f"{b}nextn.shared_head_norm", dim)
             if m["arch"].startswith("nemotron"):
                 norm(f"{b}post_attention_norm", dim)
+        if "blocks_found" in m and i >= m.get("lead", 0):
+            count, size = m["blocks_found"]
+            tensor(f"{b}indexer.q_proj.weight", count * size, dim, scale=s)
+            tensor(f"{b}indexer.k_proj.weight", size, dim, scale=s)
+            norm(f"{b}indexer.q_norm", size)
+            norm(f"{b}indexer.k_norm", size)
         if m.get("late"):
             norm(f"{b}attn_sub_norm", inner)
             norm(f"{b}ffn_sub_norm", hidden)
@@ -972,20 +1171,38 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
                 if m.get("apart_bias"):
                     tensor(f"{b}{key}.bias", count, hd, scale=0.1)
         if rank and kv:
-            still = hd - m["turned"]
+            turns = m["turned"] if m.get("lists", {}).get("attention.rope_pattern", [1] * i + [1])[i] else 0
+            makes = m["sources"][i] == i if "sources" in m else True
+            still = hd - turns
             if query_rank:
                 tensor(f"{b}attn_q_a.weight", query_rank, dim, scale=s)
                 norm(f"{b}attn_q_a_norm", query_rank)
                 tensor(f"{b}attn_q_b.weight", inner, query_rank, scale=s)
             else:
                 tensor(f"{b}attn_q.weight", inner, dim, scale=s)
-            tensor(f"{b}attn_kv_a_mqa.weight", rank + m["turned"], dim, scale=s)
-            norm(f"{b}attn_kv_a_norm", rank)
+            if makes:
+                tensor(f"{b}attn_kv_a_mqa.weight", rank + turns, dim, scale=s)
+                norm(f"{b}attn_kv_a_norm", rank)
+            if m.get("sharp"):
+                tensor(f"{b}attn_ssmax.weight", heads, scale=0.1, offset=0.2)
+                tensor(f"{b}attn_ssmax.bias", heads, scale=0.2, offset=1.0)
             if m.get("absorbed"):
                 tensor(f"{b}attn_k_b.weight", heads, rank, still, scale=s)
                 tensor(f"{b}attn_v_b.weight", heads, unpacked, rank, scale=s)
             else:
                 tensor(f"{b}attn_kv_b.weight", heads * (still + unpacked), rank, scale=s)
+            if "indexer" in m and (m["indexer"][3] is None or (i >= m["layers"] and "near" not in m) or (i < m["layers"] and m["indexer"][3][i])):
+                count, size, *_ = m["indexer"]
+                tensor(f"{b}indexer.attn_q_b.weight", count * size, query_rank or dim, scale=s)
+                if m.get("sharp"):
+                    norm(f"{b}indexer.q_norm", dim)
+                    tensor(f"{b}indexer.q_norm.bias", dim, scale=0.1)
+                    tensor(f"{b}indexer.ssmax.weight", count, scale=0.1, offset=0.2)
+                    tensor(f"{b}indexer.ssmax.bias", count, scale=0.2, offset=1.0)
+                tensor(f"{b}indexer.attn_k.weight", size, dim, scale=s)
+                norm(f"{b}indexer.k_norm", size)
+                tensor(f"{b}indexer.k_norm.bias", size, scale=0.1)
+                tensor(f"{b}indexer.proj.weight", count, dim, scale=s)
         elif not kv:
             pass
         elif m.get("fused"):
@@ -994,7 +1211,12 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             tensor(f"{b}attn_q.weight", inner * (2 if m.get("deltas") else 1), dim, scale=s)
             if not m["layers"] - m.get("lends", 0) <= i < m["layers"] or m.get("braids"):
                 tensor(f"{b}attn_k.weight", kv_dim, dim, scale=s)
-                if "attn_v" not in m.get("skips", ()):
+                if mixed and "routed_values" in m:
+                    count = m["routed_values"][0]
+                    tensor(f"{b}attn_v_gate.weight", count, dim, scale=s)
+                    tensor(f"{b}attn_v_gate.bias", count, scale=0.1)
+                    tensor(f"{b}attn_v_exps.weight", count, kv * vd, dim, scale=2 * s)
+                elif "attn_v" not in m.get("skips", ()):
                     tensor(f"{b}attn_v.weight", kv * vd, dim, scale=s)
         if m.get("sees_pictures"):
             tensor(f"{b}vis_attn_qkv.weight", inner + 2 * kv_dim, dim, scale=s)
@@ -1066,6 +1288,7 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
                 for key in ("gate", "up", "down"):
                     tensor(f"{b}ffn_{key}_exps.scale", experts, scale=0.3, offset=1.0)
         if mixed:
+            expert_hidden = m["expert_sizes"][i] if "expert_sizes" in m else expert_hidden
             tensor(f"{b}ffn_gate_inp.weight", experts, dim, scale=s)
             if m.get("joined"):
                 tensor(f"{b}ffn_gate_up_exps.weight", experts, expert_hidden * 2, reads, scale=s * strong)
@@ -1093,7 +1316,7 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         if hidden and (not mixed or m.get("beside") or m.get("keeps") or m.get("beside_all")):
             tensor(f"{b}ffn_down.weight", dim, dim if m.get("beside") else hidden, scale=s)
         if mixed and m.get("shared"):
-            size = m["shared"]
+            size = m["expert_sizes"][i] if "expert_sizes" in m else m["shared"]
             if m["arch"] in ("qwen2moe", "qwen3next", "qwen35moe", "clover_moe"):
                 tensor(f"{b}ffn_gate_inp_shexp.weight", 1, dim, scale=s)
             if not m.get("shared_joined") and m.get("gate", True):

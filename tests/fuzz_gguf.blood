@@ -37,9 +37,10 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
     let start = Meter.allocated()
     let info = bllama.loader.open(file) catch {
         bllama.loader.LoadError.Invalid { status } => {
+            // Before the tally grows, which takes room too.
+            within(start, limit, "open")
             seen.add("open: $status")
             seen.add("unopened: ${gguf.get_str(file, "general.architecture") ?? ""}: $status")
-            within(start, limit, "open")
             return
         },
         e => {
@@ -110,8 +111,8 @@ needs { Meter, std.test.Asserts } {
     let start = Meter.allocated()
     let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch {
         e => {
-            seen.add("tokenizer: $e")
             within(start, limit, "Tokenizer.load")
+            seen.add("tokenizer: $e")
             return .None
         },
     }
@@ -172,16 +173,16 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
     let start = Meter.allocated()
     let model = bllama.model.Model.load(file, info) catch {
         e => {
+            within(start, limit, "Model.load")
             seen.add("model: $e")
             seen.add("refused: ${gguf.get_str(file, "general.architecture") ?? ""}: $e")
-            within(start, limit, "Model.load")
             return
         },
     }
-    seen.add("model: ${gguf.get_str(file, "general.architecture") ?? ""}")
     let ctx = std.num.min(model.config.train_ctx, 1 + t.pick(8))
     let session = bllama.model.Session.new(model.config, ctx)
     within(start, limit * 4, "Model.load and Session.new")
+    seen.add("model: ${gguf.get_str(file, "general.architecture") ?? ""}")
     let samplers: Vec<bllama.sampler.Sampler> = []
     if tokenizer is .Some(words) {
         let settings = any_settings(mut t)
@@ -198,7 +199,27 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
             } catch { e => "$e" }
             seen.add("read: $result")
         }
-        if !model.config.guesses {
+        if model.config.decides {
+            for _i in 0..3 {
+                let text: Vec<u32> = []
+                let marks: Vec<u8> = []
+                // Mostly a text that can be scored: some words, a question and its options.
+                let good = t.pick(4) != 3
+                for part in [bllama.model.PLAIN, 1 + t.pick(3).to_u8(), bllama.model.OPTION, bllama.model.PLAIN, bllama.model.OPTION] {
+                    for _k in 0..1 + t.pick(2) {
+                        text.push(t.pick(model.config.vocab).to_u32())
+                        marks.push(if good { part } else { t.pick(7).to_u8() })
+                    }
+                }
+                if t.pick(16) == 15 { marks.push(0) }
+                let wide = bllama.model.Session.new(model.config, std.num.min(model.config.train_ctx, 16))
+                let result = try {
+                    let _scores = model.decide(file, mut wide, text, marks)?
+                    "ok"
+                } catch { e => "$e" }
+                seen.add("decide: $result")
+            }
+        } else if !model.config.guesses {
             let result = try {
                 let judge = bllama.model.Judge.load(file, info, model.config)?
                 let states = model.states(file, mut session, [0], true)?
@@ -213,6 +234,15 @@ needs { Meter, std.test.Asserts, bllama.backend.ComputeBackend } {
         } catch { e => "$e" }
         assert refused == "ModelError.ReadsWhole"
         return
+    }
+    if model.config.listens != 0 && t.pick(8) != 7 {
+        let text: Vec<u32> = []
+        for _k in 0..t.pick(ctx + 2) { text.push(t.pick(model.config.vocab).to_u32()) }
+        let result = try {
+            model.hear(file, mut session, text)?
+            "ok"
+        } catch { e => "$e" }
+        seen.add("hear: $result")
     }
     for _i in 0..1 + t.pick(8) {
         let change = t.pick(8)
@@ -339,7 +369,7 @@ test "fuzz: valid" {
         let seen = fuzz(.Valid, 4000)?
         reached(seen, [
             "tokenizer: llama", "tokenizer: gpt2", "forward: ok", "forward: ModelError.ContextFull", "forward: ModelError.UnknownToken",
-            "tokenizer: bert", "tokenizer: t5", "judge: ok", "model: bert", "model: nomic-bert-moe", "model: jina-bert-v2", "model: neo-bert", "model: modern-bert",
+            "tokenizer: bert", "tokenizer: t5", "judge: ok", "decide: ok", "hear: ok", "model: t5", "model: t5encoder", "model: clef", "model: zaya1", "model: deepseek32", "model: glm-dsa", "model: dots3note", "model: mistral-large4", "model: k2-horizon", "model: minimax-m3", "model: bert", "model: nomic-bert-moe", "model: jina-bert-v2", "model: neo-bert", "model: modern-bert",
             "read: ok", "read: ModelError.ContextFull", "read: ModelError.UnknownToken",
             "chat: ok", "chat: unknown template", "sample: ok", "server: ok",
         ])

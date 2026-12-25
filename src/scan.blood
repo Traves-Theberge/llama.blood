@@ -83,6 +83,18 @@ pub struct Scanner {
     deltas: Option<Deltas>,
 }
 
+/// The same for several tokens at once. See `Layer.for_batch`.
+fn Scanner.for_batch(s: Scanner) -> Scanner {
+    let s = s.clone()
+    s.output.batched = true
+    if s.deltas is .Some(d) {
+        let d = d.clone()
+        for part in mut d.sources { part.last.batched = true }
+        s.deltas = .Some(d)
+    }
+    s
+}
+
 /// What a layer keeps from the tokens so far.
 pub struct Carried {
     /// What the convolution still has to read, for each token in turn.

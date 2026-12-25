@@ -1983,11 +1983,11 @@ def cache_script(rng: random.Random, n_ctx: int, full: bool, short: bool) -> lis
 SEES_ALL = {"dream", "llada", "llada-moe", "rnd1"}
 
 # Architectures without logits, for which the vector of each token takes their place.
-ENCODES = {"bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3", "neo-bert", "modern-bert", "eurobert", "gemma-embedding", "gemma-embedding2", "llama-embed"}
+ENCODES = {"t5encoder", "bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3", "neo-bert", "modern-bert", "eurobert", "gemma-embedding", "gemma-embedding2", "llama-embed"}
 
 
 # Architectures with layers that keep a state instead of keys and values. It can't go back, so that all tokens must be forgotten instead.
-CARRIES = {"clover_moe", "lfm3", "kimi-linear", "bailingmoe3", "qwen3next", "qwen35", "qwen35moe", "mamba", "mamba2", "jamba", "falcon-h1", "granitehybrid", "nemotron_h", "nemotron_h_moe", "plamo2", "lfm2", "lfm2moe", "rwkv6", "rwkv6qwen2", "rwkv7", "arwkv7"}
+CARRIES = {"zaya1", "clover_moe", "lfm3", "kimi-linear", "bailingmoe3", "qwen3next", "qwen35", "qwen35moe", "mamba", "mamba2", "jamba", "falcon-h1", "granitehybrid", "nemotron_h", "nemotron_h_moe", "plamo2", "lfm2", "lfm2moe", "rwkv6", "rwkv6qwen2", "rwkv7", "arwkv7"}
 
 
 def architecture(model: str) -> str:
@@ -2006,7 +2006,7 @@ def open_whole(model: str, n_ctx: int) -> Any:
     """The model with full precision for keys and values, set up for `read_whole` if it needs that."""
     from llama_cpp import Llama  # type: ignore
 
-    more = {"embedding": True, "pooling_type": 0} if architecture(model) in ENCODES else {}
+    more = {"embedding": True, "pooling_type": 0} if architecture(model) in ENCODES | DECIDES else {}
     return Llama(model_path=model, n_ctx=n_ctx, logits_all=True, type_k=0, type_v=0, verbose=False, **more)
 
 
@@ -2021,7 +2021,18 @@ def cmd_dump_cache(args: argparse.Namespace) -> int:
         llm = open_whole(model, 256)
         memory = llama_cpp.llama_get_memory(llm.ctx)
         steps = []
-        if llm.metadata["general.architecture"] in SEES_ALL | ENCODES:
+        arch = llm.metadata["general.architecture"]
+        if arch in DECIDES:
+            for count in (2, 3, 4, 9, 33, 100, 256):
+                tokens = [rng.randrange(llm.n_vocab()) for _ in range(count)]
+                marks = random_parts(rng, count, arch)
+                digest = hashlib.sha256(decide(llm, tokens, marks).astype("<f4").tobytes())
+                steps.append({"op": "decide", "a": 0, "b": 0, "tokens": tokens, "logits_sha256": digest.hexdigest(), "marks": marks})
+            runs.append({"model": Path(model).as_posix().split("models/")[-1], "ctx": llm.n_ctx(), "steps": steps})
+            print(f"{Path(model).name}: {len(steps)} texts")
+            llm.close()
+            continue
+        if arch in SEES_ALL | ENCODES:
             for count in (1, 2, 3, 33, 100, 256):
                 tokens = [rng.randrange(llm.n_vocab()) for _ in range(count)]
                 digest = hashlib.sha256(read_whole(llm, tokens).astype("<f4").tobytes())
@@ -2037,7 +2048,12 @@ def cmd_dump_cache(args: argparse.Namespace) -> int:
             counts = metadata.get(f"{metadata['general.architecture']}.attention.head_count_kv")
             shifts = not isinstance(counts, list) or 0 not in counts
         carries = llm.metadata["general.architecture"] in CARRIES
+        hears = llm.metadata["general.architecture"] == "t5"
         for op, a, b in cache_script(rng, llm.n_ctx(), full=index == 0, short=short):
+            if hears and (op == "clear" or not steps):
+                text = [rng.randrange(llm.n_vocab()) for _ in range(rng.randrange(1, 200))]
+                hear(llm, text)
+                steps.append({"op": "hear", "a": 0, "b": 0, "tokens": text, "logits_sha256": ""})
             if op in ("shift", "truncate") and carries:
                 op, a, b = "clear", 0, 0
             if op == "shift" and not shifts:
@@ -2140,14 +2156,94 @@ def read_whole(llm: Any, tokens: list[int]) -> Any:
     memory = llama_cpp.llama_get_memory(llm.ctx)
     if memory:
         llama_cpp.llama_memory_clear(memory, True)
-    if llama_cpp.llama_decode(llm.ctx, batch) != 0:
-        raise ValueError("llama_decode failed")
+    # With the other call, no token of T5's encoder would see those after it.
+    run = llama_cpp.llama_encode if llm.metadata["general.architecture"] == "t5encoder" else llama_cpp.llama_decode
+    if run(llm.ctx, batch) != 0:
+        raise ValueError("llama.cpp failed")
     llama_cpp.llama_batch_free(batch)
     if llm.metadata["general.architecture"] in ENCODES:
         logits = np.ctypeslib.as_array(llama_cpp.llama_get_embeddings(llm.ctx), shape=(len(tokens), llama_cpp.llama_model_n_embd_out(llm.model)))
     else:
         logits = np.ctypeslib.as_array(llama_cpp.llama_get_logits(llm.ctx), shape=(len(tokens), llm.n_vocab()))
     return np.array(logits, dtype=np.float32)
+
+
+def hear(llm: Any, tokens: list[int]) -> int:
+    """Lets the first half of an encoder-decoder model read a text, and returns the token that the other half starts with."""
+    import llama_cpp  # type: ignore
+
+    batch = llama_cpp.llama_batch_init(len(tokens), 0, 1)
+    batch.n_tokens = len(tokens)
+    for i, token in enumerate(tokens):
+        batch.token[i], batch.pos[i], batch.n_seq_id[i], batch.logits[i] = token, i, 1, 1
+        batch.seq_id[i][0] = 0
+    # Its positions would have to go on from the other half's.
+    llama_cpp.llama_memory_clear(llama_cpp.llama_get_memory(llm.ctx), True)
+    llm.n_tokens = 0
+    if llama_cpp.llama_encode(llm.ctx, batch) != 0:
+        raise ValueError("llama_encode failed")
+    llama_cpp.llama_batch_free(batch)
+    start = llama_cpp.llama_model_decoder_start_token(llm.model)
+    return llm.token_bos() if start < 0 else start
+
+
+# Architectures that score options.
+DECIDES = {"clef", "vllm-decision2"}
+
+
+def random_parts(rng: random.Random, count: int, arch: str) -> list[int]:
+    """What each token of a text belongs to, as `llama_decision_order` numbers it. The questions of the last kind of text have many options."""
+    asks = 1 if arch == "vllm-decision2" else rng.randint(1, max(1, min(5, count // 8)))
+    while True:
+        marks = [0] * rng.randint(0, max(0, count // 4))
+        for _ in range(asks):
+            marks += [rng.randint(1, 3)] * rng.randint(1, 4)
+            for _ in range(rng.randint(1, max(1, count // (8 * asks)))):
+                marks += [0] * rng.randint(1, 2) + [4] * rng.randint(1, 3)
+            marks += [0] * rng.randint(1, 2)
+        if len(marks) <= count:
+            return marks + [0] * (count - len(marks))
+        if count < 8:
+            return [0] * (count - 3) + [1, 0, 4] if count > 2 else [1, 4]
+
+
+def decide(llm: Any, tokens: list[int], marks: list[int]) -> Any:
+    """The score of each option in a text. llama-cpp-python doesn't know the functions for it."""
+    import ctypes as ct
+
+    import llama_cpp  # type: ignore
+    import numpy as np  # type: ignore
+
+    lib = llama_cpp.llama_cpp._lib
+    pointer, number = ct.c_void_p, ct.c_int32
+    init, free, add, place, output = (getattr(lib, f"llama_batch_ext_{name}") for name in ("init", "free", "add_token", "set_pos", "set_output_embd"))
+    mark = getattr(lib, "_Z34llama_batch_ext_set_decision_orderP15llama_batch_exti20llama_decision_order")
+    run = getattr(lib, "_ZN13llama_context6decodeERK15llama_batch_ext")
+    init.restype, init.argtypes = pointer, [pointer]
+    free.restype, free.argtypes = None, [pointer]
+    add.restype, add.argtypes = number, [pointer, number, number]
+    place.restype, place.argtypes = ct.c_bool, [pointer, number, ct.POINTER(number)]
+    output.restype, output.argtypes = ct.c_bool, [pointer, number, ct.c_bool]
+    mark.restype, mark.argtypes = ct.c_bool, [pointer, number, number]
+    run.restype, run.argtypes = ct.c_int, [pointer, pointer]
+
+    memory = llama_cpp.llama_get_memory(llm.ctx)
+    if memory:
+        llama_cpp.llama_memory_clear(memory, True)
+    batch = init(llm.ctx)
+    for i, (token, part) in enumerate(zip(tokens, marks)):
+        # Each function says whether it worked.
+        if add(batch, 0, token) != i or not place(batch, i, (number * 4)(i, i, i, i)) or not output(batch, i, True) or not mark(batch, i, part):
+            raise ValueError("a token doesn't fit in the batch")
+    if run(llm.ctx, batch) != 0:
+        raise ValueError("llama.cpp failed")
+    free(batch)
+    scores = np.array(np.ctypeslib.as_array(llama_cpp.llama_get_embeddings(llm.ctx), shape=(len(tokens),)), dtype=np.float32)
+    options = sum(1 for i, part in enumerate(marks) if part == 4 and (i == 0 or marks[i - 1] != 4))
+    # Clef scores options that aren't there too.
+    if not np.isfinite(scores[:options]).all() or llm.metadata["general.architecture"] != "clef" and scores[options:].any():
+        raise ValueError(f"expected {options} scores")
+    return scores[:options]
 
 
 def whole_text_jobs(llm: Any, max_tokens: int) -> tuple[list[dict[str, Any]], list[Any]]:
@@ -2160,8 +2256,15 @@ def whole_text_jobs(llm: Any, max_tokens: int) -> tuple[list[dict[str, Any]], li
             continue
         # The first two stay as short as they are, one with a single token. The others go on at random.
         extra = [rng.randrange(llm.n_vocab()) for _ in range(min(index * max_tokens // 2 if index > 1 else 0, llm.n_ctx() - len(tokens)))]
-        refs.extend(read_whole(llm, tokens + extra))
-        jobs.append({"prompt": prompt, "prompt_tokens": tokens, "generated_tokens": extra})
+        marks: list[int] = []
+        if llm.metadata["general.architecture"] in DECIDES:
+            if len(tokens) + len(extra) < 2:
+                continue
+            marks = random_parts(rng, len(tokens) + len(extra), llm.metadata["general.architecture"])
+            refs.extend(decide(llm, tokens + extra, marks).reshape(-1, 1))
+        else:
+            refs.extend(read_whole(llm, tokens + extra))
+        jobs.append({"prompt": prompt, "prompt_tokens": tokens, "generated_tokens": extra, "heard": [], "start": 0, "marks": marks})
     return jobs, refs
 
 
@@ -2171,14 +2274,21 @@ def cmd_parity_suite(args: argparse.Namespace) -> int:
 
     llm = open_whole(args.model, args.n_ctx)
     jobs, refs = [], []
-    whole = llm.metadata["general.architecture"] in SEES_ALL | ENCODES
+    whole = llm.metadata["general.architecture"] in SEES_ALL | ENCODES | DECIDES
     if whole:
         jobs, refs = whole_text_jobs(llm, args.max_tokens)
-    for prompt in [] if whole else SUITE_PROMPTS:
+    rng = random.Random(1)
+    for index, prompt in enumerate([] if whole else SUITE_PROMPTS):
         tokens = llm.tokenize(prompt.encode("utf-8"), add_bos=True, special=False)
         if not tokens:
             continue  # an empty prompt for a model without a BOS token: nothing to evaluate
         llm.reset()
+        heard: list[int] = []
+        prompt_tokens = tokens
+        if llm.metadata["general.architecture"] == "t5":
+            # The first half gets the prompt, for later ones with random tokens after it.
+            heard = tokens + [rng.randrange(llm.n_vocab()) for _ in range(index * 8 if index > 1 else 0)]
+            tokens = [hear(llm, heard)]
         # One token per call, as bllama does. llama.cpp uses other kernels for batches, and its own
         # results then change: by up to 0.49 in a Q4_K_M logit.
         for token in tokens:
@@ -2191,7 +2301,7 @@ def cmd_parity_suite(args: argparse.Namespace) -> int:
             if generated[-1] == llm.token_eos():
                 break
             llm.eval([generated[-1]])
-        jobs.append({"prompt": prompt, "prompt_tokens": tokens, "generated_tokens": generated})
+        jobs.append({"prompt": prompt, "prompt_tokens": prompt_tokens, "generated_tokens": generated, "heard": heard, "start": tokens[0], "marks": []})
 
     with tempfile.TemporaryDirectory() as tmp:
         jobs_path, out_path = Path(tmp) / "jobs.json", Path(tmp) / "logits.f32"

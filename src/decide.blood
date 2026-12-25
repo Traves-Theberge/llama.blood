@@ -1,0 +1,388 @@
+/// Models that answer questions with a score for each option instead of text. A text says what is known, asks one or more questions
+/// and lists the options of each. Every layer reads all of it, and a head then compares the options with their questions.
+///
+/// Follows llama.cpp's `src/models/vllm-decision2.cpp` and `src/models/clef.cpp`.
+namespace bllama.model
+
+/// What a token is part of, for `Model.decide`. Tokens next to each other with the same mark are one part, and an option belongs to the
+/// last question before it. The numbers are those of llama.cpp's `llama_decision_order`.
+pub const PLAIN: u8 = 0
+/// A question about whether something is so, about which of some things, or about how much.
+pub const ASKS_WHETHER: u8 = 1
+pub const ASKS_WHICH: u8 = 2
+pub const ASKS_HOW_MUCH: u8 = 3
+pub const OPTION: u8 = 4
+
+/// Shorter vectors than this aren't made longer. See `unit`.
+const LEAST: f32 = 1.0e-12
+
+/// A matrix and what is added to its results.
+@derive(Copy)
+struct Mapping { by: bllama.weights.Matrix, add: Option<gguf.Span> }
+
+/// The matrices of attention: for queries, keys, values and results.
+@derive(Copy)
+struct Glance { q: Mapping, k: Mapping, v: Mapping, out: Mapping }
+
+/// A layer of Clef's head.
+struct Round {
+    /// How the questions read each other, which the first layers, those for options, don't have. They normalize what they read of the
+    /// text instead.
+    own: Option<Glance>,
+    own_norm: Norm,
+    across: Glance,
+    across_norm: Norm,
+    norm: Norm,
+    up: Mapping,
+    down: Mapping,
+}
+
+pub enum Head { Pairs(Pairs), Rounds(Rounds) }
+
+/// vLLM Decision 2: a product of each option and the question, and a small network that reads both.
+struct Pairs {
+    option_norm: Norm,
+    query_norm: Norm,
+    key: bllama.weights.Matrix,
+    query: bllama.weights.Matrix,
+    option_up: Mapping,
+    query_up: bllama.weights.Matrix,
+    down: bllama.weights.Matrix,
+}
+
+/// Clef: the options read the text, then the questions read each other and the text.
+struct Rounds {
+    heads: u64,
+    wide: u64,
+    layers: Vec<Round>,
+    text_norm: Norm,
+    summary_norm: Norm,
+    question_norm: Norm,
+    option_norm: Norm,
+    /// Makes shorter vectors: of the text, of questions, of questions for their options, of the end of the text, and of options, from what
+    /// the layers made of them and from the weights that logits would come from.
+    text: bllama.weights.Matrix,
+    question: bllama.weights.Matrix,
+    asked: bllama.weights.Matrix,
+    end: bllama.weights.Matrix,
+    option: bllama.weights.Matrix,
+    word: bllama.weights.Matrix,
+    words: bllama.weights.Matrix,
+    /// How much each of the parts of a score counts.
+    shares: Vec<f32>,
+    kinds: bllama.weights.Matrix,
+    up: Mapping,
+    down: Mapping,
+}
+
+/// A part of the text that is a question or an option.
+@derive(Copy)
+struct Piece { mark: u8, start: u64, end: u64, question: u64 }
+
+/// The questions and the options in `marks`.
+fn parts_of(marks: [u8]) -> (Vec<Piece>, Vec<Piece>) fails { ModelError } {
+    let questions: Vec<Piece> = []
+    let options: Vec<Piece> = []
+    let start: u64 = 0
+    while start < marks.len() {
+        let mark = marks[start]
+        let end = start + 1
+        while end < marks.len() && marks[end] == mark { end += 1 }
+        if mark > OPTION { fail .BadParts }
+        if mark == OPTION {
+            if questions.is_empty() { fail .BadParts }
+            options.push(Piece { mark, start, end, question: questions.len() - 1 })
+        } else if mark != PLAIN {
+            // Each question needs an option.
+            if !questions.is_empty() && (options.is_empty() || options[options.len() - 1].question + 1 != questions.len()) { fail .BadParts }
+            questions.push(Piece { mark, start, end, question: questions.len() })
+        }
+        start = end
+    }
+    if options.is_empty() || options[options.len() - 1].question + 1 != questions.len() { fail .BadParts }
+    (questions, options)
+}
+
+fn read_level(file: [u8], info: gguf.Info, c: Config, name: str, len: u64) -> Norm fails { ModelError } {
+    Norm { weights: .Some(bllama.weights.norm(file, info, "$name.weight", len)?), bias: .Some(bllama.weights.norm(file, info, "$name.bias", len)?), centers: true, eps: c.head_eps }
+}
+
+fn read_mapping(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Mapping fails { ModelError } {
+    Mapping { by: bllama.weights.matrix(file, info, "$name.weight", cols, rows)?, add: .Some(bllama.weights.norm(file, info, "$name.bias", rows)?) }
+}
+
+fn read_glance(file: [u8], info: gguf.Info, name: str, wide: u64) -> Glance fails { ModelError } {
+    Glance {
+        q: read_mapping(file, info, "${name}_q", wide, wide)?,
+        k: read_mapping(file, info, "${name}_k", wide, wide)?,
+        v: read_mapping(file, info, "${name}_v", wide, wide)?,
+        out: read_mapping(file, info, "${name}_o", wide, wide)?,
+    }
+}
+
+/// How many rows a matrix has that says itself how wide the head is.
+fn rows_of(file: [u8], info: gguf.Info, name: str) -> u64 fails { ModelError } {
+    let .Some(t) = gguf.find_tensor(file, info, name) else { fail .MissingTensor }
+    if t.dims[1] == 0 || t.dims[1] > MAX_SIZE { fail .Unsupported }
+    t.dims[1]
+}
+
+fn read_head(file: [u8], info: gguf.Info, c: Config) -> Head fails { ModelError } {
+    let dim = c.dim
+    if c.head_rounds is .Some(size) { return .Rounds(read_rounds(file, info, c, size)?) }
+    let wide = rows_of(file, info, "decision.key.weight")?
+    .Pairs(Pairs {
+        option_norm: read_level(file, info, c, "decision.option_norm", dim)?,
+        query_norm: read_level(file, info, c, "decision.query_norm", dim)?,
+        key: bllama.weights.matrix(file, info, "decision.key.weight", dim, wide)?,
+        query: bllama.weights.matrix(file, info, "decision.query.weight", dim, wide)?,
+        option_up: read_mapping(file, info, "decision.option_mlp", dim, wide)?,
+        query_up: bllama.weights.matrix(file, info, "decision.query_mlp.weight", dim, wide)?,
+        down: bllama.weights.matrix(file, info, "decision.scorer_out.weight", wide, 1)?,
+    })
+}
+
+fn read_rounds(file: [u8], info: gguf.Info, c: Config, size: HeadSize) -> Rounds fails { ModelError } {
+    let dim = c.dim
+    let wide = rows_of(file, info, "decision.proj_memory.weight")?
+    let hidden = rows_of(file, info, "dec.blk.0.ffn_up.weight")?
+    if wide % size.heads != 0 { fail .Unsupported }
+    let layers: Vec<Round> = []
+    for l in 0..size.reading + size.joint {
+        let b = "dec.blk.$l"
+        let reads = l < size.reading
+        layers.push(Round {
+            own: if reads { .None } else { .Some(read_glance(file, info, "$b.attn", wide)?) },
+            own_norm: read_level(file, info, c, if reads { "$b.cross_attn_norm_kv" } else { "$b.attn_norm" }, wide)?,
+            across: read_glance(file, info, "$b.cross_attn", wide)?,
+            across_norm: read_level(file, info, c, "$b.cross_attn_norm", wide)?,
+            norm: read_level(file, info, c, "$b.ffn_norm", wide)?,
+            up: read_mapping(file, info, "$b.ffn_up", wide, hidden)?,
+            down: read_mapping(file, info, "$b.ffn_down", hidden, wide)?,
+        })
+    }
+    Rounds {
+        heads: size.heads,
+        wide,
+        layers,
+        text_norm: read_level(file, info, c, "decision.hidden_norm", dim)?,
+        summary_norm: read_level(file, info, c, "decision.option_summary_norm", wide)?,
+        question_norm: read_level(file, info, c, "decision.field_norm", wide)?,
+        option_norm: read_level(file, info, c, "decision.option_norm", wide)?,
+        text: bllama.weights.matrix(file, info, "decision.proj_memory.weight", dim, wide)?,
+        question: bllama.weights.matrix(file, info, "decision.proj_question.weight", dim, wide)?,
+        asked: bllama.weights.matrix(file, info, "decision.proj_option_question.weight", dim, wide)?,
+        end: bllama.weights.matrix(file, info, "decision.proj_global.weight", dim, wide)?,
+        option: bllama.weights.matrix(file, info, "decision.proj_option_context.weight", dim, wide)?,
+        word: bllama.weights.matrix(file, info, "decision.proj_option_lexical.weight", dim, wide)?,
+        words: bllama.weights.matrix(file, info, if gguf.find_tensor(file, info, "output.weight").is_some() { "output.weight" } else { "token_embd.weight" }, dim, c.vocab)?,
+        shares: read_numbers(file, .Some(bllama.weights.norm(file, info, "decision.scales", 3)?)),
+        kinds: bllama.weights.matrix(file, info, "token_types.weight", wide, 3)?,
+        up: read_mapping(file, info, "decision.scorer", 4 * wide, wide)?,
+        down: read_mapping(file, info, "decision.scorer_out", wide, 1)?,
+    }
+}
+
+/// `m` times each of the `count` vectors in `x`. See `times` for `many`.
+fn Mapping.map(m: Mapping, file: [u8], x: [f32], count: u64, many: bool) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+    let out = times(file, m.by, x, count, many)
+    let rows = out.len() / count
+    for i in 0..count { add_bias(mut out.slice_mut(i * rows, (i + 1) * rows), file, m.add) }
+    out
+}
+
+/// A product as llama.cpp rounds it if it is one of `rows` for each of several vectors, or of one.
+fn product(a: [f32], b: [f32], rows: u64, many: bool) -> f32 {
+    if many && rows % 4 == 0 { bllama.vision.dot_single(a, b) } else { bllama.backend.dot(a, b) }
+}
+
+fn leveled(file: [u8], norm: Norm, c: Config, x: [f32], len: u64) -> Vec<f32> {
+    let out = x.to_vec()
+    normalize_all(mut out, file, .Some(norm), c, len)
+    out
+}
+
+/// The sum of the products of `a` and `b`, each rounded on its own.
+fn sum_products(a: [f32], b: [f32]) -> f32 {
+    let sum: f64 = 0.0
+    for i in 0..a.len() { sum += (a[i] * b[i]).to_f64() }
+    sum.to_f32()
+}
+
+/// The vectors in `x`, which has `dim` numbers for each, with those of all vectors for each number together. There is room for `room` vectors.
+fn turned(x: [f32], dim: u64, room: u64) -> Vec<f32> {
+    let out = zeros(dim * room)
+    for i in 0..x.len() / dim { for d in 0..dim { out[d * room + i] = x[i * dim + d] } }
+    out
+}
+
+/// Adds the vectors of `y` to those of `x`.
+fn add_to(mut x: [f32], y: [f32]) { for i in 0..x.len() { x[i] += y[i] } }
+
+/// What each vector of `x` finds in those of `seen`. llama.cpp has `room` of the latter, of which the last are hidden, and several of
+/// the former if `many`.
+fn Glance.look(g: Glance, file: [u8], x: [f32], seen: [f32], heads: u64, wide: u64, room: u64, many: bool) -> Vec<f32>
+needs { bllama.backend.ComputeBackend } {
+    let (count, held, size) = (x.len() / wide, seen.len() / wide, wide / heads)
+    let (q, k, v) = (g.q.map(file, x, count, many), g.k.map(file, seen, held, true), g.v.map(file, seen, held, true))
+    let values = turned(v, wide, room)
+    let by = 1.0f32 / std.f32.sqrt(size.to_f32())
+    let found = zeros(count * wide)
+    let scores = zeros(room)
+    for i in 0..count {
+        for h in 0..heads {
+            let at = i * wide + h * size
+            for j in 0..held {
+                let key = k[j * wide + h * size..j * wide + (h + 1) * size]
+                scores[j] = product(key, q[at..at + size], room, many && heads == 1) * by
+            }
+            for j in held..room { scores[j] = std.f32.NEG_INFINITY }
+            bllama.backend.softmax(mut scores, false)
+            for d in 0..size { found[at + d] = product(values[(h * size + d) * room..(h * size + d + 1) * room], scores, size, many) }
+        }
+    }
+    g.out.map(file, found, count, many)
+}
+
+/// Adds what the layer's network makes of each vector of `x`.
+fn Round.think(r: Round, file: [u8], c: Config, mut x: Vec<f32>, wide: u64, many: bool) needs { bllama.backend.ComputeBackend } {
+    let count = x.len() / wide
+    let up = r.up.map(file, leveled(file, r.norm, c, x, wide), count, many)
+    for v in mut up { v = bllama.backend.exact_gelu(v) }
+    let down = r.down.map(file, up, count, many)
+    add_to(mut x, down)
+}
+
+/// The score of each option in a text whose parts `marks` says. The session's tokens are forgotten.
+pub fn Model.decide(m: Model, file: [u8], mut s: Session, tokens: [u32], marks: [u8]) -> Vec<f32>
+needs { bllama.backend.ComputeBackend } fails { ModelError } {
+    let .Some(head) = m.head else { fail .Unsupported }
+    if marks.len() != tokens.len() { fail .BadParts }
+    let (questions, options) = parts_of(marks)?
+    let states = m.states(file, mut s, tokens, true)?
+    match head {
+        .Pairs(p) => {
+            if questions.len() != 1 { fail .BadParts }
+            p.score(file, m.config, states, questions[0], options)
+        },
+        .Rounds(r) => r.score(file, m.config, states, tokens, questions, options),
+    }
+}
+
+fn Pairs.score(p: Pairs, file: [u8], c: Config, states: [f32], question: Piece, options: [Piece]) -> Vec<f32> needs { bllama.backend.ComputeBackend } {
+    let (dim, count) = (c.dim, options.len())
+    let many = count > 1
+    // The last token of a part stands for it.
+    let read: Vec<f32> = Vec.with_capacity(count * dim)
+    for o in options { for v in states[(o.end - 1) * dim..o.end * dim] { read.push(v) } }
+    let read = leveled(file, p.option_norm, c, read, dim)
+    let asked = leveled(file, p.query_norm, c, states[(question.end - 1) * dim..question.end * dim], dim)
+    let keys = times(file, p.key, read, count, many)
+    let query = times(file, p.query, asked, 1, false)
+    let wide = query.len()
+    let up = p.option_up.map(file, read, count, many)
+    let more = times(file, p.query_up, asked, 1, false)
+    for i in 0..up.len() { up[i] = bllama.backend.exact_gelu(up[i] + more[i % wide]) }
+    let out = times(file, p.down, up, count, many)
+    let by = 1.0f32 / std.f32.sqrt(wide.to_f32())
+    for i in 0..count { out[i] = sum_products(keys[i * wide..(i + 1) * wide], query) * by + out[i] }
+    out
+}
+
+/// The average of the vectors of each part. `by_number` is from `turned`. llama.cpp has `many` parts.
+fn averages(by_number: [f32], n: u64, parts: [Piece], many: bool) -> Vec<f32> {
+    let dim = by_number.len() / n
+    let out: Vec<f32> = Vec.with_capacity(parts.len() * dim)
+    for p in parts {
+        let shares = zeros(n)
+        for i in p.start..p.end { shares[i] = 1.0f32 / (p.end - p.start).to_f32() }
+        for d in 0..dim { out.push(product(by_number[d * n..(d + 1) * n], shares, dim, many)) }
+    }
+    out
+}
+
+fn Rounds.score(r: Rounds, file: [u8], c: Config, states: [f32], tokens: [u32], questions: [Piece], options: [Piece]) -> Vec<f32>
+needs { bllama.backend.ComputeBackend } {
+    let (n, dim, wide) = (tokens.len(), c.dim, r.wide)
+    let (asks, count) = (questions.len(), options.len())
+    // llama.cpp always computes as many as a text of this length could have, and hides those that aren't there.
+    let (most_asks, most) = (n / 2 + 1, n - 1)
+    let many = most > 1
+    let text = leveled(file, r.text_norm, c, states, dim)
+    let memory = times(file, r.text, text, n, true)
+    let end = text[(n - 1) * dim..n * dim]
+    let by_number = turned(text, dim, n)
+    let asked = averages(by_number, n, questions, true)
+    let listed = averages(by_number, n, options, many)
+    let words = zeros(n * dim)
+    for i in 0..n {
+        let row = r.words.span.offset + tokens[i].to_u64() * r.words.stride
+        bllama.quant.decode_row(r.words.kind, file[row..row + r.words.stride], mut words.slice_mut(i * dim, (i + 1) * dim))
+    }
+    let spelled = averages(turned(words, dim, n), n, options, many)
+
+    let x = times(file, r.option, listed, count, many)
+    add_to(mut x, times(file, r.word, spelled, count, many))
+    let owners = times(file, r.asked, asked, asks, true)
+    for i in 0..count { for d in 0..wide { x[i * wide + d] += owners[options[i].question * wide + d] } }
+    for l in r.layers {
+        if l.own.is_some() { continue }
+        let found = l.across.look(file, leveled(file, l.across_norm, c, x, wide), leveled(file, l.own_norm, c, memory, wide), r.heads, wide, n, many)
+        add_to(mut x, found)
+        l.think(file, c, mut x, wide, many)
+    }
+
+    // Each question starts with its own text, a summary of its options, the end of the text and its kind.
+    let q = times(file, r.question, asked, asks, true)
+    let summary: Vec<f32> = Vec.with_capacity(asks * wide)
+    let by = 1.0f32 / std.f32.sqrt(wide.to_f32())
+    let by_number = turned(x, wide, most)
+    for a in 0..asks {
+        let weights: Vec<f32> = Vec.filled(most, std.f32.NEG_INFINITY)
+        for i in 0..count {
+            if options[i].question == a { weights[i] = product(x[i * wide..(i + 1) * wide], q[a * wide..(a + 1) * wide], most, true) * by }
+        }
+        bllama.backend.softmax(mut weights, false)
+        for d in 0..wide { summary.push(product(by_number[d * most..(d + 1) * most], weights, wide, true)) }
+    }
+    add_to(mut q, leveled(file, r.summary_norm, c, summary, wide))
+    let last = times(file, r.end, end, 1, false)
+    let kind = zeros(wide)
+    for a in 0..asks {
+        let row = r.kinds.span.offset + (questions[a].mark - ASKS_WHETHER).to_u64() * r.kinds.stride
+        bllama.quant.decode_row(r.kinds.kind, file[row..row + r.kinds.stride], mut kind)
+        for d in 0..wide { q[a * wide + d] = q[a * wide + d] + last[d] + kind[d] }
+    }
+    for l in r.layers {
+        let .Some(own) = l.own else { continue }
+        let read = leveled(file, l.own_norm, c, q, wide)
+        let found = own.look(file, read, read, r.heads, wide, most_asks, true)
+        add_to(mut q, found)
+        let found = l.across.look(file, leveled(file, l.across_norm, c, q, wide), memory, r.heads, wide, n, true)
+        add_to(mut q, found)
+        l.think(file, c, mut q, wide, true)
+    }
+    let q = leveled(file, r.question_norm, c, q, wide)
+    let x = leveled(file, r.option_norm, c, x, wide)
+
+    let both: Vec<f32> = Vec.with_capacity(count * 4 * wide)
+    for i in 0..count {
+        let (a, b) = (q[options[i].question * wide..(options[i].question + 1) * wide], x[i * wide..(i + 1) * wide])
+        for v in a { both.push(v) }
+        for v in b { both.push(v) }
+        for d in 0..wide { both.push(a[d] * b[d]) }
+        for d in 0..wide { both.push((a[d] - b[d]).abs()) }
+    }
+    let up = r.up.map(file, both, count, many)
+    for v in mut up { v = bllama.backend.exact_gelu(v) }
+    let out = r.down.map(file, up, count, many)
+    for i in 0..count {
+        let a = options[i].question
+        let anchor = zeros(dim)
+        for d in 0..dim { anchor[d] = asked[a * dim + d] + end[d] }
+        let before = sum_products(unit(spelled[i * dim..(i + 1) * dim], LEAST), unit(anchor, LEAST))
+        let near = sum_products(unit(q[a * wide..(a + 1) * wide], LEAST), unit(x[i * wide..(i + 1) * wide], LEAST))
+        out[i] = before * r.shares[0] + (near * r.shares[1] + out[i]) * r.shares[2]
+    }
+    out
+}

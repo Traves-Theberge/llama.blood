@@ -223,8 +223,15 @@ fails { std.sys.IoError, Failure } {
     }
     let session = bllama.model.Session.new(model.config, bllama.kv.context_size(ctx, prompt_len, a.max_tokens))
     let logits = std.bytes.Bytes.new()
-    for id in dump.prompt_tokens { if !bllama.vision.is_place(id) { sampler.accept(id) } }
-    if prompt_len > 0 {
+    if model.config.listens != 0 {
+        // One half of the model reads the prompt, and the other one writes from a token of its own on.
+        let first = model.config.starts_with ?? tokenizer.bos
+        model.hear(file, mut session, dump.prompt_tokens) catch { e => fail Failure { message: "cannot read the prompt: $e" } }
+        prompt_len = 1
+        sampler.accept(first)
+        step(model, file, mut session, first)?
+    } else if prompt_len > 0 {
+        for id in dump.prompt_tokens { if !bllama.vision.is_place(id) { sampler.accept(id) } }
         let start: u64 = 0
         if given is .Some(g) {
             for m in prompt.media {

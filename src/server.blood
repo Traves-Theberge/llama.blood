@@ -110,6 +110,9 @@ pub fn Engine.load(move file: Vec<u8>, name: str, ctx: u64, shift: bool, move ch
     let info = bllama.loader.open(file) catch { why => fail .File { why } }
     let tokenizer = bllama.tokenizer.Tokenizer.load(file) catch { why => fail .Vocabulary { why } }
     let model = bllama.model.Model.load(file, info) catch { why => fail .Weights { why } }
+    // `llama-server` crashes on the first of these, because nothing makes them read a text first. The others have a page of their own
+    // there, `/v1/systemone`.
+    if model.config.listens != 0 || model.config.decides { fail .Weights { why: .Unsupported } }
     let embedder = Embedder.load(file, info, model.config) catch { why => fail .Weights { why } }
     let sources: std.Option<(str, str)> = if chat.template.is_empty() { bllama.chat.sources(file) } else { .Some((chat.template.clone(), "")) }
     let .Some((usual, tools)) = sources else {

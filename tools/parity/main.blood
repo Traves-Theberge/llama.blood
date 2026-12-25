@@ -20,7 +20,7 @@ struct Args {
 struct Mismatch { prompt: str }
 
 @derive(std.Json)
-struct Job { prompt: str, prompt_tokens: Vec<u32>, generated_tokens: Vec<u32> }
+struct Job { prompt: str, prompt_tokens: Vec<u32>, generated_tokens: Vec<u32>, heard: Vec<u32>, start: u32, marks: Vec<u8> }
 
 @derive(std.Json)
 struct Jobs { jobs: Vec<Job> }
@@ -95,12 +95,18 @@ fails {
         if model.config.sees_all {
             let tokens = job.prompt_tokens.clone()
             for id in job.generated_tokens { tokens.push(id) }
-            for v in model.read(file, mut s, tokens)? { out.push_u32_le(v.to_bits()) }
+            let results = if job.marks.is_empty() { model.read(file, mut s, tokens)? } else { model.decide(file, mut s, tokens, job.marks)? }
+            for v in results { out.push_u32_le(v.to_bits()) }
             continue
         }
-        let n = job.prompt_tokens.len()
-        model.feed(file, mut s, job.prompt_tokens[0..n - 1])?
-        model.forward(file, mut s, job.prompt_tokens[n - 1])?
+        if !job.heard.is_empty() {
+            model.hear(file, mut s, job.heard)?
+            model.forward(file, mut s, job.start)?
+        } else {
+            let n = job.prompt_tokens.len()
+            model.feed(file, mut s, job.prompt_tokens[0..n - 1])?
+            model.forward(file, mut s, job.prompt_tokens[n - 1])?
+        }
         for id in job.generated_tokens {
             for v in s.logits { out.push_u32_le(v.to_bits()) }
             model.forward(file, mut s, id)?

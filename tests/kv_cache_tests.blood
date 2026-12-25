@@ -2,7 +2,7 @@
 namespace bllama.kv_cache_tests
 
 @derive(std.Json)
-struct Step { op: str, a: u64, b: u64, tokens: Vec<u32>, logits_sha256: str }
+struct Step { op: str, a: u64, b: u64, tokens: Vec<u32>, logits_sha256: str, marks: Option<Vec<u8>> }
 
 @derive(std.Json)
 struct Run { model: str, ctx: u64, steps: Vec<Step> }
@@ -222,9 +222,16 @@ fails { std.sys.IoError, std.Malformed, std.json.Bad, bllama.loader.LoadError, b
                 "clear" => s.clear(),
                 "truncate" => s.truncate(step.a),
                 "shift" => s.shift(step.a, step.b),
+                "hear" => model.hear(file, mut s, step.tokens)?,
                 "read" => {
                     let bytes = std.bytes.Bytes.new()
                     for v in model.read(file, mut s, step.tokens)? { bytes.push_u32_le(v.to_bits()) }
+                    std.test.assert_eq("$name step $i", hex(std.crypto.sha256(bytes)), step.logits_sha256)
+                    evals += step.tokens.len()
+                },
+                "decide" => {
+                    let bytes = std.bytes.Bytes.new()
+                    for v in model.decide(file, mut s, step.tokens, step.marks ?? [])? { bytes.push_u32_le(v.to_bits()) }
                     std.test.assert_eq("$name step $i", hex(std.crypto.sha256(bytes)), step.logits_sha256)
                     evals += step.tokens.len()
                 },
@@ -310,5 +317,68 @@ test "Gemma 4 and Gemma 3n" {
 test "Muse, Ricursive, Beam and Domyn Edge" {
     provide { std.sys.Host, bllama.backend.SingleThread } {
         for name in ["muse-glimmer", "muse-spark", "ricursive", "ricursive-plain", "beam", "domynedge"] { arch(name)? }
+    }
+}
+
+test "models that look only at the tokens an index finds" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["deepseek32", "deepseek32-one", "glm-dsa", "glm-dsa-older", "dots3note", "mistral-large4", "mistral-large4-plain"] { arch(name)? }
+    }
+}
+
+test "MiniMax M3, ZAYA and K2 Horizon" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["minimax-m3", "zaya1", "zaya1-wide", "zaya1-q8", "k2-horizon", "k2-horizon-plain"] { arch(name)? } }
+}
+
+test "T5 reads a text, then writes about it" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["t5", "t5-relu", "t5-q8"] { arch(name)? } }
+}
+
+test "models that score options" {
+    provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["decision2", "decision2-odd", "clef", "clef-odd", "clef-heads"] { arch(name)? } }
+}
+
+/// Why `model` can't score the options in a text of as many tokens as `marks` has.
+fn why_not(model: bllama.model.Model, file: [u8], marks: [u8]) -> str needs { bllama.backend.ComputeBackend } {
+    let s = bllama.model.Session.new(model.config, 16)
+    let tokens: Vec<u32> = Vec.filled(marks.len(), 5u32)
+    try {
+        model.decide(file, mut s, tokens, marks)?
+        "ok"
+    } catch { e => "$e" }
+}
+
+test "a text to decide on needs options for every question" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        let file = bllama.testing_tests.model("arch/clef.gguf")?
+        let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
+        assert why_not(model, file, [1u8, 4]) == "ok"
+        assert why_not(model, file, [0u8, 1, 4, 0, 4, 2, 4]) == "ok"
+        for marks in [[0u8, 0, 0], [1u8, 0, 0], [4u8, 0, 1], [1u8, 2, 4], [4u8, 1, 4], [1u8, 4, 2], [1u8, 5, 4]] {
+            assert why_not(model, file, marks) == "ModelError.BadParts"
+        }
+        let file = bllama.testing_tests.model("arch/decision2.gguf")?
+        let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
+        // It answers one question at a time.
+        assert why_not(model, file, [1u8, 4, 2, 4]) == "ModelError.BadParts"
+        assert why_not(model, file, [1u8, 4, 0, 4]) == "ok"
+    }
+}
+
+test "T5 can't write before it has read anything" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        let file = bllama.testing_tests.model("arch/t5.gguf")?
+        let model = bllama.model.Model.load(file, bllama.loader.open(file)?)?
+        let s = bllama.model.Session.new(model.config, 8)
+        let why = try { model.forward(file, mut s, 1)?; "ok" } catch { e => "$e" }
+        assert why == "ModelError.HeardNothing"
+        // A second text replaces the first one.
+        model.hear(file, mut s, [5u32, 6, 7])?
+        model.hear(file, mut s, [8u32, 9])?
+        model.forward(file, mut s, 1)?
+        let other = bllama.model.Session.new(model.config, 8)
+        model.hear(file, mut other, [8u32, 9])?
+        model.forward(file, mut other, 1)?
+        assert s.logits == other.logits
     }
 }

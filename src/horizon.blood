@@ -1,0 +1,70 @@
+/// The values of K2 Horizon's attention, which several small networks make: a router picks some of them for each token.
+///
+/// Follows llama.cpp's `src/models/k2-horizon.cpp`.
+namespace bllama.model
+
+/// The matrices of a layer that make its values.
+pub struct ValueExperts {
+    router: bllama.weights.Matrix,
+    /// See `Experts.leaning`.
+    leaning: Vec<f32>,
+    /// One after another.
+    makers: bllama.weights.Matrix,
+}
+
+fn read_value_experts(file: [u8], info: gguf.Info, c: Config, count: u64, values: u64, l: u64) -> ValueExperts fails { ModelError } {
+    ValueExperts {
+        router: bllama.weights.matrix(file, info, "blk.$l.attn_v_gate.weight", c.dim, count)?,
+        leaning: read_numbers(file, bllama.weights.optional(file, info, "blk.$l.attn_v_gate.bias", count)?),
+        makers: bllama.weights.stack(file, info, "blk.$l.attn_v_exps.weight", c.dim, values, count)?,
+    }
+}
+
+/// Makes the values of each token from `normed`.
+fn Group.make_values(
+    mut g: Group, w: ValueExperts, c: Config, len: u64,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let (n, (count, used)) = (g.count, c.value_experts)
+    let odds = zeros(n * count)
+    multiply(mut odds, mut g.scratch, w.router, g.normed, n)
+    let picks: Vec<u64> = []
+    let weights: Vec<f32> = []
+    for i in 0..n {
+        let from = i * count
+        if c.judges_experts_alone { judge_alone(mut odds.slice_mut(from, from + count)) } else { bllama.backend.softmax(mut odds.slice_mut(from, from + count), false) }
+        choose(odds[from..from + count], [], w.leaning, used, mut picks, mut weights)
+        if c.evens_experts { even_out(mut weights.slice_mut(i * used, (i + 1) * used)) }
+        scale(mut weights.slice_mut(i * used, (i + 1) * used), c.expert_scale)
+    }
+    let results = zeros(n * used * len)
+    for x in 0..count {
+        let inputs: Vec<f32> = []
+        let picked: Vec<u64> = []
+        for p in 0..n * used {
+            if picks[p] != x { continue }
+            picked.push(p)
+            for d in p / used * c.dim..(p / used + 1) * c.dim { inputs.push(g.normed[d]) }
+        }
+        if picked.is_empty() { continue }
+        let made = zeros(picked.len() * len)
+        multiply(mut made, mut g.scratch, w.makers.rows(x * len, len), inputs, picked.len())
+        for k in 0..picked.len() {
+            let weighed: Vec<f32> = Vec.filled(len, 1.0f32)
+            bllama.backend.gate_silu(mut made.slice_mut(k * len, (k + 1) * len), weighed)
+            for d in 0..len { results[picked[k] * len + d] = made[k * len + d] * weights[picked[k]] }
+        }
+    }
+    for i in 0..n {
+        for d in 0..len {
+            let sum = results[i * used * len + d]
+            for p in 1..used { sum += results[(i * used + p) * len + d] }
+            g.v[i * len + d] = sum
+        }
+    }
+}
+
+/// Multiplies what attention found by log2(1 + 2^gate).
+fn open_doubly(mut x: [f32], gate: [f32]) {
+    for i in 0..x.len() { x[i] *= bllama.mathf.softplus(gate[i] * 0.6931471805599453f32) * 1.4426950408889634f32 }
+}

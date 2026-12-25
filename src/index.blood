@@ -1,0 +1,201 @@
+/// The sparse attention of DeepSeek 3.2, GLM 5, dots 3 and Mistral Large 4: a small index of its own finds the tokens that a layer looks at.
+///
+/// Follows llama.cpp's `src/models/deepseek32.cpp`, `glm-dsa.cpp`, `dots3note.cpp` and `mistral-large4.cpp`.
+namespace bllama.model
+
+/// The sizes of the index.
+pub struct Index {
+    pub heads: u64,
+    pub size: u64,
+    /// How many tokens a layer looks at.
+    pub most: u64,
+    /// Which layers have an index of their own. The others look at the same tokens as the last one that has.
+    pub owns: Vec<bool>,
+    /// See `Rope.split`.
+    split: bool,
+    /// Whether it divides angles by the same numbers as the model does.
+    divides: bool,
+    /// What keeps the norm of keys from dividing by 0.
+    eps: f32,
+    /// A Hadamard matrix, which queries and keys are multiplied by. That spreads out what is in a few numbers of a vector.
+    spread: Vec<f32>,
+}
+
+/// The matrices of a layer's index.
+pub struct Indexer {
+    q: bllama.weights.Matrix,
+    k: bllama.weights.Matrix,
+    norm: Norm,
+    shares: bllama.weights.Matrix,
+    /// For what `q` reads, if that is a layer's vectors.
+    query_norm: Option<Norm>,
+    sharpness: Option<Sharpness>,
+}
+
+/// What the queries of each head are multiplied by: `by` times the logarithm of the token's place, counted from 1, plus `from`.
+pub struct Sharpness { by: Vec<f32>, from: Vec<f32> }
+
+fn read_sharpness(file: [u8], info: gguf.Info, name: str, heads: u64) -> Sharpness fails { ModelError } {
+    Sharpness {
+        by: read_numbers(file, .Some(bllama.weights.norm(file, info, "$name.weight", heads)?)),
+        from: read_numbers(file, .Some(bllama.weights.norm(file, info, "$name.bias", heads)?)),
+    }
+}
+
+/// Multiplies the queries of all heads, for the token at `pos`.
+fn Sharpness.apply(s: Sharpness, mut q: [f32], pos: u64) {
+    // llama.cpp adds 1 and takes it away again.
+    let place = (bllama.mathf.log_f64(pos.to_f64() + 1.0) + 1.0).to_f32() - 1.0f32
+    let each = q.len() / s.by.len()
+    for i in 0..q.len() { q[i] *= place * s.by[i / each] + s.from[i / each] }
+}
+
+/// What an index asks about each token of a group, what later ones find it by, and how much each head counts.
+struct Asked { queries: Vec<f32>, keys: Vec<f32>, shares: Vec<f32> }
+
+fn read_index(file: [u8], k: Keys, layers: u64, train_ctx: u64, turned: u64) -> Index fails { ModelError } {
+    let (heads, size, most) = (k.size(file, "attention.indexer.head_count")?, k.size(file, "attention.indexer.key_length")?, k.size(file, "attention.indexer.top_k")?)
+    // llama.cpp crashes with other sizes.
+    if size < 64 || size & (size - 1) != 0 || size > 4096 || turned > size || heads * size > MAX_SIZE { fail .Unsupported }
+    let owns: Vec<bool> = Vec.filled(layers, true)
+    if k.kind == "glm-dsa" || k.kind == "mistral-large4" || k.kind == "dots3note" {
+        if k.has(file, "attention.indexer.types") {
+            let unused = (gguf.get_u32(file, k.name("nextn_predict_layers")) ?? 0).to_u64()
+            let .Some(list) = gguf.get_array_info(file, k.name("attention.indexer.types")) else { fail .Unsupported }
+            owns = k.flags(file, "attention.indexer.types", if list.count == layers { layers } else { layers + unused })?
+            owns.truncate(layers)
+        }
+        // The first files of GLM 5.2 don't say it.
+        else if k.kind == "dots3note" { fail .MissingKey }
+        else if k.kind == "glm-dsa" && train_ctx >= 1048576 { for l in 0..layers { owns[l] = l < 78 && (l < 2 || (l - 2) % 4 == 0) } }
+        if !owns[0] && k.kind != "dots3note" { fail .Unsupported }
+    }
+    let eps = if k.kind == "glm-dsa" { 0.0f32 } else { 1.0e-6 }
+    if k.kind == "mistral-large4" {
+        if !k.has(file, "attention.layer_norm_epsilon") { fail .MissingKey }
+        eps = k.float(file, "attention.layer_norm_epsilon", 0.0)
+    }
+    let spread = zeros(size * size)
+    spread[0] = (1.0f64 / std.f32.sqrt(size.to_f32()).to_f64()).to_f32()
+    let have: u64 = 1
+    while have < size {
+        for i in 0..have {
+            for j in 0..have {
+                let v = spread[i * size + j]
+                spread[(i + have) * size + j] = v
+                spread[i * size + j + have] = v
+                spread[(i + have) * size + j + have] = -v
+            }
+        }
+        have *= 2
+    }
+    Index { heads, size, most, owns, split: k.kind != "glm-dsa" && k.kind != "mistral-large4", divides: k.kind == "mistral-large4", eps, spread }
+}
+
+fn read_indexer(file: [u8], info: gguf.Info, c: Config, x: Index, query_rank: u64, l: u64) -> Indexer fails { ModelError } {
+    let b = "blk.$l.indexer"
+    let query_norm: Option<Norm> = .None
+    let sharpness: Option<Sharpness> = .None
+    if c.sharpens {
+        query_norm = .Some(Norm {
+            weights: .Some(bllama.weights.norm(file, info, "$b.q_norm.weight", c.dim)?), bias: .Some(bllama.weights.norm(file, info, "$b.q_norm.bias", c.dim)?),
+            centers: true, eps: x.eps,
+        })
+        sharpness = .Some(read_sharpness(file, info, "$b.ssmax", x.heads)?)
+    }
+    Indexer {
+        q: bllama.weights.matrix(file, info, "$b.attn_q_b.weight", if query_rank == 0 { c.dim } else { query_rank }, x.heads * x.size)?,
+        k: bllama.weights.matrix(file, info, "$b.attn_k.weight", c.dim, x.size)?,
+        norm: Norm {
+            weights: .Some(bllama.weights.norm(file, info, "$b.k_norm.weight", x.size)?), bias: .Some(bllama.weights.norm(file, info, "$b.k_norm.bias", x.size)?),
+            centers: true, eps: x.eps,
+        },
+        shares: bllama.weights.matrix(file, info, "$b.proj.weight", c.dim, x.heads)?,
+        query_norm, sharpness,
+    }
+}
+
+/// How the index turns its queries and keys, for a model that turns its own by `rope`.
+fn Index.rope(x: Index, rope: bllama.backend.Rope) -> bllama.backend.Rope {
+    let own = bllama.backend.Rope { first: 0, split: x.split, ..rope.clone() }
+    if !x.divides { own.factors.clear() }
+    own
+}
+
+/// How many numbers of each token the index of layer `l` keeps.
+fn Index.kept(x: Index, l: u64) -> u64 { if x.owns[l] { x.size } else { 0 } }
+
+/// Multiplies each vector in `v` by the Hadamard matrix. See `product` for `many`.
+fn Index.spread_all(x: Index, mut v: [f32], many: bool) {
+    let out = zeros(x.size)
+    for i in 0..v.len() / x.size {
+        for r in 0..x.size { out[r] = product(x.spread[r * x.size..(r + 1) * x.size], v[i * x.size..(i + 1) * x.size], x.size, many) }
+        for r in 0..x.size { v[i * x.size + r] = out[r] }
+    }
+}
+
+/// Moves the keys of the first `cells` cells. Those that stay where they are are rounded once more too.
+fn Index.shift(x: Index, mut keys: Vec<f32>, cells: u64, turns: [bllama.kv.Turn], rope: bllama.backend.Rope) needs { bllama.backend.ComputeBackend } {
+    let own = x.rope(rope)
+    x.spread_all(mut keys.slice_mut(0, cells * x.size), true)
+    for turn in turns {
+        bllama.backend.ComputeBackend.rope(mut keys.slice_mut(turn.from * x.size, turn.to * x.size), -turn.by.to_i64(), x.size, own)
+    }
+    x.spread_all(mut keys.slice_mut(0, cells * x.size), true)
+}
+
+/// Makes what the index needs from `normed` and from `gate`, which has the short vectors that queries are made from, if there are any.
+/// Only layers that turn their own keys turn those of the index.
+fn Group.ask(
+    mut g: Group, file: [u8], w: Indexer, x: Index, c: Config, rope: bllama.backend.Rope, start: u64, turns: bool,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let (n, all) = (g.count, x.heads * x.size)
+    let own = x.rope(rope)
+    let asked = Asked { queries: zeros(n * all), keys: zeros(n * x.size), shares: zeros(n * x.heads) }
+    if w.query_norm.is_some() {
+        let read: Vec<f32> = g.normed[0..n * c.dim].to_vec()
+        normalize_all(mut read, file, w.query_norm, c, c.dim)
+        multiply(mut asked.queries, mut g.scratch, w.q, read, n)
+        if w.sharpness is .Some(s) { for i in 0..n { s.apply(mut asked.queries.slice_mut(i * all, (i + 1) * all), start + g.first + i) } }
+    } else { multiply(mut asked.queries, mut g.scratch, w.q, g.gate, n) }
+    multiply(mut asked.keys, mut g.scratch, w.k, g.normed, n)
+    multiply(mut asked.shares, mut g.scratch, w.shares, g.normed, n)
+    normalize_all(mut asked.keys, file, .Some(w.norm), c, x.size)
+    for i in 0..(if turns { n } else { 0 }) {
+        let pos = (start + g.first + i).to_i64()
+        bllama.backend.rotate(mut asked.queries.slice_mut(i * all, (i + 1) * all), pos, x.size, own)
+        bllama.backend.rotate(mut asked.keys.slice_mut(i * x.size, (i + 1) * x.size), pos, x.size, own)
+    }
+    x.spread_all(mut asked.queries, x.heads > 1)
+    x.spread_all(mut asked.keys, false)
+    scale(mut asked.shares, 1.0f32 / std.f32.sqrt(all.to_f32()))
+    g.asked = asked
+}
+
+/// The cells that token `i` of a group looks at, of those in `reach`.
+fn Index.find(x: Index, asked: Asked, i: u64, keys: [f32], reach: bllama.backend.Reach) -> bllama.backend.Reach {
+    let all = x.heads * x.size
+    if reach.cells - reach.holes.len() <= x.most { return bllama.backend.Reach { cells: reach.cells, holes: reach.holes.clone(), gaps: [], spot: .None } }
+    let hidden: Vec<bool> = Vec.filled(reach.cells, false)
+    for h in reach.holes { hidden[h] = true }
+    // The best come first in this order.
+    let order: Vec<bllama.sampler.Keyed> = Vec.with_capacity(reach.cells)
+    for cell in 0..reach.cells {
+        let score: f32 = 0.0
+        if !hidden[cell] {
+            let key = keys[cell * x.size..(cell + 1) * x.size]
+            for h in 0..x.heads {
+                let from = i * all + h * x.size
+                score = std.f32.fma(std.f32.max(bllama.backend.dot(asked.queries[from..from + x.size], key), 0.0), asked.shares[i * x.heads + h], score)
+            }
+        }
+        order.push(bllama.sampler.Keyed { key: if hidden[cell] { std.f32.INFINITY } else { 0.0f32 - score }, at: cell })
+    }
+    bllama.sampler.partial_sort(mut order, 0, x.most, reach.cells)
+    let skipped: Vec<bool> = Vec.filled(reach.cells, true)
+    for j in 0..x.most { skipped[order[j].at] = false }
+    let holes: Vec<u64> = Vec.with_capacity(reach.cells - x.most)
+    for cell in 0..reach.cells { if skipped[cell] { holes.push(cell) } }
+    bllama.backend.Reach { cells: reach.cells, holes, gaps: [], spot: .None }
+}
