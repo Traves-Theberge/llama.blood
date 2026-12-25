@@ -1,0 +1,122 @@
+/// Hunyuan 4, Xing 4 and GLM 5 Next keep several streams of vectors for each token. Each part of a layer reads a mixture of them, and every stream gets a share of
+/// the result. The streams themselves say how much.
+///
+/// The streams of the last two also mix with each other, like DeepSeek 4's in `press.blood`.
+///
+/// Follows `build_hc_pre`, `build_hc_post` and `build_hc_head` in llama.cpp's `src/models/hy-v4.cpp`, `xing4-0.cpp` and `glm5-next.cpp`.
+namespace bllama.model
+
+/// The number of streams, what is added to every share, the most that a stream gets of a result, and how often what they give each other is
+/// evened out. That is 0 if they give nothing.
+@derive(Copy)
+pub struct Hyper {
+    pub count: u64, eps: f32, most: f32, rounds: u64,
+    /// Whether what each stream gets of the others comes first, and not what it gives them.
+    turned: bool,
+    /// The size of the vectors that gates are made from, for those of `qwen4.blood`, or 0.
+    pub low: u64,
+}
+
+/// What mixes the streams for both parts of a layer, and after the last layer. Without `head` that takes their mean.
+struct Mixing { parts: [Streams; 2], head: Option<Streams>, last: bool }
+
+fn read_hyper(file: [u8], k: Keys) -> Hyper fails { ModelError } {
+    if k.kind != "hy_v4" {
+        if !k.has(file, "hyper_connection.epsilon") { fail .MissingKey }
+        let h = Hyper {
+            count: k.size(file, "hyper_connection.count")?, eps: k.float(file, "hyper_connection.epsilon", 0.0), most: 2.0,
+            rounds: k.size(file, "hyper_connection.sinkhorn_iterations")?, turned: k.kind == "xing4_0", low: 0,
+        }
+        if h.count != STREAMS || h.rounds > 1024 { fail .Unsupported }
+        return h
+    }
+    for name in ["hyper_connection.epsilon", "hyper_connection.magnitude"] { if !k.has(file, name) { fail .MissingKey } }
+    let h = Hyper { count: k.size(file, "hyper_connection.count")?, eps: k.float(file, "hyper_connection.epsilon", 0.0), most: k.float(file, "hyper_connection.magnitude", 0.0), rounds: 0, turned: false, low: 0 }
+    if h.count > 64 { fail .Unsupported }
+    h
+}
+
+fn read_mixing(file: [u8], info: gguf.Info, h: Hyper, dim: u64, l: u64, last: bool) -> Mixing fails { ModelError } {
+    let s = h.count
+    let (rows, scales): (u64, u64) = if h.rounds != 0 { ((2 + s) * s, 3) } else { (2 * s, 2) }
+    Mixing {
+        parts: [read_streams(file, info, "blk.$l.hc_attn", s, dim, rows, scales)?, read_streams(file, info, "blk.$l.hc_ffn", s, dim, rows, scales)?],
+        last,
+        head: if last && h.rounds == 0 { .Some(read_streams(file, info, "output_hc", s, dim, s, 1)?) } else { .None },
+    }
+}
+
+/// Fills `x` with a mixture of the streams, and works out how much each stream gets of the result if `writes`.
+fn Group.mix_streams(
+    mut g: Group, w: Streams, h: Hyper, c: Config, writes: bool,
+    multiply: |mut [f32], mut Vec<bllama.quant.Activations>, bllama.weights.Matrix, [f32], u64| -> (),
+) {
+    let (n, s, size) = (g.count, h.count, h.count * c.dim)
+    let flat = g.strands.clone()
+    for i in 0..n { level_off(mut flat.slice_mut(i * size, (i + 1) * size), c.eps) }
+    let each = w.base.len()
+    let said = zeros(n * each)
+    multiply(mut said, mut g.scratch, w.mix, flat, n)
+    if h.rounds != 0 {
+        g.shares = w.divide(said, n, true, if h.turned { 0.0 } else { h.eps }, h.eps, h.rounds)
+        g.x = collect(g.strands, g.shares.read, c.dim)
+        return
+    }
+    if writes { g.shares.write = zeros(n * s) }
+    for i in 0..n {
+        for a in 0..s {
+            let scaled = said[i * each + a] * w.scales[0]
+            let share = open_by(scaled + w.base[a]) + h.eps
+            let from = (i * s + a) * c.dim
+            for d in 0..c.dim {
+                let part = g.strands[from + d] * share
+                g.x[i * c.dim + d] = if a == 0 { part } else { g.x[i * c.dim + d] + part }
+            }
+            if writes {
+                let scaled = said[i * each + s + a] * w.scales[1]
+                let share = open_by(scaled + w.base[s + a]) * h.most
+                g.shares.write[i * s + a] = share + h.eps
+            }
+        }
+    }
+}
+
+/// Adds what a part of a layer made to the streams.
+fn Group.share_result(mut g: Group, h: Hyper, dim: u64) {
+    let s = h.count
+    if h.rounds != 0 {
+        let given = g.shares.across.clone()
+        if h.turned { for i in 0..g.count { for to in 0..s { for from in 0..s { g.shares.across[(i * s + from) * s + to] = given[(i * s + to) * s + from] } } } }
+        g.shares.leave(mut g.strands, g.projected, dim)
+        return
+    }
+    for i in 0..g.count {
+        for a in 0..s {
+            let to = (i * s + a) * dim
+            for d in 0..dim {
+                let part = g.projected[i * dim + d] * g.shares.write[i * s + a]
+                g.strands[to + d] += part
+            }
+        }
+    }
+}
+
+/// Starts every stream with the vectors in `x`.
+fn Group.spread(mut g: Group, s: u64, dim: u64) {
+    g.strands = Vec.with_capacity(g.count * s * dim)
+    for i in 0..g.count { for _a in 0..s { for d in 0..dim { g.strands.push(g.x[i * dim + d]) } } }
+}
+
+/// The mean of each token's streams.
+fn mean_streams(x: [f32], s: u64, dim: u64) -> Vec<f32> {
+    let n = x.len() / (s * dim)
+    let (out, by) = (zeros(n * dim), 1.0f32 / s.to_f32())
+    for i in 0..n {
+        for d in 0..dim {
+            let sum = x[i * s * dim + d]
+            for a in 1..s { sum += x[(i * s + a) * dim + d] }
+            out[i * dim + d] = sum * by
+        }
+    }
+    out
+}

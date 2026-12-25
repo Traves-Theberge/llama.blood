@@ -1,6 +1,6 @@
-/// The sparse attention of DeepSeek 3.2, GLM 5, dots 3, Mistral Large 4 and Kimi K3.1: a small index of its own finds the tokens that a layer looks at.
+/// The sparse attention of DeepSeek 3.2, GLM 5, dots 3, Mistral Large 4, Kimi K3.1, Hunyuan 4 and GLM 5 Next: a small index of its own finds the tokens that a layer looks at.
 ///
-/// Follows llama.cpp's `src/models/deepseek32.cpp`, `glm-dsa.cpp`, `dots3note.cpp`, `mistral-large4.cpp` and `kimi-k31.cpp`.
+/// Follows llama.cpp's `src/models/deepseek32.cpp`, `glm-dsa.cpp`, `dots3note.cpp`, `mistral-large4.cpp`, `kimi-k31.cpp`, `hy-v4.cpp`, `glm5-next.cpp` and `llama-memory-hybrid-idx.cpp`.
 namespace bllama.model
 
 /// The sizes of the index.
@@ -11,12 +11,19 @@ pub struct Index {
     pub most: u64,
     /// Which layers have an index of their own. The others look at the same tokens as the last one that has.
     pub owns: Vec<bool>,
-    /// See `Rope.split`.
+    /// See `Rope.first` and `Rope.split`.
+    first: u64,
     split: bool,
     /// Whether it divides angles by the same numbers as the model does.
     divides: bool,
     /// What keeps the norm of keys from dividing by 0.
     eps: f32,
+    /// How many tokens in a row are found together, or 0 if each is found alone. Then the tokens since the last whole block are found too, if
+    /// `tail`.
+    pub pool: u64,
+    tail: bool,
+    /// Whether a block's key is the mean of its tokens' keys. Otherwise they say how much each of them counts.
+    means: bool,
     /// Empty, or a Hadamard matrix, which queries and keys are multiplied by. That spreads out what is in a few numbers of a vector.
     spread: Vec<f32>,
 }
@@ -30,6 +37,9 @@ pub struct Indexer {
     /// For what `q` reads, if that is a layer's vectors.
     query_norm: Option<Norm>,
     sharpness: Option<Sharpness>,
+    /// For `Index.pool`: what decides how much each token counts for its block, and what is added to that by its place there.
+    gate: Option<bllama.weights.Matrix>,
+    places: Option<Vec<f32>>,
 }
 
 /// What the queries of each head are multiplied by: `by` times the logarithm of the token's place, counted from 1, plus `from`.
@@ -53,34 +63,8 @@ fn Sharpness.apply(s: Sharpness, mut q: [f32], pos: u64) {
 /// What an index asks about each token of a group, what later ones find it by, and how much each head counts.
 struct Asked { queries: Vec<f32>, keys: Vec<f32>, shares: Vec<f32> }
 
-fn read_index(file: [u8], k: Keys, layers: u64, train_ctx: u64, turned: u64) -> Index fails { ModelError } {
-    let (heads, size, most) = (k.size(file, "attention.indexer.head_count")?, k.size(file, "attention.indexer.key_length")?, k.size(file, "attention.indexer.top_k")?)
-    // llama.cpp crashes with other sizes.
-    let plain = k.kind == "kimi-k31"
-    if plain { if heads * size > MAX_SIZE { fail .Unsupported } }
-    else if size < 64 || size & (size - 1) != 0 || size > 4096 || turned > size || heads * size > MAX_SIZE { fail .Unsupported }
-    let owns: Vec<bool> = Vec.filled(layers, true)
-    if k.kind == "glm-dsa" || k.kind == "mistral-large4" || k.kind == "dots3note" || plain {
-        if k.has(file, "attention.indexer.types") {
-            let unused = (gguf.get_u32(file, k.name("nextn_predict_layers")) ?? 0).to_u64()
-            let .Some(list) = gguf.get_array_info(file, k.name("attention.indexer.types")) else { fail .Unsupported }
-            owns = k.flags(file, "attention.indexer.types", if list.count == layers { layers } else { layers + unused })?
-            owns.truncate(layers)
-        }
-        // The first files of GLM 5.2 don't say it.
-        else if k.kind == "dots3note" { fail .MissingKey }
-        else if k.kind == "glm-dsa" && train_ctx >= 1048576 { for l in 0..layers { owns[l] = l < 78 && (l < 2 || (l - 2) % 4 == 0) } }
-        if !owns[0] && k.kind != "dots3note" && !plain { fail .Unsupported }
-    }
-    let eps = if k.kind == "glm-dsa" { 0.0f32 } else { 1.0e-6 }
-    if k.kind == "mistral-large4" {
-        if !k.has(file, "attention.layer_norm_epsilon") { fail .MissingKey }
-        eps = k.float(file, "attention.layer_norm_epsilon", 0.0)
-    }
-    if plain {
-        eps = k.float(file, "attention.layer_norm_epsilon", 0.00001)
-        return Index { heads, size, most, owns, split: false, divides: false, eps, spread: [] }
-    }
+/// The Hadamard matrix with `size` rows, which is a power of 2.
+fn hadamard(size: u64) -> Vec<f32> {
     let spread = zeros(size * size)
     spread[0] = (1.0f64 / std.f32.sqrt(size.to_f32()).to_f64()).to_f32()
     let have: u64 = 1
@@ -95,7 +79,55 @@ fn read_index(file: [u8], k: Keys, layers: u64, train_ctx: u64, turned: u64) -> 
         }
         have *= 2
     }
-    Index { heads, size, most, owns, split: k.kind != "glm-dsa" && k.kind != "mistral-large4", divides: k.kind == "mistral-large4", eps, spread }
+    spread
+}
+
+fn read_index(file: [u8], k: Keys, layers: u64, train_ctx: u64, turned: u64) -> Index fails { ModelError } {
+    let (heads, size, most) = (k.size(file, "attention.indexer.head_count")?, k.size(file, "attention.indexer.key_length")?, k.size(file, "attention.indexer.top_k")?)
+    // llama.cpp crashes with other sizes.
+    let plain = k.kind == "kimi-k31"
+    let late = k.kind == "hy_v4"
+    let blocks = k.kind == "glm5-next"
+    if plain || blocks { if heads * size > MAX_SIZE { fail .Unsupported } }
+    else if late { if size <= turned || heads * size > MAX_SIZE { fail .Unsupported } }
+    else if size < 64 || size & (size - 1) != 0 || size > 4096 || turned > size || heads * size > MAX_SIZE { fail .Unsupported }
+    let owns: Vec<bool> = Vec.filled(layers, true)
+    if k.kind == "glm-dsa" || k.kind == "mistral-large4" || k.kind == "dots3note" || plain || late || blocks {
+        if k.has(file, "attention.indexer.types") {
+            let unused = (gguf.get_u32(file, k.name("nextn_predict_layers")) ?? 0).to_u64()
+            let .Some(list) = gguf.get_array_info(file, k.name("attention.indexer.types")) else { fail .Unsupported }
+            owns = k.flags(file, "attention.indexer.types", if list.count == layers { layers } else { layers + unused })?
+            owns.truncate(layers)
+        }
+        // Without a list no layer has one of these.
+        else if late { fail .MissingKey }
+        // The first files of GLM 5.2 don't say it.
+        else if k.kind == "dots3note" { fail .MissingKey }
+        else if k.kind == "glm-dsa" && train_ctx >= 1048576 { for l in 0..layers { owns[l] = l < 78 && (l < 2 || (l - 2) % 4 == 0) } }
+        if !owns[0] && k.kind != "dots3note" && !plain && !blocks { fail .Unsupported }
+    }
+    let eps = if k.kind == "glm-dsa" { 0.0f32 } else { 1.0e-6 }
+    if k.kind == "mistral-large4" {
+        if !k.has(file, "attention.layer_norm_epsilon") { fail .MissingKey }
+        eps = k.float(file, "attention.layer_norm_epsilon", 0.0)
+    }
+    if plain {
+        eps = k.float(file, "attention.layer_norm_epsilon", 0.00001)
+        return Index { heads, size, most, owns, first: 0, split: false, divides: false, eps, pool: 0, means: false, tail: false, spread: [] }
+    }
+    if blocks {
+        let pool = k.size(file, "attention.indexer.kpool")?
+        if pool < 2 || most % pool != 0 { fail .Unsupported }
+        // Without the tail the first tokens see nothing, not even themselves, and llama.cpp's logits aren't numbers.
+        if !(gguf.get_bool(file, k.name("attention.indexer.kpool_select_tail")) ?? true) { fail .Unsupported }
+        return Index {
+            heads, size, most, owns, first: 0, split: false, divides: false, eps: k.float(file, "attention.layer_norm_epsilon", 0.0), pool,
+            means: false, tail: true, spread: [],
+        }
+    }
+    // Hunyuan 4 turns the end of a vector, and takes the other norms' number.
+    if late { return Index { heads, size, most, owns, first: size - turned, split: false, divides: false, eps: k.float(file, "attention.layer_norm_rms_epsilon", 0.0), pool: 0, means: false, tail: false, spread: [] } }
+    Index { heads, size, most, owns, first: 0, split: k.kind != "glm-dsa" && k.kind != "mistral-large4", divides: k.kind == "mistral-large4", eps, pool: 0, means: false, tail: false, spread: hadamard(size) }
 }
 
 fn read_indexer(file: [u8], info: gguf.Info, c: Config, x: Index, query_rank: u64, l: u64) -> Indexer fails { ModelError } {
@@ -118,18 +150,65 @@ fn read_indexer(file: [u8], info: gguf.Info, c: Config, x: Index, query_rank: u6
         },
         shares: bllama.weights.matrix(file, info, "$b.proj.weight", c.dim, x.heads)?,
         query_norm, sharpness,
+        gate: if x.pool != 0 { .Some(bllama.weights.matrix(file, info, "blk.$l.indexer_compressor_gate.weight", c.dim, x.size)?) } else { .None },
+        places: if x.pool != 0 { .Some(read_numbers(file, .Some(bllama.weights.norms(file, info, "blk.$l.indexer_compressor_ape.weight", x.size, x.pool)?))) } else { .None },
     }
 }
 
 /// How the index turns its queries and keys, for a model that turns its own by `rope`.
 fn Index.rope(x: Index, rope: bllama.backend.Rope) -> bllama.backend.Rope {
-    let own = bllama.backend.Rope { first: 0, split: x.split, ..rope.clone() }
+    let own = bllama.backend.Rope { first: x.first, split: x.split, ..rope.clone() }
     if !x.divides { own.factors.clear() }
     own
 }
 
 /// How many numbers of each token the index of layer `l` keeps.
-fn Index.kept(x: Index, l: u64) -> u64 { if x.owns[l] { x.size } else { 0 } }
+fn Index.kept(x: Index, l: u64) -> u64 { if x.owns[l] { x.row() } else { 0 } }
+
+/// That for a layer with an index. With blocks it is the key, how much it counts unless they take the mean, and the key of the block that ends
+/// there, if one does.
+fn Index.row(x: Index) -> u64 { if x.pool == 0 { x.size } else if x.means { 2 * x.size } else { 3 * x.size } }
+
+/// Makes the key of a block from its tokens' if `cell` ends one.
+fn Index.pool_block(x: Index, mut keys: Vec<f32>, cell: u64, places: [f32]) {
+    if (cell + 1) % x.pool != 0 { return }
+    let (row, from) = (x.row(), (cell + 1 - x.pool) * x.row())
+    let odds = zeros(x.pool)
+    for d in 0..x.size {
+        for t in 0..x.pool { odds[t] = keys[from + t * row + x.size + d] + places[t * x.size + d] }
+        bllama.backend.softmax(mut odds, false)
+        let sum: f64 = 0.0
+        for t in 0..x.pool { sum += (odds[t] * keys[from + t * row + d]).to_f64() }
+        keys[cell * row + 2 * x.size + d] = sum.to_f32()
+    }
+}
+
+/// `find` for blocks. The cache holds `cells` tokens, and there are no holes before `reach.cells`.
+fn Index.find_blocks(x: Index, asked: Asked, i: u64, keys: [f32], reach: bllama.backend.Reach, cells: u64) -> bllama.backend.Reach {
+    let (all, whole) = (x.heads * x.size, reach.cells / x.pool)
+    // llama.cpp also sorts blocks that this token can't see, and some that don't exist.
+    let count = (cells / x.pool + 64) / 64 * 64
+    let most = std.num.min(count, x.most / x.pool)
+    let order: Vec<bllama.sampler.Keyed> = Vec.with_capacity(count)
+    for b in 0..count {
+        let score: f32 = 0.0
+        if b < whole {
+            let at = (b + 1) * x.pool * x.row() - x.size
+            for h in 0..x.heads {
+                let from = i * all + h * x.size
+                score = std.f32.fma(std.f32.max(bllama.backend.dot(asked.queries[from..from + x.size], keys[at..at + x.size]), 0.0), asked.shares[i * x.heads + h], score)
+            }
+        }
+        order.push(bllama.sampler.Keyed { key: if b < whole { 0.0f32 - score } else { std.f32.INFINITY }, at: b })
+    }
+    bllama.sampler.partial_sort(mut order, 0, most, count)
+    let skipped: Vec<bool> = Vec.filled(reach.cells, true)
+    for j in 0..most { if order[j].at < whole { for t in 0..x.pool { skipped[order[j].at * x.pool + t] = false } } }
+    if x.tail { for cell in whole * x.pool..reach.cells { skipped[cell] = false } }
+    let holes: Vec<u64> = []
+    for cell in 0..reach.cells { if skipped[cell] { holes.push(cell) } }
+    bllama.backend.Reach { cells: reach.cells, holes, gaps: [], spot: .None }
+}
 
 /// Multiplies each vector in `v` by the Hadamard matrix. See `product` for `many`.
 fn Index.spread_all(x: Index, mut v: [f32], many: bool) {
@@ -176,6 +255,17 @@ fn Group.ask(
     }
     x.spread_all(mut asked.queries, x.heads > 1)
     x.spread_all(mut asked.keys, false)
+    if w.gate is .Some(gate) {
+        let counts = zeros(n * x.size)
+        multiply(mut counts, mut g.scratch, gate, g.normed, n)
+        let rows: Vec<f32> = Vec.with_capacity(n * x.row())
+        for i in 0..n {
+            for d in 0..x.size { rows.push(asked.keys[i * x.size + d]) }
+            for d in 0..x.size { rows.push(counts[i * x.size + d]) }
+            for _d in 0..x.size { rows.push(0.0) }
+        }
+        asked.keys = rows
+    }
     scale(mut asked.shares, 1.0f32 / std.f32.sqrt(all.to_f32()))
     g.asked = asked
 }

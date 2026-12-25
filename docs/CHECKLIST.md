@@ -143,6 +143,10 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - Passed 2026-12-24: `parity-suite --tier exact` on all 349 models, on the CPU and with `--gpu-layers 999`. All 240 tests and 13 GPU tests pass, and WebAssembly gives the same tokens for 3 models
   - Fuzzing: 160,000 random and damaged model files are read or refused without a crash (`tests/fuzz_gguf.blood`)
   - The models that speak give the same logits or vectors as llama.cpp. Nothing here makes sound files from them. No full-size model was tried
+- [x] **6 more architectures:** `deepseek4` and `deepseek41`; `hy_v4`, `xing4_0` and `glm5-next`; `qwen4exp`. They bring several streams of vectors for each token (`src/hyper.blood`), attention that looks further back at vectors that each stand for several tokens (`src/press.blood`), and a gate for every number of a stream (`src/qwen4.blood`)
+  - Passed 2026-12-24: `parity-suite --tier exact` on all 372 models, on the CPU and with `--gpu-layers 999`, where these architectures had no layers on the GPU: they run on the CPU only. All 241 tests and 13 GPU tests pass, and WebAssembly gives the same tokens for 3 models
+  - Fuzzing: 160,000 random and damaged model files are read or refused without a crash (`tests/fuzz_gguf.blood`). It found one that made the loader reserve more memory than the file's size allows
+  - Qwen 4 with pictures is untested. No full-size model was tried
 - [x] **Tokenizers:** the last 9 of llama.cpp's 100 BPE pre-tokenizers, among them those of Gemma 4 and Kimi K2, HybridDNA's tokens for six bases (`src/dna.blood`), and words split at spaces
   - Passed 2026-12-24: `text-suite --only split` finds 51,000 random texts split into the same words, and `--only tokens` finds the same tokens as llama.cpp for 2,004,340 texts in 22 vocabularies, 14 of them small made-up ones: random texts, and every token on its own and between other words
   - llama.cpp itself aborts on two spaces in a row if words are split at spaces and capitals are kept. Only a vocabulary without capitals was compared

@@ -344,6 +344,14 @@ test "Inkling 2, whose scores depend on distances, and which may go through some
     }
 }
 
+test "models that keep several streams for each token" {
+    provide { std.sys.Host, bllama.backend.SingleThread } {
+        for name in ["hy_v4", "hy_v4-plain", "hy_v4-one", "hy_v4-q8", "xing4_0", "xing4_0-yarn", "xing4_0-q8", "glm5-next", "glm5-next-plain", "glm5-next-q8"] { arch(name)? }
+        for name in ["deepseek4", "deepseek4-yarn", "deepseek4-plain", "deepseek4-q8", "deepseek41", "deepseek41-alike", "deepseek41-one", "deepseek41-q8"] { arch(name)? }
+        for name in ["qwen4exp", "qwen4exp-plain", "qwen4exp-joint", "qwen4exp-q8"] { arch(name)? }
+    }
+}
+
 test "MiniMax-01 with a matrix for each head" {
     provide { std.sys.Host, bllama.backend.SingleThread } { for name in ["minimax-01", "minimax-01-six", "minimax-01-q8"] { arch(name)? } }
 }

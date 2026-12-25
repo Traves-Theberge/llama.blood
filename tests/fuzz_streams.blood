@@ -1,0 +1,364 @@
+/// Whole models that keep several streams of vectors for each token: DeepSeek 4 and 4.1, Hunyuan 4, Xing 4, GLM 5 Next and Qwen 4.
+namespace bllama.fuzz_files
+
+pub const STREAMED: [str; 6] = ["deepseek4", "deepseek41", "hy_v4", "xing4_0", "glm5-next", "qwen4exp"]
+
+/// The sizes that all of these have.
+struct Basis { dim: u64, layers: u64, heads: u64, hidden: u64, experts: u64, used: u64, small: u64, shared: u64 }
+
+/// `set_words` for whole numbers of 64 bits.
+fn Draft.set_longs(mut d: Draft, mut t: std.Tape, name: str, items: [u64]) {
+    if !d.key(mut t, name, ARRAY) { return }
+    d.kv.push_u32_le(d.word(mut t, UINT64))
+    let count = if d.odd(mut t) { t.pick(items.len() + 1) } else { items.len() }
+    d.kv.push_u64_le(d.long(mut t, count))
+    for i in 0..count { d.kv.push_u64_le(items[i]) }
+}
+
+fn Draft.set_all(mut d: Draft, mut t: std.Tape, a: str, items: [(str, u64)]) { for (name, value) in items { d.set_word(mut t, "$a.$name", value.to_u32()) } }
+
+/// Adds the settings that all have, and the weights outside of layers.
+fn Draft.basis(mut d: Draft, mut t: std.Tape, a: str, vocab: u64, blocky: bool, kinds: [u32]) -> Basis {
+    let size = if blocky { 32u64 } else { 1 + t.pick(9) }
+    let b = Basis {
+        dim: if blocky { 32 } else { 2 * (1 + t.pick(8)) }, layers: 2 + t.pick(3), heads: 1 << t.pick(3), hidden: if blocky { 32 } else { 1 + t.pick(9) },
+        experts: 2 + t.pick(3), used: 1 + t.pick(2), small: size, shared: size,
+    }
+    d.set_all(mut t, a, [
+        ("embedding_length", b.dim), ("block_count", b.layers), ("context_length", 64), ("attention.head_count", b.heads), ("feed_forward_length", b.hidden),
+        ("expert_count", b.experts), ("expert_used_count", b.used), ("expert_feed_forward_length", b.small),
+    ])
+    d.set_float(mut t, "$a.attention.layer_norm_rms_epsilon", 0.00001)
+    d.weights(mut t, "token_embd.weight", b.dim, vocab, kinds)
+    if a != "qwen4exp" { d.norm(mut t, "output_norm", b.dim, false) }
+    if a != "qwen4exp" && a != "xing4_0" || t.bool() { d.weights(mut t, "output.weight", b.dim, vocab, kinds) }
+    b
+}
+
+/// Adds the experts of layer `l`, and the network beside them.
+fn Draft.several(mut d: Draft, mut t: std.Tape, l: u64, b: Basis, joined: bool, kinds: [u32]) {
+    let n = "blk.$l"
+    d.weights(mut t, "$n.ffn_gate_inp.weight", b.dim, b.experts, kinds)
+    let kind = kinds[t.pick(kinds.len())]
+    if joined { d.stack(mut t, "$n.ffn_gate_up_exps.weight", b.dim, 2 * b.small, b.experts, kind) }
+    else { for part in ["gate", "up"] { d.stack(mut t, "$n.ffn_${part}_exps.weight", b.dim, b.small, b.experts, kind) } }
+    d.stack(mut t, "$n.ffn_down_exps.weight", b.small, b.dim, b.experts, bllama.quant.F16)
+    for part in ["gate", "up"] { d.weights(mut t, "$n.ffn_${part}_shexp.weight", b.dim, b.shared, kinds) }
+    d.weights(mut t, "$n.ffn_down_shexp.weight", b.shared, b.dim, kinds)
+}
+
+/// Adds what mixes streams.
+fn Draft.mixer(mut d: Draft, mut t: std.Tape, name: str, wide: u64, rows: u64, scales: u64, kinds: [u32]) {
+    d.weights(mut t, "${name}_fn.weight", wide, rows, kinds)
+    d.tensor(mut t, "${name}_base.weight", rows, 1, bllama.quant.F32)
+    d.tensor(mut t, "${name}_scale.weight", scales, 1, bllama.quant.F32)
+}
+
+/// Adds the settings and the table for vectors of the last tokens, and returns how many hashes there are of them. Those of all tokens make up a
+/// vector of `dim` numbers if that isn't 0.
+fn Draft.hashes(mut d: Draft, mut t: std.Tape, a: str, layers: [u64], longest: u64, each: u64, size: u64, kinds: [u32]) {
+    let columns = (longest - 1) * each * layers.len()
+    let (own, factors, offsets, counts): (Vec<u32>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [])
+    for l in layers { own.push(l.to_u32()) }
+    for _f in 0..longest * layers.len() { factors.push(t.pick(1 << 40) * 8388609 + 1) }
+    let rows: u64 = 0
+    for _c in 0..columns {
+        let count = 2 + t.pick(9)
+        offsets.push(rows)
+        counts.push(count)
+        rows += count
+    }
+    d.set_words(mut t, "$a.ple.layers", UINT32, own)
+    d.set_all(mut t, a, [("ple.ngram_size", longest), ("ple.heads_per_ngram", each), ("embedding_length_per_layer_input", size)])
+    d.set_longs(mut t, "$a.ple.layer_multipliers", factors)
+    d.set_longs(mut t, "$a.ple.head_offsets", offsets)
+    d.set_longs(mut t, "$a.ple.head_vocab_sizes", counts)
+    rows += t.pick(3)
+    d.weights(mut t, "per_layer_token_embd.weight", size, rows, kinds)
+}
+
+fn Draft.streams(mut d: Draft, mut t: std.Tape, a: str, vocab: u64) {
+    let blocky = t.pick(4) == 3
+    let kinds: Vec<u32> = if blocky { [bllama.quant.F32, bllama.quant.Q8_0, bllama.quant.Q4_0] } else { [bllama.quant.F32, bllama.quant.F16] }
+    let b = d.basis(mut t, a, vocab, blocky, kinds)
+    if a == "qwen4exp" { d.qwen4(mut t, a, b, blocky, kinds) }
+    else if a.starts_with("deepseek") { d.pressed(mut t, a, b, vocab, kinds) }
+    else { d.mixed(mut t, a, b, blocky, kinds) }
+}
+
+/// Hunyuan 4, Xing 4 and GLM 5 Next.
+fn Draft.mixed(mut d: Draft, mut t: std.Tape, a: str, b: Basis, blocky: bool, kinds: [u32]) {
+    let plain: Vec<u32> = [bllama.quant.F32, bllama.quant.F16]
+    let (hunyuan, glm) = (a == "hy_v4", a == "glm5-next")
+    let turned: u64 = if glm { 0 } else { 2 * (1 + t.pick(2)) }
+    let (rank, short, value) = (if blocky { 32u64 } else { 1 + t.pick(9) }, if blocky { 32u64 } else { 1 + t.pick(9) }, if blocky { 32u64 } else { 1 + t.pick(6) })
+    if (rank + turned) % 2 == 1 { rank += 1 }
+    let query = turned + (if blocky { 32 } else { 2 * (1 + t.pick(4)) })
+    let count: u64 = if hunyuan { 1 + t.pick(5) } else { 4 }
+    let made: Vec<(str, u64)> = [
+        ("attention.q_lora_rank", short), ("attention.kv_lora_rank", rank), ("attention.key_length", rank + turned), ("attention.value_length", rank),
+        ("attention.key_length_mla", query), ("attention.value_length_mla", value), ("rope.dimension_count", turned), ("expert_shared_count", 1),
+        ("expert_gating_func", 1 + t.pick(2)), ("hyper_connection.count", count), ("hyper_connection.sinkhorn_iterations", 1 + t.pick(4)),
+    ]
+    d.set_all(mut t, a, made)
+    d.set_float(mut t, "$a.attention.layer_norm_epsilon", 0.00001)
+    d.set_float(mut t, "$a.hyper_connection.epsilon", 0.000001)
+    d.set_float(mut t, "$a.hyper_connection.magnitude", 1.5)
+    if t.bool() { d.set_float(mut t, "$a.expert_weights_scale", 1.5) }
+    // GLM needs a layer of each kind.
+    let keeps: Vec<bool> = []
+    for l in 0..b.layers { keeps.push(glm && (l == 0 || l > 1 && t.bool())) }
+    if glm {
+        let all: Vec<u32> = []
+        for k in keeps { all.push(if k { 0 } else { 1 }) }
+        d.set_words(mut t, "$a.attention.head_count_kv", UINT32, all)
+    } else { d.set_word(mut t, "$a.attention.head_count_kv", 1) }
+    let (kernel, size) = (2 + t.pick(3), if blocky { 32u64 } else { 1 + t.pick(9) })
+    if glm {
+        d.set_all(mut t, a, [("ssm.conv_kernel", kernel), ("kda.head_dim", size)])
+        if t.bool() { d.set_float(mut t, "$a.kda.gate_lower_bound", -8.0) }
+    }
+    let (asks, long, pool) = (1 + t.pick(3), turned + (if blocky { 32 } else { 1 + t.pick(9) }), 2 + t.pick(3))
+    let indexed = glm || hunyuan && t.bool()
+    let owns: Vec<u32> = []
+    for l in 0..b.layers { owns.push(if l < 2 || t.bool() { 1 } else { 0 }) }
+    if indexed {
+        let made: Vec<(str, u64)> = [("attention.indexer.head_count", asks), ("attention.indexer.key_length", long), ("attention.indexer.top_k", pool * (1 + t.pick(3))), ("attention.indexer.kpool", pool)]
+        d.set_all(mut t, a, made)
+        d.set_words(mut t, "$a.attention.indexer.types", UINT32, owns.clone())
+    }
+    if hunyuan { d.mixer(mut t, "output_hc", count * b.dim, count, 1, kinds) }
+    let scale = if hunyuan { 2u64 } else { 3 }
+    let rows = if hunyuan { 2 * count } else { (2 + count) * count }
+    for l in 0..b.layers {
+        let (n, dim, heads) = ("blk.$l", b.dim, b.heads)
+        for part in ["attn", "ffn"] {
+            d.norm(mut t, "$n.${part}_norm", dim, false)
+            d.mixer(mut t, "$n.hc_$part", count * dim, rows, scale, kinds)
+        }
+        if keeps[l] {
+            let inner = size * heads
+            for part in ["q", "k", "v"] {
+                d.stack(mut t, "$n.ssm_conv1d_$part.weight", kernel, 1, inner, bllama.quant.F32)
+                d.weights(mut t, "$n.attn_$part.weight", dim, inner, kinds)
+            }
+            for part in ["f", "g"] {
+                d.weights(mut t, "$n.ssm_${part}_a.weight", dim, size, kinds)
+                d.weights(mut t, "$n.ssm_${part}_b.weight", size, inner, kinds)
+            }
+            d.weights(mut t, "$n.ssm_beta.weight", dim, heads, kinds)
+            d.tensor(mut t, "$n.ssm_dt.bias", inner, 1, bllama.quant.F32)
+            d.tensor(mut t, "$n.ssm_a", heads, 1, bllama.quant.F32)
+            d.norm(mut t, "$n.ssm_norm", size, false)
+            d.weights(mut t, "$n.attn_output.weight", inner, dim, plain)
+        } else {
+            let still = query - turned
+            d.weights(mut t, "$n.attn_q_a.weight", dim, short, kinds)
+            d.norm(mut t, "$n.attn_q_a_norm", short, false)
+            d.weights(mut t, "$n.attn_q_b.weight", short, heads * query, kinds)
+            d.weights(mut t, "$n.attn_kv_a_mqa.weight", dim, rank + turned, kinds)
+            d.norm(mut t, "$n.attn_kv_a_norm", rank, false)
+            d.stack(mut t, "$n.attn_k_b.weight", still, rank, heads, bllama.quant.F16)
+            d.stack(mut t, "$n.attn_v_b.weight", rank, value, heads, bllama.quant.F32)
+            d.weights(mut t, "$n.attn_output.weight", heads * value, dim, plain)
+            if hunyuan {
+                d.weights(mut t, "$n.attn_gate.weight", dim, heads * value, kinds)
+                d.tensor(mut t, "$n.attn_sinks.weight", heads, 1, bllama.quant.F32)
+            }
+            if indexed && owns[l] != 0 {
+                d.weights(mut t, "$n.indexer.attn_q_b.weight", short, asks * long, kinds)
+                d.weights(mut t, "$n.indexer.attn_k.weight", dim, long, kinds)
+                d.norm(mut t, "$n.indexer.k_norm", long, true)
+                d.weights(mut t, "$n.indexer.proj.weight", dim, asks, kinds)
+                if glm {
+                    d.weights(mut t, "$n.indexer_compressor_gate.weight", dim, long, kinds)
+                    d.tensor(mut t, "$n.indexer_compressor_ape.weight", long, pool, bllama.quant.F32)
+                }
+            }
+        }
+        if t.pick(4) == 0 {
+            for part in ["gate", "up"] { d.weights(mut t, "$n.ffn_$part.weight", dim, b.hidden, kinds) }
+            d.weights(mut t, "$n.ffn_down.weight", b.hidden, dim, kinds)
+        } else {
+            if t.bool() { d.tensor(mut t, "$n.exp_probs_b.bias", b.experts, 1, bllama.quant.F32) }
+            let joined = a == "xing4_0" && t.bool()
+            d.several(mut t, l, b, joined, kinds)
+        }
+    }
+}
+
+/// Adds one of what mixes the streams of a Qwen 4.
+fn Draft.low(mut d: Draft, mut t: std.Tape, name: str, sizes: (u64, u64, u64), writes: bool, kinds: [u32]) {
+    let (dim, count, low) = sizes
+    d.tensor(mut t, "${name}_norm.weight", dim, count, bllama.quant.F32)
+    d.weights(mut t, "${name}_up.weight", low, count * dim, kinds)
+    if writes && t.bool() {
+        d.weights(mut t, "${name}_down_inject.weight", count * dim, low + count, kinds)
+        return
+    }
+    d.weights(mut t, "${name}_down.weight", count * dim, low, kinds)
+    if writes { d.weights(mut t, "${name}_inject.weight", count * dim, count, kinds) }
+}
+
+fn Draft.qwen4(mut d: Draft, mut t: std.Tape, a: str, b: Basis, blocky: bool, kinds: [u32]) {
+    let plain: Vec<u32> = [bllama.quant.F32, bllama.quant.F16]
+    let (dim, count, low) = (b.dim, 2 + t.pick(3), if blocky { 32u64 } else { 1 + t.pick(9) })
+    let sizes = (dim, count, low)
+    let (head, own) = (2 * (1 + t.pick(4)), b.heads >> t.pick(2))
+    if own == 0 { own = 1 }
+    let (kernel, size, sharing, groups) = (2 + t.pick(3), 1 + t.pick(9), 1 + t.pick(2), 1 + t.pick(3))
+    let (asks, long, pool) = (1 + t.pick(3), head + t.pick(5), 2 + t.pick(3))
+    let made: Vec<(str, u64)> = [
+        ("attention.head_count_kv", own), ("attention.key_length", head), ("attention.value_length", head), ("expert_shared_feed_forward_length", b.shared),
+        ("hyper_connection.count", count), ("hyper_connection.low_rank", low), ("ssm.conv_kernel", kernel), ("ssm.inner_size", size * sharing * groups), ("ssm.state_size", size),
+        ("ssm.time_step_rank", sharing * groups), ("ssm.group_count", groups),
+        ("attention.indexer.head_count", asks), ("attention.indexer.key_length", long), ("attention.indexer.top_k", pool * (1 + t.pick(3))),
+    ]
+    d.set_all(mut t, a, made)
+    let parts: Vec<u32> = [1 + t.pick(4).to_u32(), 1 + t.pick(4).to_u32(), t.pick(4).to_u32(), t.pick(3).to_u32()]
+    d.set_words(mut t, "$a.rope.dimension_sections", INT32, parts)
+    let (keeps, states, ratios): (Vec<bool>, Vec<u32>, Vec<u32>) = ([], [], [])
+    for l in 0..b.layers {
+        keeps.push(l == 0 || l > 1 && t.bool())
+        states.push(if keeps[l] { 1 } else { 0 })
+        ratios.push(if t.bool() { pool.to_u32() } else { 0 })
+    }
+    d.set_words(mut t, "$a.attention.recurrent_layers", INT32, states)
+    if t.pick(3) != 0 { d.set_words(mut t, "$a.attention.compress_ratios", UINT32, ratios) }
+    d.low(mut t, "output_hc", sizes, false, kinds)
+    let recalls = t.pick(3) != 0
+    if recalls {
+        // Together they have to make up a vector.
+        let (longest, each) = (2 + t.pick(2), 1 + t.pick(2))
+        if dim % ((longest - 1) * each) != 0 {
+            longest = 2
+            each = 1
+        }
+        let taps = 2 + t.pick(3)
+        let whole = (longest - 1) * each == 1
+        d.hashes(mut t, a, [0], longest, each, dim / ((longest - 1) * each), if whole { kinds.to_vec() } else { plain.clone() })
+        let made: Vec<(str, u64)> = [("ple.conv_kernel", taps), ("ple.eos_token_id", 1), ("ple.image_token_id", t.pick(3))]
+        d.set_all(mut t, a, made)
+        if t.bool() { d.tensor(mut t, "per_layer_token_embd.scale", 1, 1, bllama.quant.F32) }
+        d.weights(mut t, "blk.0.ple_key.weight", dim, count * dim, kinds)
+        d.weights(mut t, "blk.0.ple_value.weight", dim, dim, kinds)
+        for part in ["key", "query", "conv"] { d.tensor(mut t, "blk.0.ple_norm_$part.weight", dim, count, bllama.quant.F32) }
+        d.weights(mut t, "blk.0.ple_conv1d.weight", taps, count * dim, plain)
+    }
+    for l in 0..b.layers {
+        let n = "blk.$l"
+        for part in ["attn", "ffn"] { d.low(mut t, "$n.hc_$part", sizes, true, kinds) }
+        if keeps[l] {
+            let (heads, inner) = (sharing * groups, size * sharing * groups)
+            let wide = 2 * size * groups + inner
+            if t.bool() { d.weights(mut t, "$n.attn_qkv_gate.weight", dim, wide + inner, kinds) }
+            else {
+                d.weights(mut t, "$n.attn_qkv.weight", dim, wide, kinds)
+                d.weights(mut t, "$n.attn_gate.weight", dim, inner, kinds)
+            }
+            if t.bool() { d.weights(mut t, "$n.ssm_beta_alpha.weight", dim, 2 * heads, kinds) }
+            else { for part in ["alpha", "beta"] { d.weights(mut t, "$n.ssm_$part.weight", dim, heads, kinds) } }
+            d.tensor(mut t, "$n.ssm_conv1d.weight", kernel, wide, bllama.quant.F32)
+            d.tensor(mut t, "$n.ssm_dt.bias", heads, 1, bllama.quant.F32)
+            d.tensor(mut t, "$n.ssm_a", heads, 1, bllama.quant.F32)
+            d.norm(mut t, "$n.ssm_norm", size, false)
+            d.weights(mut t, "$n.ssm_out.weight", inner, dim, plain)
+        } else {
+            d.weights(mut t, "$n.attn_q.weight", dim, 2 * b.heads * head, kinds)
+            for part in ["k", "v"] { d.weights(mut t, "$n.attn_$part.weight", dim, own * head, kinds) }
+            d.weights(mut t, "$n.attn_output.weight", b.heads * head, dim, plain)
+            for part in ["q", "k"] {
+                d.norm(mut t, "$n.attn_${part}_norm", head, false)
+                d.weights(mut t, "$n.indexer.${part}_proj.weight", dim, if part == "q" { asks * long } else { long }, kinds)
+                d.norm(mut t, "$n.indexer.${part}_norm", long, false)
+            }
+        }
+        let joined = t.bool()
+        d.several(mut t, l, b, joined, kinds)
+        d.weights(mut t, "$n.ffn_gate_inp_shexp.weight", dim, 1, kinds)
+    }
+}
+
+/// DeepSeek 4 and 4.1.
+fn Draft.pressed(mut d: Draft, mut t: std.Tape, a: str, b: Basis, vocab: u64, kinds: [u32]) {
+    let plain: Vec<u32> = [bllama.quant.F32, bllama.quant.F16]
+    let newer = a == "deepseek41"
+    let (dim, heads, turned) = (b.dim, b.heads, 2 * (1 + t.pick(2)))
+    let head = turned + 2 * t.pick(4)
+    let (short, groups, rank, asks, size) = (32u64, heads >> t.pick(2), 1 + t.pick(5), 1 + t.pick(2), if newer { 4 + t.pick(6) } else { 64 })
+    if groups == 0 { groups = 1 }
+    let ratios: Vec<u32> = []
+    for l in 0..b.layers { ratios.push(if newer { if l == 0 { 0 } else { 1 + t.pick(2).to_u32() } } else if l == 0 { 4 } else { [0u32, 4, 128][t.pick(3)] }) }
+    // In 4.1 layers can only borrow from those that press as much.
+    if newer { for l in 2..b.layers { ratios[l] = ratios[1] } }
+    let made: Vec<(str, u64)> = [
+        ("attention.head_count_kv", 1), ("attention.key_length", head), ("attention.value_length", head), ("rope.dimension_count", turned), ("attention.sliding_window", 1 + t.pick(8)),
+        ("expert_shared_count", 1), ("expert_gating_func", 4), ("hyper_connection.count", 4), ("hyper_connection.sinkhorn_iterations", 1 + t.pick(4)),
+        ("attention.q_lora_rank", short), ("attention.output_group_count", groups), ("attention.output_lora_rank", rank),
+        ("attention.indexer.head_count", asks), ("attention.indexer.key_length", size), ("attention.indexer.top_k", 1 + t.pick(5)),
+        ("hash_layer_count", if newer { 0 } else { t.pick(2) }),
+    ]
+    d.set_all(mut t, a, made)
+    for (name, value) in [("hyper_connection.epsilon", 0.000001f32), ("attention.compress_rope_freq_base", 40000.0), ("expert_weights_scale", 1.5), ("swiglu_clamp_exp", 2.0)] { d.set_float(mut t, "$a.$name", value) }
+    d.set_bool(mut t, "$a.expert_weights_norm", true)
+    d.set_words(mut t, "$a.attention.compress_ratios", INT32, ratios.clone())
+    let (longest, each, wide) = (2 + t.pick(3), 1 + t.pick(2), 1 + t.pick(5))
+    let recalls = newer && t.pick(3) != 0
+    if newer {
+        d.set_words(mut t, "$a.attention.kv_source_layers", UINT32, [1])
+        d.set_words(mut t, "$a.attention.indexer.source_layers", UINT32, [1])
+        if t.bool() {
+            d.set_word(mut t, "$a.attention.indexer.candidate_source_layer", 1)
+            let made: Vec<(str, u64)> = [("attention.indexer.candidate_top_k_blocks", 1 + t.pick(3)), ("attention.indexer.candidate_block_size", 1 + t.pick(3))]
+            d.set_all(mut t, a, made)
+        }
+        if recalls {
+            d.hashes(mut t, a, [1], longest, each, wide, plain)
+            let names: Vec<u32> = []
+            for v in 0..vocab { names.push(if t.pick(9) == 0 { 0xFFFFFFFF } else { v.to_u32() }) }
+            d.set_words(mut t, "$a.engram.token_map", INT32, names)
+            d.set_word(mut t, "$a.engram.pad_token_id", 0)
+        }
+    } else { d.mixer(mut t, "output_hc", 4 * dim, 4, 1, kinds) }
+    for l in 0..b.layers {
+        let (n, r) = ("blk.$l", ratios[l].to_u64())
+        for part in ["attn", "ffn"] {
+            d.norm(mut t, "$n.${part}_norm", dim, false)
+            d.mixer(mut t, "$n.hc_$part", 4 * dim, 24, 3, kinds)
+        }
+        d.weights(mut t, "$n.attn_q_a.weight", dim, short, kinds)
+        d.norm(mut t, "$n.attn_q_a_norm", short, false)
+        d.weights(mut t, "$n.attn_q_b.weight", short, heads * head, kinds)
+        d.weights(mut t, "$n.attn_kv.weight", dim, head, kinds)
+        d.norm(mut t, "$n.attn_kv_a_norm", head, false)
+        d.tensor(mut t, "$n.attn_sinks.weight", heads, 1, bllama.quant.F32)
+        d.weights(mut t, "$n.attn_output_a.weight", heads * head / groups, rank * groups, plain)
+        d.weights(mut t, "$n.attn_output_b.weight", rank * groups, dim, plain)
+        if newer {
+            if l == 1 {
+                d.weights(mut t, "$n.attn_compressor_kv.weight", dim, head, kinds)
+                if r > 1 { d.weights(mut t, "$n.attn_compressor_gate.weight", dim, head, kinds) }
+                d.norm(mut t, "$n.attn_compressor_norm", head, false)
+                d.weights(mut t, "$n.indexer.attn_k.weight", head, size, plain)
+                d.norm(mut t, "$n.indexer.k_norm", size, false)
+                if recalls {
+                    d.weights(mut t, "$n.engram_kv.weight", (longest - 1) * each * wide, 5 * dim, plain)
+                    d.tensor(mut t, "$n.engram_gate.weight", dim, 4, bllama.quant.F32)
+                }
+            }
+        } else if r != 0 {
+            for (name, long, own) in [("attn_compressor", if r == 4 { 2 * head } else { head }, head), ("indexer_compressor", 2 * size, size)] {
+                if name == "indexer_compressor" && r != 4 { continue }
+                for part in ["kv", "gate"] { d.weights(mut t, "$n.${name}_$part.weight", dim, long, kinds) }
+                d.tensor(mut t, "$n.${name}_ape.weight", long, r, bllama.quant.F32)
+                d.norm(mut t, "$n.${name}_norm", own, false)
+            }
+        }
+        if !newer && r == 4 || newer && l == 1 {
+            d.weights(mut t, "$n.indexer.attn_q_b.weight", short, asks * size, kinds)
+            d.weights(mut t, "$n.indexer.proj.weight", dim, asks, kinds)
+        }
+        d.tensor(mut t, "$n.exp_probs_b.bias", b.experts, 1, bllama.quant.F32)
+        d.several(mut t, l, b, false, kinds)
+    }
+}

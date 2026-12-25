@@ -29,6 +29,34 @@ SUMS = {"kv": 4, "centers": True, "norm_bias": True, "embedding_norm": True, "ki
 MUSE = {"head_dim": 16, "qk_norm": True, "doors": True, "own_output": True}
 GEMMA4 = {"arch": "gemma4", "head_dim": 16, "window_dim": 12, "post": True, "qk_norm": True, "factors": {"rope_freqs": (1.0, 9.0)},
           "ints": {"attention.sliding_window": 7}, "floats": {"rope.freq_base": 1000000.0, "rope.freq_base_swa": 10000.0, "final_logit_softcapping": 3.0}}
+# DeepSeek 4: `press` has the size of a query, the groups and rank of what attention finds, the index's heads and size, and for each layer
+# how many tokens a vector stands for. For 4.1, `newer` has the layers that make those vectors, those whose index finds them, how many tokens
+# the hashes are of, hashes of each kind, the size of their vectors, and the layers that read those.
+PRESS = {"arch": "deepseek4", "kv": 1, "head_dim": 16, "own_output": True, "experts": (8, 3), "shared": 72,
+         "ints": {"attention.sliding_window": 7, "expert_feed_forward_length": 36, "expert_shared_count": 2, "expert_gating_func": 4, "rope.dimension_count": 8, "hash_layer_count": 1,
+                  "hyper_connection.count": 4, "hyper_connection.sinkhorn_iterations": 5, "attention.indexer.top_k": 4},
+         "floats": {"expert_weights_scale": 1.5, "swiglu_clamp_exp": 1.2, "attention.compress_rope_freq_base": 40000.0, "hyper_connection.epsilon": 1e-6},
+         "bools": {"expert_weights_norm": True}}
+
+HYPER = {"arch": "hy_v4", "kv": 1, "head_dim": 24, "turned": 8, "absorbed": True, "experts": (8, 3), "squeeze": (28, 32, 16), "own_output": True, "shared": 36, "doors": "values", "sinks": "only",
+         "floats": {"hyper_connection.epsilon": 1e-6, "hyper_connection.magnitude": 1.7}, "ints": {"expert_feed_forward_length": 36, "expert_shared_count": 1, "expert_gating_func": 2}}
+
+XING = {"arch": "xing4_0", "kv": 1, "head_dim": 24, "turned": 8, "absorbed": True, "experts": (8, 3), "squeeze": (28, 32, 16), "shared": 36, "hyper": 4, "floats": {"hyper_connection.epsilon": 1e-6},
+        "ints": {"expert_feed_forward_length": 36, "expert_shared_count": 1, "hyper_connection.sinkhorn_iterations": 4}}
+
+GLM = {"arch": "glm5-next", "kv": 1, "head_dim": 24, "turned": 0, "absorbed": True, "experts": (8, 3), "leaning": ".bias", "squeeze": (28, 32, 16), "kda": (4, 16), "own_output": True, "shared": 36, "hyper": 4,
+       "floats": {"hyper_connection.epsilon": 1e-6}, "ints": {"expert_feed_forward_length": 36, "expert_shared_count": 1, "hyper_connection.sinkhorn_iterations": 4}}
+
+# Qwen 4: `low` has the number of streams and the size of what their gates are made from, `compress` how many tokens a block of the index has in
+# each layer, and `hashes` the layer that reads the last tokens, how many, hashes for each number of them, and tokens that its convolution reads.
+QWEN4 = {"arch": "qwen4exp", "head_dim": 16, "qk_norm": True, "pre": [], "experts": (8, 3), "shared": 48, "deltas": (4, 16, 4, 2), "low": (4, 10), "indexer": (3, 18, 8, None),
+         "lists": {"rope.dimension_sections": [3, 2, 2, 0]}, "ints": {"expert_feed_forward_length": 40, "expert_shared_feed_forward_length": 48, "full_attention_interval": 2}}
+
+
+def pressed(ints: dict = {}, floats: dict = {}, **spec) -> dict:
+    return {**PRESS, "ints": {**PRESS["ints"], **ints}, "floats": {**PRESS["floats"], **floats}, **spec}
+
+
 INKLING = {"arch": "inkling2", "head_dim": 16, "own_output": True, "experts": (8, 3), "embedding_norm": True, "ints": {"attention.sliding_window": 7, "attention.log_scale_floor": 12},
            "floats": {"attention.qk_clip": 6.0, "attention.relative_clip": 3.0, "attention.log_scale_alpha": 0.1, "activation.situ_beta": 1.5, "activation.situ_linear_beta": 2.5}}
 MODELS: dict[str, dict] = {
@@ -492,8 +520,50 @@ MODELS: dict[str, dict] = {
                         "banks": 3, "sizes": [(4, 1, 80), (4, 0, 80), (4, 1, 80), (4, 1, 80), (4, 0, 80)], "indexer": (1, 32, 5, [True, False, False, True, False]),
                         "floats": {"activation.situ_beta": 1.0, "activation.situ_linear_beta": 1.0, "attention.layer_norm_epsilon": 0.001},
                         "ints": {"expert_feed_forward_length": 40, "expert_shared_count": 1, "leading_dense_block_count": 1, "expert_gating_func": 2}},
+    # `hyper`: the number of streams.
+    "hy_v4": {**HYPER, "hyper": 4, "layers": 5, "lead": 1, "leaning": ".bias", "indexer": (3, 20, 9, [True, False, True, True, False]),
+              "floats": {**HYPER["floats"], "expert_weights_scale": 1.5, "swiglu_clamp_exp": 0.05}, "ints": {**HYPER["ints"], "leading_dense_block_count": 1}},
+    "hy_v4-plain": {**HYPER, "hyper": 3, "dim": 51, "shared": 72, "bools": {"expert_weights_norm": True}, "floats": {**HYPER["floats"], "rope.scaling.factor": 8.0}, "strs": {"rope.scaling.type": "yarn"},
+                    "ints": {**HYPER["ints"], "expert_shared_count": 2, "expert_gating_func": 1, "rope.scaling.original_context_length": 32}},
+    "hy_v4-one": {**HYPER, "hyper": 1, "lead": 2, "indexer": (1, 64, 5, [True, False, True]), "ints": {**HYPER["ints"], "leading_dense_block_count": 2}},
+    "xing4_0": {**XING, "layers": 4, "lead": 1, "extra": 1, "leaning": ".bias", "own_output": True, "bools": {"expert_weights_norm": True},
+                "floats": {**XING["floats"], "expert_weights_scale": 1.5}, "ints": {**XING["ints"], "leading_dense_block_count": 1, "expert_gating_func": 2}},
+    "xing4_0-yarn": {**XING, "dim": 51, "shared": 72, "joined": True, "floats": {**XING["floats"], "rope.scaling.factor": 40.0, "rope.scaling.yarn_log_multiplier": 0.0707}, "strs": {"rope.scaling.type": "yarn"},
+                     "ints": {**XING["ints"], "expert_shared_count": 2, "hyper_connection.sinkhorn_iterations": 1, "rope.scaling.original_context_length": 32}},
+    "xing4_0-q8": {**XING, "dim": 64, "head_dim": 48, "turned": 16, "squeeze": (32, 32, 32), "hidden": 96, "shared": 64, "lead": 1,
+                   "ints": {**XING["ints"], "expert_feed_forward_length": 64, "leading_dense_block_count": 1}, "kind": GGMLQuantizationType.Q8_0},
+    # `pool`: how many tokens the index finds together.
+    "glm5-next": {**GLM, "indexer": (3, 20, 8, [False, True, False, False, False, True]), "pool": 4, "extra": 1, "sizes": [(4, 0, 80), (4, 1, 80), (4, 0, 80), (4, 1, 80), (4, 0, 80), (4, 1, 80)], "lead": 1,
+                  "ints": {**GLM["ints"], "leading_dense_block_count": 1}, "floats": {**GLM["floats"], "kda.gate_lower_bound": -5.0, "swiglu_clamp_exp": 0.05, "expert_weights_scale": 1.5}},
+    "glm5-next-plain": {**GLM, "kda": (3, 12), "indexer": (1, 33, 6, None), "pool": 3, "sizes": [(4, 1, 80), (4, 0, 80), (4, 1, 80)], "bools": {"expert_weights_norm": True},
+                        "ints": {**GLM["ints"], "expert_gating_func": 1, "hyper_connection.sinkhorn_iterations": 1}, "floats": {**GLM["floats"], "attention.layer_norm_epsilon": 0.001, "swiglu_clamp_exp": 0.3, "swiglu_clamp_shexp": 0.02}},
+    "glm5-next-blocks": {**GLM, "indexer": (2, 16, 4, None), "pool": 2, "sizes": [(4, 0, 80), (4, 1, 80)]},
+    "glm5-next-q8": {**GLM, "dim": 64, "head_dim": 32, "squeeze": (32, 32, 32), "shared": 64, "kda": (4, 32), "indexer": (2, 32, 8, None), "pool": 4, "sizes": [(4, 0, 96), (4, 1, 96), (4, 1, 96)],
+                     "ints": {**GLM["ints"], "expert_feed_forward_length": 64}, "kind": GGMLQuantizationType.Q8_0},
+    "hy_v4-q8": {**HYPER, "hyper": 2, "dim": 64, "head_dim": 48, "turned": 16, "squeeze": (32, 32, 32), "hidden": 96, "shared": 64, "lead": 1, "indexer": (2, 32, 12, [True, False, False]),
+                 "ints": {**HYPER["ints"], "expert_feed_forward_length": 64, "leading_dense_block_count": 1}, "kind": GGMLQuantizationType.Q8_0},
+    "qwen4exp": {**QWEN4, "layers": 4, "compress": [0, 4, 0, 4], "hashes": (2, 3, 2, 3), "own_output": True},
+    "qwen4exp-plain": {**QWEN4, "low": (2, 7), "dim": 51, "hidden": 108, "compress": [0, 0, 0], "ints": {"expert_feed_forward_length": 36, "expert_shared_feed_forward_length": 48}, "extra": 1, "floats": {"rope.freq_base": 5000000.0},
+                       "lists": {"rope.dimension_sections": [4, 2, 2, 0], "attention.recurrent_layers": [False, True, True, False]}, "hashes": (1, 4, 1, 2)},
+    "qwen4exp-joint": {**QWEN4, "low": (3, 16), "layers": 4, "joint": True, "joined": True, "compress": 2, "indexer": (2, 20, 6, None), "deltas": (6, 12, 8, 2), "hashes": (0, 2, 4, 4), "flat": True,
+                       "image": 7},
+    "qwen4exp-q8": {**QWEN4, "dim": 64, "hidden": 96, "shared": 64, "low": (2, 32), "deltas": (4, 32, 4, 2), "joint": True, "compress": 3, "indexer": (2, 32, 6, None), "hashes": (0, 3, 1, 2),
+                    "ints": {**QWEN4["ints"], "expert_feed_forward_length": 64, "expert_shared_feed_forward_length": 64}, "kind": GGMLQuantizationType.Q8_0},
     # `ink`: tokens that a convolution reads, numbers for each distance, distances, layers that add to one sum, rows without a token, and a loop's
     # first layer, end, passes and the size of its gates.
+    "deepseek4": pressed(layers=4, press=(20, 2, 6, 3, 64, [4, 0, 128, 4])),
+    "deepseek4-yarn": pressed({"hash_layer_count": 2, "rope.dimension_count": 32, "rope.scaling.original_context_length": 32, "nextn_predict_layers": 1}, {"rope.scaling.factor": 8.0, "swiglu_clamp_shexp": 0.4},
+                               strs={"rope.scaling.type": "yarn"}, heads=2, head_dim=32, layers=3, press=(17, 1, 9, 1, 64, [0, 4, 4])),
+    "deepseek4-plain": pressed({"hash_layer_count": 0, "hyper_connection.sinkhorn_iterations": 1}, bools={"expert_weights_norm": False}, dim=51, heads=3, layers=2, press=(21, 3, 5, 2, 128, [128, 4])),
+    "deepseek4-q8": pressed({"expert_feed_forward_length": 64, "expert_shared_count": 1, "rope.dimension_count": 32}, dim=64, head_dim=32, shared=64, layers=2, press=(32, 4, 32, 2, 64, [4, 128]), kind=GGMLQuantizationType.Q8_0),
+    "deepseek41": pressed({"attention.indexer.candidate_top_k_blocks": 3, "attention.indexer.candidate_block_size": 5, "attention.indexer.top_k": 9},
+                          arch="deepseek41", layers=5, press=(20, 2, 6, 3, 24, [0, 2, 2, 2, 2]), newer=([1, 3], [1, 3, 4], 3, 2, 10, [0, 3]), source=1),
+    "deepseek41-alike": pressed({"rope.dimension_count": 64, "rope.scaling.original_context_length": 32}, {"rope.scaling.factor": 4.0}, strs={"rope.scaling.type": "yarn"},
+                                arch="deepseek41", heads=2, head_dim=64, layers=4, press=(18, 1, 7, 2, 64, [1, 1, 2, 2]), newer=([0, 2], [0, 2, 3], 0, 0, 0, [])),
+    "deepseek41-one": pressed({}, {"swiglu_clamp_exp": 0.0}, arch="deepseek41", experts=(4, 1), layers=3, press=(20, 4, 4, 1, 16, [1, 0, 1]), newer=([0], [0, 2], 5, 1, 7, [1])),
+    "deepseek41-q8": pressed({"expert_feed_forward_length": 64, "expert_shared_count": 1, "attention.indexer.candidate_top_k_blocks": 2,
+                              "attention.indexer.candidate_block_size": 8}, arch="deepseek41", dim=64, head_dim=32, shared=64, layers=2, press=(32, 2, 32, 2, 32, [2, 2]),
+                             newer=([0], [0, 1], 2, 2, 32, [0, 1]), source=0, kind=GGMLQuantizationType.Q8_0),
     "inkling2": {**INKLING, "sizes": [(4, 2, 40), (4, 4, 36), (4, 1, 40), (2, 2, 40), (4, 2, 40)], "window_dim": 16, "windows": [True, False, True, True, False], "ink": (4, 16, 40, 2, 24, None),
                  "leaning": ".bias", "floats": {**INKLING["floats"], "expert_weights_scale": 1.5}},
     "inkling2-few": {**INKLING, "dim": 51, "head_dim": 18, "sizes": [(3, 3, 33), (3, 1, 35), (3, 3, 33), (3, 1, 31), (3, 3, 33)], "windows": [False, True, False, False, True], "ink": (3, 6, 11, 1, 0, None), "experts": (5, [2, 1, 3, 2, 5]),
@@ -926,7 +996,8 @@ def add_deltas(m: dict, b: str, tensor, norm, plain, rng) -> None:
     dim, (kernel, size, heads, key_heads) = m["dim"], m["deltas"]
     s, values = dim**-0.5, size * heads
     wide = values + 2 * size * key_heads
-    norm(f"{b}attn_norm", dim)
+    if "low" not in m:
+        norm(f"{b}attn_norm", dim)
     if m.get("joint"):
         tensor(f"{b}attn_qkv_gate.weight", wide + values, dim, scale=s)
     elif m.get("older"):
@@ -948,6 +1019,63 @@ def add_deltas(m: dict, b: str, tensor, norm, plain, rng) -> None:
     tensor(f"{b}ssm_out.weight", dim, values, scale=values**-0.5)
 
 
+def add_last_words(m: dict, w: GGUFWriter, words: int, tensor, plain, rng) -> None:
+    """The keys for the streams of a Qwen 4, what mixes them in the end, and the vectors that one layer finds by hashes."""
+    arch, dim, (count, low) = m["arch"], m["dim"], m["low"]
+    w.add_uint32(f"{arch}.hyper_connection.count", count)
+    w.add_uint32(f"{arch}.hyper_connection.low_rank", low)
+    every = m["compress"]
+    if isinstance(every, list):
+        w.add_array(f"{arch}.attention.compress_ratios", every + [0] * m.get("extra", 0))
+    else:
+        w.add_uint32(f"{arch}.attention.compress_ratios", every)
+    add_low(m, "output_hc", False, tensor, plain, rng)
+    layer, longest, each, kernel = m["hashes"]
+    columns = (longest - 1) * each
+    counts = [int(v) for v in rng.integers(20, 90, columns)]
+    w.add_ple_layers([layer])
+    w.add_ple_ngram_size(longest)
+    w.add_ple_heads_per_ngram(each)
+    w.add_uint32(f"{arch}.embedding_length_per_layer_input", dim // columns)
+    w.add_uint32(f"{arch}.ple.conv_kernel", kernel)
+    w.add_uint32(f"{arch}.ple.eos_token_id", 13)
+    if "image" in m:
+        w.add_uint32(f"{arch}.ple.image_token_id", m["image"])
+    w.add_ple_layer_multipliers([int(v) * 2 + 1 for v in rng.integers(0, 2**63 - 1, longest)])
+    w.add_ple_head_offsets([sum(counts[:i]) for i in range(columns)])
+    w.add_ple_head_vocab_sizes(counts)
+    kind, table = m.get("kind"), rng.standard_normal((sum(counts) + 3, dim // columns)).astype(np.float32)
+    w.add_tensor("per_layer_token_embd.weight", quantize(kind, table) if kind else table, raw_dtype=kind)
+    if m.get("flat"):
+        plain("per_layer_token_embd.scale", np.array([0.7]))
+    b = f"blk.{layer}.ple_"
+    tensor(f"{b}key.weight", count * dim, dim, scale=dim**-0.5)
+    tensor(f"{b}value.weight", dim, dim, scale=dim**-0.5)
+    for part in ("key", "query", "conv"):
+        plain(f"{b}norm_{part}.weight", gammas(m, rng))
+    plain(f"{b}conv1d.weight", rng.standard_normal((count * dim, kernel)) * 0.5)
+
+
+def gammas(m: dict, rng) -> np.ndarray:
+    """The weights of a norm for every stream."""
+    count, dim = m["low"][0], m["dim"]
+    return rng.standard_normal(count * dim if m.get("flat") else (count, dim)) * 0.2 + 1
+
+
+def add_low(m: dict, name: str, writes: bool, tensor, plain, rng) -> None:
+    """What mixes the streams of a Qwen 4 for one part of a layer."""
+    dim, (count, low) = m["dim"], m["low"]
+    s = (count * dim) ** -0.5
+    plain(f"{name}_norm.weight", gammas(m, rng))
+    tensor(f"{name}_up.weight", count * dim, low, scale=2 * low**-0.5)
+    if writes and m.get("joint"):
+        tensor(f"{name}_down_inject.weight", low + count, count * dim, scale=3 * s)
+        return
+    tensor(f"{name}_down.weight", low, count * dim, scale=3 * s)
+    if writes:
+        tensor(f"{name}_inject.weight", count, count * dim, scale=3 * s)
+
+
 def add_kda(m: dict, b: str, tensor, norm, plain, rng) -> None:
     """A layer of Kimi Linear or Bailing 3 with a matrix for each head."""
     dim, heads, (kernel, size) = m["dim"], m["heads"], m["kda"]
@@ -958,9 +1086,9 @@ def add_kda(m: dict, b: str, tensor, norm, plain, rng) -> None:
             tensor(f"{b}attn_{part}.weight", values, dim, scale=s)
     if m.get("fused"):
         tensor(f"{b}attn_qkv.weight", 3 * values, dim, scale=s)
-    third = m["arch"].startswith("kimi-k3")
+    third, flat = m["arch"].startswith("kimi-k3"), m["arch"] == "glm5-next"
     for part in "f" if third else "fg":
-        if third or m["arch"] == "kimi-linear":
+        if third or flat or m["arch"] == "kimi-linear":
             tensor(f"{b}ssm_{part}_a.weight", size, dim, scale=s)
             tensor(f"{b}ssm_{part}_b.weight", values, size, scale=size**-0.5)
         else:
@@ -969,9 +1097,92 @@ def add_kda(m: dict, b: str, tensor, norm, plain, rng) -> None:
         tensor(f"{b}ssm_g.weight", values, dim, scale=s)
     tensor(f"{b}ssm_beta.weight", heads, dim, scale=s)
     tensor(f"{b}ssm_dt.bias", values, scale=1.5, offset=-2.0)
-    plain(f"{b}ssm_a", (1 if m["arch"] == "bailingmoe3" else -1) * np.exp(rng.standard_normal(heads if third else (heads, 1))))
+    plain(f"{b}ssm_a", (1 if m["arch"] == "bailingmoe3" else -1) * np.exp(rng.standard_normal(heads if third or flat else (heads, 1))))
     norm(f"{b}ssm_norm", size)
     tensor(f"{b}attn_output.weight", dim, values, scale=values**-0.5)
+
+
+def add_hashes(m: dict, w: GGUFWriter, words: int, rng) -> None:
+    """The keys of a DeepSeek 4, and the vectors that 4.1 finds by hashes."""
+    arch, dim = m["arch"], m["dim"]
+    rank, groups, short, count, size, ratios = m["press"]
+    for key, value in {"attention.q_lora_rank": rank, "attention.output_group_count": groups, "attention.output_lora_rank": short, "attention.indexer.head_count": count,
+                       "attention.indexer.key_length": size}.items():
+        w.add_uint32(f"{arch}.{key}", value)
+    w.add_array(f"{arch}.attention.compress_ratios", ratios + [0])
+    if "newer" not in m:
+        for key, shape in {"fn": (4, 4 * dim), "base": (4,), "scale": (1,)}.items():
+            w.add_tensor(f"output_hc_{key}.weight", (rng.standard_normal(shape) * (0.3 * dim**-0.5 if key == "fn" else 1) + (key == "scale")).astype(np.float32))
+        return
+    makes, finds, longest, each, wide, layers = m["newer"]
+    w.add_array(f"{arch}.attention.kv_source_layers", makes)
+    w.add_array(f"{arch}.attention.indexer.source_layers", finds)
+    if "source" in m:
+        w.add_int32(f"{arch}.attention.indexer.candidate_source_layer", m["source"])
+    if not layers:
+        return
+    columns = (longest - 1) * each * len(layers)
+    counts = [int(v) for v in rng.integers(20, 90, columns)]
+    w.add_ple_layers(layers)
+    w.add_ple_ngram_size(longest)
+    w.add_ple_heads_per_ngram(each)
+    w.add_uint32(f"{arch}.embedding_length_per_layer_input", wide)
+    w.add_ple_layer_multipliers([int(v) * 2 + 1 for v in rng.integers(0, 2**63 - 1, longest * len(layers))])
+    w.add_ple_head_offsets([sum(counts[:i]) for i in range(columns)])
+    w.add_ple_head_vocab_sizes(counts)
+    w.add_uint32(f"{arch}.engram.pad_token_id", 2)
+    # Some tokens are the same to it, and some end what it looks at.
+    w.add_engram_token_map([-1 if v % 31 == 3 else v % 400 for v in range(words)])
+    table = rng.standard_normal((sum(counts) + 3, wide)).astype(np.float32)
+    kind = m.get("kind")
+    w.add_tensor("per_layer_token_embd.weight", quantize(kind, table) if kind else table, raw_dtype=kind)
+
+
+def add_press(m: dict, i: int, b: str, words: int, tensor, norm, plain, rng) -> None:
+    """A layer of a DeepSeek 4 or 4.1."""
+    dim, heads, hd, hidden, shared = m["dim"], m["heads"], m["head_dim"], m["ints"]["expert_feed_forward_length"], m["shared"]
+    rank, groups, short, count, size, ratios = m["press"]
+    (experts, used), s, ratio = m["experts"], dim**-0.5, ratios[i]
+    newer = m.get("newer")
+    for key, length in {"attn_norm": dim, "ffn_norm": dim, "attn_q_a_norm": rank, "attn_kv_a_norm": hd}.items():
+        norm(f"{b}{key}", length)
+    plain(f"{b}attn_sinks.weight", rng.standard_normal(heads))
+    for key, rows, cols in (("attn_q_a", rank, dim), ("attn_q_b", heads * hd, rank), ("attn_kv", hd, dim), ("attn_output_a", short * groups, heads * hd // groups),
+                            ("attn_output_b", dim, short * groups), ("ffn_gate_inp", experts, dim), ("ffn_gate_shexp", shared, dim), ("ffn_up_shexp", shared, dim),
+                            ("ffn_down_shexp", dim, shared)):
+        tensor(f"{b}{key}.weight", rows, cols, scale=1.5 * cols**-0.5)
+    for part in ("attn", "ffn"):
+        tensor(f"{b}hc_{part}_fn.weight", 24, 4 * dim, scale=0.5 * s)
+        plain(f"{b}hc_{part}_base.weight", rng.standard_normal(24))
+        plain(f"{b}hc_{part}_scale.weight", 1 + rng.standard_normal(3) * 0.3)
+    if newer:
+        if i in newer[0]:
+            tensor(f"{b}attn_compressor_kv.weight", hd, dim, scale=s)
+            if ratio > 1:
+                tensor(f"{b}attn_compressor_gate.weight", hd, dim, scale=s)
+            norm(f"{b}attn_compressor_norm", hd)
+            tensor(f"{b}indexer.attn_k.weight", size, hd, scale=hd**-0.5)
+            norm(f"{b}indexer.k_norm", size)
+        if i in newer[5]:
+            tensor(f"{b}engram_kv.weight", 5 * dim, (newer[2] - 1) * newer[3] * newer[4], scale=0.2)
+            plain(f"{b}engram_gate.weight", rng.standard_normal((4, dim)))
+    elif ratio:
+        for key, wide in {"attn_compressor": hd, **({"indexer_compressor": size} if ratio == 4 else {})}.items():
+            for part in ("kv", "gate"):
+                tensor(f"{b}{key}_{part}.weight", wide * (2 if ratio == 4 else 1), dim, scale=s)
+            plain(f"{b}{key}_ape.weight", rng.standard_normal((ratio, wide * (2 if ratio == 4 else 1))) * 0.5)
+            norm(f"{b}{key}_norm", wide)
+    if i in newer[1] if newer else ratio == 4:
+        tensor(f"{b}indexer.attn_q_b.weight", count * size, rank, scale=rank**-0.5)
+        tensor(f"{b}indexer.proj.weight", count, dim, scale=s)
+    if i < m["ints"]["hash_layer_count"] and not newer:
+        plain(f"{b}ffn_gate_tid2eid.weight", np.stack([rng.permutation(experts)[:used] for _ in range(words)]), np.int32)
+    else:
+        plain(f"{b}exp_probs_b.bias", rng.standard_normal(experts) * 0.1)
+    if i % 2:
+        plain(f"{b}exp_probs_b_vl.bias", rng.standard_normal(experts) * 0.1)
+    for key, rows, cols in (("ffn_gate_exps", hidden, dim), ("ffn_up_exps", hidden, dim), ("ffn_down_exps", dim, hidden)):
+        tensor(f"{b}{key}.weight", experts, rows, cols, scale=1.5 * s)
 
 
 def add_ink(m: dict, i: int, b: str, tensor, norm, plain, rng) -> None:
@@ -1169,6 +1380,8 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         w.add_bool(f"{m['arch']}.{key}", value)
     for key, value in m.get("lists", {}).items():
         w.add_array(f"{m['arch']}.{key}", value)
+    if "pool" in m:
+        w.add_uint32(f"{m['arch']}.attention.indexer.kpool", m["pool"])
     if "indexer" in m:
         count, size, most, owns = m["indexer"]
         for key, value in {"head_count": count, "key_length": size, "top_k": most}.items():
@@ -1289,7 +1502,8 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
     if m.get("embedding_norm"):
         norm("token_embd_norm", dim)
     if m.get("norms", True):
-        norm(m.get("last_norm", "output_norm"), dim)
+        if "low" not in m:
+            norm(m.get("last_norm", "output_norm"), dim)
     if m.get("kinds"):
         w.add_token_type_count(m["kinds"])
         w.add_tensor("token_types.weight", (rng.standard_normal((m["kinds"], dim)) * 0.5).astype(np.float32))
@@ -1319,6 +1533,15 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         w.add_uint32(f"{m['arch']}.adapters.lora_rank", short)
         w.add_array(f"{m['arch']}.adapters.token_ids_activate", [a for a, _ in given])
         w.add_array(f"{m['arch']}.adapters.token_ids_substitute", [a for _, a in given])
+    if "press" in m:
+        add_hashes(m, w, words, rng)
+    if "hyper" in m:
+        count = m["hyper"]
+        w.add_uint32(f"{m['arch']}.hyper_connection.count", count)
+        for key, shape in {"fn": (count, count * m["dim"]), "base": (count,), "scale": (1,)}.items() if m["arch"] == "hy_v4" else ():
+            w.add_tensor(f"output_hc_{key}.weight", (rng.standard_normal(shape) * (0.3 * m["dim"] ** -0.5 if key == "fn" else 1) + (key == "scale")).astype(np.float32))
+    if "low" in m:
+        add_last_words(m, w, words, tensor, lambda key, values: w.add_tensor(key, values.astype(np.float32)), rng)
     if "passes" in m:
         add_passes(m, tensor, lambda key, values: w.add_tensor(key, values.astype(np.float32)), rng)
     if "head" in m:
@@ -1330,6 +1553,9 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             continue
         if "ink" in m:
             add_ink(m, i, b, tensor, norm, lambda key, values: w.add_tensor(key, values.astype(np.float32)), rng)
+            continue
+        if "press" in m:
+            add_press(m, i, b, words, tensor, norm, lambda key, values, kind=np.float32: w.add_tensor(key, values.astype(kind)), rng)
             continue
         if m.get("echo"):
             add_echo(m, i, b, tensor, norm, lambda key, values: w.add_tensor(key, values.astype(np.float32)), rng)
@@ -1439,7 +1665,12 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         if i >= m["layers"]:
             tensor(f"{b}nextn.eh_proj.weight", dim, 2 * dim)
             norm(f"{b}nextn.enorm", dim)
-            norm(f"{b}nextn.hnorm", dim)
+            if "low" in m:
+                plain = lambda key, values: w.add_tensor(key, values.astype(np.float32))
+                plain(f"{b}nextn.hnorm.weight", gammas(m, rng))
+                add_low(m, f"{b}nextn.hc_head", False, tensor, plain, rng)
+            else:
+                norm(f"{b}nextn.hnorm", dim)
             if m["arch"] == "mellum" or m["arch"].startswith("nemotron"):
                 norm(f"{b}nextn.shared_head_norm", dim)
             if m["arch"].startswith("nemotron"):
@@ -1490,6 +1721,9 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
                 tensor(f"{b}indexer.attn_k.weight", size, dim, scale=s)
                 norm(f"{b}indexer.k_norm", size)
                 tensor(f"{b}indexer.k_norm.bias", size, scale=0.1)
+                if "pool" in m:
+                    tensor(f"{b}indexer_compressor_gate.weight", size, dim, scale=2 * s)
+                    w.add_tensor(f"{b}indexer_compressor_ape.weight", (rng.standard_normal((m["pool"], size)) * 0.5).astype(np.float32))
                 tensor(f"{b}indexer.proj.weight", count, dim, scale=s)
         elif not kv or "passes" in m or bolt:
             pass
@@ -1540,6 +1774,22 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
         if m.get("starts"):
             tensor(f"{b}attn_q_norm.weight", heads, 1, scale=0.2, offset=1.0)
             tensor(f"{b}layer_output_scale.weight", 1, scale=0.3)
+        if "hyper" in m:
+            count = m["hyper"]
+            across = m["arch"] != "hy_v4"
+            rows = (2 + count) * count if across else 2 * count
+            for part in ("attn", "ffn") if i < m["layers"] else ():
+                tensor(f"{b}hc_{part}_fn.weight", rows, count * dim, scale=0.5 * s)
+                tensor(f"{b}hc_{part}_base.weight", rows)
+                tensor(f"{b}hc_{part}_scale.weight", 2 + across, scale=0.3, offset=1.0)
+        for part in ("attn", "ffn") if "low" in m else ():
+            add_low(m, f"{b}hc_{part}", True, tensor, lambda key, values: w.add_tensor(key, values.astype(np.float32)), rng)
+        if "low" in m and heads:
+            count, size, *_ = m["indexer"]
+            tensor(f"{b}indexer.q_proj.weight", count * size, dim, scale=s)
+            tensor(f"{b}indexer.k_proj.weight", size, dim, scale=s)
+            norm(f"{b}indexer.q_norm", size)
+            norm(f"{b}indexer.k_norm", size)
         if m.get("sinks") == "only":
             tensor(f"{b}attn_sinks.weight", heads)
         if m.get("reads"):
@@ -1608,7 +1858,7 @@ def write(path: Path, name: str, spec: dict, vocab: GGUFReader) -> None:
             tensor(f"{b}ffn_down.weight", dim, dim if m.get("beside") else hidden, scale=s)
         if mixed and m.get("shared"):
             size = m["expert_sizes"][i] if "expert_sizes" in m else m["shared"]
-            if m["arch"] in ("qwen2moe", "qwen3next", "qwen35moe", "clover_moe"):
+            if m["arch"] in ("qwen2moe", "qwen4exp", "qwen3next", "qwen35moe", "clover_moe"):
                 tensor(f"{b}ffn_gate_inp_shexp.weight", 1, dim, scale=s)
             if not m.get("shared_joined") and m.get("gate", True):
                 tensor(f"{b}ffn_gate_shexp.weight", size, dim, scale=s)

@@ -310,7 +310,7 @@ fn Draft.weights(mut d: Draft, mut t: std.Tape, name: str, cols: u64, rows: u64,
     d.tensor(mut t, name, cols, rows, kind)
 }
 
-const ARCHITECTURES: [str; 159] = ["inkling2", "inkling2_loop", "wavtokenizer-dec", "kimi-k3", "kimi-k31", "minimax-01", "graniteswitch", "qwen3tts", "moshi", "pockettts", "kokoro", "tiny-voca", "zonos3", "metis16", "dots3note", "k2-horizon", "mistral-large4", "deepseek32", "glm-dsa", "minimax-m3", "t5", "t5encoder", "vllm-decision2", "clef", "zaya1", "gemma4", "gemma-embedding2", "gemma3n", "muse-glimmer", "muse-spark", "ricursive", "beam", "domynedge",
+const ARCHITECTURES: [str; 165] = ["deepseek4", "deepseek41", "hy_v4", "xing4_0", "glm5-next", "qwen4exp", "inkling2", "inkling2_loop", "wavtokenizer-dec", "kimi-k3", "kimi-k31", "minimax-01", "graniteswitch", "qwen3tts", "moshi", "pockettts", "kokoro", "tiny-voca", "zonos3", "metis16", "dots3note", "k2-horizon", "mistral-large4", "deepseek32", "glm-dsa", "minimax-m3", "t5", "t5encoder", "vllm-decision2", "clef", "zaya1", "gemma4", "gemma-embedding2", "gemma3n", "muse-glimmer", "muse-spark", "ricursive", "beam", "domynedge",
     "hrm_text", "limite", "clover_moe", "maple", "sensenova_u1", "lfm3", "qwen3next", "qwen35", "qwen35moe", "kimi-linear", "bailingmoe3", 
     "rwkv6", "rwkv6qwen2", "rwkv7", "arwkv7",
     "llama", "qwen2moe", "qwen3moe", "qwen2", "qwen3", "gemma", "gemma2", "gemma3", "phi3", "smollm3", "mistral3", "granite", "granitemoe",
@@ -817,6 +817,10 @@ fn Draft.ink(mut d: Draft, mut t: std.Tape, a: str, vocab: u64) {
 }
 
 fn Draft.model(mut d: Draft, mut t: std.Tape, arch: str, vocab: u64) {
+    if STREAMED.to_vec().contains(arch) {
+        d.streams(mut t, arch, vocab)
+        return
+    }
     if arch.starts_with("inkling2") {
         d.ink(mut t, arch, vocab)
         return

@@ -34,7 +34,7 @@ fn read_forgetting(file: [u8], info: gguf.Info, c: Config, s: Scan, l: u64) -> D
         for part in ["q", "k", "v"] { sources.push(source(file, info, "$b.attn_$part.weight", c.dim, s.inner)?) }
     }
     for part in ["g", "beta", "f"] {
-        let twice = if c.situ.is_some() { part == "f" } else { s.kind == .Kimi }
+        let twice = if c.situ.is_some() { part == "f" } else { s.kind == .Kimi || c.hyper.is_some() }
         if part == "beta" { sources.push(source(file, info, "$b.ssm_beta.weight", c.dim, s.heads)?) }
         else if part == "g" && c.situ.is_some() { sources.push(source(file, info, "$b.ssm_g.weight", c.dim, s.inner)?) }
         else if twice {
@@ -171,11 +171,13 @@ fn delta_batch(mut groups: [Group], mut carried: Carried, file: [u8], w: Scanner
     }
     if w.norm is .Some(span) {
         let weights = bllama.weights.bytes(file, span)
+        // Qwen 4 opens its gates like Kimi does.
+        let smooth = each || c.hyper.is_some()
         for p in 0..n * heads {
             bllama.backend.normalize_in_place(mut out.slice_mut(p * size, (p + 1) * size), weights, c.eps)
-            if !each { bllama.backend.gate_silu(mut gate.slice_mut(p * size, (p + 1) * size), out[p * size..(p + 1) * size]) }
+            if !smooth { bllama.backend.gate_silu(mut gate.slice_mut(p * size, (p + 1) * size), out[p * size..(p + 1) * size]) }
         }
-        if each {
+        if smooth {
             bllama.backend.let_through(mut out, gate, 1, false)
             gate = out
         }

@@ -18,6 +18,12 @@ pub fn Saved.read(c: Config, tokens: u64, bytes: [u8]) -> Option<Saved> {
     let values: u64 = 0
     for s in c.sizes { values += s.kept() * (s.head_dim + s.value_dim) }
     if c.index is .Some(x) { for l in 0..c.layers { values += x.kept(l) } }
+    if c.press is .Some(p) {
+        for s in c.sizes {
+            let (keys, finds) = p.kept(s.block, s.head_dim)
+            values += keys + finds
+        }
+    }
     let size = try { tokens.checked_mul(values * 4)? } catch { std.Overflow { .. } => return .None }
     let states: u64 = 0
     for s in c.sizes {
@@ -40,6 +46,14 @@ pub fn Saved.read(c: Config, tokens: u64, bytes: [u8]) -> Option<Saved> {
         for l in 0..c.layers {
             let all = tokens * x.kept(l) * 4
             cache.push(bllama.backend.HeadCache { keys: floats(bytes[start..start + all]), values: [] })
+            start += all
+        }
+    }
+    if c.press is .Some(p) {
+        for s in c.sizes {
+            let sizes = p.kept(s.block, s.head_dim)
+            let (keys, all) = (tokens * sizes.0 * 4, tokens * (sizes.0 + sizes.1) * 4)
+            cache.push(bllama.backend.HeadCache { keys: floats(bytes[start..start + keys]), values: floats(bytes[start + keys..start + all]) })
             start += all
         }
     }

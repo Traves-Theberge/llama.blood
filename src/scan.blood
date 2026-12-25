@@ -125,7 +125,7 @@ fn read_scan(file: [u8], k: Keys, arch: str, dim: u64, head_counts: [u64]) -> Op
         let (kernel, state, heads) = (k.size(file, "ssm.conv_kernel")?, k.size(file, "kda.head_dim")?, head_counts[0])
         if kernel < 2 || heads == 0 || state * heads > MAX_SIZE || state * state * heads > MAX_SIZE * 16 || 3 * kernel * state * heads > MAX_SIZE * 64 { fail .Unsupported }
         // Kimi K3's files may say that it forgets like Bailing.
-        let third = arch.starts_with("kimi-k3") && k.has(file, "kda.gate_lower_bound") && k.float(file, "kda.gate_lower_bound", 0.0) != std.f32.NEG_INFINITY
+        let third = (arch.starts_with("kimi-k3") || arch == "glm5-next") && k.has(file, "kda.gate_lower_bound") && k.float(file, "kda.gate_lower_bound", 0.0) != std.f32.NEG_INFINITY
         let bailing = arch == "bailingmoe3" || third
         let floor = if bailing { k.float(file, "kda.gate_lower_bound", 0.0) } else { 0.0 }
         if bailing && !third && (!(floor < 0.0) || !(gguf.get_bool(file, k.name("kda.safe_gate")) ?? true)) { fail .Unsupported }
@@ -170,9 +170,9 @@ fn read_scanner(file: [u8], info: gguf.Info, c: Config, s: Scan, l: u64) -> Scan
             let rows = read_numbers(file, .Some(parts[p]))
             for t in 0..s.kernel { for i in 0..s.inner { kernel[t * wide + p * s.inner + i] = rows[i * s.kernel + t] } }
         }
-        let fade = read_numbers(file, .Some(if c.situ.is_some() { bllama.weights.norm(file, info, "blk.$l.ssm_a", s.heads)? } else { bllama.weights.norms(file, info, "blk.$l.ssm_a", 1, s.heads)? }))
+        let fade = read_numbers(file, .Some(if c.situ.is_some() || c.hyper.is_some() { bllama.weights.norm(file, info, "blk.$l.ssm_a", s.heads)? } else { bllama.weights.norms(file, info, "blk.$l.ssm_a", 1, s.heads)? }))
         // Kimi's files have it with the other sign.
-        if c.situ.is_some() && s.kind == .Bailing { for v in mut fade { v = -v } }
+        if (c.situ.is_some() || c.hyper.is_some()) && s.kind == .Bailing { for v in mut fade { v = -v } }
         return Scanner {
             input: bllama.weights.NOTHING,
             output: bllama.weights.matrix(file, info, "blk.$l.attn_output.weight", s.inner, c.dim)?,

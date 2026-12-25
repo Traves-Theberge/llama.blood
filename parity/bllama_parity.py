@@ -1987,7 +1987,7 @@ ENCODES = {"wavtokenizer-dec", "kokoro", "tiny-voca", "t5encoder", "bert", "nomi
 
 
 # Architectures with layers that keep a state instead of keys and values. It can't go back, so that all tokens must be forgotten instead.
-CARRIES = {"inkling2", "inkling2_loop", "kimi-k3", "kimi-k31", "minimax-01", "zonos3", "metis16", "zaya1", "clover_moe", "lfm3", "kimi-linear", "bailingmoe3", "qwen3next", "qwen35", "qwen35moe", "mamba", "mamba2", "jamba", "falcon-h1", "granitehybrid", "nemotron_h", "nemotron_h_moe", "plamo2", "lfm2", "lfm2moe", "rwkv6", "rwkv6qwen2", "rwkv7", "arwkv7"}
+CARRIES = {"qwen4exp", "glm5-next", "deepseek4", "deepseek41", "inkling2", "inkling2_loop", "kimi-k3", "kimi-k31", "minimax-01", "zonos3", "metis16", "zaya1", "clover_moe", "lfm3", "kimi-linear", "bailingmoe3", "qwen3next", "qwen35", "qwen35moe", "mamba", "mamba2", "jamba", "falcon-h1", "granitehybrid", "nemotron_h", "nemotron_h_moe", "plamo2", "lfm2", "lfm2moe", "rwkv6", "rwkv6qwen2", "rwkv7", "arwkv7"}
 
 
 def architecture(model: str) -> str:

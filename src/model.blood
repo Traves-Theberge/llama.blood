@@ -53,6 +53,10 @@ pub struct Layer {
     scanner: Option<Scanner>,
     delays: Option<Delays>,
     passing: Option<Passing>,
+    /// See `Config.hyper`.
+    mixing: Option<Mixing>,
+    lows: Option<Lows>,
+    recaller: Option<Recaller>,
     route: Option<Route>,
     recall: Option<Recall>,
     adapters: Option<Adapters>,
@@ -281,6 +285,8 @@ pub struct Model {
     priv voice: Option<Voice>,
     /// Instead of layers, for Inkling 2.
     priv ink: Option<Ink>,
+    /// Instead of layers, for DeepSeek 4 and 4.1.
+    priv pressed: Option<Pressed>,
     /// What scores options, for those that do. See `Model.decide`.
     priv head: Option<Head>,
     /// A vector for each position, which is added to what the first layer reads, and a norm for the sum.
@@ -301,7 +307,7 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
     let config = read_config(file, info)?
     let dim = config.dim
     let layers: Vec<Layer> = Vec.with_capacity(config.layers)
-    for l in 0..(if config.distances != 0 || config.voices || config.inkling.is_some() { 0 } else { config.layers }) { layers.push(read_layer(file, info, config, l)?) }
+    for l in 0..(if config.distances != 0 || config.voices || config.inkling.is_some() || config.press.is_some() { 0 } else { config.layers }) { layers.push(read_layer(file, info, config, l)?) }
     // Inkling's files have more rows than there are tokens.
     let padded = if config.inkling.is_some() { (gguf.find_tensor(file, info, "token_embd.weight") ?? fail .MissingTensor).dims[1] } else { config.vocab }
     let embedding = bllama.weights.matrix(file, info, embedding_name(file, info), dim, padded)?.rows(0, config.vocab)
@@ -311,7 +317,7 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
         positions = .Some(bllama.weights.matrix(file, info, "position_embd.weight", dim, config.train_ctx)?)
     }
     let tied = gguf.find_tensor(file, info, "output.weight").is_none()
-    if tied && config.situ.is_some() { fail .MissingTensor }
+    if tied && (config.situ.is_some() || config.press.is_some() || arch == "hy_v4" || arch == "glm5-next") { fail .MissingTensor }
     let kinds: Option<gguf.Span> = .None
     if config.norms_sums && arch != "kokoro" {
         let .Some(count) = gguf.get_u32(file, "tokenizer.ggml.token_type_count") else { fail .MissingKey }
@@ -332,6 +338,7 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
     if config.extra is .Some(e) { extras = .Some(read_extras(file, info, config, e)?) }
     let voice: Option<Voice> = if config.voices { .Some(read_voice(file, info, Keys { arch: arch.clone(), kind: arch.clone() }, config)?) } else { .None }
     let ink: Option<Ink> = if config.inkling is .Some(x) { .Some(read_ink(file, info, config, x)?) } else { .None }
+    let pressed: Option<Pressed> = if config.press is .Some(p) { .Some(read_pressed(file, info, config, p)?) } else { .None }
     let talk: Option<Talk> = .None
     if config.distances != 0 { talk = .Some(read_talk(file, info, config)?) }
     let head: Option<Head> = .None
@@ -350,6 +357,7 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
         talk,
         voice,
         ink,
+        pressed,
         config,
         id: std.sync.next_unique_id(),
         layers,
@@ -366,7 +374,7 @@ pub fn Model.load(file: [u8], info: gguf.Info) -> Model fails { ModelError } {
         embedding_norm: if arch == "kokoro" { .None } else if config.routes || arch.starts_with("muse-") { .Some(Norm { weights: .None, bias: .None, centers: false, eps: config.eps }) } else if is_in(["bloom", "rwkv6", "rwkv7"], arch) || arch == "talkie" || arch == "limite" || arch == "modern-bert" || arch.starts_with("inkling2") || config.norms_sums { .Some(read_norm(file, info, config, "token_embd_norm", dim)?) } else { .None },
         embedding_bias: kinds,
         embedding_scales: scales,
-        output_norm: if config.voices || config.norms_sums || config.stacks.is_some() { .None } else { .Some(read_norm(file, info, config, if arch == "neo-bert" || arch == "t5encoder" { "enc.output_norm" } else if arch == "t5" { "dec.output_norm" } else if arch.starts_with("lfm2") { "token_embd_norm" } else { "output_norm" }, dim)?) },
+        output_norm: if config.voices || arch == "qwen4exp" || config.norms_sums || config.stacks.is_some() { .None } else { .Some(read_norm(file, info, config, if arch == "neo-bert" || arch == "t5encoder" { "enc.output_norm" } else if arch == "t5" { "dec.output_norm" } else if arch.starts_with("lfm2") { "token_embd_norm" } else { "output_norm" }, dim)?) },
         output: if arch == "gemma-embedding2" { bllama.weights.matrix(file, info, "output.weight", dim, config.out_dim)? } else if !config.guesses { bllama.weights.NOTHING } else if tied { embedding } else if config.inkling.is_some() { bllama.weights.matrix(file, info, "output.weight", dim, padded)?.rows(0, known) } else { bllama.weights.matrix(file, info, "output.weight", dim, known)? },
         output_bias: if config.adds_all { bllama.weights.optional(file, info, "output.bias", config.vocab)? } else { .None },
         refiner: Refiner.load(file, info, config)?,
@@ -469,6 +477,7 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
     let indexer: Option<Indexer> = .None
     let squeeze = c.squeeze_at(at)
     if c.index is .Some(x) && squeeze is .Some(s) && x.owns[at] { indexer = .Some(read_indexer(file, info, c, x, s.query_rank, l)?) }
+    if c.index is .Some(x) && x.means && x.owns[at] { indexer = .Some(read_mean_indexer(file, info, c, x, l)?) }
     let (q, k, v) = if look == .Attends && squeeze is .Some(s) {
         let (q, k, v, p) = read_packer(file, info, c, s, size.heads, size.source.is_none(), l)?
         packer = .Some(p)
@@ -476,8 +485,9 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
     } else if look != .Attends {
         (bllama.weights.NOTHING, bllama.weights.NOTHING, bllama.weights.NOTHING)
     } else if fused {
-        let all = bllama.weights.matrix(file, info, "blk.$l.attn_qkv.weight", dim, inner + kv_dim + kv_values)?
-        (all.rows(0, inner), all.rows(inner, kv_dim), all.rows(inner + kv_dim, kv_values))
+        let asked = if c.gates_queries { 2 * inner } else { inner }
+        let all = bllama.weights.matrix(file, info, "blk.$l.attn_qkv.weight", dim, asked + kv_dim + kv_values)?
+        (all.rows(0, asked), all.rows(asked, kv_dim), all.rows(asked + kv_dim, kv_values))
     } else if size.source.is_some() {
         (bllama.weights.matrix(file, info, "blk.$l.attn_q.weight", dim, inner)?, bllama.weights.NOTHING, bllama.weights.NOTHING)
     } else {
@@ -572,7 +582,7 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
             // Granite's newer files have the gate and what it lets through in one matrix.
             let (gate, up): (Option<bllama.weights.Matrix>, bllama.weights.Matrix) = if !c.gated {
                 (.None, bllama.weights.matrix(file, info, "blk.$l.ffn_up_shexp.weight", dim, shared_hidden)?)
-            } else if gguf.find_tensor(file, info, "blk.$l.ffn_gate_shexp.weight").is_none() && c.biases_experts != c.has_sinks {
+            } else if gguf.find_tensor(file, info, "blk.$l.ffn_gate_shexp.weight").is_none() && c.biases_experts != c.has_sinks && c.hyper.is_none() {
                 let both = bllama.weights.matrix(file, info, "blk.$l.ffn_up_shexp.weight", dim, shared_hidden * 2)?
                 (.Some(both.rows(0, shared_hidden)), both.rows(shared_hidden, shared_hidden))
             } else {
@@ -597,7 +607,7 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         attn_out: if look == .Skips { bllama.weights.NOTHING } else {
             bllama.weights.matrix(file, info, "blk.$l.attn_output.weight", if squeeze is .Some(s) { size.heads * s.value_dim } else if look == .Multiplies { dim } else { size.heads * size.value_dim }, dim)?
         },
-        attn_gate: if c.gates_attention && look == .Attends && !((c.links.is_some() || c.situ.is_some()) && gguf.find_tensor(file, info, "blk.$l.attn_gate.weight").is_none()) { .Some(read_gate(file, info, c, l, size.heads, if c.situ.is_some() && squeeze is .Some(s) { size.heads * s.value_dim } else { inner })?) } else { .None },
+        attn_gate: if c.gates_attention && look == .Attends && !((c.links.is_some() || c.situ.is_some()) && gguf.find_tensor(file, info, "blk.$l.attn_gate.weight").is_none()) { .Some(read_gate(file, info, c, l, size.heads, if (c.situ.is_some() || c.hyper.is_some()) && squeeze is .Some(s) { size.heads * s.value_dim } else { inner })?) } else { .None },
         network, experts, helpers,
         scanner: if size.scans && c.scan is .Some(s) { .Some(read_scanner(file, info, c, s, l)?) } else { .None },
         delays: if c.delays { .Some(read_delays(file, info, c, l)?) } else { .None },
@@ -605,6 +615,9 @@ fn read_layer(file: [u8], info: gguf.Info, c: Config, at: u64) -> Layer fails { 
         recall: if c.banks != 0 { .Some(read_recall(file, info, c, l)?) } else { .None },
         route: if c.routes { .Some(read_route(file, info, c, l)?) } else { .None },
         taps: if c.taps { .Some(read_taps(file, info, c, l)?) } else { .None },
+        lows: if c.hyper is .Some(h) && h.low != 0 { .Some(read_lows(file, info, c, h, l, at + 1 == c.layers)?) } else { .None },
+        recaller: if c.recalls is .Some(r) && c.hyper is .Some(h) && r.layer == l { .Some(read_recaller(file, info, c, r, h.count)?) } else { .None },
+        mixing: if c.hyper is .Some(h) && h.low == 0 { .Some(read_mixing(file, info, h, dim, l, at + 1 == c.layers)?) } else { .None },
         passing: if c.passes is .Some(p) { .Some(read_passing(file, info, c, p, at)?) } else { .None },
         indexer, value_experts, squeeze,
         sharpness: if c.sharpens { .Some(read_sharpness(file, info, "blk.$l.attn_ssmax", size.heads)?) } else { .None },
@@ -802,7 +815,9 @@ pub struct Group {
     /// What each layer reads of `Model.extras`, for one token after the other.
     extras: Vec<f32>,
     /// The vectors of `Config.braids`, one kind after the other. The first is `x`.
+    /// Or every token's streams, for `Config.hyper`, and how much each of those gets of a result.
     strands: Vec<f32>,
+    shares: Shares,
     low: Vec<f32>,
     high: Vec<f32>,
     normed: Vec<f32>,
@@ -855,6 +870,12 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
         }
     }
     if c.index is .Some(x) { for l in 0..c.layers { cache.push(bllama.backend.HeadCache { keys: zeros(ctx * x.kept(l)), values: [] }) } }
+    if c.press is .Some(p) {
+        for z in c.sizes {
+            let (keys, finds) = p.kept(z.block, z.head_dim)
+            cache.push(bllama.backend.HeadCache { keys: zeros(ctx * keys), values: zeros(ctx * finds) })
+        }
+    }
     if c.switches.is_some() { cache.push(bllama.backend.HeadCache { keys: zeros(ctx), values: zeros(ctx) }) }
     let carried: Vec<Carried> = []
     if c.carries() {
@@ -984,7 +1005,7 @@ fn Session.divide(mut s: Session, c: Config, n: u64) {
     s.groups.reserve(groups - s.groups.len())
     while s.groups.len() < groups {
         s.groups.push(Group {
-            first: 0, count: 0, x: [], start: [], past: [], extras: [], strands: [], low: [], high: [], normed: [], q: [], k: [], v: [], attn: [], projected: [], mixed: [], aside: [], gate: [], up: [], scratch: [], thoughts: [], asked: Asked { queries: [], keys: [], shares: [] },
+            first: 0, count: 0, x: [], start: [], past: [], extras: [], strands: [], shares: Shares { read: [], write: [], across: [] }, low: [], high: [], normed: [], q: [], k: [], v: [], attn: [], projected: [], mixed: [], aside: [], gate: [], up: [], scratch: [], thoughts: [], asked: Asked { queries: [], keys: [], shares: [] },
             mixture: Mixture { odds: [], picks: [], weights: [], inputs: [], outputs: [], results: [], shared: [], narrowed: [] },
             trail: .None,
             slots: [],
@@ -1098,7 +1119,7 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
     let turns = s.cells.settle(s.rope.stretches())
     let window_turns = s.window_cells.settle(c.window_rope.stretches())
     if !turns.is_empty() || !window_turns.is_empty() { s.edits += 1 }
-    for h in 0..(if m.talk.is_some() || m.ink.is_some() || c.voices { 0 } else { c.layers * c.kv_heads }) {
+    for h in 0..(if m.talk.is_some() || m.ink.is_some() || m.pressed.is_some() || c.voices { 0 } else { c.layers * c.kv_heads }) {
         let windowed = c.windowed[h / c.kv_heads]
         let w: view Layer = m.layers[h / c.kv_heads]
         if !w.rotated || h % c.kv_heads >= w.kept() { continue }
@@ -1181,6 +1202,7 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         if c.remembers_start || c.mixes_start { g.start = g.x.clone() }
         if c.routes { g.past = [g.x.clone()] } else if c.banks != 0 { g.past = [] }
         if c.passes is .Some(p) { g.start_trail(p, m.offsets) }
+        if c.hyper is .Some(h) { g.spread(h.count, c.dim) }
     }
 
     let batch = Batch {
@@ -1214,6 +1236,14 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         s.pos = s.cells.len()
         return false
     }
+    if m.pressed is .Some(w) && c.press is .Some(p) {
+        let all: Vec<f32> = []
+        for g in s.groups { for i in 0..g.count * c.dim { all.push(g.x[i]) } }
+        w.write(file, mut all, tokens, mut s, batch.sights[1], start, p, c)
+        for g in mut s.groups { for i in 0..g.count * c.dim { g.x[i] = all[g.first * c.dim + i] } }
+        s.pos = s.cells.len()
+        return false
+    }
     if c.switches is .Some(w) {
         let last = s.cache.len() - 1
         w.choose(mut s.groups, mut s.cache[last], tokens, batch.sights[0])
@@ -1233,6 +1263,7 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         let sight: view Sight = batch.sights[kind]
         if c.stacks is .Some(t) && l % t.size == 0 { for g in mut s.groups { g.next_run(t, l / t.size, m.first_low) } }
         if c.links is .Some(links) && w.linked is .Some(linked) { for g in mut s.groups { g.link(file, linked, links, c, l) } }
+        if w.recaller is .Some(recaller) && c.recalls is .Some(r) && c.hyper is .Some(h) { recall_batch(mut s.groups, mut s.carried[l], file, recaller, r, tokens, h.count, c) }
         bllama.backend.ComputeBackend.project(mut s.groups, file, w, c, if w.windowed { c.window_rope } else { s.rope }, start)
         if w.linked is .Some(linked) && m.values is .Some(table) {
             for g in mut s.groups {
@@ -1261,16 +1292,18 @@ needs { bllama.backend.ComputeBackend } fails { ModelError } {
         }
         if w.scanner is .Some(scanner) && c.scan is .Some(scan) { scan_batch(mut s.groups, mut s.carried[l], file, scanner, scan, c) }
         if w.echoing is .Some(echoing) && c.echo is .Some(e) { echo_batch(mut s.groups, mut s.carried[l], mut first, file, echoing, e, c.dim) }
-        if w.indexer.is_some() && c.index is .Some(x) {
+        if w.indexer is .Some(indexer) && c.index is .Some(x) {
             let at = c.layers * c.kv_heads + l
             for g in s.groups {
                 for i in 0..g.count {
-                    let slot = sight.places[g.first + i] * x.size
-                    for d in 0..x.size { s.cache[at].keys[slot + d] = g.asked.keys[i * x.size + d] }
+                    let slot = sight.places[g.first + i] * x.row()
+                    for d in 0..x.row() { s.cache[at].keys[slot + d] = g.asked.keys[i * x.row() + d] }
                 }
             }
+            if indexer.places is .Some(places) { for g in s.groups { for i in 0..g.count { x.pool_block(mut s.cache[at].keys, sight.places[g.first + i], places) } } }
+            if x.means { for g in s.groups { for i in 0..g.count { x.mean_block(mut s.cache[at].keys, sight.places[g.first + i], start + g.first + i, file, indexer.norm, c, s.rope) } } }
             found.clear()
-            for g in s.groups { for i in 0..g.count { found.push(x.find(g.asked, i, s.cache[at].keys, sight.reach[g.first + i])) } }
+            for g in s.groups { for i in 0..g.count { found.push(if x.pool != 0 { x.find_blocks(g.asked, i, s.cache[at].keys, sight.reach[g.first + i], s.cells.len()) } else { x.find(g.asked, i, s.cache[at].keys, sight.reach[g.first + i]) }) } }
         }
         let from = (w.source ?? l) * c.kv_heads
         if found.is_empty() || w.windowed { bllama.backend.ComputeBackend.finish(mut s.groups, file, w, c, mut s.cache.slice_mut(from, from + w.kv_heads), sight.reach) }
@@ -1317,6 +1350,8 @@ pub fn Group.project(
     if w.braid is .Some(b) { g.predict(file, b, c, multiply) }
     if w.route is .Some(r) { g.gather(file, r.first, c) }
     if w.passing is .Some(own) && c.passes is .Some(p) { g.begin_pass(file, own, c, p, multiply) }
+    if w.mixing is .Some(m) && c.hyper is .Some(h) { g.mix_streams(m.parts[0], h, c, true, multiply) }
+    if w.lows is .Some(m) && c.hyper is .Some(h) { g.mix_low(file, m.parts[0], h, c, false, multiply) }
     g.norm_recalled(file, w.attn_norm, if w.recall is .Some(r) { .Some(r.first) } else { .None }, c)
     if w.braid is .Some(b) { g.detour(file, b, c, multiply) }
     if w.scanner is .Some(scanner) && c.scan is .Some(scan) {
@@ -1352,6 +1387,7 @@ pub fn Group.project(
             } else if w.value_experts is .Some(experts) { g.make_values(experts, c, kv_values, multiply) }
             else { multiply(mut g.v, mut g.scratch, w.v, g.normed, n) }
         }
+        if w.indexer is .Some(indexer) && c.index is .Some(x) { g.ask_means(file, indexer, x, c, rope, start, multiply) }
     }
     if w.adapters is .Some(a) && c.switches is .Some(s) {
         add_all(mut g.q, a.q.changes(g.slots, s.rank, g.normed, mut g.scratch, multiply))
@@ -1607,7 +1643,13 @@ pub fn Group.finish(
         for i in 0..n * c.dim { g.aside[i] = g.x[i] }
     }
     if c.goes_on_from is .Some(by) { for i in 0..n * c.dim { g.x[i] = g.normed[i] * by } }
-    if c.flow == .InTurn {
+    if w.mixing is .Some(m) && c.hyper is .Some(h) {
+        g.share_result(h, c.dim)
+        g.mix_streams(m.parts[1], h, c, true, multiply)
+    } else if w.lows is .Some(m) && c.hyper is .Some(h) {
+        g.share_low(h.count, c.dim)
+        g.mix_low(file, m.parts[1], h, c, false, multiply)
+    } else if c.flow == .InTurn {
         if w.recall is .Some(r) && r.banks { g.start_sum(c) } else { g.blend(w.blends[0]) }
         if w.braid.is_some() {
             for i in 0..n * c.dim { g.x[i] += g.aside[i] }
@@ -1675,6 +1717,17 @@ pub fn Group.finish(
     scale(mut g.projected, c.result_scale)
     if w.linked is .Some(linked) { scale(mut g.x, linked.scales[1]) }
     if c.goes_on_from is .Some(by) { for i in 0..n * c.dim { g.x[i] = g.normed[i] * by } }
+    if w.mixing is .Some(m) && c.hyper is .Some(h) {
+        g.share_result(h, c.dim)
+        if m.head is .Some(head) { g.mix_streams(head, h, c, false, multiply) }
+        else if m.last { g.x = mean_streams(g.strands, h.count, c.dim) }
+        return
+    }
+    if w.lows is .Some(m) && c.hyper is .Some(h) {
+        g.share_low(h.count, c.dim)
+        if m.head is .Some(head) { g.mix_low(file, head, h, c, true, multiply) }
+        return
+    }
     match c.flow {
         .InTurn => g.blend(w.blends[1]),
         .Together => for i in 0..n * c.dim { g.x[i] += g.projected[i] + g.aside[i] },
