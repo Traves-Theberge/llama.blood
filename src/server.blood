@@ -86,12 +86,15 @@ pub struct Engine {
     pub thinks: bool,
     pub name: str,
     pub ctx: u64,
+    /// Room for tokens in a slot: at least `ctx`, and a multiple of 256.
+    cells: u64,
     /// Whether a full context makes room by dropping old tokens instead of ending the reply.
     pub shift: bool,
     pub embedder: Embedder,
     /// For pictures or sound, if there is a model for them.
     pub senses: std.Option<Senses>,
     pub guessing: Guessing,
+    pub marking: Marking,
     priv params: u64,
     priv size: u64,
 }
@@ -133,7 +136,10 @@ pub fn Engine.load(move file: Vec<u8>, name: str, ctx: u64, shift: bool, move ch
     let wanted = if ctx == 0 { model.config.train_ctx } else { ctx }
     if wanted > MAX_CTX { fail .Context }
     let shift = shift && model.config.shifts
-    Engine { file, tokenizer, model, templates, built_in, chat, thinks, name: name.clone(), ctx: (wanted + 255) / 256 * 256, shift, embedder, senses: .None, guessing: Guessing { choice: .None, file: [], own: false, most: 0 }, params, size }
+    let cells = (wanted + 255) / 256 * 256
+    // Like llama-server, a conversation gets no longer than the texts that the model learned from.
+    let limit = if model.config.train_ctx == 0 { cells } else { std.num.min(cells, model.config.train_ctx) }
+    Engine { file, tokenizer, model, templates, built_in, chat, thinks, name: name.clone(), ctx: limit, cells, shift, embedder, senses: .None, guessing: Guessing { choice: .None, file: [], own: false, most: 0 }, marking: MARKING, params, size }
 }
 
 /// What guesses the next tokens of replies: `choice` from earlier ones, and then the model in `file` if that isn't empty, or the last
@@ -167,7 +173,7 @@ pub fn Engine.guess_kind(e: Engine) -> str {
 
 fn Engine.guesser(e: Engine) -> llama.blood.ahead.Ahead {
     let a = if e.guess_file().is_empty() { llama.blood.ahead.Ahead.none() }
-        else { llama.blood.ahead.Ahead.with_model(e.guess_file(), e.model, e.file, e.ctx, e.guessing.most) catch { _e => llama.blood.ahead.Ahead.none() } }
+        else { llama.blood.ahead.Ahead.with_model(e.guess_file(), e.model, e.file, e.cells, e.guessing.most) catch { _e => llama.blood.ahead.Ahead.none() } }
     if e.guessing.choice is .Some(c) { c.apply(mut a) }
     a
 }
@@ -511,6 +517,9 @@ needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fai
     let r: view Request = job.request
     let cached = s.rewind(prompt, r.reuse)
     let at = cached
+    let marks = s.session.needs_bookmarks()
+    let starts = if marks { e.user_starts(job) } else { [] }
+    let (stop, seen) = (at, false)
     loop {
         if r.progress && (at - cached) % PROGRESS_STEP == 0 {
             let time = std.sys.Clock.now() - start
@@ -518,14 +527,19 @@ needs { std.sys.Clock, std.tasks.Tasks, llama.blood.backend.ComputeBackend } fai
             listener.progress(job.first, Progress { total: prompt.len(), cached, processed: at, time }, if r.timings { .Some(so_far) } else { .None })
         }
         if at == prompt.len() { return cached }
+        if marks && at >= stop {
+            stop = s.mark(prompt, at, starts, seen, e.marking)
+            seen = false
+        }
         if at + 1 == prompt.len() && !llama.blood.vision.is_place(prompt[at]) { break }
         if listener.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
         if llama.blood.vision.is_place(prompt[at]) {
             at = e.look(mut s, job, at)?
+            seen = true
             continue
         }
         let end = at + 1
-        while end < std.num.min(at + llama.blood.model.BATCH, prompt.len() - 1) && !llama.blood.vision.is_place(prompt[end]) { end += 1 }
+        while end < std.num.min(at + llama.blood.model.BATCH, prompt.len() - 1) && !(marks && end == stop) && !llama.blood.vision.is_place(prompt[end]) { end += 1 }
         s.ahead.feed(e.model, e.file, e.guess_file(), mut s.session, prompt[at..end]) catch { why => fail unrunnable(why) }
         for id in prompt[at..end] { s.tokens.push(id) }
         at = end
@@ -624,7 +638,8 @@ fn broken(why: llama.blood.grammar.GrammarError) -> ApiError {
 fn Engine.step<L: Listener>(e: Engine, mut s: Slot, id: u32, left: u64, listener: L)
 needs { std.sys.Clock, llama.blood.backend.ComputeBackend } fails { GenerateError } {
     if listener.halt(std.sys.Clock.now()) is .Some(why) { fail .Halted { why } }
-    s.ahead.forward(e.model, e.file, e.guess_file(), mut s.session, id, left) catch { why => fail unrunnable(why) }
+    let room = e.ctx - std.num.min(s.held() + 1, e.ctx)
+    s.ahead.forward(e.model, e.file, e.guess_file(), mut s.session, id, std.num.min(left, room)) catch { why => fail unrunnable(why) }
     s.tokens.push(id)
 }
 

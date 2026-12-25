@@ -304,6 +304,19 @@ pub fn Guesses.cut(mut g: Guesses, len: u64) -> bool {
     true
 }
 
+/// What `back_to` needs to return to where this is now. Empty if it can't.
+pub fn Guesses.place(g: Guesses) -> Vec<f32> { if g.runs.is_empty() { [] } else { g.state.clone() } }
+
+/// Goes back to the first `len` tokens, where `place` was called. Returns whether that is possible.
+pub fn Guesses.back_to(mut g: Guesses, len: u64, place: [f32]) -> bool {
+    if place.is_empty() || len > g.pos { return false }
+    for r in g.runs { if !r.can_continue(len) { return false } }
+    for r in mut g.runs { r.truncate(len) }
+    g.pos = len
+    g.state = place.to_vec()
+    true
+}
+
 /// A copy without the room for more tokens, or nothing if a sliding window has moved some.
 pub fn Guesses.save(g: Guesses) -> Option<Guesses> {
     let kept: Vec<Saved> = []

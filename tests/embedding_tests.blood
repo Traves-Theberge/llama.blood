@@ -16,6 +16,8 @@ fn patient() -> Limit { Limit { left: std.sync.Atomic.new(1000) } }
 fn engine(pooling: llama.blood.server.Pooling) -> llama.blood.server.Engine
 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, llama.blood.server.EngineError } {
     let e = llama.blood.server.Engine.load(llama.blood.testing_tests.model(SMALL)?, SMALL, 600, false, llama.blood.server.ChatOptions.standard(), llama.blood.strftime.Moment.now())?
+    // More than the model was trained with, for a prompt that takes several steps.
+    e.ctx = 600
     e.embedder.on = true
     e.embedder.ranks = pooling == .Rank
     e.embedder.pooling = pooling

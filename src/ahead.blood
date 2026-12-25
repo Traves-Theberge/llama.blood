@@ -190,6 +190,21 @@ pub fn Ahead.cut(mut a: Ahead, len: u64) {
     a.lost = !possible
 }
 
+/// What `go_to` needs to return to where the session is now.
+pub fn Ahead.place(a: Ahead) -> Vec<f32> { if a.drafts.is_empty() || a.lost { [] } else { a.known[0].place() } }
+
+/// The session went back to its first `len` tokens, where `place` was called.
+pub fn Ahead.go_to(mut a: Ahead, len: u64, place: [f32]) {
+    if a.drafts.is_empty() { return }
+    let possible = len <= a.followed && a.known[0].back_to(len, place)
+    if !possible {
+        a.lose()
+        return
+    }
+    a.followed = len
+    a.lost = false
+}
+
 /// What a draft model knows of a text.
 pub struct Memory { priv known: Vec<llama.blood.model.Guesses>, priv followed: u64, priv lost: bool }
 

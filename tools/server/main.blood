@@ -10,7 +10,7 @@ struct Args {
     mmproj: str,
     @cli.Command(help: "Port on 127.0.0.1; 0 picks a free one", default: "8080")
     port: u16,
-    @cli.Command(short: "c", help: "Context size of each request in tokens, rounded up to a multiple of 256; 0 uses the model's own", default: "0")
+    @cli.Command(short: "c", help: "Context size of each request in tokens, rounded up to a multiple of 256, and at most the model's own, which 0 uses", default: "0")
     ctx: u64,
     @cli.Command(help: "Drop old tokens when the context is full, instead of ending the reply")
     context_shift: bool,
@@ -56,6 +56,10 @@ struct Args {
     parallel: u64,
     @cli.Command(help: "Most memory in MiB for conversations whose slot another took; 0 keeps none, and -1 keeps as many tokens as one context", default: "8192")
     cache_ram: i64,
+    @cli.Command(help: "How many places in a conversation to remember for each slot, so that a model whose layers keep a state, such as Mamba, can go back to one of them; 0 remembers none", default: "32")
+    ctx_checkpoints: u64,
+    @cli.Command(help: "How many tokens such places should be apart", default: "8192")
+    checkpoint_min_step: u64,
     @cli.Command(help: "How much of a prompt a slot must already have to be picked for that, from 0 to 1; 0 picks by age alone", default: "0.1")
     slot_prompt_similarity: f64,
     @cli.Command(help: "Directory for conversations that clients save with POST /slots/ID?action=save; off if empty", default: "")
@@ -226,7 +230,7 @@ fn counts(path: str) -> llama.blood.ngrams.Counts needs { std.sys.Fs, std.sys.Ra
     llama.blood.ngrams.Counts.read(std.sys.Fs.read(path)?, secret) ?? fail Failure { message: "$path has no valid counts" }
 }
 
-fn load(a: Args) -> llama.blood.server.Engine needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
+fn load(a: Args) -> llama.blood.server.Engine needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
     if a.parallel == 0 || a.parallel > 64 { fail Failure { message: "--parallel must be from 1 to 64" } }
     let name = if a.alias.is_empty() { file_name(a.model) } else { a.alias.clone() }
     let file = std.sys.Fs.read(a.model)?
@@ -251,6 +255,10 @@ fn load(a: Args) -> llama.blood.server.Engine needs { std.sys.Fs, std.sys.Clock,
         engine.guess_with_own(a.spec_draft_n_max) catch { why => fail Failure { message: "the model has no layers for --spec-type draft-mtp that can be used: $why" } }
     }
     engine.guessing.choice = .Some(c)
+    if a.ctx_checkpoints > 1024 { fail Failure { message: "--ctx-checkpoints must be at most 1024" } }
+    if a.checkpoint_min_step > 2147483647 { fail Failure { message: "--checkpoint-min-step must be at most 2147483647" } }
+    if a.ctx > engine.ctx { std.sys.Stdio.eprintln("llama-blood-server: the model learned from texts of ${engine.ctx} tokens, so a request can't have more than that") }
+    engine.marking = llama.blood.server.Marking { most: a.ctx_checkpoints, step: a.checkpoint_min_step }
     engine.embedder.on = a.embeddings || a.reranking
     engine.embedder.normalize = a.embd_normalize
     if a.embd_normalize < -1 || a.embd_normalize > 2147483647 { fail Failure { message: "--embd-normalize must be from -1 to 2147483647" } }

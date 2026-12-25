@@ -11,10 +11,12 @@ What changed in `llama.blood`, newest first. There are no numbered releases yet,
 - `--spec-type draft-mtp`: models of 18 architectures, all that llama.cpp can do it for, guess the next tokens with their own last layers (multi-token prediction), in the command line and the server. The guesses are llama.cpp's, bit for bit, and the text stays the same.
 - `--spec-type` also has `ngram-map-k`, `ngram-map-k4v`, `ngram-mod` and `ngram-cache`, which make the same guesses as in llama.cpp, and takes several types at once, separated by commas. The server reads and writes llama.cpp's files of counts with `--lookup-cache-static` and `--lookup-cache-dynamic`.
 - Models with recurrent layers, such as Mamba, RWKV and Qwen3.5, and DeepSeek 4 can guess ahead too.
+- The server remembers places in a conversation for models with recurrent layers, such as Mamba, RWKV and Qwen3.5, and goes back to one of them when a prompt differs. Before, it read the whole prompt again. As many tokens are kept as in `llama-server`; `--ctx-checkpoints` and `--checkpoint-min-step` set how many places there are.
 - `draft-suite` in the parity harness, which compares the guesses of draft models with llama.cpp's, also for models that guess for themselves.
 
 ### Changed
 
+- A request to the server gets at most the context that the model was trained with, like in `llama-server`, even if `--ctx` is higher.
 - Prompts of 5 to about 200 tokens are read faster on several threads, with the same bits: up to 2.3 times as fast on 8. Batches of up to 32 tokens used only one thread before.
 - Small models generate text faster on several threads, with the same bits: stories15M Q8_0 1.16 times as fast on 8, larger models about 1.03 to 1.05.
 

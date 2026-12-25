@@ -1,0 +1,99 @@
+/// Places in a conversation to go back to, for models whose layers keep a state, which can't give up single tokens. Without them, such a
+/// model would have to read a whole prompt again when it differs anywhere from the conversation.
+///
+/// Follows the context checkpoints in llama.cpp's `tools/server/server-context.cpp`, so that as many tokens are kept.
+namespace llama.blood.server
+
+/// How many places a slot keeps, and how far apart they should be.
+@derive(Copy)
+pub struct Marking { pub most: u64, pub step: u64 }
+
+pub const MARKING: Marking = Marking { most: 32, step: 8192 }
+
+/// llama-server's batch, and the part of one that it computes at once.
+const WHOLE: u64 = 2048
+const PART: u64 = 512
+
+struct Place { mark: llama.blood.model.Bookmark, guesses: Vec<f32>, turn: u64 }
+
+fn Place.bytes(p: Place) -> u64 { p.mark.bytes() + p.guesses.len() * 4 }
+
+/// `rewind` for models that need places.
+fn Slot.go_back(mut s: Slot, prompt: [u32], reuse: bool) -> u64 {
+    let same = if reuse { shared(s.tokens, prompt) } else { 0 }
+    let n: u64 = 0
+    // The whole conversation can just go on.
+    if same > 0 && same == s.tokens.len() && same < prompt.len() && s.ahead.keeps(same) == same && s.session.can_continue(same) { n = same }
+    else {
+        for i in 0..s.marks.len() {
+            let to = s.marks[i].mark.tokens
+            if to <= same && to < prompt.len() && !llama.blood.vision.is_inside(prompt[to]) && s.session.can_go_to(s.marks[i].mark) { n = to }
+        }
+        for i in 0..s.marks.len() {
+            if n == 0 || s.marks[i].mark.tokens != n { continue }
+            s.session.go_to(s.marks[i].mark)
+            s.ahead.go_to(n, s.marks[i].guesses)
+        }
+    }
+    s.marks.retain({ m => m.mark.tokens <= n })
+    s.tokens.truncate(n)
+    if n == 0 {
+        s.session.clear()
+        s.ahead.cut(0)
+    }
+    n
+}
+
+/// Where the user's messages start in a prompt, which is where a later one may differ.
+fn Engine.user_starts(e: Engine, job: Job) -> Vec<u64> {
+    let marks: Vec<(bool, Vec<u32>)> = []
+    for m in job.turn.format.marks { marks.push((m.role == .User, e.tokenizer.encode_part(std.text.from_utf8_lossy(m.text), true))) }
+    let starts: Vec<u64> = []
+    for i in 0..job.prompt.len() {
+        for (user, ids) in marks {
+            if i + ids.len() > job.prompt.len() || job.prompt[i..i + ids.len()] != ids { continue }
+            if user { starts.push(i) }
+            break
+        }
+    }
+    starts
+}
+
+/// Keeps the place before `at` if llama-server would, and returns how far the batch that starts there goes. `starts` is from `user_starts`,
+/// and `seen` tells whether a picture came right before.
+fn Slot.mark(mut s: Slot, prompt: [u32], at: u64, starts: Vec<u64>, seen: bool, m: Marking) -> u64 {
+    let (total, end) = (prompt.len(), at)
+    let last = if starts.is_empty() { total } else { starts[starts.len() - 1] }
+    // The next place has to be further than this.
+    let after = if s.marks.is_empty() { 0 } else { s.marks[s.marks.len() - 1].mark.tokens + m.step }
+    while end < total && end - at < WHOLE && !llama.blood.vision.is_place(prompt[end]) {
+        end += 1
+        if m.most == 0 { continue }
+        if starts.contains(end) && (end == last || s.marks.is_empty() || end > after) { break }
+        if total == end + PART + 4 || total == end + 4 { break }
+    }
+    let near = total < end + PART
+    if m.most == 0 || at == 0 || seen || !near && !starts.contains(at) { return end }
+    if !(s.marks.is_empty() || at == last || near || at > after) { return end }
+
+    if s.marks.len() + 1 >= m.most {
+        // Older ones that are close together go first.
+        let left = s.marks.len()
+        let (kept, before): (Vec<Place>, Option<u64>) = ([], .None)
+        let all = std.mem.take(mut s.marks)
+        for p in move all {
+            let close = if before is .Some(b) { p.mark.tokens <= b + m.step } else { false }
+            if left + 1 >= m.most && p.turn != s.turn && close {
+                left -= 1
+                continue
+            }
+            before = .Some(p.mark.tokens)
+            kept.push(p)
+        }
+        while kept.len() >= m.most { let _oldest = kept.remove(0) ?? break }
+        s.marks = kept
+    }
+    s.marks.retain({ p => p.mark.tokens != at })
+    s.marks.push(Place { mark: s.session.bookmark(), guesses: s.ahead.place(), turn: s.turn })
+    end
+}

@@ -11,12 +11,16 @@ pub struct Slot {
     /// What guesses the next tokens of a reply.
     priv ahead: llama.blood.ahead.Ahead,
     priv tokens: Vec<u32>,
+    /// Places to go back to, in order, if the model needs those.
+    priv marks: Vec<Place>,
+    /// How many prompts it has had.
+    priv turn: u64,
     /// When it was last given back, counted in slots given back. 0 means never.
     priv used: u64,
 }
 
 pub fn Slot.new(e: Engine, id: u64) -> Slot {
-    let s = Slot { id, session: llama.blood.model.Session.new(e.model.config, e.ctx), ahead: e.guesser(), tokens: [], used: 0 }
+    let s = Slot { id, session: llama.blood.model.Session.new(e.model.config, e.cells), ahead: e.guesser(), tokens: [], marks: [], turn: 0, used: 0 }
     s.ahead.start(mut s.session)
     s
 }
@@ -31,6 +35,8 @@ fn Slot.settle(mut s: Slot) { s.ahead.settle(mut s.session) }
 /// `prompt` is left to run. Returns how many tokens stay.
 fn Slot.rewind(mut s: Slot, prompt: [u32], reuse: bool) -> u64 {
     s.settle()
+    s.turn += 1
+    if s.session.needs_bookmarks() { return s.go_back(prompt, reuse) }
     let n = if reuse { std.num.min(shared(s.tokens, prompt), prompt.len() - 1) } else { 0 }
     // A picture is kept whole or not at all.
     while n > 0 && llama.blood.vision.is_inside(prompt[n]) { n -= 1 }
@@ -50,6 +56,7 @@ pub fn Slot.held(s: Slot) -> u64 { s.ahead.len(s.session) }
 fn Slot.empty(mut s: Slot) {
     s.settle()
     s.tokens = []
+    s.marks.clear()
     s.session.clear()
     s.ahead.cut(0)
 }
@@ -63,7 +70,7 @@ fn shared(a: [u32], b: [u32]) -> u64 {
 }
 
 /// A conversation without a slot.
-struct Kept { tokens: Vec<u32>, state: llama.blood.model.Saved, memory: llama.blood.ahead.Memory }
+struct Kept { tokens: Vec<u32>, marks: Vec<Place>, state: llama.blood.model.Saved, memory: llama.blood.ahead.Memory }
 
 /// How much memory the conversations without a slot may take.
 @derive(Copy, Eq, Show)
@@ -76,7 +83,10 @@ pub fn Shelf.new(room: Room) -> Shelf { Shelf { kept: [], room } }
 
 fn Shelf.bytes(s: Shelf) -> u64 {
     let all: u64 = 0
-    for k in s.kept { all += k.state.bytes() + k.memory.bytes() }
+    for k in s.kept {
+        all += k.state.bytes() + k.memory.bytes()
+        for m in k.marks { all += m.bytes() }
+    }
     all
 }
 
@@ -94,7 +104,7 @@ pub fn Shelf.keep(mut s: Shelf, slot: Slot) {
     if s.room is .Bytes(most) { if slot.session.saved_bytes(n) > most { return } }
     let .Some(state) = slot.session.save(n) else { return }
     s.kept.retain({ k => shared(k.tokens, slot.tokens) < k.tokens.len() })
-    s.kept.push(Kept { tokens: slot.tokens.clone(), state, memory: slot.ahead.save() })
+    s.kept.push(Kept { tokens: slot.tokens.clone(), marks: slot.marks.clone(), state, memory: slot.ahead.save() })
     s.make_room()
 }
 
@@ -134,6 +144,7 @@ pub fn Shelf.fetch(mut s: Shelf, mut slot: Slot, prompt: [u32]) {
     slot.session.restore(k.state)
     slot.ahead.restore(k.memory)
     slot.tokens = k.tokens
+    slot.marks = k.marks
 }
 
 /// The slots that no request uses, by ID, and the shelf.

@@ -1026,6 +1026,39 @@ pub fn Session.restore(mut s: Session, saved: Saved) {
     s.edits += 1
 }
 
+/// The states of a session's layers after its first `tokens` tokens. The rest of what it knows of them stays in the session.
+pub struct Bookmark { pub tokens: u64, priv carried: Vec<Carried> }
+
+pub fn Bookmark.bytes(b: Bookmark) -> u64 {
+    let all: u64 = 0
+    for c in b.carried { all += c.values() * 4 }
+    all
+}
+
+/// Whether some layers keep a state, so that the session can only go back to a bookmark.
+pub fn Session.needs_bookmarks(s: Session) -> bool { !s.carried.is_empty() }
+
+pub fn Session.bookmark(s: Session) -> Bookmark {
+    let carried: Vec<Carried> = []
+    for c in s.carried { carried.push(c.without_log()) }
+    Bookmark { tokens: s.pos, carried }
+}
+
+/// Whether `go_to` works, if the session still starts with the same tokens as when the bookmark was made.
+pub fn Session.can_go_to(s: Session, b: Bookmark) -> bool {
+    b.carried.len() == s.carried.len() && b.tokens <= s.pos && s.cells.starts_with(b.tokens) && (s.window_cells.is_unused() || s.window_cells.can_continue(b.tokens))
+}
+
+/// Forgets everything after the bookmark.
+pub fn Session.go_to(mut s: Session, b: Bookmark) {
+    s.window_cells.remove(b.tokens, s.cells.len())
+    s.cells.truncate(b.tokens)
+    s.carried.clear()
+    for c in b.carried { s.carried.push(c.without_log()) }
+    s.pos = b.tokens
+    s.edits += 1
+}
+
 /// Whether the first `len` tokens can be continued after `truncate`. With a sliding window, tokens
 /// that had left the window may be gone, and a layer's state can't go back.
 pub fn Session.can_continue(s: Session, len: u64) -> bool {

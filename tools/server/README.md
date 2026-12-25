@@ -37,7 +37,7 @@ Errors are JSON: `{"error": {"code": 400, "message": "...", "type": "invalid_req
 | `-m, --model` | required | Path to a GGUF model |
 | `--mmproj` | – | Path to the vision or audio model that belongs to it (mmproj) |
 | `--port` | `8080` | Port on 127.0.0.1; 0 picks a free one |
-| `-c, --ctx` | `0` | Context size of each request in tokens, rounded up to a multiple of 256; 0 uses the model's own |
+| `-c, --ctx` | `0` | Context size of each request in tokens, rounded up to a multiple of 256, and at most the model's own, which 0 uses |
 | `--context-shift` | off | Drop old tokens when the context is full, instead of ending the reply |
 | `-a, --alias` | – | Name of the model in replies; the file name if empty |
 | `-t, --threads` | `0` | Threads that do the maths; 0 uses half of the CPUs, and some CPUs always stay free |
@@ -60,6 +60,8 @@ Errors are JSON: `{"error": {"code": 400, "message": "...", "type": "invalid_req
 | `--lookup-cache-dynamic` | – | File with such counts of earlier replies, for ngram-cache; the server adds to it when it stops |
 | `--parallel` | `1` | How many requests to generate at once |
 | `--cache-ram` | `8192` | Most memory in MiB for conversations whose slot another took; 0 keeps none, and -1 keeps as many tokens as one context |
+| `--ctx-checkpoints` | `32` | How many places in a conversation to remember for each slot, so that a model whose layers keep a state, such as Mamba, can go back to one of them; 0 remembers none |
+| `--checkpoint-min-step` | `8192` | How many tokens such places should be apart |
 | `--slot-prompt-similarity` | `0.1` | How much of a prompt a slot must already have to be picked for that, from 0 to 1; 0 picks by age alone |
 | `--slot-save-path` | – | Directory for conversations that clients save with POST /slots/ID?action=save; off if empty |
 | `--metrics` | off | Tell at /metrics what the server has done, for Prometheus |

@@ -13,8 +13,46 @@ pub fn Saved.push_to(s: Saved, mut out: std.bytes.Bytes) {
     }
 }
 
-/// Reads what `push_to` wrote for `tokens` tokens, or nothing if `bytes` has any other length.
-pub fn Saved.read(c: Config, tokens: u64, bytes: [u8]) -> Option<Saved> {
+pub fn Bookmark.push_to(b: Bookmark, mut out: std.bytes.Bytes) {
+    out.push_u32_le(b.tokens.to_u32())
+    for c in b.carried {
+        for v in c.recent { out.push_u32_le(v.to_bits()) }
+        for v in c.state { out.push_u32_le(v.to_bits()) }
+    }
+}
+
+/// How many bytes `Bookmark.push_to` writes.
+pub fn Config.bookmark_bytes(c: Config) -> u64 { 4 + c.state_bytes() }
+
+fn Config.state_bytes(c: Config) -> u64 {
+    let all: u64 = 0
+    for s in c.sizes {
+        let (recent, state) = c.carried(s)
+        all += (recent + state) * 4
+    }
+    all
+}
+
+/// Reads `bookmark_bytes` bytes.
+pub fn Bookmark.read(c: Config, bytes: [u8]) -> Option<Bookmark> {
+    if bytes.len() != c.bookmark_bytes() || !c.carries() { return .None }
+    let tokens = bytes[0].to_u64() | bytes[1].to_u64() << 8 | bytes[2].to_u64() << 16 | bytes[3].to_u64() << 24
+    .Some(Bookmark { tokens, carried: read_carried(c, bytes[4..]) })
+}
+
+fn read_carried(c: Config, bytes: [u8]) -> Vec<Carried> {
+    let (carried, start): (Vec<Carried>, u64) = ([], 0)
+    for s in c.sizes {
+        let sizes = c.carried(s)
+        let (recent, all) = (sizes.0 * 4, (sizes.0 + sizes.1) * 4)
+        carried.push(Carried { recent: floats(bytes[start..start + recent]), state: floats(bytes[start + recent..start + all]), log: [], row: c.carried_row(s) })
+        start += all
+    }
+    carried
+}
+
+/// The length of what `Saved.push_to` writes for `tokens` tokens.
+pub fn Config.saved_bytes(c: Config, tokens: u64) -> Option<u64> {
     let values: u64 = 0
     for s in c.sizes { values += s.kept() * (s.head_dim + s.value_dim) }
     if c.index is .Some(x) { for l in 0..c.layers { values += x.kept(l) } }
@@ -24,13 +62,12 @@ pub fn Saved.read(c: Config, tokens: u64, bytes: [u8]) -> Option<Saved> {
             values += keys + finds
         }
     }
-    let size = try { tokens.checked_mul(values * 4)? } catch { std.Overflow { .. } => return .None }
-    let states: u64 = 0
-    for s in c.sizes {
-        let (recent, state) = c.carried(s)
-        states += (recent + state) * 4
-    }
-    if states > bytes.len() || size != bytes.len() - states { return .None }
+    try { .Some(tokens.checked_mul(values * 4)?.checked_add(c.state_bytes())?) } catch { std.Overflow { .. } => .None }
+}
+
+/// Reads what `push_to` wrote for `tokens` tokens, or nothing if `bytes` has any other length.
+pub fn Saved.read(c: Config, tokens: u64, bytes: [u8]) -> Option<Saved> {
+    if c.saved_bytes(tokens) != .Some(bytes.len()) { return .None }
     let cache: Vec<llama.blood.backend.HeadCache> = Vec.with_capacity(c.layers * c.kv_heads)
     let start: u64 = 0
     for s in c.sizes {
@@ -57,15 +94,7 @@ pub fn Saved.read(c: Config, tokens: u64, bytes: [u8]) -> Option<Saved> {
             start += all
         }
     }
-    let carried: Vec<Carried> = []
-    if c.carries() {
-        for s in c.sizes {
-            let sizes = c.carried(s)
-            let (recent, all) = (sizes.0 * 4, (sizes.0 + sizes.1) * 4)
-            carried.push(Carried { recent: floats(bytes[start..start + recent]), state: floats(bytes[start + recent..start + all]), log: [], row: c.carried_row(s) })
-            start += all
-        }
-    }
+    let carried = if c.carries() { read_carried(c, bytes[start..]) } else { [] }
     .Some(Saved { tokens, cache, carried })
 }
 
