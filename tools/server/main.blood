@@ -23,8 +23,8 @@ struct Args {
     @cli.Command(help: "smaller GGUF model that guesses the next tokens; the output stays the same", default: "")
     model_draft: str,
     @cli.Command(help: "max tokens that --model-draft guesses at once", default: "3")
-    draft_max: u64,
-    @cli.Command(help: "guess tokens without a second model: none, or ngram-simple (from repeats in the text)", default: "none")
+    spec_draft_n_max: u64,
+    @cli.Command(help: "how to guess tokens: none, ngram-simple (from repeats in the text) or draft-simple (with --model-draft, which implies it)", default: "none")
     spec_type: str,
     @cli.Command(help: "tokens that must match for ngram-simple", default: "12")
     spec_ngram_simple_size_n: u64,
@@ -190,6 +190,7 @@ fn load(a: Args) -> llama.blood.server.Engine needs { std.sys.Fs, std.sys.Clock,
     }
     match a.spec_type {
         "none" => (),
+        "draft-simple" => if a.model_draft.is_empty() { fail Failure { message: "--spec-type draft-simple needs --model-draft" } },
         "ngram-simple" => {
             if !a.model_draft.is_empty() { fail Failure { message: "use either --model-draft or --spec-type" } }
             if a.spec_ngram_simple_size_n == 0 || a.spec_ngram_simple_size_n > 1024 || a.spec_ngram_simple_size_m == 0 || a.spec_ngram_simple_size_m > 1024 {
@@ -197,12 +198,12 @@ fn load(a: Args) -> llama.blood.server.Engine needs { std.sys.Fs, std.sys.Clock,
             }
             engine.guessing.repeats = .Some(llama.blood.ahead.Repeats { same: a.spec_ngram_simple_size_n, most: a.spec_ngram_simple_size_m })
         },
-        _ => fail Failure { message: "--spec-type must be none or ngram-simple" },
+        _ => fail Failure { message: "--spec-type must be none, ngram-simple or draft-simple" },
     }
     if !a.model_draft.is_empty() {
-        if a.draft_max == 0 { fail Failure { message: "--draft-max must be at least 1" } }
+        if a.spec_draft_n_max == 0 { fail Failure { message: "--spec-draft-n-max must be at least 1" } }
         let other = std.sys.Fs.read(a.model_draft)?
-        engine.add_guesser(move other, a.draft_max) catch { why => fail Failure { message: "cannot use the model in --model-draft: $why" } }
+        engine.add_guesser(move other, a.spec_draft_n_max) catch { why => fail Failure { message: "cannot use the model in --model-draft: $why" } }
     }
     engine.embedder.on = a.embeddings || a.reranking
     engine.embedder.normalize = a.embd_normalize

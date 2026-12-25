@@ -13,6 +13,10 @@ pub const REPEATS: Repeats = Repeats { same: 12, most: 48 }
 /// A model like any other, only smaller. `read` is what its session has.
 struct Smaller { model: llama.blood.model.Model, session: llama.blood.model.Session, read: Vec<u32> }
 
+/// How many tokens were guessed, how many of those were right, and how many times the model checked some.
+@derive(Copy)
+pub struct Score { pub tried: u64, pub hits: u64, pub rounds: u64 }
+
 /// A text that a session reads, and the guesses after it.
 pub struct Ahead {
     /// At most one of the first three has something. `known` is what the draft model knows of the text.
@@ -30,13 +34,15 @@ pub struct Ahead {
     priv most: u64,
     priv next: u64,
     priv on: bool,
-    /// How many tokens were guessed, and how many of those were right.
     pub tried: u64,
     pub hits: u64,
+    priv rounds: u64,
+    /// How often the first guess of a round was right, how often the second was, and so on.
+    priv depths: Vec<u64>,
 }
 
 fn Ahead.of(most: u64) -> Ahead {
-    Ahead { repeats: .None, smaller: [], drafts: [], known: [], text: [], guessed: [], right: 0, rows: [], taken: [], most, next: std.num.min(most, 4), on: true, tried: 0, hits: 0 }
+    Ahead { repeats: .None, smaller: [], drafts: [], known: [], text: [], guessed: [], right: 0, rows: [], taken: [], most, next: std.num.min(most, 4), on: true, tried: 0, hits: 0, rounds: 0, depths: [] }
 }
 
 /// One that never guesses.
@@ -94,7 +100,21 @@ pub fn Ahead.begin(mut a: Ahead, text: [u32], guesses: bool) {
     a.next = std.num.min(a.most, 4)
     a.tried = 0
     a.hits = 0
+    a.rounds = 0
+    a.depths.clear()
 }
+
+/// The score once `id` is the next token of the text, even if it never goes to `forward` because it's the last.
+pub fn Ahead.score(a: Ahead, id: u32) -> Score {
+    let right: u64 = if a.right < a.guessed.len() && a.guessed[a.right] == id { 1 } else { 0 }
+    Score { tried: a.tried, hits: a.hits + right, rounds: a.rounds }
+}
+
+/// Ends the text with `last`, which doesn't go to `forward`.
+pub fn Ahead.end(mut a: Ahead, last: u32) { if a.right < a.guessed.len() && a.guessed[a.right] == last { a.depths[a.right] += 1 } }
+
+/// How often the first guess of a round was right, how often the second was, and so on, since it was last asked. Empty without guesses.
+pub fn Ahead.take_depths(mut a: Ahead) -> Vec<u64> { std.mem.take(mut a.depths) }
 
 /// `Session.shift` for the text too.
 pub fn Ahead.shift(mut a: Ahead, mut s: llama.blood.model.Session, keep: u64, discard: u64) {
@@ -131,6 +151,7 @@ fn Ahead.follow(mut a: Ahead, file: [u8], own: [u8], tokens: [u32], taken: [f32]
 pub fn Ahead.forward(mut a: Ahead, m: llama.blood.model.Model, file: [u8], own: [u8], mut s: llama.blood.model.Session, id: u32, left: u64) -> ()
 needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelError } {
     if a.right < a.guessed.len() && a.guessed[a.right] == id {
+        a.depths[a.right] += 1
         a.right += 1
         a.hits += 1
         a.arrive(file, own, mut s, id)?
@@ -145,6 +166,10 @@ needs { llama.blood.backend.ComputeBackend } fails { llama.blood.model.ModelErro
     let count = if a.on && m.config.guesses() { std.num.min(std.num.min(a.next, left), s.spare(m)) } else { 0 }
     let guesses = if count == 0 { [] } else { a.guess(file, own, s, id, count)? }
     a.tried += guesses.len()
+    if !guesses.is_empty() {
+        a.rounds += 1
+        while a.depths.len() < a.most { a.depths.push(0) }
+    }
     let all = [id].to_vec()
     for g in guesses { all.push(g) }
     a.rows = m.weigh(file, mut s, all)?

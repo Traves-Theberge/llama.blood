@@ -14,7 +14,7 @@ test "repeats are found like in llama.cpp" {
 
 /// Reads a text and a reply of `tokens`, with a context shift on the way. Returns the bits of all logits, and how many guesses were right.
 fn play(file: [u8], own: [u8], repeats: bool, ctx: u64, tokens: [u32], greedy: bool) -> (Vec<u32>, Vec<u32>, u64)
-needs { llama.blood.backend.ComputeBackend } fails { llama.blood.loader.LoadError, llama.blood.model.ModelError } {
+needs { llama.blood.backend.ComputeBackend, std.test.Asserts } fails { llama.blood.loader.LoadError, llama.blood.model.ModelError } {
     let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
     let s = llama.blood.model.Session.new(model.config, ctx)
     let a = if repeats { llama.blood.ahead.Ahead.repeats(llama.blood.ahead.Repeats { same: 2, most: 7 }) }
@@ -32,11 +32,17 @@ needs { llama.blood.backend.ComputeBackend } fails { llama.blood.loader.LoadErro
             id = best.to_u32()
         }
         if a.len(s) == ctx { a.shift(mut s, 3, ctx / 2) }
+        let before = a.score(id)
         a.forward(model, file, own, mut s, id, tokens.len() - i - 1)?
+        // It knows that a guess is right before the token is read.
+        assert before.hits == a.hits && a.hits <= a.tried
         said.push(id)
         for v in s.logits { bits.push(v.to_bits()) }
     }
     a.settle(mut s)
+    let sum: u64 = 0
+    for n in a.take_depths() { sum += n }
+    assert sum == a.hits
     (bits, said, a.hits)
 }
 

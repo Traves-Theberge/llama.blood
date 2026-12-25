@@ -147,6 +147,9 @@ pub fn Engine.add_guesser(mut e: Engine, move file: Vec<u8>, most: u64) -> () fa
     e.guessing = Guessing { repeats: .None, file, most }
 }
 
+/// What llama.cpp calls the ways to guess. Its list always starts with `none`.
+pub fn Engine.guess_kind(e: Engine) -> str { if e.guessing.repeats.is_some() { "none,ngram-simple" } else if e.guessing.file.is_empty() { "none" } else { "none,draft-simple" } }
+
 fn Engine.guesser(e: Engine) -> llama.blood.ahead.Ahead {
     if e.guessing.repeats is .Some(r) { return llama.blood.ahead.Ahead.repeats(r) }
     if e.guessing.file.is_empty() { return llama.blood.ahead.Ahead.none() }
@@ -394,6 +397,7 @@ pub struct Ending {
     pub stop_tokens: u64,
     pub prompt_time: u64,
     pub generation_time: u64,
+    pub guesses: llama.blood.ahead.Score,
 }
 
 @derive(Show)
@@ -528,6 +532,7 @@ needs { std.sys.Clock, llama.blood.backend.ComputeBackend } fails { GenerateErro
     }
     let id = v.sampler.pick_allowed(e.tokenizer, s.session.logits) catch { why => fail .Failed { why: broken(why) } }
     v.end.generated += 1
+    v.end.guesses = s.ahead.score(id)
     v.tokens.push(id)
     v.end.generation_time = std.sys.Clock.now() - prompt_end
     let last = e.tokenizer.is_end(id)
@@ -574,7 +579,10 @@ needs { std.sys.Clock, llama.blood.backend.ComputeBackend } fails { GenerateErro
         v.open = false
         v.end.stop = .Model
     }
-    if !v.open { return }
+    if !v.open {
+        s.ahead.end(id)
+        return
+    }
     if llama.blood.kv.server_shift(s.held(), e.ctx, job.prompt.len(), r.keep, r.discard, e.tokenizer.add_bos) is .Some(shift) {
         s.ahead.shift(mut s.session, shift.keep, shift.discard)
         s.tokens.truncate(shift.keep)
@@ -607,6 +615,7 @@ fn Ending.start(cached: u64) -> Ending {
     Ending {
         stop: .Limit, word: .None, truncated: false, has_line_break: false, slot: 0, held: 0,
         prompt_tokens: 0, cached, generated: 0, stop_tokens: 0, prompt_time: 0, generation_time: 0,
+        guesses: llama.blood.ahead.Score { tried: 0, hits: 0, rounds: 0 },
     }
 }
 
@@ -642,7 +651,8 @@ fn usage(e: Ending) -> str {
 }
 
 fn timings(e: Ending) -> str {
-    "{\"cache_n\":${e.cached},${pace("prompt", e.prompt_tokens - e.cached, 0, e.prompt_time)},${pace("predicted", e.generated, 1, e.generation_time)}}"
+    let guesses = if e.guesses.tried == 0 { "" } else { ",\"draft_n\":${e.guesses.tried},\"draft_n_accepted\":${e.guesses.hits}" }
+    "{\"cache_n\":${e.cached},${pace("prompt", e.prompt_tokens - e.cached, 0, e.prompt_time)},${pace("predicted", e.generated, 1, e.generation_time)}$guesses}"
 }
 
 /// The first `free` tokens took no time of their own: the first token of a reply comes from the logits of the prompt.

@@ -18,6 +18,9 @@ pub struct Slot {
 pub fn Slot.new(e: Engine, id: u64) -> Slot { Slot { id, session: llama.blood.model.Session.new(e.model.config, e.ctx), ahead: e.guesser(), tokens: [], used: 0 } }
 
 /// Forgets guesses that the reply didn't use. The session has those too until then.
+/// See `Ahead.take_depths`.
+pub fn Slot.take_depths(mut s: Slot) -> Vec<u64> { s.ahead.take_depths() }
+
 fn Slot.settle(mut s: Slot) { s.ahead.settle(mut s.session) }
 
 /// Drops everything after the longest start shared with `prompt`, except that at least one token of

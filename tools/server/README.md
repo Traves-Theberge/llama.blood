@@ -43,8 +43,8 @@ Errors are JSON: `{"error": {"code": 400, "message": "...", "type": "invalid_req
 | `-t, --threads` | `0` | Threads that do the maths; 0 uses half of the CPUs, and some CPUs always stay free |
 | `--gpu-layers` | `0` | Most layers to run on an NVIDIA GPU, which gives the same results; as many as fit, or 0 for none |
 | `--model-draft` | – | smaller GGUF model that guesses the next tokens; the output stays the same |
-| `--draft-max` | `3` | max tokens that --model-draft guesses at once |
-| `--spec-type` | `none` | guess tokens without a second model: none, or ngram-simple (from repeats in the text) |
+| `--spec-draft-n-max` | `3` | max tokens that --model-draft guesses at once |
+| `--spec-type` | `none` | how to guess tokens: none, ngram-simple (from repeats in the text) or draft-simple (with --model-draft, which implies it) |
 | `--spec-ngram-simple-size-n` | `12` | tokens that must match for ngram-simple |
 | `--spec-ngram-simple-size-m` | `48` | max tokens that ngram-simple guesses at once |
 | `--parallel` | `1` | How many requests to generate at once |

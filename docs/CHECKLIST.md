@@ -151,7 +151,8 @@ Work after the 18 planned items, towards everything llama.cpp's CPU backend and 
   - Passed 2026-12-25: `parity-suite --tier exact` on all 373 models, with `--guesses` and without: `max_abs_diff 0.0`
   - Passed 2026-12-25: 42 runs of `llama-blood-cli` have the same text, tokens and logits with guesses as without: greedy, with a seed and with a full context, for repeats, a smaller model and 4 draft models
   - Passed 2026-12-25: 240 requests to `llama-blood-server` have the same replies with guesses as without
-  - Difference: of llama.cpp's kinds of guesses without a second model, only `ngram-simple` is there. The server doesn't take EAGLE-3, Gemma 4 Assistant or DFlash models, and doesn't report guesses in its timings
+  - Passed 2026-12-25 against `llama-server`, for `ngram-simple` and `draft-simple`: the same text, and the same fields for guesses in `timings`, `/slots`, `/props`, `/metrics` and `generation_settings`
+  - Difference: of llama.cpp's kinds of guesses without a second model, only `ngram-simple` is there. The server doesn't take EAGLE-3, Gemma 4 Assistant or DFlash models. It guesses fewer tokens after wrong guesses, so its `draft_n` differs from llama.cpp's
 - [x] **Tokenizers:** the last 9 of llama.cpp's 100 BPE pre-tokenizers, among them those of Gemma 4 and Kimi K2, HybridDNA's tokens for six bases (`src/dna.blood`), and words split at spaces
   - Passed 2026-12-24: `text-suite --only split` finds 51,000 random texts split into the same words, and `--only tokens` finds the same tokens as llama.cpp for 2,004,340 texts in 22 vocabularies, 14 of them small made-up ones: random texts, and every token on its own and between other words
   - llama.cpp itself aborts on two spaces in a row if words are split at spaces and capitals are kept. Only a vocabulary without capitals was compared

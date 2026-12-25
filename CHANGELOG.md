@@ -7,7 +7,7 @@ What changed in `llama.blood`, newest first. There are no numbered releases yet,
 ### Added
 
 - The last 3 architectures, so all 178 of llama.cpp's run: `eagle3`, `gemma4-assistant` and `dflash`, with DFlash 2, DSpark and LiliCorr. They are draft models, which guess the next tokens for another model.
-- Speculative decoding: `--spec-type ngram-simple` and `--model-draft` guess several tokens at once, in the command line and the server. The text stays the same.
+- Speculative decoding: `--spec-type ngram-simple` and `--model-draft` guess several tokens at once, in the command line and the server. The text stays the same. The server reports guesses in `timings`, `/slots` and `/metrics`, like `llama-server`. `--spec-draft-n-max`, llama.cpp's name, replaces `--draft-max`, which was there for a few hours.
 - `draft-suite` in the parity harness, which compares the guesses of draft models with llama.cpp's.
 
 ### Changed
