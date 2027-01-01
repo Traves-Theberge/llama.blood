@@ -6,6 +6,8 @@ pub enum ModelError { MissingKey, Unsupported, BadShape, MissingTensor, ContextF
 
 /// Most tokens that `Model.feed` runs through a layer before the next layer.
 pub const BATCH: u64 = 512
+/// Hidden-state layer indices tapped from Qwen3-VL-4B by Krea 2's text conditioner.
+pub const KREA2_QWEN3VL_LAYERS: [u64; 12] = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35]
 /// Most tokens in a group. Each group reads every matrix once, so larger ones read less memory, but
 /// their vectors must stay in the CPU's cache.
 const GROUP: u64 = 32
@@ -1233,10 +1235,74 @@ fn Model.room(m: Model, s: Session) -> u64 {
     most - std.num.min(most, s.cells.len())
 }
 
+/// Runs `tokens` across one or more batches and returns the hidden states of `layers` in
+/// `[token, layer_idx, dim]` order. Layer `l` matches HuggingFace `hidden_states[l]` (`0` is the
+/// embedding output; `1..=config.layers` are the block outputs). When `mask` is non-empty, it must
+/// have the same length as `tokens`; `false` entries are excluded from attention keys while RoPE
+/// positions stay consecutive (`0..tokens.len()`).
+pub fn Model.extract_hidden_states(
+    m: Model,
+    file: [u8],
+    mut s: Session,
+    tokens: [u32],
+    mask: [bool],
+    layers: [u64],
+) -> Vec<f32>
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
+    if m.config.sees_all { fail .ReadsWhole }
+    if !mask.is_empty() && mask.len() != tokens.len() { fail .BadShape }
+    for l in layers {
+        if l > m.config.layers { fail .BadShape }
+    }
+    m.check(s, tokens)?
+    if tokens.is_empty() || layers.is_empty() { return [] }
+    let prev_tapped = s.tapped.clone()
+    s.tap(layers)
+    let out: Vec<f32> = Vec.with_capacity(tokens.len() * layers.len() * m.config.dim * m.config.shows_streams)
+    let masked_cells: Vec<u64> = []
+    let window_masked_cells: Vec<u64> = []
+    let start: u64 = 0
+    while start < tokens.len() {
+        let most = std.num.min(BATCH, tokens.len() - start)
+        let end = start + s.at_once(most)
+        let mask_chunk: [bool] = if mask.is_empty() { [] } else { mask[start..end] }
+        let res = try {
+            m.run_masked(file, mut s, tokens[start..end], [], false, mask_chunk, mut masked_cells, mut window_masked_cells)?
+        } catch {
+            e => {
+                s.tapped = prev_tapped
+                fail e
+            },
+        }
+        let _ignored = res
+        for v in s.taken { out.push(v) }
+        start = end
+    }
+    s.tapped = prev_tapped
+    out
+}
+
 /// Runs a batch through every layer, storing its keys and values and leaving its last states in the
 /// groups' `x`. Each token gets the same bits as it would alone. The batch is either tokens or vectors. Returns whether it did
 /// the work of `judge` too, which it only may if it `judges`.
 fn Model.run(m: Model, file: [u8], mut s: Session, tokens: [u32], vectors: [f32], judges: bool) -> bool
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
+    let masked_cells: Vec<u64> = []
+    let window_masked_cells: Vec<u64> = []
+    m.run_masked(file, mut s, tokens, vectors, judges, [], mut masked_cells, mut window_masked_cells)?
+}
+
+fn Model.run_masked(
+    m: Model,
+    file: [u8],
+    mut s: Session,
+    tokens: [u32],
+    vectors: [f32],
+    judges: bool,
+    mask_chunk: [bool],
+    mut masked_cells: Vec<u64>,
+    mut window_masked_cells: Vec<u64>,
+) -> bool
 needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     let c: view Config = m.config
     let count = tokens.len() + vectors.len() / (c.dim * c.read_at_once())
@@ -1270,15 +1336,29 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     let reach: Vec<llama.blood.backend.Reach> = []
     let window_places: Vec<u64> = []
     let window_reach: Vec<llama.blood.backend.Reach> = []
-    for _i in 0..count {
+    for i in 0..count {
         let .Some(cell) = s.cells.place() else { fail .ContextFull }
         places.push(cell)
-        reach.push(llama.blood.backend.Reach { cells: s.cells.end(), holes: s.cells.holes(), gaps: if c.tilt == 0.0 && c.distances == 0 || c.sees_all { [] } else { s.cells.gaps() }, spot: .None })
+        if !mask_chunk.is_empty() && !mask_chunk[i] { masked_cells.push(cell) }
+        let holes = s.cells.holes()
+        if !masked_cells.is_empty() && masked_cells.len() < s.cells.len() {
+            for mc in masked_cells {
+                if !holes.contains(mc) { holes.push(mc) }
+            }
+        }
+        reach.push(llama.blood.backend.Reach { cells: s.cells.end(), holes, gaps: if c.tilt == 0.0 && c.distances == 0 || c.sees_all { [] } else { s.cells.gaps() }, spot: .None })
         if c.window != 0 {
             let pos = s.cells.len() - 1
             let .Some(cell) = s.window_cells.place(pos) else { fail .ContextFull }
             window_places.push(cell)
-            window_reach.push(llama.blood.backend.Reach { cells: s.window_cells.end(), holes: s.window_cells.hidden(pos), gaps: [], spot: .None })
+            if !mask_chunk.is_empty() && !mask_chunk[i] { window_masked_cells.push(cell) }
+            let whol = s.window_cells.hidden(pos)
+            if !window_masked_cells.is_empty() && window_masked_cells.len() < s.window_cells.end() {
+                for mc in window_masked_cells {
+                    if !whol.contains(mc) { whol.push(mc) }
+                }
+            }
+            window_reach.push(llama.blood.backend.Reach { cells: s.window_cells.end(), holes: whol, gaps: [], spot: .None })
         }
     }
     if c.sees_all && !c.decides {
