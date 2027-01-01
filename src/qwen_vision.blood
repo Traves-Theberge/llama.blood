@@ -185,7 +185,10 @@ needs { std.tasks.Tasks } {
     let sized = if pic.width == want_w && pic.height == want_h {
         pic.clone()
     } else {
-        pic.resized(want_w, want_h, .Cubic) catch { _ => return [] }
+        match try { pic.resized(want_w, want_h, .Cubic)? } {
+            .Ok(p) => p,
+            .Err(_) => return [],
+        }
     }
     let pixels = preprocess_chw(sized, e.mean, e.std)
     let merge_sq = e.merge_size * e.merge_size
