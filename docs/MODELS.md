@@ -11,7 +11,7 @@
 | Encoder and decoder | T5 |
 | Text diffusion | Dream, LLaDA, RND1 |
 | Draft models | EAGLE-3, Gemma 4 Assistant, DFlash and DSpark |
-| Images | SmolVLM, and others with the Idefics 3 projector |
+| Images | SmolVLM (Idefics 3 projector), Qwen2-VL, Qwen3-VL and Qwen4 (`qwen2vl_merger`, `qwen3vl_merger`) |
 | Audio | Ultravox |
 
 - **Weights:** `F32`, `F16`, `BF16`, `Q8_0`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `Q2_K` to `Q6_K`, `IQ1_S` to `IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`, `Q1_0`, `Q2_0` and `F8_E4M3`, mixed freely within a file. Matrices may have a scale (`.scale`), and they may have been turned before they were rounded (`prism.hadamard`).
