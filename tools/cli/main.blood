@@ -330,7 +330,7 @@ fails { std.sys.IoError, Failure } {
         if tokenizer.is_end(id) { break }
         std.sys.Stdio.write_out(text.push(tokenizer, id) catch { e => fail Failure { message: "cannot decode token $id: $e" } })?
         if dump.generated_tokens.len() == a.max_tokens { break }
-        if llama.blood.kv.completion_shift(ahead.len(session), ctx, 1, prompt_len, a.keep, tokenizer.add_bos) is .Some(shift) {
+        if llama.blood.kv.completion_shift(ahead.len(session), ctx, 1, prompt_len, a.keep, tokenizer.adds_bos()) is .Some(shift) {
             // A context with images or sound can't be cut.
             if !a.context_shift || !model.config.shifts || given.is_some() { break }
             ahead.shift(mut session, shift.keep, shift.discard)

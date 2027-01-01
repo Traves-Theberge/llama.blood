@@ -1,0 +1,535 @@
+/// Pure-Blood Hugging Face `tokenizer.json` BPE tokenizer for runtime text encoding.
+///
+/// Streams directly over `std.json.Doc` so large vocabularies (e.g. Qwen3-VL's 151K
+/// vocab and merges) load without materializing an intermediate JSON AST.
+namespace llama.blood.hf
+
+/// Errors returned while loading a Hugging Face `tokenizer.json` file.
+pub enum HfError {
+    /// The JSON document is malformed or missing a required field.
+    Broken { what: str },
+    /// The tokenizer uses a feature not implemented yet.
+    Unsupported { what: str },
+}
+
+/// A token that bypasses BPE merging; matching spans are split out first.
+priv struct AddedToken {
+    id: u32,
+    text: str,
+    takes_left: bool,
+    takes_right: bool,
+    is_word: bool,
+}
+
+/// One pre-tokenization step executed in order before BPE merging.
+priv enum PreStep {
+    Pattern { rules: Vec<llama.blood.bpe.Rule> },
+    EachDigit,
+    Bytes { adds_space: bool, cuts: bool },
+}
+
+/// A loaded Hugging Face byte-level BPE tokenizer.
+pub struct HfTokenizer {
+    priv vocab: Map<str, u32>,
+    priv added: Vec<AddedToken>,
+    priv steps: Vec<PreStep>,
+    priv ranks: Map<str, u64>,
+    priv whole_words: bool,
+    priv is_byte_level: bool,
+    priv first: Vec<u32>,
+    priv last: Vec<u32>,
+}
+
+/// Separator between halves of a merge pair; never occurs inside a token.
+const GAP: str = "\u{0}"
+
+priv fn doc_flag(v: std.json.DocNode, key: str) -> bool {
+    match v.get(key) {
+        .Some(n) => n.as_bool() is .Some(true),
+        .None => false,
+    }
+}
+
+priv fn doc_kind(v: std.json.DocNode) -> str {
+    match v.get("type") {
+        .Some(n) => n.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn doc_token_id(v: std.json.DocNode) -> Option<u32> {
+    let .Some(n) = v.as_i64() else { return .None }
+    if n < 0 || n >= std.u32.MAX.to_i64() { return .None }
+    .Some(n.to_u32())
+}
+
+/// Loads a Hugging Face `tokenizer.json` without an accompanying `tokenizer_config.json`.
+pub fn HfTokenizer.from_json_str(text: str) -> HfTokenizer fails { HfError } {
+    HfTokenizer.from_json_with_config(text, "{}")?
+}
+
+/// Loads a Hugging Face `tokenizer.json` together with overrides from `tokenizer_config.json`.
+pub fn HfTokenizer.from_json_with_config(tok_json: str, cfg_json: str) -> HfTokenizer fails { HfError } {
+    let tok_doc = llama.blood.json.read(std.bytes.of_str(tok_json)) catch {
+        _ => fail .Broken { what: "invalid tokenizer.json" },
+    }
+    let cfg_doc = llama.blood.json.read(std.bytes.of_str(cfg_json)) catch {
+        _ => fail .Broken { what: "invalid tokenizer_config.json" },
+    }
+    parse_tokenizer(tok_doc.root(), cfg_doc.root())?
+}
+
+priv fn parse_tokenizer(file: std.json.DocNode, config: std.json.DocNode) -> HfTokenizer fails { HfError } {
+    let .Some(model) = file.get("model") else { fail .Broken { what: "missing model object" } }
+    let kind = doc_kind(model)
+    if kind != "BPE" && !(kind.is_empty() && model.get("merges").is_some()) {
+        fail .Unsupported { what: "vocabulary type \"$kind\"" }
+    }
+    let .Some(vocab_node) = model.get("vocab") else { fail .Broken { what: "missing model.vocab" } }
+    if !vocab_node.is_object() { fail .Broken { what: "model.vocab is not an object" } }
+
+    let t = HfTokenizer {
+        vocab: Map.new(),
+        added: [],
+        steps: [],
+        ranks: Map.new(),
+        whole_words: doc_flag(model, "ignore_merges"),
+        is_byte_level: false,
+        first: [],
+        last: [],
+    }
+
+    let vit = vocab_node.fields()
+    while vit.next(vocab_node) is .Some(f) {
+        let .Some(id) = doc_token_id(f.value) else { fail .Broken { what: "token has invalid ID" } }
+        t.vocab.insert(f.key_str(), id)
+    }
+
+    if model.get("merges") is .Some(merges_node) {
+        if merges_node.is_array() {
+            let mit = merges_node.elems()
+            let rank: u64 = 0
+            while mit.next(merges_node) is .Some(entry) {
+                let pair: str = if entry.as_str() is .Some(s) {
+                    let halves = std.text.splitn(s, " ", 2)
+                    if halves.len() != 2 { fail .Broken { what: "merge entry is not a pair" } }
+                    "${halves[0]}$GAP${halves[1]}"
+                } else if entry.is_array() {
+                    let .Some(a_node) = entry.at(0) else { fail .Broken { what: "merge pair missing first element" } }
+                    let .Some(b_node) = entry.at(1) else { fail .Broken { what: "merge pair missing second element" } }
+                    if entry.len() != 2 { fail .Broken { what: "merge entry is not a pair" } }
+                    let .Some(a) = a_node.as_str() else { fail .Broken { what: "merge element is not a string" } }
+                    let .Some(b) = b_node.as_str() else { fail .Broken { what: "merge element is not a string" } }
+                    "$a$GAP$b"
+                } else {
+                    fail .Broken { what: "merge entry is not a string or pair" }
+                }
+                t.ranks.insert(pair, rank)
+                rank += 1
+            }
+        }
+    }
+
+    if doc_flag(model, "byte_fallback") {
+        fail .Unsupported { what: "byte_fallback vocabularies" }
+    }
+    if file.get("normalizer") is .Some(n) { check_normalizer(n)? }
+    if file.get("pre_tokenizer") is .Some(p) { t.read_steps(p, config)? }
+    if file.get("decoder") is .Some(d) { t.is_byte_level = doc_kind(d) == "ByteLevel" }
+    t.read_added(file, config)?
+    if file.get("post_processor") is .Some(p) { t.read_ends(p)? }
+    t
+}
+
+priv fn check_normalizer(v: std.json.DocNode) fails { HfError } {
+    if v.is_null() { return }
+    match doc_kind(v) {
+        "NFC" => {},
+        "Sequence" => {
+            if v.get("normalizers") is .Some(all) {
+                if all.is_array() {
+                    let it = all.elems()
+                    while it.next(all) is .Some(n) { check_normalizer(n)? }
+                }
+            }
+        },
+        k => fail .Unsupported { what: "normalizer \"$k\"" },
+    }
+}
+
+priv fn plain_pattern(p: str) -> str {
+    std.text.replace(p, "(?i:'s|'t|'re|'ve|'m|'ll|'d)", "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])")
+}
+
+priv fn HfTokenizer.read_steps(mut t: HfTokenizer, v: std.json.DocNode, config: std.json.DocNode) fails { HfError } {
+    if v.is_null() { return }
+    match doc_kind(v) {
+        "Sequence" => {
+            if v.get("pretokenizers") is .Some(all) {
+                if all.is_array() {
+                    let it = all.elems()
+                    while it.next(all) is .Some(p) { t.read_steps(p, config)? }
+                }
+            }
+        },
+        "Digits" => {
+            if !doc_flag(v, "individual_digits") {
+                fail .Unsupported { what: "multi-digit number splitting" }
+            }
+            t.steps.push(.EachDigit)
+        },
+        "Split" => {
+            let written: str = match v.get("pattern") {
+                .Some(p) => match p.get("Regex") {
+                    .Some(r) => r.as_str() ?? "",
+                    .None => "",
+                },
+                .None => "",
+            }
+            let pattern = plain_pattern(written)
+            if pattern.is_empty() {
+                fail .Unsupported { what: "fixed-string split pattern" }
+            }
+            let how: str = match v.get("behavior") {
+                .Some(b) => b.as_str() ?? "",
+                .None => "",
+            }
+            if how != "Isolated" && !(how == "Removed" && doc_flag(v, "invert")) {
+                fail .Unsupported { what: "split behavior \"$how\"" }
+            }
+            let .Some(rule) = llama.blood.bpe.rule(pattern) else {
+                fail .Unsupported { what: "regex pattern $pattern" }
+            }
+            t.steps.push(.Pattern { rules: [rule] })
+        },
+        "ByteLevel" => {
+            let adds_space: bool = match config.get("add_prefix_space") {
+                .Some(n) => match n.as_bool() {
+                    .Some(on) => on,
+                    .None => doc_flag(v, "add_prefix_space"),
+                },
+                .None => doc_flag(v, "add_prefix_space"),
+            }
+            let cuts: bool = match v.get("use_regex") {
+                .Some(n) => !(n.as_bool() is .Some(false)),
+                .None => true,
+            }
+            t.steps.push(.Bytes { adds_space, cuts })
+        },
+        k => fail .Unsupported { what: "pre-tokenizer \"$k\"" },
+    }
+}
+
+priv fn HfTokenizer.read_added(mut t: HfTokenizer, file: std.json.DocNode, config: std.json.DocNode) fails { HfError } {
+    if file.get("added_tokens") is .Some(all) {
+        if all.is_array() {
+            let it = all.elems()
+            while it.next(all) is .Some(a) {
+                let .Some(text_node) = a.get("content") else { fail .Broken { what: "added token missing content" } }
+                let .Some(text) = text_node.as_str() else { fail .Broken { what: "added token content is not a string" } }
+                let .Some(id_node) = a.get("id") else { fail .Broken { what: "added token missing id" } }
+                let .Some(id) = doc_token_id(id_node) else { fail .Broken { what: "added token has invalid id" } }
+                t.added.push(AddedToken {
+                    id,
+                    text,
+                    takes_left: doc_flag(a, "lstrip"),
+                    takes_right: doc_flag(a, "rstrip"),
+                    is_word: doc_flag(a, "single_word"),
+                })
+            }
+        }
+    }
+    t.add_from_config(config)
+}
+
+priv fn HfTokenizer.add_from_config(mut t: HfTokenizer, config: std.json.DocNode) {
+    let more: Vec<(u32, str)> = []
+    if config.get("added_tokens_decoder") is .Some(dec) {
+        if dec.is_object() {
+            let it = dec.fields()
+            while it.next(dec) is .Some(f) {
+                let id_u64 = std.num.parse_u64(f.key_str()) catch {
+                    std.Malformed { .. } => 0,
+                    std.Overflow { .. } => 0,
+                }
+                let id = std.num.min(id_u64, std.u32.MAX.to_u64()).to_u32()
+                if f.value.get("content") is .Some(c) {
+                    if c.as_str() is .Some(s) { more.push((id, s)) }
+                }
+            }
+        }
+    }
+    more.sort_by({ a, b => a.0.cmp(b.0) })
+    let names: [str; 7] = ["bos_token", "eos_token", "unk_token", "sep_token", "pad_token", "cls_token", "mask_token"]
+    for name in names {
+        if config.get(name) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                more.push((0, s))
+            } else if v.get("content") is .Some(c) {
+                if c.as_str() is .Some(s) { more.push((0, s)) }
+            }
+        }
+    }
+    if config.get("additional_special_tokens") is .Some(all) {
+        if all.is_array() {
+            let it = all.elems()
+            while it.next(all) is .Some(v) {
+                if v.as_str() is .Some(s) { more.push((0, s)) }
+            }
+        }
+    }
+    for (_, text) in more {
+        if text.is_empty() || t.has_added(text) { continue }
+        let id: u32 = match t.vocab.lookup(text) {
+            .Some(there) => there,
+            .None => t.next_id(),
+        }
+        t.added.push(AddedToken {
+            id,
+            text: text.clone(),
+            takes_left: false,
+            takes_right: false,
+            is_word: false,
+        })
+    }
+}
+
+priv fn HfTokenizer.next_id(t: HfTokenizer) -> u32 {
+    let next = t.vocab.len().to_u32()
+    for a in t.added { if a.id >= next { next = a.id + 1 } }
+    next
+}
+
+priv fn HfTokenizer.has_added(t: HfTokenizer, text: str) -> bool {
+    for a in t.added { if a.text == text { return true } }
+    false
+}
+
+priv fn HfTokenizer.read_ends(mut t: HfTokenizer, v: std.json.DocNode) fails { HfError } {
+    if v.is_null() { return }
+    match doc_kind(v) {
+        "ByteLevel" => {},
+        "Sequence" => {
+            if v.get("processors") is .Some(all) {
+                if all.is_array() {
+                    let it = all.elems()
+                    while it.next(all) is .Some(p) { t.read_ends(p)? }
+                }
+            }
+        },
+        "TemplateProcessing" => {
+            let .Some(single) = v.get("single") else { fail .Broken { what: "template post-processor missing single" } }
+            if !single.is_array() { fail .Broken { what: "template post-processor single is not an array" } }
+            let seen_text = false
+            let it = single.elems()
+            while it.next(single) is .Some(piece) {
+                if piece.get("Sequence").is_some() {
+                    seen_text = true
+                    continue
+                }
+                let name: str = match piece.get("SpecialToken") {
+                    .Some(s) => match s.get("id") {
+                        .Some(id_n) => match id_n.as_str() {
+                            .Some(nm) => nm,
+                            .None => fail .Broken { what: "template special token id is not a string" },
+                        },
+                        .None => fail .Broken { what: "template special token missing id" },
+                    },
+                    .None => fail .Broken { what: "template piece is neither Sequence nor SpecialToken" },
+                }
+                for id in template_ids(v, name) {
+                    if seen_text { t.last.push(id) } else { t.first.push(id) }
+                }
+            }
+        },
+        "RobertaProcessing" => {
+            let pairs: [(str, bool); 2] = [("cls", false), ("sep", true)]
+            for (key, at_end) in pairs {
+                let .Some(two) = v.get(key) else { fail .Broken { what: "RobertaProcessing missing $key" } }
+                if !two.is_array() || two.len() != 2 { fail .Broken { what: "RobertaProcessing $key is not a 2-element array" } }
+                let .Some(id_node) = two.at(1) else { fail .Broken { what: "RobertaProcessing $key missing id" } }
+                let .Some(id) = doc_token_id(id_node) else { fail .Broken { what: "RobertaProcessing $key has invalid id" } }
+                if at_end { t.last.push(id) } else { t.first.push(id) }
+            }
+        },
+        k => fail .Unsupported { what: "post-processor \"$k\"" },
+    }
+}
+
+priv fn template_ids(v: std.json.DocNode, name: str) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    if v.get("special_tokens") is .Some(all) {
+        if all.get(name) is .Some(one) {
+            if one.get("ids") is .Some(list) {
+                if list.is_array() {
+                    let it = list.elems()
+                    while it.next(list) is .Some(n) {
+                        if doc_token_id(n) is .Some(id) { ids.push(id) }
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Looks up a token ID by exact text across added tokens first, then the BPE vocabulary.
+pub fn HfTokenizer.token_id(t: HfTokenizer, token: str) -> Option<u32> {
+    for a in t.added {
+        if a.text == token { return .Some(a.id) }
+    }
+    t.vocab.lookup(token)
+}
+
+/// Number of base vocabulary entries.
+pub fn HfTokenizer.vocab_size(t: HfTokenizer) -> u64 {
+    t.vocab.len()
+}
+
+/// Number of added tokens.
+pub fn HfTokenizer.added_count(t: HfTokenizer) -> u64 {
+    t.added.len()
+}
+
+/// Encodes `text` into token IDs, respecting added tokens and post-processor boundaries.
+pub fn HfTokenizer.encode(t: HfTokenizer, text: str) -> Vec<u32> {
+    let out = t.first.clone()
+    let bytes = std.bytes.of_str(text)
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let .Some(i) = t.added_at(bytes, at) else {
+            at += std.text.decode_char(text, at).len
+            continue
+        }
+        let a: view AddedToken = t.added[i]
+        let left = at
+        if a.takes_left {
+            while left > from && is_blank(bytes[left - 1]) { left -= 1 }
+        }
+        t.encode_plain(text[from..left], mut out)
+        out.push(a.id)
+        at += a.text.len()
+        if a.takes_right {
+            while at < text.len() && is_blank(bytes[at]) { at += 1 }
+        }
+        from = at
+    }
+    t.encode_plain(text[from..text.len()], mut out)
+    for id in t.last { out.push(id) }
+    out
+}
+
+priv fn is_blank(b: u8) -> bool {
+    b == 32 || (b >= 9 && b <= 13)
+}
+
+priv fn HfTokenizer.added_at(t: HfTokenizer, bytes: [u8], at: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_len: u64 = 0
+    for i in 0..t.added.len() {
+        let a: view AddedToken = t.added[i]
+        let n = a.text.len()
+        if n <= best_len || at + n > bytes.len() { continue }
+        let ab = std.bytes.of_str(a.text)
+        if bytes[at..at + n] != ab { continue }
+        if a.is_word && ((at > 0 && std.text.is_ascii_alnum(bytes[at - 1])) || (at + n < bytes.len() && std.text.is_ascii_alnum(bytes[at + n]))) {
+            continue
+        }
+        best = .Some(i)
+        best_len = n
+    }
+    best
+}
+
+priv fn HfTokenizer.encode_plain(t: HfTokenizer, text: str, mut out: Vec<u32>) {
+    if text.is_empty() { return }
+    let words: Vec<str> = [text.clone()]
+    for s in t.steps {
+        let next: Vec<str> = []
+        for w in words { cut_step(s, w, mut next) }
+        words = next
+    }
+    for w in words { t.merge_word(w, mut out) }
+}
+
+priv fn push_cut(rules: [llama.blood.bpe.Rule], w: str, mut out: Vec<str>) {
+    let from: u64 = 0
+    for end in llama.blood.bpe.split(rules, w) {
+        out.push(w[from..end].clone())
+        from = end
+    }
+}
+
+priv fn cut_step(s: PreStep, w: str, mut out: Vec<str>) {
+    match s {
+        .Pattern { rules } => push_cut(rules, w, mut out),
+        .EachDigit => {
+            let from: u64 = 0
+            let at: u64 = 0
+            while at < w.len() {
+                let d = std.text.decode_char(w, at)
+                if llama.blood.unicode.kind_of(d.c) == llama.blood.unicode.NUMBER {
+                    if at > from { out.push(w[from..at].clone()) }
+                    out.push(w[at..at + d.len].clone())
+                    from = at + d.len
+                }
+                at += d.len
+            }
+            if from < w.len() { out.push(w[from..w.len()].clone()) }
+        },
+        .Bytes { adds_space, cuts } => {
+            let spaced: str = if adds_space && !w.starts_with(" ") { " $w" } else { w.clone() }
+            let words: Vec<str> = []
+            if cuts { push_cut([.Gpt2], spaced, mut words) } else { words.push(spaced) }
+            let letters = llama.blood.bpe.byte_chars()
+            for x in words {
+                let spelled: Vec<str> = []
+                for b in std.bytes.of_str(x) { spelled.push(letters[b.to_u64()].clone()) }
+                out.push(std.text.join(spelled, ""))
+            }
+        },
+    }
+}
+
+priv fn HfTokenizer.merge_word(t: HfTokenizer, word: str, mut out: Vec<u32>) {
+    if t.whole_words {
+        if t.vocab.lookup(word) is .Some(id) {
+            out.push(id)
+            return
+        }
+    }
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    while at < word.len() {
+        let n = std.text.decode_char(word, at).len
+        let piece: str = word[at..at + n]
+        if t.vocab.lookup(piece).is_some() { parts.push(piece.clone()) }
+        at += n
+    }
+    loop {
+        let best = std.u64.MAX
+        let place: u64 = 0
+        for i in 1..parts.len() {
+            if t.ranks.lookup("${parts[i - 1]}$GAP${parts[i]}") is .Some(rank) {
+                if rank < best {
+                    best = rank
+                    place = i - 1
+                }
+            }
+        }
+        if best == std.u64.MAX { break }
+        let next: Vec<str> = []
+        for i in 0..parts.len() {
+            if i == place {
+                next.push("${parts[i]}${parts[i + 1]}")
+            } else if i != place + 1 {
+                next.push(parts[i].clone())
+            }
+        }
+        parts = next
+    }
+    for p in parts {
+        if t.vocab.lookup(p) is .Some(id) { out.push(id) }
+    }
+}
