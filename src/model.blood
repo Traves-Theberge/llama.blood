@@ -805,6 +805,10 @@ pub struct Session {
     priv edits: u64,
     /// See `stay_on_cpu`.
     priv stays: bool,
+    /// Next scalar M-RoPE position for text tokens (matches `pos` until a 2-D image advances it).
+    priv mrope_pos: u64,
+    /// Per-cell 4-D M-RoPE positions for mean-block indexers once a 2-D image has been fed.
+    priv cell_pos4: Vec<[i64; 4]>,
 }
 
 /// What a batch does with the cache, besides what its tokens are.
@@ -861,6 +865,8 @@ pub struct Group {
     trail: Option<Trail>,
     /// The adapter of each token. See `Switches`.
     slots: Vec<u64>,
+    /// Optional 4-D M-RoPE positions `[t, y, x, z]` for tokens in this group.
+    pos4: Vec<[i64; 4]>,
 }
 
 /// Scratch space for a mixture of experts.
@@ -926,8 +932,13 @@ pub fn Session.new(c: Config, ctx: u64) -> Session {
         id: std.sync.next_unique_id(),
         edits: 1,
         stays: false,
+        mrope_pos: 0,
+        cell_pos4: [],
     }
 }
+
+/// Returns the next scalar M-RoPE position for text tokens.
+pub fn Session.mrope_position(s: Session) -> u64 { s.mrope_pos }
 
 /// From now on, collects what `layers` read, for a draft model, in `taken`. One more than there are stands for the last state.
 pub fn Session.tap(mut s: Session, layers: [u64]) { s.tapped = layers.to_vec() }
@@ -938,19 +949,22 @@ pub fn Session.clear(mut s: Session) {
     s.window_cells.clear()
     for c in mut s.carried { c.clear() }
     s.pos = 0
+    s.mrope_pos = 0
+    s.cell_pos4.clear()
 }
 
 /// Keeps only the first `len` tokens, to continue from a shared prefix. `logits` keeps its old
 /// values until the next `forward`, so to get them back, keep one token less and run it again. Forgets every token if some would have to
 /// be taken out of a layer's state, which is impossible.
 pub fn Session.truncate(mut s: Session, len: u64) {
-    if len < s.pos && !s.carried.is_empty() {
+    if len < s.pos && (!s.carried.is_empty() || s.mrope_pos != s.pos) {
         s.clear()
         return
     }
     s.window_cells.remove(len, s.cells.len())
     s.cells.truncate(len)
     s.pos = s.cells.len()
+    s.mrope_pos = s.pos
 }
 
 /// Whether tokens that were read can be taken back.
@@ -1109,6 +1123,7 @@ fn Session.divide(mut s: Session, c: Config, n: u64, threads: u64) {
             mixture: Mixture { odds: [], picks: [], weights: [], inputs: [], outputs: [], results: [], shared: [], narrowed: [] },
             trail: .None,
             slots: [],
+            pos4: [],
         })
     }
     for i in 0..groups {
@@ -1224,6 +1239,81 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     }
 }
 
+/// Builds 4-D M-RoPE positions for an `nx x ny` image grid starting at `p0`.
+fn image_grid_pos4(p0: u64, nx: u64, ny: u64) -> Vec<[i64; 4]> {
+    let total = nx * ny
+    let out: Vec<[i64; 4]> = Vec.with_capacity(total)
+    let t = p0.to_i64()
+    for j in 0..total {
+        let row = (p0 + j / nx).to_i64()
+        let col = (p0 + j % nx).to_i64()
+        out.push([t, row, col, 0i64])
+    }
+    out
+}
+
+/// Feeds an `nx x ny` grid of image vectors using 2-D/4-D M-RoPE positions (`t = p0`,
+/// `y = p0 + row`, `x = p0 + col`, `z = 0`), then advances the text M-RoPE cursor by
+/// `max(nx, ny)`. Falls back to `feed_vectors` on models without M-RoPE sections.
+pub fn Model.feed_image_vectors(m: Model, file: [u8], mut s: Session, vectors: [f32], nx: u64, ny: u64) -> ()
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
+    let dim = m.config.dim * m.config.read_at_once()
+    if m.config.sees_all { fail .ReadsWhole }
+    if nx == 0 || ny == 0 || vectors.len() != nx * ny * dim { fail .BadShape }
+    if !m.config.rope.has_mrope() {
+        m.feed_vectors(file, mut s, vectors)?
+        return
+    }
+    let count = nx * ny
+    if count > m.room(s) { fail .ContextFull }
+    let p0 = s.mrope_pos
+    let pos4 = image_grid_pos4(p0, nx, ny)
+    let start: u64 = 0
+    while start < count {
+        let most = std.num.min(BATCH, count - start)
+        let end = start + s.at_once(most)
+        let masked_cells: Vec<u64> = []
+        let window_masked_cells: Vec<u64> = []
+        m.run_inner(file, mut s, [], vectors[start * dim..end * dim], false, [], mut masked_cells, mut window_masked_cells, pos4[start..end])?
+        start = end
+    }
+    s.mrope_pos = p0 + std.num.max(nx, ny)
+}
+
+/// Like `feed_image_vectors`, but evaluates logits on the final vector of the image grid.
+pub fn Model.forward_image_vector(m: Model, file: [u8], mut s: Session, vectors: [f32], nx: u64, ny: u64) -> ()
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
+    let dim = m.config.dim * m.config.read_at_once()
+    if m.config.sees_all { fail .ReadsWhole }
+    if nx == 0 || ny == 0 || vectors.len() != nx * ny * dim { fail .BadShape }
+    if !m.config.rope.has_mrope() {
+        let last = vectors.len() - m.config.dim
+        if last > 0 { m.feed_vectors(file, mut s, vectors[..last])? }
+        m.forward_vector(file, mut s, vectors[last..])?
+        return
+    }
+    let count = nx * ny
+    if count > m.room(s) { fail .ContextFull }
+    let p0 = s.mrope_pos
+    let pos4 = image_grid_pos4(p0, nx, ny)
+    let start: u64 = 0
+    while start < count - 1 {
+        let most = std.num.min(BATCH, count - 1 - start)
+        let end = start + s.at_once(most)
+        let masked_cells: Vec<u64> = []
+        let window_masked_cells: Vec<u64> = []
+        m.run_inner(file, mut s, [], vectors[start * dim..end * dim], false, [], mut masked_cells, mut window_masked_cells, pos4[start..end])?
+        start = end
+    }
+    let masked_cells: Vec<u64> = []
+    let window_masked_cells: Vec<u64> = []
+    if !m.run_inner(file, mut s, [], vectors[(count - 1) * dim..], true, [], mut masked_cells, mut window_masked_cells, pos4[count - 1..count])? {
+        m.judge(file, mut s)
+    }
+    m.finish(file, mut s.logits)
+    s.mrope_pos = p0 + std.num.max(nx, ny)
+}
+
 fn Model.check(m: Model, s: Session, tokens: [u32]) fails { ModelError } {
     for id in tokens { if id.to_u64() >= m.config.vocab { fail .UnknownToken } }
     if tokens.len() > m.room(s) { fail .ContextFull }
@@ -1304,6 +1394,22 @@ fn Model.run_masked(
     mut window_masked_cells: Vec<u64>,
 ) -> bool
 needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
+    m.run_inner(file, mut s, tokens, vectors, judges, mask_chunk, mut masked_cells, mut window_masked_cells, [])?
+}
+
+fn Model.run_inner(
+    m: Model,
+    file: [u8],
+    mut s: Session,
+    tokens: [u32],
+    vectors: [f32],
+    judges: bool,
+    mask_chunk: [bool],
+    mut masked_cells: Vec<u64>,
+    mut window_masked_cells: Vec<u64>,
+    pos4: [[i64; 4]],
+) -> bool
+needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     let c: view Config = m.config
     let count = tokens.len() + vectors.len() / (c.dim * c.read_at_once())
     // Only tokens have values of their own.
@@ -1331,6 +1437,7 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
         for l in 0..c.layers { if x.owns[l] && m.layers[l].rotated { x.shift(mut s.cache[c.layers * c.kv_heads + l].keys, s.cells.end(), turns, s.rope) } }
     }
     let start = s.cells.len()
+    let rope_start = if s.mrope_pos != start { s.mrope_pos } else { start }
     let places: Vec<u64> = []
     // What each token sees is noted before the next one takes its cell.
     let reach: Vec<llama.blood.backend.Reach> = []
@@ -1375,9 +1482,22 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
         }
     }
     s.divide(c, count, llama.blood.backend.ComputeBackend.threads())
+    if !pos4.is_empty() && c.index.is_some() && c.rope.has_mrope() && s.cell_pos4.is_empty() {
+        s.cell_pos4 = Vec.filled(s.ctx, [0i64; 4])
+    }
+    if !s.cell_pos4.is_empty() {
+        for i in 0..count {
+            let p = if pos4.is_empty() {
+                let t = (rope_start + i).to_i64()
+                [t, t, t, 0i64]
+            } else { pos4[i] }
+            s.cell_pos4[places[i]] = p
+        }
+    }
 
     let row_bytes = m.embedding.span.len / c.vocab
     for g in mut s.groups {
+        if pos4.is_empty() { g.pos4.clear() } else { g.pos4 = pos4[g.first..g.first + g.count].to_vec() }
         if c.reads_streams {
             let each = c.dim * c.shows_streams
             g.strands = vectors[g.first * each..(g.first + g.count) * each].to_vec()
@@ -1463,8 +1583,9 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
         w.choose(mut s.groups, mut s.cache[last], tokens, batch.sights[0])
     }
     let room = if judges { s.logits.len() } else { 0 }
-    // Only this function can tell what a layer read.
-    let done = if s.tapped.is_empty() && !s.stays { llama.blood.backend.ComputeBackend.layers(m, file, mut s.groups, mut s.cache, s.rope, batch, mut s.logits.slice_mut(0, room)) } else { 0 }
+    let uses_custom_mrope = !pos4.is_empty() || rope_start != start
+    // Only this function can tell what a layer read, and GPU PTX uses 1D positions.
+    let done = if s.tapped.is_empty() && !s.stays && !uses_custom_mrope { llama.blood.backend.ComputeBackend.layers(m, file, mut s.groups, mut s.cache, s.rope, batch, mut s.logits.slice_mut(0, room)) } else { 0 }
     s.taken = zeros(count * s.tapped.len() * c.dim * c.shows_streams)
     if done == 0 { s.edits += 1 }
     let batched: Vec<Layer> = []
@@ -1481,7 +1602,7 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
         if c.stacks is .Some(t) && l % t.size == 0 { for g in mut s.groups { g.next_run(t, l / t.size, m.first_low) } }
         if c.links is .Some(links) && w.linked is .Some(linked) { for g in mut s.groups { g.link(file, linked, links, c, l) } }
         if w.recaller is .Some(recaller) && c.recalls is .Some(r) && c.hyper is .Some(h) { recall_batch(mut s.groups, mut s.carried[l], file, recaller, r, tokens, h.count, c) }
-        llama.blood.backend.ComputeBackend.project(mut s.groups, file, w, c, if w.windowed { c.window_rope } else { s.rope }, start)
+        llama.blood.backend.ComputeBackend.project(mut s.groups, file, w, c, if w.windowed { c.window_rope } else { s.rope }, rope_start)
         if w.linked is .Some(linked) && m.values is .Some(table) {
             for g in mut s.groups {
                 let values = zeros(g.count * c.kv_heads * c.value_dim)
@@ -1493,7 +1614,7 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
                 g.add_values(file, linked, c, values)
             }
         }
-        if w.delays is .Some(d) { delay_batch(mut s.groups, mut s.carried[l], file, d, c, s.rope, start) }
+        if w.delays is .Some(d) { delay_batch(mut s.groups, mut s.carried[l], file, d, c, s.rope, rope_start) }
         let base = l * c.kv_heads
         for g in s.groups {
             for i in 0..g.count {
@@ -1518,7 +1639,17 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
                 }
             }
             if indexer.places is .Some(places) { for g in s.groups { for i in 0..g.count { x.pool_block(mut s.cache[at].keys, sight.places[g.first + i], places) } } }
-            if x.means { for g in s.groups { for i in 0..g.count { x.mean_block(mut s.cache[at].keys, sight.places[g.first + i], start + g.first + i, file, indexer.norm, c, s.rope) } } }
+            if x.means {
+                for g in s.groups {
+                    for i in 0..g.count {
+                        let cell = sight.places[g.first + i]
+                        let block_pos4: Option<[i64; 4]> = if !s.cell_pos4.is_empty() && (cell + 1) % x.pool == 0 {
+                            .Some(s.cell_pos4[cell + 1 - x.pool])
+                        } else { .None }
+                        x.mean_block(mut s.cache[at].keys, cell, rope_start + g.first + i, block_pos4, file, indexer.norm, c, s.rope)
+                    }
+                }
+            }
             found.clear()
             for g in s.groups { for i in 0..g.count { found.push(if x.pool != 0 { x.find_blocks(g.asked, i, s.cache[at].keys, sight.reach[g.first + i], s.cells.len()) } else { x.find(g.asked, i, s.cache[at].keys, sight.reach[g.first + i]) }) } }
         }
@@ -1544,6 +1675,7 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
         } else { s.take(c.layers, c.dim) }
     }
     s.pos = s.cells.len()
+    if pos4.is_empty() { s.mrope_pos = rope_start + count }
     done > c.layers
 }
 
@@ -1659,9 +1791,15 @@ pub fn Group.project(
     if !c.norms_turned { g.norm_queries(file, w, c) }
     if w.rotated {
         for i in 0..n {
-            let pos = (start + g.first + i).to_i64()
-            llama.blood.backend.rotate(mut g.q.slice_mut(i * inner, (i + 1) * inner), pos, w.head_dim, rope)
-            llama.blood.backend.rotate(mut g.k.slice_mut(i * kv_dim, (i + 1) * kv_dim), pos, w.head_dim, rope)
+            if !g.pos4.is_empty() {
+                let p4 = g.pos4[i]
+                llama.blood.backend.rotate_mrope(mut g.q.slice_mut(i * inner, (i + 1) * inner), p4, w.head_dim, rope)
+                llama.blood.backend.rotate_mrope(mut g.k.slice_mut(i * kv_dim, (i + 1) * kv_dim), p4, w.head_dim, rope)
+            } else {
+                let pos = (start + g.first + i).to_i64()
+                llama.blood.backend.rotate(mut g.q.slice_mut(i * inner, (i + 1) * inner), pos, w.head_dim, rope)
+                llama.blood.backend.rotate(mut g.k.slice_mut(i * kv_dim, (i + 1) * kv_dim), pos, w.head_dim, rope)
+            }
         }
     }
     if c.norms_turned { g.norm_queries(file, w, c) }

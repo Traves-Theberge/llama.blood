@@ -39,7 +39,7 @@ test "rmsnorm" {
 test "rope rotates adjacent pairs in every head" {
     provide { llama.blood.backend.SingleThread } {
         let x: [f32; 8] = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0]
-        let rope = llama.blood.backend.Rope { dims: 4, first: 0, base: 10000.0, scale: 1.0, magnitude: 1.0, split: false, factors: [], yarn: .None }
+        let rope = llama.blood.backend.Rope { dims: 4, first: 0, base: 10000.0, scale: 1.0, magnitude: 1.0, split: false, factors: [], yarn: .None, sections: [0u64; 4], woven: false }
         llama.blood.backend.ComputeBackend.rope(mut x, 0, 4, rope)
         assert x[0] == 1.0 && x[1] == 0.0 && x[2] == 0.0 && x[3] == 1.0
         llama.blood.backend.ComputeBackend.rope(mut x, 3, 4, rope)

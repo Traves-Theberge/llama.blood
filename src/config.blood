@@ -1111,9 +1111,12 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
     let rope = read_rope(file, info, k, turned, train_ctx)?
     let sections = read_sections(file, k)?
     if !sections.is_empty() {
+        let woven = arch.starts_with("qwen3") || arch == "qwen4exp"
         rope.split = true
         if !rope.factors.is_empty() { fail .Unsupported }
-        rope.factors = still_pairs(sections, turned / 2, arch.starts_with("qwen3") || arch == "qwen4exp")
+        rope.factors = still_pairs(sections, turned / 2, woven)
+        rope.sections = [sections[0], sections[1], sections[2], sections[3]]
+        rope.woven = woven
     }
     // llama.cpp ignores all of this for SenseNova.
     if (arch == "deepseek2-ocr" || arch == "sensenova_u1") && (rope.base != 10000.0 && arch == "deepseek2-ocr" || rope.scale != 1.0 || rope.magnitude != 1.0 || rope.yarn.is_some() || !rope.factors.is_empty()) { fail .Unsupported }
@@ -1163,11 +1166,11 @@ fn read_config(file: [u8], info: gguf.Info) -> Config fails { ModelError } {
         window_rope.factors.clear()
         window_rope.scale = 1.0
     }
-    if arch == "olmo2" { window_rope = llama.blood.backend.Rope { dims: turned, first: 0, base: rope.base, scale: 1.0, magnitude: 1.0, split: true, yarn: .None, factors: [] } }
+    if arch == "olmo2" { window_rope = llama.blood.backend.Rope { dims: turned, first: 0, base: rope.base, scale: 1.0, magnitude: 1.0, split: true, yarn: .None, factors: [], sections: [0u64; 4], woven: false } }
     if arch == "moshi" || arch == "lfm2" || arch == "exaone4" || arch == "exaone-moe" || arch == "cohere2" || arch == "cohere2moe" || arch == "kolibri1" { window_rope.base = rope.base }
     if arch == "limite" || arch == "granite_swa" || arch == "flint" || arch == "maion-coder" { window_rope.base = rope.base }
     if arch == "mellum" || arch == "laguna" {
-        window_rope = llama.blood.backend.Rope { dims: window_turned, first: 0, base: window_rope.base, scale: 1.0, magnitude: 1.0, split: true, yarn: .None, factors: [] }
+        window_rope = llama.blood.backend.Rope { dims: window_turned, first: 0, base: window_rope.base, scale: 1.0, magnitude: 1.0, split: true, yarn: .None, factors: [], sections: [0u64; 4], woven: false }
     }
     if arch == "step35" {
         // The file has divisors for the longer part, and ordinary layers use the first of them. Others have none.
@@ -1645,6 +1648,8 @@ fn read_rope(file: [u8], info: gguf.Info, k: Keys, dims: u64, train_ctx: u64) ->
         dims, first: 0, base, scale, magnitude, split: is_in(SPLIT, k.arch), yarn: .None,
         // Step's are for twice as many dimensions, so its own code reads them.
         factors: if k.kind == "step35" { [] } else { factors(file, info, "rope_freqs.weight", dims)? },
+        sections: [0u64; 4],
+        woven: false,
     }
     if k.kind == "pangu-embedded" || k.kind == "llada" { rope.factors.clear() }
     else if rope.factors.is_empty() { rope.factors = factors(file, info, "rope_factors_short.weight", dims)? }
