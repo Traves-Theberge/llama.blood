@@ -306,11 +306,19 @@ fails { std.sys.IoError, Failure } {
             for m in prompt.media {
                 feed(model, file, mut session, dump.prompt_tokens[start..m.at])?
                 let vectors = g.sense.encode(g.model, m.piece)
-                start = m.at + g.sense.vectors()
-                let last = if start == prompt_len { vectors.len() - model.config.dim } else { vectors.len() }
-                model.feed_vectors(file, mut session, vectors[..last]) catch { e => fail Failure { message: "cannot run the model: $e" } }
-                if last < vectors.len() {
-                    model.forward_vector(file, mut session, vectors[last..]) catch { e => fail Failure { message: "cannot run the model: $e" } }
+                start = m.at + m.count
+                if m.grid.0 > 0 && m.grid.1 > 0 {
+                    if start == prompt_len {
+                        model.forward_image_vector(file, mut session, vectors, m.grid.0, m.grid.1) catch { e => fail Failure { message: "cannot run the model: $e" } }
+                    } else {
+                        model.feed_image_vectors(file, mut session, vectors, m.grid.0, m.grid.1) catch { e => fail Failure { message: "cannot run the model: $e" } }
+                    }
+                } else {
+                    let last = if start == prompt_len { vectors.len() - model.config.dim } else { vectors.len() }
+                    model.feed_vectors(file, mut session, vectors[..last]) catch { e => fail Failure { message: "cannot run the model: $e" } }
+                    if last < vectors.len() {
+                        model.forward_vector(file, mut session, vectors[last..]) catch { e => fail Failure { message: "cannot run the model: $e" } }
+                    }
                 }
             }
         }

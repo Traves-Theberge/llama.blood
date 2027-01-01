@@ -1,0 +1,563 @@
+/// Pure-Blood Qwen-VL / Qwen4 vision encoder (`qwen3vl_merger` and `qwen2vl_merger`).
+///
+/// Works on Linux, macOS, WSL, and Wasm without platform-specific image or GPU FFI.
+/// Formulas follow llama.cpp's `tools/mtmd/models/qwen3vl.cpp` and `qwen2vl.cpp`.
+namespace llama.blood.vision
+
+const MAX_QWEN_PATCH: u64 = 64
+const MAX_QWEN_MERGE: u64 = 8
+const MAX_QWEN_FF: u64 = 262144
+const MAX_QWEN_WIDTH: u64 = 65536
+const DEFAULT_MIN_TOKENS: u64 = 4
+const DEFAULT_MAX_TOKENS: u64 = 1280
+
+@derive(Copy, Eq)
+pub enum QwenMergerKind { Qwen3Vl, Qwen2Vl }
+
+struct QwenNorm { scale: Vec<f32>, shift: Vec<f32> }
+
+struct QwenLinear { m: llama.blood.weights.Matrix, cols: u64, rows: u64, shift: Vec<f32> }
+
+enum QwenQkv {
+    Fused(QwenLinear),
+    Split { q: QwenLinear, k: QwenLinear, v: QwenLinear },
+}
+
+struct QwenLayer {
+    norm1: QwenNorm,
+    qkv: QwenQkv,
+    attn_out: QwenLinear,
+    norm2: QwenNorm,
+    ffn_up: QwenLinear,
+    ffn_down: QwenLinear,
+}
+
+/// A loaded Qwen-VL / Qwen4 ViT and spatial-merger projector.
+pub struct QwenEncoder {
+    pub kind: QwenMergerKind,
+    pub patch_size: u64,
+    pub merge_size: u64,
+    pub image_size: u64,
+    pub width: u64,
+    pub heads: u64,
+    pub head_dim: u64,
+    pub n_ff: u64,
+    pub out_width: u64,
+    pub min_tokens: u64,
+    pub max_tokens: u64,
+    eps: f32,
+    use_gelu: bool,
+    mean: [f32; 3],
+    std: [f32; 3],
+    patch_w0: Vec<f32>,
+    patch_w1: Vec<f32>,
+    patch_bias: Vec<f32>,
+    pos_embd: Vec<f32>,
+    n_pos_per_side: u64,
+    layers: Vec<QwenLayer>,
+    post_norm: QwenNorm,
+    mm0: QwenLinear,
+    mm2: QwenLinear,
+    gelu_table: Vec<u16>,
+    threads: u64,
+}
+
+/// Loads a Qwen-VL / Qwen4 `mmproj` GGUF file (`qwen3vl_merger` or `qwen2vl_merger`).
+pub fn QwenEncoder.load(file: [u8], info: gguf.Info, threads: u64) -> QwenEncoder fails { llama.blood.model.ModelError } {
+    if !(gguf.get_bool(file, "clip.has_vision_encoder") ?? false) { fail .Unsupported }
+    let proj_type = gguf.get_str(file, "clip.vision.projector_type") ?? (gguf.get_str(file, "clip.projector_type") ?? "")
+    let kind = match proj_type {
+        "qwen3vl_merger" => QwenMergerKind.Qwen3Vl,
+        "qwen2vl_merger" => QwenMergerKind.Qwen2Vl,
+        _ => fail .Unsupported,
+    }
+    check_no_deepstack(file)?
+
+    let patch_size = setting(file, "vision", "patch_size")?
+    let image_size = setting(file, "vision", "image_size")?
+    let width = setting(file, "vision", "embedding_length")?
+    let n_ff = setting(file, "vision", "feed_forward_length")?
+    let n_layers = setting(file, "vision", "block_count")?
+    let heads = setting(file, "vision", "attention.head_count")?
+    let out_width = setting(file, "vision", "projection_dim")?
+    let merge_size = (qwen_u64(file, "clip.vision.spatial_merge_size") ?? 2)
+
+    if patch_size == 0 || patch_size > MAX_QWEN_PATCH { fail .Unsupported }
+    if merge_size == 0 || merge_size > MAX_QWEN_MERGE { fail .Unsupported }
+    if n_layers == 0 || n_layers > MOST_LAYERS { fail .Unsupported }
+    if width == 0 || width > MAX_QWEN_WIDTH || out_width == 0 || out_width > MAX_QWEN_WIDTH { fail .Unsupported }
+    if n_ff == 0 || n_ff > MAX_QWEN_FF { fail .Unsupported }
+    if heads == 0 || width % heads != 0 { fail .Unsupported }
+    let head_dim = width / heads
+    if head_dim == 0 || head_dim % 4 != 0 { fail .Unsupported }
+
+    let eps = gguf.get_f32(file, "clip.vision.attention.layer_norm_epsilon") ?? 0.000001f32
+    if !std.f32.is_finite(eps) || eps <= 0.0f32 { fail .Unsupported }
+    let use_gelu = gguf.get_bool(file, "clip.use_gelu") ?? true
+    let mean = read_triplet(file, "clip.vision.image_mean", [0.5f32, 0.5f32, 0.5f32])?
+    let std_v = read_triplet(file, "clip.vision.image_std", [0.5f32, 0.5f32, 0.5f32])?
+    for c in 0..3u64 { if !std.f32.is_finite(std_v[c]) || std_v[c] <= 0.0f32 { fail .Unsupported } }
+
+    let factor = patch_size.checked_mul(merge_size) catch { _ => fail .Unsupported }
+    let factor_sq = factor.checked_mul(factor) catch { _ => fail .Unsupported }
+    let min_tokens = qwen_u64(file, "clip.vision.min_tokens") ?? (if qwen_u64(file, "clip.vision.image_min_pixels") is .Some(px) { std.num.max(px / factor_sq, 1u64) } else { DEFAULT_MIN_TOKENS })
+    let max_tokens = qwen_u64(file, "clip.vision.max_tokens") ?? (if qwen_u64(file, "clip.vision.image_max_pixels") is .Some(px) { std.num.max(px / factor_sq, min_tokens) } else {
+        let side_tokens = image_size / factor
+        if side_tokens > 0 { std.num.max(side_tokens * side_tokens, min_tokens) } else { DEFAULT_MAX_TOKENS }
+    })
+    if max_tokens > 0 && min_tokens > max_tokens { fail .Unsupported }
+
+    let patch_cols = patch_size.checked_mul(patch_size) catch { _ => fail .Unsupported }
+    let patch_in = patch_cols.checked_mul(3) catch { _ => fail .Unsupported }
+    let patch_w0 = read_patch_tensor(file, info, "v.patch_embd.weight", patch_size, width)?
+    let patch_w1 = if gguf.find_tensor(file, info, "v.patch_embd.weight.1").is_some() {
+        read_patch_tensor(file, info, "v.patch_embd.weight.1", patch_size, width)?
+    } else { [] }
+    let patch_bias = if gguf.find_tensor(file, info, "v.patch_embd.bias").is_some() {
+        qwen_numbers(file, info, "v.patch_embd.bias", width, 1)?
+    } else { [] }
+
+    let (pos_embd, n_pos_per_side): (Vec<f32>, u64) = if gguf.find_tensor(file, info, "v.position_embd.weight") is .Some(pt) {
+        if pt.dims[0] != width || pt.dims[2] != 1 || pt.dims[3] != 1 { fail .BadShape }
+        let .Some(side) = exact_isqrt(pt.dims[1]) else { fail .BadShape }
+        (qwen_numbers(file, info, "v.position_embd.weight", width, pt.dims[1])?, side)
+    } else {
+        if kind == .Qwen3Vl { fail .MissingTensor }
+        ([], 0)
+    }
+
+    let layers: Vec<QwenLayer> = Vec.with_capacity(n_layers)
+    let require_bias = kind == .Qwen3Vl
+    for l in 0..n_layers {
+        let p = "v.blk.$l"
+        let .Some(down_t) = gguf.find_tensor(file, info, "$p.ffn_down.weight") else { fail .MissingTensor }
+        let (up_name, down_name) = if down_t.dims[0] == width { ("ffn_down", "ffn_up") } else { ("ffn_up", "ffn_down") }
+        let qkv = if gguf.find_tensor(file, info, "$p.attn_qkv.weight").is_some() {
+            QwenQkv.Fused(qwen_linear(file, info, "$p.attn_qkv", width, width * 3, require_bias)?)
+        } else {
+            QwenQkv.Split {
+                q: qwen_linear(file, info, "$p.attn_q", width, width, require_bias)?,
+                k: qwen_linear(file, info, "$p.attn_k", width, width, require_bias)?,
+                v: qwen_linear(file, info, "$p.attn_v", width, width, require_bias)?,
+            }
+        }
+        layers.push(QwenLayer {
+            norm1: qwen_norm(file, info, "$p.ln1", width, require_bias)?,
+            qkv,
+            attn_out: qwen_linear(file, info, "$p.attn_out", width, width, require_bias)?,
+            norm2: qwen_norm(file, info, "$p.ln2", width, require_bias)?,
+            ffn_up: qwen_linear(file, info, "$p.$up_name", width, n_ff, require_bias)?,
+            ffn_down: qwen_linear(file, info, "$p.$down_name", n_ff, width, require_bias)?,
+        })
+    }
+
+    let merge_sq = merge_size.checked_mul(merge_size) catch { _ => fail .Unsupported }
+    let merge_dim = width.checked_mul(merge_sq) catch { _ => fail .Unsupported }
+    if merge_dim > MAX_QWEN_FF { fail .Unsupported }
+    let post_norm = qwen_norm(file, info, "v.post_ln", width, require_bias)?
+    let mm0 = qwen_linear(file, info, "mm.0", merge_dim, merge_dim, require_bias)?
+    let mm2 = qwen_linear(file, info, "mm.2", merge_dim, out_width, require_bias)?
+
+    // Keep unused binding check clean by validating patch_in match.
+    assert patch_w0.len() == patch_in * width
+    QwenEncoder {
+        kind, patch_size, merge_size, image_size, width, heads, head_dim, n_ff, out_width,
+        min_tokens, max_tokens, eps, use_gelu, mean, std: std_v,
+        patch_w0, patch_w1, patch_bias, pos_embd, n_pos_per_side,
+        layers, post_norm, mm0, mm2,
+        gelu_table: if use_gelu { [] } else { llama.blood.backend.gelu_table() },
+        threads: std.num.max(threads, 1),
+    }
+}
+
+/// Computes `(resized_w, resized_h, nx, ny)` for an input image of `(width, height)`.
+pub fn QwenEncoder.grid_for(e: QwenEncoder, width: u64, height: u64) -> (u64, u64, u64, u64) fails { llama.blood.image.ImageError } {
+    let (rw, rh) = llama.blood.image.smart_resize(width, height, e.patch_size, e.merge_size, e.min_tokens, e.max_tokens)?
+    let factor = e.patch_size * e.merge_size
+    (rw, rh, rw / factor, rh / factor)
+}
+
+/// Encodes an image into `nx * ny` vectors of length `out_width`.
+pub fn QwenEncoder.encode(e: QwenEncoder, file: [u8], pic: llama.blood.image.Picture, nx: u64, ny: u64) -> Vec<f32>
+needs { std.tasks.Tasks } {
+    let factor = e.patch_size * e.merge_size
+    let (want_w, want_h) = (nx * factor, ny * factor)
+    let sized = if pic.width == want_w && pic.height == want_h {
+        pic.clone()
+    } else {
+        pic.resized(want_w, want_h, .Cubic) catch { _ => return [] }
+    }
+    let pixels = preprocess_chw(sized, e.mean, e.std)
+    let merge_sq = e.merge_size * e.merge_size
+    let n_tokens = nx * ny
+    let n_patches = n_tokens * merge_sq
+
+    let x = e.embed_patches(pixels, nx, ny, want_w, want_h)
+    let norm_buf: Vec<f32> = std.Vec.filled(n_patches * e.width, 0.0f32)
+    let q: Vec<f32> = std.Vec.filled(n_patches * e.width, 0.0f32)
+    let k: Vec<f32> = std.Vec.filled(n_patches * e.width, 0.0f32)
+    let v: Vec<f32> = std.Vec.filled(n_patches * e.width, 0.0f32)
+
+    for l in e.layers {
+        norm_buf = x.clone()
+        e.apply_norm(mut norm_buf, l.norm1, e.width)
+        match l.qkv {
+            .Fused(qkv_lin) => {
+                let qkv = e.apply_linear(file, qkv_lin, norm_buf)
+                let w3 = e.width * 3
+                for p in 0..n_patches {
+                    for d in 0..e.width {
+                        q[p * e.width + d] = qkv[p * w3 + d]
+                        k[p * e.width + d] = qkv[p * w3 + e.width + d]
+                        v[p * e.width + d] = qkv[p * w3 + e.width * 2 + d]
+                    }
+                }
+            },
+            .Split { q: ql, k: kl, v: vl } => {
+                q = e.apply_linear(file, ql, norm_buf)
+                k = e.apply_linear(file, kl, norm_buf)
+                v = e.apply_linear(file, vl, norm_buf)
+            },
+        }
+        e.apply_rope_2d(mut q, mut k, nx, ny)
+        let attn = e.attend_2d(q, k, v, n_patches)
+        let proj = e.apply_linear(file, l.attn_out, attn)
+        for i in 0..x.len() { x[i] += proj[i] }
+
+        norm_buf = x.clone()
+        e.apply_norm(mut norm_buf, l.norm2, e.width)
+        let ffn = e.apply_linear(file, l.ffn_up, norm_buf)
+        e.activate(mut ffn, l.ffn_up.rows)
+        let down = e.apply_linear(file, l.ffn_down, ffn)
+        for i in 0..x.len() { x[i] += down[i] }
+    }
+
+    e.apply_norm(mut x, e.post_norm, e.width)
+    // `x` is already in `merge x merge` spatial block order: [n_patches, width] == [n_tokens, merge_sq * width].
+    let merged = e.apply_linear(file, e.mm0, x)
+    e.activate(mut merged, e.mm0.rows)
+    e.apply_linear(file, e.mm2, merged)
+}
+
+fn check_no_deepstack(file: [u8]) fails { llama.blood.model.ModelError } {
+    let .Some(list) = gguf.get_array_info(file, "clip.vision.is_deepstack_layers") else { return }
+    if list.elem_type.to_u32() != 7 || list.count > file.len() - list.data_offset { fail .Unsupported }
+    for i in 0..list.count {
+        let b = file[list.data_offset + i]
+        if b > 1 { fail .Unsupported }
+        if b == 1 { fail .Unsupported }
+    }
+}
+
+fn qwen_u64(file: [u8], key: str) -> Option<u64> {
+    if gguf.get_u32(file, key) is .Some(v) { return .Some(v.to_u64()) }
+    if gguf.get_u64(file, key) is .Some(v) { return .Some(v) }
+    .None
+}
+
+fn read_triplet(file: [u8], name: str, fallback: [f32; 3]) -> [f32; 3] fails { llama.blood.model.ModelError } {
+    let .Some(list) = gguf.get_array_info(file, name) else { return fallback }
+    if list.count != 3 || list.elem_type.to_u32() != 6 || list.data_offset + 12 > file.len() { fail .Unsupported }
+    let out: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        let v = llama.blood.quant.f32_le(file, list.data_offset + i * 4)
+        if !std.f32.is_finite(v) { fail .Unsupported }
+        out[i] = v
+    }
+    out
+}
+
+fn exact_isqrt(n: u64) -> Option<u64> {
+    if n == 0 { return .None }
+    let s = std.f64.round(std.f64.pow(n.to_f64(), 0.5)).to_u64()
+    if s * s == n { .Some(s) } else { .None }
+}
+
+fn is_qwen_weight_type(kind: u32) -> bool {
+    kind == llama.blood.quant.F32 || kind == llama.blood.quant.F16 || kind == llama.blood.quant.BF16
+}
+
+fn qwen_matrix(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> llama.blood.weights.Matrix fails { llama.blood.model.ModelError } {
+    let m = llama.blood.weights.matrix(file, info, name, cols, rows)?
+    if !is_qwen_weight_type(m.kind) { fail .Unsupported }
+    llama.blood.weights.Matrix.plain(m.span, m.kind, m.stride)
+}
+
+fn qwen_numbers(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Vec<f32> fails { llama.blood.model.ModelError } {
+    let m = qwen_matrix(file, info, name, cols, rows)?
+    let out: Vec<f32> = std.Vec.filled(cols * rows, 0.0f32)
+    for r in 0..rows {
+        let off = m.span.offset + r * m.stride
+        llama.blood.quant.decode_row(m.kind, file[off..off + m.stride], mut out.slice_mut(r * cols, (r + 1) * cols))
+    }
+    out
+}
+
+fn read_patch_tensor(file: [u8], info: gguf.Info, name: str, p: u64, width: u64) -> Vec<f32> fails { llama.blood.model.ModelError } {
+    let .Some(t) = gguf.find_tensor(file, info, name) else { fail .MissingTensor }
+    if t.dims[0] != p || t.dims[1] != p || t.dims[2] != 3 || t.dims[3] != width { fail .BadShape }
+    if !is_qwen_weight_type(t.elem_type) { fail .Unsupported }
+    let .Some(span) = gguf.tensor_data_span(info, t) else { fail .BadShape }
+    let cols = p * p * 3
+    let stride = span.len / width
+    let out: Vec<f32> = std.Vec.filled(cols * width, 0.0f32)
+    for r in 0..width {
+        let off = span.offset + r * stride
+        llama.blood.quant.decode_row(t.elem_type, file[off..off + stride], mut out.slice_mut(r * cols, (r + 1) * cols))
+    }
+    out
+}
+
+fn qwen_norm(file: [u8], info: gguf.Info, name: str, len: u64, require_bias: bool) -> QwenNorm fails { llama.blood.model.ModelError } {
+    let scale = qwen_numbers(file, info, "$name.weight", len, 1)?
+    let shift = if gguf.find_tensor(file, info, "$name.bias").is_some() {
+        qwen_numbers(file, info, "$name.bias", len, 1)?
+    } else {
+        if require_bias { fail .MissingTensor }
+        []
+    }
+    QwenNorm { scale, shift }
+}
+
+fn qwen_linear(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64, require_bias: bool) -> QwenLinear fails { llama.blood.model.ModelError } {
+    let m = qwen_matrix(file, info, "$name.weight", cols, rows)?
+    let shift = if gguf.find_tensor(file, info, "$name.bias").is_some() {
+        qwen_numbers(file, info, "$name.bias", rows, 1)?
+    } else {
+        if require_bias { fail .MissingTensor }
+        []
+    }
+    QwenLinear { m, cols, rows, shift }
+}
+
+fn preprocess_chw(pic: llama.blood.image.Picture, mean: [f32; 3], std_v: [f32; 3]) -> Vec<f32> {
+    let plane = pic.width * pic.height
+    let out: Vec<f32> = std.Vec.filled(plane * 3, 0.0f32)
+    let lut: [f32; 768] = [0.0; 768]
+    for c in 0..3u64 {
+        for v in 0..256u64 {
+            lut[c * 256 + v] = (v.to_f32() / 255.0f32 - mean[c]) / std_v[c]
+        }
+    }
+    for i in 0..plane {
+        out[i] = lut[pic.rgb[i * 3].to_u64()]
+        out[plane + i] = lut[256 + pic.rgb[i * 3 + 1].to_u64()]
+        out[plane * 2 + i] = lut[512 + pic.rgb[i * 3 + 2].to_u64()]
+    }
+    out
+}
+
+fn QwenEncoder.embed_patches(e: QwenEncoder, pixels: [f32], nx: u64, ny: u64, w: u64, h: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let p = e.patch_size
+    let m = e.merge_size
+    let m2 = m * m
+    let n_patches = nx * ny * m2
+    let k_dim = p * p * 3
+    let gw = nx * m
+    let gh = ny * m
+    let plane = w * h
+    let out: Vec<f32> = std.Vec.filled(n_patches * e.width, 0.0f32)
+    let few = std.num.max((n_patches + e.threads - 1) / e.threads, 1u64)
+
+    std.tasks.par_for_chunks_mut(mut out, few * e.width) { ci, mut part =>
+        let rows = part.len() / e.width
+        for r in 0..rows {
+            let row = ci * few + r
+            let sub = row % m2
+            let block = row / m2
+            let dx = sub % m
+            let dy = sub / m
+            let tx = block % nx
+            let ty = block / nx
+            let gx = tx * m + dx
+            let gy = ty * m + dy
+
+            for o in 0..e.width {
+                let acc = if e.patch_bias.is_empty() { 0.0f32 } else { e.patch_bias[o] }
+                let w_base = o * k_dim
+                for c in 0..3u64 {
+                    let c_pix = c * plane
+                    let c_w = w_base + c * p * p
+                    for py in 0..p {
+                        let pix_row = c_pix + (gy * p + py) * w + gx * p
+                        let w_row = c_w + py * p
+                        for px in 0..p {
+                            let kv = if e.patch_w1.is_empty() {
+                                e.patch_w0[w_row + px]
+                            } else {
+                                e.patch_w0[w_row + px] + e.patch_w1[w_row + px]
+                            }
+                            acc += pixels[pix_row + px] * kv
+                        }
+                    }
+                }
+                if !e.pos_embd.is_empty() {
+                    acc += e.interp_pos(gx, gy, gw, gh, o)
+                }
+                part[r * e.width + o] = acc
+            }
+        }
+    }
+    out
+}
+
+fn QwenEncoder.interp_pos(e: QwenEncoder, gx: u64, gy: u64, gw: u64, gh: u64, o: u64) -> f32 {
+    let side = e.n_pos_per_side
+    if gw == side && gh == side {
+        return e.pos_embd[(gy * side + gx) * e.width + o]
+    }
+    let sx = if gw > 1 { gx.to_f32() * (side - 1).to_f32() / (gw - 1).to_f32() } else { 0.0f32 }
+    let sy = if gh > 1 { gy.to_f32() * (side - 1).to_f32() / (gh - 1).to_f32() } else { 0.0f32 }
+    let x0 = std.num.min(sx.to_u64(), side - 1)
+    let x1 = std.num.min(x0 + 1, side - 1)
+    let y0 = std.num.min(sy.to_u64(), side - 1)
+    let y1 = std.num.min(y0 + 1, side - 1)
+    let fx = sx - x0.to_f32()
+    let fy = sy - y0.to_f32()
+    let v00 = e.pos_embd[(y0 * side + x0) * e.width + o]
+    let v01 = e.pos_embd[(y0 * side + x1) * e.width + o]
+    let v10 = e.pos_embd[(y1 * side + x0) * e.width + o]
+    let v11 = e.pos_embd[(y1 * side + x1) * e.width + o]
+    let top = v00 * (1.0f32 - fx) + v01 * fx
+    let bot = v10 * (1.0f32 - fx) + v11 * fx
+    top * (1.0f32 - fy) + bot * fy
+}
+
+fn QwenEncoder.apply_norm(e: QwenEncoder, mut x: [f32], n: QwenNorm, width: u64) needs { std.tasks.Tasks } {
+    let count = x.len() / width
+    let few = std.num.max((count + e.threads - 1) / e.threads, 1u64)
+    std.tasks.par_for_chunks_mut(mut x, few * width) { _, mut part =>
+        let rows = part.len() / width
+        for r in 0..rows {
+            if n.shift.is_empty() {
+                let sum: f64 = 0.0
+                for v in part[r * width..(r + 1) * width] { sum += (v * v).to_f64() }
+                let inv = 1.0f32 / std.f32.sqrt((sum / width.to_f64()).to_f32() + e.eps)
+                for i in 0..width { part[r * width + i] = part[r * width + i] * inv * n.scale[i] }
+            } else {
+                normalize(mut part[r * width..(r + 1) * width], n.scale, n.shift, e.eps)
+            }
+        }
+    }
+}
+
+fn QwenEncoder.apply_linear(e: QwenEncoder, file: [u8], lin: QwenLinear, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let count = x.len() / lin.cols
+    let out: Vec<f32> = std.Vec.filled(count * lin.rows, 0.0f32)
+    let w: Vec<f32> = std.Vec.filled(lin.cols * lin.rows, 0.0f32)
+    for r in 0..lin.rows {
+        let off = lin.m.span.offset + r * lin.m.stride
+        llama.blood.quant.decode_row(lin.m.kind, file[off..off + lin.m.stride], mut w.slice_mut(r * lin.cols, (r + 1) * lin.cols))
+    }
+    let few = std.num.max((count + e.threads - 1) / e.threads, 1u64)
+    std.tasks.par_for_chunks_mut(mut out, few * lin.rows) { ci, mut part =>
+        let n = part.len() / lin.rows
+        let some = x[ci * few * lin.cols..(ci * few + n) * lin.cols]
+        if lin.rows % ROWS == 0 {
+            multiply_single(mut part, w, some, lin.cols)
+        } else {
+            for k in 0..n {
+                let xk = some[k * lin.cols..(k + 1) * lin.cols]
+                for r in 0..lin.rows {
+                    part[k * lin.rows + r] = dot_single(w[r * lin.cols..(r + 1) * lin.cols], xk)
+                }
+            }
+        }
+        if !lin.shift.is_empty() {
+            for i in 0..part.len() { part[i] += lin.shift[i % lin.rows] }
+        }
+    }
+    out
+}
+
+fn QwenEncoder.activate(e: QwenEncoder, mut x: [f32], width: u64) needs { std.tasks.Tasks } {
+    let count = x.len() / width
+    let few = std.num.max((count + e.threads - 1) / e.threads, 1u64)
+    std.tasks.par_for_chunks_mut(mut x, few * width) { _, mut part =>
+        if e.use_gelu {
+            for v in mut part { v = 0.5f32 * v * (1.0f32 + llama.blood.mathf.erf(v * 0.70710678118654752440f32)) }
+        } else {
+            llama.blood.backend.gelu(mut part, e.gelu_table)
+        }
+    }
+}
+
+/// Applies split-half 2-D Vision RoPE over patches in `merge x merge` spatial block order.
+fn QwenEncoder.apply_rope_2d(e: QwenEncoder, mut q: [f32], mut k: [f32], nx: u64, ny: u64) {
+    let m = e.merge_size
+    let m2 = m * m
+    let n_patches = nx * ny * m2
+    let half_d = e.head_dim / 2
+    let quarter_d = e.head_dim / 4
+    let freqs: Vec<f32> = Vec.with_capacity(half_d)
+    for ic in 0..half_d {
+        let sect_idx = if ic < quarter_d { ic } else { ic - quarter_d }
+        freqs.push(llama.blood.mathf.pow(10000.0f32, -2.0f32 * sect_idx.to_f32() / half_d.to_f32()))
+    }
+    for p in 0..n_patches {
+        let sub = p % m2
+        let block = p / m2
+        let dx = sub % m
+        let dy = sub / m
+        let tx = block % nx
+        let ty = block / nx
+        let x_coord = (tx * m + dx).to_f32()
+        let y_coord = (ty * m + dy).to_f32()
+        for ic in 0..half_d {
+            let pos_val = if ic < quarter_d { y_coord } else { x_coord }
+            let (sin, cos) = llama.blood.mathf.sin_cos(pos_val * freqs[ic])
+            for h in 0..e.heads {
+                let base = p * e.width + h * e.head_dim + ic
+                let q0 = q[base]
+                let q1 = q[base + half_d]
+                q[base] = q0 * cos - q1 * sin
+                q[base + half_d] = q0 * sin + q1 * cos
+                let k0 = k[base]
+                let k1 = k[base + half_d]
+                k[base] = k0 * cos - k1 * sin
+                k[base + half_d] = k0 * sin + k1 * cos
+            }
+        }
+    }
+}
+
+fn QwenEncoder.attend_2d(e: QwenEncoder, q: [f32], k: [f32], v: [f32], n_patches: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let hd = e.head_dim
+    let scale = 1.0f32 / std.f32.sqrt(hd.to_f32())
+    let out: Vec<f32> = std.Vec.filled(n_patches * e.width, 0.0f32)
+    let few = std.num.max((n_patches + e.threads - 1) / e.threads, 1u64)
+
+    std.tasks.par_for_chunks_mut(mut out, few * e.width) { ci, mut part =>
+        let rows = part.len() / e.width
+        let scores: Vec<f32> = std.Vec.filled(n_patches, 0.0f32)
+        for r in 0..rows {
+            let qp = ci * few + r
+            for h in 0..e.heads {
+                let q_off = qp * e.width + h * hd
+                let max_s = std.f32.NEG_INFINITY
+                for kp in 0..n_patches {
+                    let k_off = kp * e.width + h * hd
+                    let dot = dot_single(q[q_off..q_off + hd], k[k_off..k_off + hd]) * scale
+                    scores[kp] = dot
+                    if dot > max_s { max_s = dot }
+                }
+                let sum: f64 = 0.0
+                for kp in 0..n_patches {
+                    let w = llama.blood.mathf.libm_exp(scores[kp] - max_s)
+                    scores[kp] = w
+                    sum += w.to_f64()
+                }
+                let inv = 1.0f32 / sum.to_f32()
+                let o_off = r * e.width + h * hd
+                for d in 0..hd {
+                    let acc: f32 = 0.0
+                    for kp in 0..n_patches {
+                        acc = std.f32.fma(scores[kp], v[kp * e.width + h * hd + d], acc)
+                    }
+                    part[o_off + d] = acc * inv
+                }
+            }
+        }
+    }
+    out
+}
