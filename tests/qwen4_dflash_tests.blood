@@ -1,0 +1,306 @@
+/// DFlash / DFlash 2 layer-tap speculative decoding on `qwen4exp` targets.
+namespace llama.blood.qwen4_dflash_tests
+
+struct TensorSpec {
+    name: str,
+    dims: Vec<u64>,
+    data: Vec<f32>,
+}
+
+fn push_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+fn kv_str(mut b: std.bytes.Bytes, k: str, v: str) {
+    push_str(mut b, k)
+    b.push_u32_le(8)
+    push_str(mut b, v)
+}
+
+fn kv_u32(mut b: std.bytes.Bytes, k: str, v: u32) {
+    push_str(mut b, k)
+    b.push_u32_le(4)
+    b.push_u32_le(v)
+}
+
+fn kv_f32(mut b: std.bytes.Bytes, k: str, v: f32) {
+    push_str(mut b, k)
+    b.push_u32_le(6)
+    b.push_u32_le(v.to_bits())
+}
+
+fn kv_bool(mut b: std.bytes.Bytes, k: str, v: bool) {
+    push_str(mut b, k)
+    b.push_u32_le(7)
+    b.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+fn kv_i32_array(mut b: std.bytes.Bytes, k: str, vals: [i32]) {
+    push_str(mut b, k)
+    b.push_u32_le(9)
+    b.push_u32_le(5)
+    b.push_u64_le(vals.len())
+    for v in vals { b.push_u32_le(v.to_u32()) }
+}
+
+fn kv_str_array(mut b: std.bytes.Bytes, k: str, vals: [str]) {
+    push_str(mut b, k)
+    b.push_u32_le(9)
+    b.push_u32_le(8)
+    b.push_u64_le(vals.len())
+    for v in vals { push_str(mut b, v) }
+}
+
+fn det_vec(n: u64, mut rng: llama.blood.mt19937.Random, scale: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let u = (rng.next() % 2001).to_f32() / 1000.0f32 - 1.0f32
+        out.push(u * scale)
+    }
+    out
+}
+
+fn push_low(mut ts: Vec<TensorSpec>, name: str, dim: u64, hc: u64, low: u64, writes: bool, mut rng: llama.blood.mt19937.Random) {
+    let wide = dim * hc
+    ts.push(TensorSpec { name: "${name}_norm.weight", dims: [dim, hc], data: Vec.filled(wide, 1.0f32) })
+    if writes {
+        ts.push(TensorSpec { name: "${name}_down_inject.weight", dims: [wide, low + hc], data: det_vec(wide * (low + hc), mut rng, 0.15) })
+    } else {
+        ts.push(TensorSpec { name: "${name}_down.weight", dims: [wide, low], data: det_vec(wide * low, mut rng, 0.15) })
+    }
+    ts.push(TensorSpec { name: "${name}_up.weight", dims: [low, wide], data: det_vec(low * wide, mut rng, 0.15) })
+}
+
+fn write_gguf(tensors: [TensorSpec], kv_count: u64, kvs: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(tensors.len())
+    b.push_u64_le(kv_count)
+    b.push_bytes(kvs)
+    let offset: u64 = 0
+    for t in tensors {
+        push_str(mut b, t.name)
+        b.push_u32_le(t.dims.len().to_u32())
+        for d in t.dims { b.push_u64_le(d) }
+        b.push_u32_le(0)
+        b.push_u64_le(offset)
+        let bytes = t.data.len() * 4
+        offset += (bytes + 31) / 32 * 32
+    }
+    while b.len() % 32 != 0 { b.push_byte(0) }
+    for t in tensors {
+        for v in t.data { b.push_u32_le(v.to_bits()) }
+        while b.len() % 32 != 0 { b.push_byte(0) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn vocab_tokens(vocab: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(vocab)
+    for i in 0..vocab { out.push("t$i") }
+    out
+}
+
+fn make_qwen4exp_gguf(dim: u64, vocab: u64, hc: u64, low: u64) -> Vec<u8> {
+    let (layers, heads, kv_heads, head_dim) = (2u64, 4u64, 2u64, 8u64)
+    let (n_exp, n_used, exp_ff, shexp_ff) = (4u64, 2u64, 16u64, 16u64)
+    let (s_kernel, s_state, s_groups, s_values) = (2u64, 8u64, 2u64, 16u64)
+    let s_heads = s_values / s_state
+    let s_wide = s_state * s_groups * 2 + s_values
+    let rng = llama.blood.mt19937.Random.new(20270104)
+
+    let ts: Vec<TensorSpec> = []
+    ts.push(TensorSpec { name: "token_embd.weight", dims: [dim, vocab], data: det_vec(dim * vocab, mut rng, 0.3) })
+    ts.push(TensorSpec { name: "output.weight", dims: [dim, vocab], data: det_vec(dim * vocab, mut rng, 0.3) })
+    push_low(mut ts, "output_hc", dim, hc, low, false, mut rng)
+
+    for l in 0..layers {
+        let p = "blk.$l."
+        push_low(mut ts, "${p}hc_attn", dim, hc, low, true, mut rng)
+        push_low(mut ts, "${p}hc_ffn", dim, hc, low, true, mut rng)
+        if l == 0 {
+            // Delta-net layer.
+            ts.push(TensorSpec { name: "${p}attn_qkv.weight", dims: [dim, s_wide], data: det_vec(dim * s_wide, mut rng, 0.15) })
+            ts.push(TensorSpec { name: "${p}attn_gate.weight", dims: [dim, s_values], data: det_vec(dim * s_values, mut rng, 0.15) })
+            ts.push(TensorSpec { name: "${p}ssm_beta.weight", dims: [dim, s_heads], data: det_vec(dim * s_heads, mut rng, 0.15) })
+            ts.push(TensorSpec { name: "${p}ssm_alpha.weight", dims: [dim, s_heads], data: det_vec(dim * s_heads, mut rng, 0.15) })
+            ts.push(TensorSpec { name: "${p}ssm_conv1d.weight", dims: [s_kernel, s_wide], data: det_vec(s_kernel * s_wide, mut rng, 0.2) })
+            ts.push(TensorSpec { name: "${p}ssm_dt.bias", dims: [s_heads], data: Vec.filled(s_heads, -1.0f32) })
+            ts.push(TensorSpec { name: "${p}ssm_a", dims: [s_heads], data: Vec.filled(s_heads, -0.5f32) })
+            ts.push(TensorSpec { name: "${p}ssm_norm.weight", dims: [s_state], data: Vec.filled(s_state, 1.0f32) })
+            ts.push(TensorSpec { name: "${p}ssm_out.weight", dims: [s_values, dim], data: det_vec(s_values * dim, mut rng, 0.15) })
+        } else {
+            // Full attention layer.
+            ts.push(TensorSpec { name: "${p}attn_q.weight", dims: [dim, heads * head_dim * 2], data: det_vec(dim * heads * head_dim * 2, mut rng, 0.15) })
+            ts.push(TensorSpec { name: "${p}attn_k.weight", dims: [dim, kv_heads * head_dim], data: det_vec(dim * kv_heads * head_dim, mut rng, 0.15) })
+            ts.push(TensorSpec { name: "${p}attn_v.weight", dims: [dim, kv_heads * head_dim], data: det_vec(dim * kv_heads * head_dim, mut rng, 0.15) })
+            ts.push(TensorSpec { name: "${p}attn_output.weight", dims: [heads * head_dim, dim], data: det_vec(heads * head_dim * dim, mut rng, 0.15) })
+            ts.push(TensorSpec { name: "${p}attn_q_norm.weight", dims: [head_dim], data: Vec.filled(head_dim, 1.0f32) })
+            ts.push(TensorSpec { name: "${p}attn_k_norm.weight", dims: [head_dim], data: Vec.filled(head_dim, 1.0f32) })
+        }
+        // MoE + shared expert.
+        ts.push(TensorSpec { name: "${p}ffn_gate_inp.weight", dims: [dim, n_exp], data: det_vec(dim * n_exp, mut rng, 0.2) })
+        ts.push(TensorSpec { name: "${p}ffn_gate_up_exps.weight", dims: [dim, exp_ff * 2, n_exp], data: det_vec(dim * exp_ff * 2 * n_exp, mut rng, 0.1) })
+        ts.push(TensorSpec { name: "${p}ffn_down_exps.weight", dims: [exp_ff, dim, n_exp], data: det_vec(exp_ff * dim * n_exp, mut rng, 0.1) })
+        ts.push(TensorSpec { name: "${p}ffn_gate_inp_shexp.weight", dims: [dim], data: det_vec(dim, mut rng, 0.2) })
+        ts.push(TensorSpec { name: "${p}ffn_gate_shexp.weight", dims: [dim, shexp_ff], data: det_vec(dim * shexp_ff, mut rng, 0.1) })
+        ts.push(TensorSpec { name: "${p}ffn_up_shexp.weight", dims: [dim, shexp_ff], data: det_vec(dim * shexp_ff, mut rng, 0.1) })
+        ts.push(TensorSpec { name: "${p}ffn_down_shexp.weight", dims: [shexp_ff, dim], data: det_vec(shexp_ff * dim, mut rng, 0.1) })
+    }
+
+    let kvs = std.bytes.Bytes.new()
+    kv_str(mut kvs, "general.architecture", "qwen4exp")
+    kv_u32(mut kvs, "qwen4exp.block_count", layers.to_u32())
+    kv_u32(mut kvs, "qwen4exp.context_length", 128)
+    kv_u32(mut kvs, "qwen4exp.embedding_length", dim.to_u32())
+    kv_u32(mut kvs, "qwen4exp.feed_forward_length", exp_ff.to_u32())
+    kv_u32(mut kvs, "qwen4exp.attention.head_count", heads.to_u32())
+    kv_u32(mut kvs, "qwen4exp.attention.head_count_kv", kv_heads.to_u32())
+    kv_u32(mut kvs, "qwen4exp.attention.key_length", head_dim.to_u32())
+    kv_f32(mut kvs, "qwen4exp.attention.layer_norm_rms_epsilon", 0.000001)
+    kv_f32(mut kvs, "qwen4exp.rope.freq_base", 10000.0)
+    kv_i32_array(mut kvs, "qwen4exp.rope.dimension_sections", [2, 1, 1, 0])
+    kv_u32(mut kvs, "qwen4exp.full_attention_interval", 2)
+    kv_u32(mut kvs, "qwen4exp.expert_count", n_exp.to_u32())
+    kv_u32(mut kvs, "qwen4exp.expert_used_count", n_used.to_u32())
+    kv_u32(mut kvs, "qwen4exp.expert_feed_forward_length", exp_ff.to_u32())
+    kv_u32(mut kvs, "qwen4exp.expert_shared_feed_forward_length", shexp_ff.to_u32())
+    kv_u32(mut kvs, "qwen4exp.ssm.conv_kernel", s_kernel.to_u32())
+    kv_u32(mut kvs, "qwen4exp.ssm.state_size", s_state.to_u32())
+    kv_u32(mut kvs, "qwen4exp.ssm.group_count", s_groups.to_u32())
+    kv_u32(mut kvs, "qwen4exp.ssm.inner_size", s_values.to_u32())
+    kv_u32(mut kvs, "qwen4exp.ssm.time_step_rank", s_heads.to_u32())
+    kv_u32(mut kvs, "qwen4exp.hyper_connection.count", hc.to_u32())
+    kv_u32(mut kvs, "qwen4exp.hyper_connection.low_rank", low.to_u32())
+    kv_u32(mut kvs, "qwen4exp.attention.indexer.head_count", 2)
+    kv_u32(mut kvs, "qwen4exp.attention.indexer.key_length", 8)
+    kv_u32(mut kvs, "qwen4exp.attention.indexer.top_k", 4)
+    kv_str_array(mut kvs, "tokenizer.ggml.tokens", vocab_tokens(vocab))
+    write_gguf(ts, 27, std.bytes.Bytes.into_vec(move kvs))
+}
+
+fn make_dflash2_gguf(dim: u64, vocab: u64, reads: [i32]) -> Vec<u8> {
+    let (layers, heads, kv_heads, head_dim, hidden) = (1u64, 4u64, 2u64, 8u64, 48u64)
+    let (block, taps, group, top, rank) = (4u64, 2u64, 8u64, 4u64, 8u64)
+    let rng = llama.blood.mt19937.Random.new(20270105)
+    let ts: Vec<TensorSpec> = []
+    ts.push(TensorSpec { name: "token_embd.weight", dims: [dim, vocab], data: det_vec(dim * vocab, mut rng, 0.2) })
+    ts.push(TensorSpec { name: "output.weight", dims: [dim, vocab], data: det_vec(dim * vocab, mut rng, 0.2) })
+    ts.push(TensorSpec { name: "output_norm.weight", dims: [dim], data: Vec.filled(dim, 1.0f32) })
+    ts.push(TensorSpec { name: "fc.weight", dims: [reads.len() * dim, dim], data: det_vec(reads.len() * dim * dim, mut rng, 0.15) })
+    ts.push(TensorSpec { name: "enc.output_norm.weight", dims: [dim], data: Vec.filled(dim, 1.0f32) })
+    let p = "blk.0."
+    ts.push(TensorSpec { name: "${p}attn_norm.weight", dims: [dim], data: Vec.filled(dim, 1.0f32) })
+    ts.push(TensorSpec { name: "${p}attn_q.weight", dims: [dim, heads * head_dim], data: det_vec(dim * heads * head_dim, mut rng, 0.15) })
+    ts.push(TensorSpec { name: "${p}attn_k.weight", dims: [dim, kv_heads * head_dim], data: det_vec(dim * kv_heads * head_dim, mut rng, 0.15) })
+    ts.push(TensorSpec { name: "${p}attn_v.weight", dims: [dim, kv_heads * head_dim], data: det_vec(dim * kv_heads * head_dim, mut rng, 0.15) })
+    ts.push(TensorSpec { name: "${p}attn_output.weight", dims: [heads * head_dim, dim], data: det_vec(heads * head_dim * dim, mut rng, 0.15) })
+    ts.push(TensorSpec { name: "${p}attn_q_norm.weight", dims: [head_dim], data: Vec.filled(head_dim, 1.0f32) })
+    ts.push(TensorSpec { name: "${p}attn_k_norm.weight", dims: [head_dim], data: Vec.filled(head_dim, 1.0f32) })
+    ts.push(TensorSpec { name: "${p}ffn_norm.weight", dims: [dim], data: Vec.filled(dim, 1.0f32) })
+    ts.push(TensorSpec { name: "${p}ffn_gate.weight", dims: [dim, hidden], data: det_vec(dim * hidden, mut rng, 0.15) })
+    ts.push(TensorSpec { name: "${p}ffn_up.weight", dims: [dim, hidden], data: det_vec(dim * hidden, mut rng, 0.15) })
+    ts.push(TensorSpec { name: "${p}ffn_down.weight", dims: [hidden, dim], data: det_vec(hidden * dim, mut rng, 0.15) })
+    for part in ["attn", "ffn"] {
+        ts.push(TensorSpec { name: "${p}${part}_conv_base", dims: [dim, taps, 2], data: det_vec(dim * taps * 2, mut rng, 0.15) })
+        ts.push(TensorSpec { name: "${p}${part}_conv_proj.weight", dims: [dim, 2 * taps * (dim / group)], data: det_vec(dim * 2 * taps * (dim / group), mut rng, 0.15) })
+    }
+    ts.push(TensorSpec { name: "selector_predecessor.weight", dims: [rank, vocab], data: det_vec(rank * vocab, mut rng, 0.15) })
+    ts.push(TensorSpec { name: "selector_successor.weight", dims: [rank, vocab], data: det_vec(rank * vocab, mut rng, 0.15) })
+    ts.push(TensorSpec { name: "selector_hidden.weight", dims: [dim, rank], data: det_vec(dim * rank, mut rng, 0.15) })
+
+    let kvs = std.bytes.Bytes.new()
+    kv_str(mut kvs, "general.architecture", "dflash")
+    kv_u32(mut kvs, "dflash.block_count", layers.to_u32())
+    kv_u32(mut kvs, "dflash.context_length", 128)
+    kv_u32(mut kvs, "dflash.embedding_length", dim.to_u32())
+    kv_u32(mut kvs, "dflash.feed_forward_length", hidden.to_u32())
+    kv_u32(mut kvs, "dflash.attention.head_count", heads.to_u32())
+    kv_u32(mut kvs, "dflash.attention.head_count_kv", kv_heads.to_u32())
+    kv_u32(mut kvs, "dflash.attention.key_length", head_dim.to_u32())
+    kv_u32(mut kvs, "dflash.attention.value_length", head_dim.to_u32())
+    kv_f32(mut kvs, "dflash.attention.layer_norm_rms_epsilon", 0.000001)
+    kv_f32(mut kvs, "dflash.rope.freq_base", 10000.0)
+    kv_i32_array(mut kvs, "dflash.target_layers", reads)
+    kv_u32(mut kvs, "dflash.block_size", block.to_u32())
+    kv_u32(mut kvs, "dflash.conv_kernel_size", taps.to_u32())
+    kv_u32(mut kvs, "dflash.conv_group_size", group.to_u32())
+    kv_u32(mut kvs, "dflash.selector_top_k", top.to_u32())
+    kv_u32(mut kvs, "dflash.selector_rank", rank.to_u32())
+    kv_bool(mut kvs, "dflash.sample_from_anchor", false)
+    kv_u32(mut kvs, "tokenizer.ggml.mask_token_id", (vocab - 1).to_u32())
+    kv_str_array(mut kvs, "tokenizer.ggml.tokens", vocab_tokens(vocab))
+    write_gguf(ts, 20, std.bytes.Bytes.into_vec(move kvs))
+}
+
+fn argmax(x: [f32]) -> u32 {
+    let best: u64 = 0
+    for i in 1..x.len() {
+        if x[i] > x[best] { best = i }
+    }
+    best.to_u32()
+}
+
+test "qwen4exp supports both DFlash2 layer taps and full-stream final tap" {
+    provide { llama.blood.backend.SingleThread } {
+        let (dim, vocab, hc, low) = (32u64, 16u64, 2u64, 4u64)
+        let target_file = make_qwen4exp_gguf(dim, vocab, hc, low)
+        let target = llama.blood.model.Model.load(target_file, llama.blood.loader.open(target_file)?)?
+        let prompt: [u32; 3] = [1, 2, 3]
+
+        // DFlash2 taps layers [0, 1] -> single-stream mixed width `dim`.
+        let s_layers = llama.blood.model.Session.new(target.config, 64)
+        s_layers.tap([0, 1])
+        target.feed(target_file, mut s_layers, prompt)?
+        assert s_layers.taken.len() == prompt.len() * 2 * dim
+        let any_nonzero = false
+        for v in s_layers.taken {
+            assert std.f32.is_finite(v)
+            if v != 0.0 { any_nonzero = true }
+        }
+        assert any_nonzero
+
+        // `draft-mtp` scout taps only `[c.layers]` -> full multi-stream width `dim * hc`.
+        let s_streams = llama.blood.model.Session.new(target.config, 64)
+        s_streams.tap([target.config.layers])
+        target.feed(target_file, mut s_streams, prompt)?
+        assert s_streams.taken.len() == prompt.len() * dim * hc
+    }
+}
+
+test "DFlash2 greedy generation on qwen4exp is bit-identical to plain decoding" {
+    provide { llama.blood.backend.SingleThread } {
+        let (dim, vocab, hc, low) = (32u64, 16u64, 2u64, 4u64)
+        let target_file = make_qwen4exp_gguf(dim, vocab, hc, low)
+        let draft_file = make_dflash2_gguf(dim, vocab, [0, 1])
+        let target = llama.blood.model.Model.load(target_file, llama.blood.loader.open(target_file)?)?
+
+        // Draft.load accepts qwen4exp directly.
+        let _ = llama.blood.model.Draft.load(draft_file, llama.blood.loader.open_draft(draft_file)?, target, target_file)?
+
+        let prompt: [u32; 4] = [1, 3, 2, 4]
+        let s_plain = llama.blood.model.Session.new(target.config, 64)
+        target.feed(target_file, mut s_plain, prompt[..3])?
+        target.forward(target_file, mut s_plain, prompt[3])?
+
+        let s_spec = llama.blood.model.Session.new(target.config, 64)
+        let ahead = llama.blood.ahead.Ahead.with_model(draft_file, target, target_file, 64, 3)?
+        ahead.start(mut s_spec)
+        ahead.feed(target, target_file, draft_file, mut s_spec, prompt[..3])?
+        ahead.forward(target, target_file, draft_file, mut s_spec, prompt[3], 15)?
+
+        for step in 0..16u64 {
+            assert s_spec.logits.len() == s_plain.logits.len()
+            for i in 0..s_plain.logits.len() {
+                assert s_spec.logits[i].to_bits() == s_plain.logits[i].to_bits()
+            }
+            let next = argmax(s_plain.logits)
+            if step == 15 { break }
+            target.forward(target_file, mut s_plain, next)?
+            ahead.forward(target, target_file, draft_file, mut s_spec, next, 14 - step)?
+        }
+        assert ahead.tried > 0
+    }
+}

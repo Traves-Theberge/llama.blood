@@ -169,3 +169,55 @@ fn Picture.stretched(p: Picture, longest: u64) -> (u64, u64) {
 fn whole(size: u64, side: u64) -> u64 {
     std.num.max(std.f32.round(size.to_f32() / side.to_f32()).to_u64() * side, side)
 }
+
+fn round_by_factor(x: f64, factor: u64) -> u64 {
+    let f = factor.to_f64()
+    let r = std.f64.round_ties_even(x / f)
+    if r < 1.0 { return factor }
+    r.to_u64() * factor
+}
+
+fn floor_by_factor(x: f64, factor: u64) -> u64 {
+    let f = factor.to_f64()
+    let r = std.f64.floor(x / f)
+    if r < 1.0 { return factor }
+    r.to_u64() * factor
+}
+
+fn ceil_by_factor(x: f64, factor: u64) -> u64 {
+    let f = factor.to_f64()
+    let r = std.f64.ceil(x / f)
+    if r < 1.0 { return factor }
+    r.to_u64() * factor
+}
+
+/// Preserves aspect ratio while aligning dimensions to `factor = patch_size * merge_size`
+/// and clamping total pixels to `[min_tokens * factor^2, max_tokens * factor^2]`.
+/// Matches `llama.cpp`'s `calc_size_preserved_ratio` with banker's rounding.
+pub fn smart_resize(w: u64, h: u64, patch_size: u64, merge_size: u64, min_tokens: u64, max_tokens: u64) -> (u64, u64) fails { ImageError } {
+    if w == 0 || h == 0 || patch_size == 0 || merge_size == 0 { fail damaged("invalid smart_resize dimensions") }
+    let factor = patch_size.checked_mul(merge_size) catch { _ => fail .TooLarge }
+    let factor_sq = factor.checked_mul(factor) catch { _ => fail .TooLarge }
+    let min_pixels = min_tokens.checked_mul(factor_sq) catch { _ => fail .TooLarge }
+    let max_pixels = max_tokens.checked_mul(factor_sq) catch { _ => fail .TooLarge }
+    if max_pixels > 0 && min_pixels > max_pixels { fail damaged("min_tokens exceeds max_tokens") }
+
+    let w_bar = std.num.max(round_by_factor(w.to_f64(), factor), factor)
+    let h_bar = std.num.max(round_by_factor(h.to_f64(), factor), factor)
+    let area_bar = w_bar.checked_mul(h_bar) catch { _ => fail .TooLarge }
+    let area_in = w.to_f64() * h.to_f64()
+    if max_pixels > 0 && area_bar > max_pixels {
+        let beta = std.f64.pow(area_in / max_pixels.to_f64(), 0.5)
+        w_bar = std.num.max(floor_by_factor(w.to_f64() / beta, factor), factor)
+        h_bar = std.num.max(floor_by_factor(h.to_f64() / beta, factor), factor)
+    } else if min_pixels > 0 && area_bar < min_pixels {
+        let beta = std.f64.pow(min_pixels.to_f64() / area_in, 0.5)
+        w_bar = std.num.max(ceil_by_factor(w.to_f64() * beta, factor), factor)
+        h_bar = std.num.max(ceil_by_factor(h.to_f64() * beta, factor), factor)
+    }
+    if w_bar > MOST_SIDE || h_bar > MOST_SIDE { fail .TooLarge }
+    let pixels = w_bar.checked_mul(h_bar) catch { _ => fail .TooLarge }
+    let bytes = pixels.checked_mul(3) catch { _ => fail .TooLarge }
+    if bytes > MOST_BYTES { fail .TooLarge }
+    (w_bar, h_bar)
+}

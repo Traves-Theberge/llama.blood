@@ -1,0 +1,72 @@
+/// Tests for the pure-Blood Hugging Face `tokenizer.json` BPE encoder.
+namespace llama.blood.hf_tests
+
+const MINI_TOKENIZER: str = """
+{
+  "version": "1.0",
+  "added_tokens": [
+    { "id": 10, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+    { "id": 11, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true }
+  ],
+  "normalizer": { "type": "NFC" },
+  "pre_tokenizer": {
+    "type": "ByteLevel",
+    "add_prefix_space": false,
+    "trim_offsets": false,
+    "use_regex": true
+  },
+  "decoder": { "type": "ByteLevel" },
+  "model": {
+    "type": "BPE",
+    "byte_fallback": false,
+    "vocab": {
+      "a": 0,
+      "b": 1,
+      "c": 2,
+      "Ġ": 3,
+      "ab": 4,
+      "abc": 5
+    },
+    "merges": [
+      "a b",
+      "ab c"
+    ]
+  }
+}
+"""
+
+test "hf_tokenizer mini bpe and added tokens" {
+    let tok = llama.blood.hf.HfTokenizer.from_json_str(MINI_TOKENIZER)?
+    assert tok.vocab_size() == 6
+    assert tok.added_count() == 2
+    assert tok.token_id("<|im_start|>") == .Some(10)
+    assert tok.token_id("<|im_end|>") == .Some(11)
+    assert tok.token_id("abc") == .Some(5)
+    assert tok.token_id("missing") == .None
+    let ids = tok.encode("<|im_start|>abc ab a<|im_end|>")
+    let expected: Vec<u32> = [10, 5, 3, 4, 3, 0, 11]
+    assert ids == expected
+}
+
+test "hf_tokenizer qwen3vl exact krea2 template tokens" {
+    provide { std.sys.Host } {
+        let path = "../qwen3vl_tokenizer.json"
+        if !std.sys.Fs.exists(path)? { return }
+        let json = std.sys.Fs.read_text(path)?
+        let tok = llama.blood.hf.HfTokenizer.from_json_str(json)?
+        assert tok.token_id("<|endoftext|>") == .Some(151643)
+        assert tok.token_id("<|im_start|>") == .Some(151644)
+        assert tok.token_id("<|im_end|>") == .Some(151645)
+
+        let prefix = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n"
+        let prefix_ids = tok.encode(prefix)
+        assert prefix_ids.len() == 34
+        assert prefix_ids[0] == 151644
+        assert prefix_ids[33] == 198
+
+        let suffix = "<|im_end|>\n<|im_start|>assistant\n"
+        let suffix_ids = tok.encode(suffix)
+        let expected_suffix: Vec<u32> = [151645, 198, 151644, 77091, 198]
+        assert suffix_ids == expected_suffix
+    }
+}

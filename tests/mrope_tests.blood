@@ -1,0 +1,211 @@
+/// 2-D/4-D M-RoPE axis mapping, rotation math, and image-grid cursor advancing.
+namespace llama.blood.mrope_tests
+
+struct GgufTensor {
+    name: str,
+    dims: Vec<u64>,
+    data: Vec<f32>,
+}
+
+fn push_gguf_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+fn kv_str(mut b: std.bytes.Bytes, k: str, v: str) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(8)
+    push_gguf_str(mut b, v)
+}
+
+fn kv_u32(mut b: std.bytes.Bytes, k: str, v: u32) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(4)
+    b.push_u32_le(v)
+}
+
+fn kv_f32(mut b: std.bytes.Bytes, k: str, v: f32) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(6)
+    b.push_u32_le(v.to_bits())
+}
+
+fn kv_i32_array(mut b: std.bytes.Bytes, k: str, vals: [i32]) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(9)
+    b.push_u32_le(5)
+    b.push_u64_le(vals.len())
+    for v in vals { b.push_u32_le(v.to_u32()) }
+}
+
+fn det_vec(n: u64, mut rng: llama.blood.mt19937.Random, scale: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let u = (rng.next() % 2001).to_f32() / 1000.0f32 - 1.0f32
+        out.push(u * scale)
+    }
+    out
+}
+
+fn make_qwen3vl_gguf(layers: u64, dim: u64, hidden: u64, heads: u64, kv_heads: u64, head_dim: u64, vocab: u64, sections: [i32]) -> Vec<u8> {
+    let rng = llama.blood.mt19937.Random.new(20270102)
+    let tensors: Vec<GgufTensor> = []
+    tensors.push(GgufTensor { name: "token_embd.weight", dims: [dim, vocab], data: det_vec(dim * vocab, mut rng, 0.5) })
+    for l in 0..layers {
+        let p = "blk.$l."
+        tensors.push(GgufTensor { name: "${p}attn_norm.weight", dims: [dim], data: Vec.filled(dim, 1.0f32) })
+        tensors.push(GgufTensor { name: "${p}attn_q.weight", dims: [dim, heads * head_dim], data: det_vec(dim * heads * head_dim, mut rng, 0.2) })
+        tensors.push(GgufTensor { name: "${p}attn_k.weight", dims: [dim, kv_heads * head_dim], data: det_vec(dim * kv_heads * head_dim, mut rng, 0.2) })
+        tensors.push(GgufTensor { name: "${p}attn_v.weight", dims: [dim, kv_heads * head_dim], data: det_vec(dim * kv_heads * head_dim, mut rng, 0.2) })
+        tensors.push(GgufTensor { name: "${p}attn_output.weight", dims: [heads * head_dim, dim], data: det_vec(heads * head_dim * dim, mut rng, 0.2) })
+        tensors.push(GgufTensor { name: "${p}attn_q_norm.weight", dims: [head_dim], data: Vec.filled(head_dim, 1.0f32) })
+        tensors.push(GgufTensor { name: "${p}attn_k_norm.weight", dims: [head_dim], data: Vec.filled(head_dim, 1.0f32) })
+        tensors.push(GgufTensor { name: "${p}ffn_norm.weight", dims: [dim], data: Vec.filled(dim, 1.0f32) })
+        tensors.push(GgufTensor { name: "${p}ffn_gate.weight", dims: [dim, hidden], data: det_vec(dim * hidden, mut rng, 0.2) })
+        tensors.push(GgufTensor { name: "${p}ffn_up.weight", dims: [dim, hidden], data: det_vec(dim * hidden, mut rng, 0.2) })
+        tensors.push(GgufTensor { name: "${p}ffn_down.weight", dims: [hidden, dim], data: det_vec(hidden * dim, mut rng, 0.2) })
+    }
+    tensors.push(GgufTensor { name: "output_norm.weight", dims: [dim], data: Vec.filled(dim, 1.0f32) })
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(tensors.len())
+    b.push_u64_le(12)
+
+    kv_str(mut b, "general.architecture", "qwen3vl")
+    kv_u32(mut b, "qwen3vl.block_count", layers.to_u32())
+    kv_u32(mut b, "qwen3vl.context_length", 256)
+    kv_u32(mut b, "qwen3vl.embedding_length", dim.to_u32())
+    kv_u32(mut b, "qwen3vl.feed_forward_length", hidden.to_u32())
+    kv_u32(mut b, "qwen3vl.attention.head_count", heads.to_u32())
+    kv_u32(mut b, "qwen3vl.attention.head_count_kv", kv_heads.to_u32())
+    kv_u32(mut b, "qwen3vl.attention.key_length", head_dim.to_u32())
+    kv_f32(mut b, "qwen3vl.attention.layer_norm_rms_epsilon", 0.000001)
+    kv_f32(mut b, "qwen3vl.rope.freq_base", 10000.0)
+    kv_i32_array(mut b, "qwen3vl.rope.dimension_sections", sections)
+    kv_u32(mut b, "qwen3vl.n_deepstack_layers", 0)
+
+    let offset: u64 = 0
+    for t in tensors {
+        push_gguf_str(mut b, t.name)
+        b.push_u32_le(t.dims.len().to_u32())
+        for d in t.dims { b.push_u64_le(d) }
+        b.push_u32_le(0)
+        b.push_u64_le(offset)
+        let bytes = t.data.len() * 4
+        offset += (bytes + 31) / 32 * 32
+    }
+    while b.len() % 32 != 0 { b.push_byte(0) }
+    for t in tensors {
+        for v in t.data { b.push_u32_le(v.to_bits()) }
+        while b.len() % 32 != 0 { b.push_byte(0) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn near(a: f32, b: f64) -> bool { std.f64.abs(a.to_f64() - b) < 1e-5 }
+
+test "mrope_axis matches interleaved and contiguous layouts" {
+    // Interleaved [24, 20, 20, 0]: first 60 pairs cycle t,y,x; pairs 60..64 fall back to t (since 24 > 20).
+    let s1: [u64; 4] = [24, 20, 20, 0]
+    assert llama.blood.backend.mrope_axis(0, s1, true) == 0
+    assert llama.blood.backend.mrope_axis(1, s1, true) == 1
+    assert llama.blood.backend.mrope_axis(2, s1, true) == 2
+    assert llama.blood.backend.mrope_axis(3, s1, true) == 0
+    assert llama.blood.backend.mrope_axis(59, s1, true) == 2
+    assert llama.blood.backend.mrope_axis(60, s1, true) == 0
+    assert llama.blood.backend.mrope_axis(61, s1, true) == 3
+
+    // Interleaved [11, 11, 10, 0]: total is 32, so pair 32 wraps to sector 0 (axis 0).
+    let s2: [u64; 4] = [11, 11, 10, 0]
+    assert llama.blood.backend.mrope_axis(29, s2, true) == 2
+    assert llama.blood.backend.mrope_axis(30, s2, true) == 0
+    assert llama.blood.backend.mrope_axis(31, s2, true) == 1
+    assert llama.blood.backend.mrope_axis(32, s2, true) == 0
+
+    // Contiguous [16, 24, 24, 0]: [0..16)->0, [16..40)->1, [40..64)->2.
+    let s3: [u64; 4] = [16, 24, 24, 0]
+    assert llama.blood.backend.mrope_axis(0, s3, false) == 0
+    assert llama.blood.backend.mrope_axis(15, s3, false) == 0
+    assert llama.blood.backend.mrope_axis(16, s3, false) == 1
+    assert llama.blood.backend.mrope_axis(39, s3, false) == 1
+    assert llama.blood.backend.mrope_axis(40, s3, false) == 2
+    assert llama.blood.backend.mrope_axis(63, s3, false) == 2
+}
+
+test "rotate_mrope matches 1D rotate for uniform positions and analytical axes otherwise" {
+    let rope_woven = llama.blood.backend.Rope {
+        dims: 8, first: 0, base: 10000.0, scale: 1.0, magnitude: 1.0, split: true, factors: [], yarn: .None,
+        sections: [2, 1, 1, 0], woven: true,
+    }
+    let a: [f32; 8] = [1.0, 2.0, -0.5, 0.25, 0.3, -1.2, 0.7, 0.1]
+    let b = a
+    llama.blood.backend.rotate(mut a, 7, 8, rope_woven)
+    llama.blood.backend.rotate_mrope(mut b, [7, 7, 7, 0], 8, rope_woven)
+    for i in 0..8u64 { assert a[i].to_bits() == b[i].to_bits() }
+
+    // Non-uniform [t=2, y=5, x=9, z=0], woven sections [2, 1, 1, 0]:
+    // pair 0 -> t=2, pair 1 -> y=5, pair 2 -> x=9, pair 3 -> t=2.
+    let c: [f32; 8] = [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    llama.blood.backend.rotate_mrope(mut c, [2, 5, 9, 0], 8, rope_woven)
+    let freqs: [f64; 4] = [1.0, 0.1, 0.01, 0.001]
+    let axes: [f64; 4] = [2.0, 5.0, 9.0, 2.0]
+    for p in 0..4u64 {
+        let ang = axes[p] * freqs[p]
+        assert near(c[p], std.f64.cos(ang))
+        assert near(c[p + 4], std.f64.sin(ang))
+    }
+
+    // Contiguous sections [2, 1, 1, 0]: pair 0->t=2, pair 1->t=2, pair 2->y=5, pair 3->x=9.
+    let rope_contig = llama.blood.backend.Rope { woven: false, ..rope_woven }
+    let d: [f32; 8] = [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    llama.blood.backend.rotate_mrope(mut d, [2, 5, 9, 0], 8, rope_contig)
+    let axes_c: [f64; 4] = [2.0, 2.0, 5.0, 9.0]
+    for p in 0..4u64 {
+        let ang = axes_c[p] * freqs[p]
+        assert near(d[p], std.f64.cos(ang))
+        assert near(d[p + 4], std.f64.sin(ang))
+    }
+}
+
+test "Model.feed_image_vectors advances mrope_position by max(nx, ny) and differs from 1D" {
+    provide { llama.blood.backend.SingleThread } {
+        let file = make_qwen3vl_gguf(2, 16, 32, 2, 1, 8, 32, [2, 1, 1, 0])
+        let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
+        assert model.config.rope.has_mrope()
+        assert model.config.rope.woven
+
+        let rng = llama.blood.mt19937.Random.new(99)
+        let (nx, ny) = (3u64, 2u64)
+        let img = det_vec(nx * ny * model.config.dim, mut rng, 0.4)
+
+        let s_mrope = llama.blood.model.Session.new(model.config, 64)
+        model.forward(file, mut s_mrope, 1)?
+        assert s_mrope.mrope_position() == 1
+        model.feed_image_vectors(file, mut s_mrope, img, nx, ny)?
+        // 3x2 grid consumes 6 KV cells, but text M-RoPE cursor advances by max(3, 2) = 3 (1 -> 4).
+        assert s_mrope.pos == 7
+        assert s_mrope.mrope_position() == 4
+        model.forward(file, mut s_mrope, 2)?
+        assert s_mrope.pos == 8
+        assert s_mrope.mrope_position() == 5
+
+        let s_1d = llama.blood.model.Session.new(model.config, 64)
+        model.forward(file, mut s_1d, 1)?
+        model.feed_vectors(file, mut s_1d, img)?
+        assert s_1d.pos == 7
+        assert s_1d.mrope_position() == 7
+        model.forward(file, mut s_1d, 2)?
+
+        let differs = false
+        for i in 0..model.config.vocab {
+            if s_mrope.logits[i].to_bits() != s_1d.logits[i].to_bits() { differs = true }
+        }
+        assert differs
+
+        // Truncating past an image resets the session cleanly because mrope_pos != pos.
+        s_mrope.truncate(3)
+        assert s_mrope.pos == 0 && s_mrope.mrope_position() == 0
+    }
+}

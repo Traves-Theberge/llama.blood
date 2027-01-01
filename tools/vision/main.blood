@@ -83,12 +83,12 @@ fn write_tile(mut out: Vec<u8>, encoder: llama.blood.vision.Encoder, file: [u8],
 fn write_numbers(mut out: Vec<u8>, numbers: [f32]) { for v in numbers { out.push_u32_le(v.to_bits()) } }
 
 /// Each piece of a prompt on its own line, like ref_vision's chunks.txt.
-fn write_prompt(mut out: Vec<u8>, sense: llama.blood.vision.Sense, p: llama.blood.vision.Prompt) {
+fn write_prompt(mut out: Vec<u8>, _sense: llama.blood.vision.Sense, p: llama.blood.vision.Prompt) {
     let start: u64 = 0
     for m in p.media {
         write_tokens(mut out, p.tokens[start..m.at])
-        out.push_str("image ${sense.vectors()}\n")
-        start = m.at + sense.vectors()
+        out.push_str("image ${m.count}\n")
+        start = m.at + m.count
     }
     write_tokens(mut out, p.tokens[start..])
 }

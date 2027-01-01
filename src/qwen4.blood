@@ -275,20 +275,28 @@ fn Group.ask_means(
     let keys = zeros(n * x.size)
     multiply(mut keys, mut g.scratch, w.k, g.normed, n)
     for i in 0..n {
-        llama.blood.backend.rotate(mut asked.queries.slice_mut(i * all, (i + 1) * all), (start + g.first + i).to_i64(), x.size, own)
+        if !g.pos4.is_empty() {
+            llama.blood.backend.rotate_mrope(mut asked.queries.slice_mut(i * all, (i + 1) * all), g.pos4[i], x.size, own)
+        } else {
+            llama.blood.backend.rotate(mut asked.queries.slice_mut(i * all, (i + 1) * all), (start + g.first + i).to_i64(), x.size, own)
+        }
         for d in 0..x.size { asked.keys[i * x.row() + d] = keys[i * x.size + d] }
     }
     g.asked = asked
 }
 
 /// Makes the key of a block from its tokens' if `cell` ends one. `pos` is the position of the token there.
-fn Index.mean_block(x: Index, mut keys: Vec<f32>, cell: u64, pos: u64, file: [u8], norm: Norm, c: Config, rope: llama.blood.backend.Rope) {
+fn Index.mean_block(x: Index, mut keys: Vec<f32>, cell: u64, pos: u64, pos4: Option<[i64; 4]>, file: [u8], norm: Norm, c: Config, rope: llama.blood.backend.Rope) {
     if (cell + 1) % x.pool != 0 { return }
     let (row, from) = (x.row(), (cell + 1 - x.pool) * x.row())
     let mean = keys[from..from + x.size].to_vec()
     for t in 1..x.pool { for d in 0..x.size { mean[d] += keys[from + t * row + d] } }
     scale(mut mean, 1.0f32 / x.pool.to_f32())
     normalize_all(mut mean, file, .Some(norm), c, x.size)
-    llama.blood.backend.rotate(mut mean, (pos + 1 - x.pool).to_i64(), x.size, x.rope(rope))
+    if pos4 is .Some(p4) {
+        llama.blood.backend.rotate_mrope(mut mean, p4, x.size, x.rope(rope))
+    } else {
+        llama.blood.backend.rotate(mut mean, (pos + 1 - x.pool).to_i64(), x.size, x.rope(rope))
+    }
     for d in 0..x.size { keys[cell * row + x.size + d] = mean[d] }
 }

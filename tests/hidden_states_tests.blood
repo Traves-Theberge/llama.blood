@@ -1,0 +1,210 @@
+/// Multi-batch and key-padding-masked hidden-state extraction for text encoders (e.g. Krea 2's Qwen3-VL-4B).
+namespace llama.blood.hidden_states_tests
+
+struct GgufTensor {
+    name: str,
+    dims: Vec<u64>,
+    data: Vec<f32>,
+}
+
+fn push_gguf_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+fn kv_str(mut b: std.bytes.Bytes, k: str, v: str) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(8)
+    push_gguf_str(mut b, v)
+}
+
+fn kv_u32(mut b: std.bytes.Bytes, k: str, v: u32) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(4)
+    b.push_u32_le(v)
+}
+
+fn kv_f32(mut b: std.bytes.Bytes, k: str, v: f32) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(6)
+    b.push_u32_le(v.to_bits())
+}
+
+fn kv_i32_array(mut b: std.bytes.Bytes, k: str, vals: [i32]) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(9)
+    b.push_u32_le(5)
+    b.push_u64_le(vals.len())
+    for v in vals { b.push_u32_le(v.to_u32()) }
+}
+
+fn det_vec(n: u64, mut rng: llama.blood.mt19937.Random, scale: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let u = (rng.next() % 2001).to_f32() / 1000.0f32 - 1.0f32
+        out.push(u * scale)
+    }
+    out
+}
+
+fn ones_vec(n: u64) -> Vec<f32> { Vec.filled(n, 1.0f32) }
+
+/// Builds a tiny valid F32 `qwen3vl` GGUF v3 model in memory for deterministic unit tests.
+fn make_qwen3vl_gguf(layers: u64, dim: u64, hidden: u64, heads: u64, kv_heads: u64, head_dim: u64, vocab: u64) -> Vec<u8> {
+    let rng = llama.blood.mt19937.Random.new(20270101)
+    let tensors: Vec<GgufTensor> = []
+    tensors.push(GgufTensor { name: "token_embd.weight", dims: [dim, vocab], data: det_vec(dim * vocab, mut rng, 0.5) })
+    for l in 0..layers {
+        let p = "blk.$l."
+        tensors.push(GgufTensor { name: "${p}attn_norm.weight", dims: [dim], data: ones_vec(dim) })
+        tensors.push(GgufTensor { name: "${p}attn_q.weight", dims: [dim, heads * head_dim], data: det_vec(dim * heads * head_dim, mut rng, 0.2) })
+        tensors.push(GgufTensor { name: "${p}attn_k.weight", dims: [dim, kv_heads * head_dim], data: det_vec(dim * kv_heads * head_dim, mut rng, 0.2) })
+        tensors.push(GgufTensor { name: "${p}attn_v.weight", dims: [dim, kv_heads * head_dim], data: det_vec(dim * kv_heads * head_dim, mut rng, 0.2) })
+        tensors.push(GgufTensor { name: "${p}attn_output.weight", dims: [heads * head_dim, dim], data: det_vec(heads * head_dim * dim, mut rng, 0.2) })
+        tensors.push(GgufTensor { name: "${p}attn_q_norm.weight", dims: [head_dim], data: ones_vec(head_dim) })
+        tensors.push(GgufTensor { name: "${p}attn_k_norm.weight", dims: [head_dim], data: ones_vec(head_dim) })
+        tensors.push(GgufTensor { name: "${p}ffn_norm.weight", dims: [dim], data: ones_vec(dim) })
+        tensors.push(GgufTensor { name: "${p}ffn_gate.weight", dims: [dim, hidden], data: det_vec(dim * hidden, mut rng, 0.2) })
+        tensors.push(GgufTensor { name: "${p}ffn_up.weight", dims: [dim, hidden], data: det_vec(dim * hidden, mut rng, 0.2) })
+        tensors.push(GgufTensor { name: "${p}ffn_down.weight", dims: [hidden, dim], data: det_vec(hidden * dim, mut rng, 0.2) })
+    }
+    tensors.push(GgufTensor { name: "output_norm.weight", dims: [dim], data: ones_vec(dim) })
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(tensors.len())
+    b.push_u64_le(12)
+
+    kv_str(mut b, "general.architecture", "qwen3vl")
+    kv_u32(mut b, "qwen3vl.block_count", layers.to_u32())
+    kv_u32(mut b, "qwen3vl.context_length", 1024)
+    kv_u32(mut b, "qwen3vl.embedding_length", dim.to_u32())
+    kv_u32(mut b, "qwen3vl.feed_forward_length", hidden.to_u32())
+    kv_u32(mut b, "qwen3vl.attention.head_count", heads.to_u32())
+    kv_u32(mut b, "qwen3vl.attention.head_count_kv", kv_heads.to_u32())
+    kv_u32(mut b, "qwen3vl.attention.key_length", head_dim.to_u32())
+    kv_f32(mut b, "qwen3vl.attention.layer_norm_rms_epsilon", 0.000001)
+    kv_f32(mut b, "qwen3vl.rope.freq_base", 5000000.0)
+    kv_i32_array(mut b, "qwen3vl.rope.dimension_sections", [2, 1, 1, 0])
+    kv_u32(mut b, "qwen3vl.n_deepstack_layers", 0)
+
+    let offset: u64 = 0
+    for t in tensors {
+        push_gguf_str(mut b, t.name)
+        b.push_u32_le(t.dims.len().to_u32())
+        for d in t.dims { b.push_u64_le(d) }
+        b.push_u32_le(0)
+        b.push_u64_le(offset)
+        let bytes = t.data.len() * 4
+        offset += (bytes + 31) / 32 * 32
+    }
+    while b.len() % 32 != 0 { b.push_byte(0) }
+    for t in tensors {
+        for v in t.data { b.push_u32_le(v.to_bits()) }
+        while b.len() % 32 != 0 { b.push_byte(0) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "KREA2_QWEN3VL_LAYERS matches encoder.py select_layers" {
+    let want: [u64; 12] = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35]
+    assert llama.blood.model.KREA2_QWEN3VL_LAYERS.len() == 12
+    for i in 0..12u64 {
+        assert llama.blood.model.KREA2_QWEN3VL_LAYERS[i] == want[i]
+    }
+}
+
+test "extract_hidden_states preserves all tokens across multiple batches" {
+    provide { llama.blood.backend.SingleThread } {
+        let file = make_qwen3vl_gguf(4, 16, 32, 2, 1, 8, 32)
+        let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
+        let n = llama.blood.model.BATCH + 34
+        let tokens: Vec<u32> = Vec.with_capacity(n)
+        for i in 0..n { tokens.push((i % 31).to_u32()) }
+        let taps: [u64; 3] = [0, 2, 4]
+
+        let s_full = llama.blood.model.Session.new(model.config, 600)
+        let full = model.extract_hidden_states(file, mut s_full, tokens, [], taps)?
+        assert s_full.pos == n
+        assert full.len() == n * taps.len() * model.config.dim
+
+        // Compare first 32 tokens against a single-batch extraction with identical prefix.
+        let s_pref = llama.blood.model.Session.new(model.config, 64)
+        let pref = model.extract_hidden_states(file, mut s_pref, tokens[0..32], [], taps)?
+        for i in 0..pref.len() {
+            assert full[i].to_bits() == pref[i].to_bits()
+        }
+
+        // Verify late tokens (past BATCH=512) are finite and non-zero.
+        let last_off = (n - 1) * taps.len() * model.config.dim
+        let any_nonzero = false
+        for i in last_off..full.len() {
+            assert !full[i].is_nan()
+            if full[i] != 0.0 { any_nonzero = true }
+        }
+        assert any_nonzero
+    }
+}
+
+test "extract_hidden_states mask excludes padding tokens while preserving RoPE positions" {
+    provide { llama.blood.backend.SingleThread } {
+        let file = make_qwen3vl_gguf(4, 16, 32, 2, 1, 8, 32)
+        let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
+        let taps: [u64; 3] = [1, 2, 4]
+        let mask: [bool; 6] = [true, true, false, false, true, true]
+
+        let ids_a: [u32; 6] = [3, 5, 1, 2, 7, 9]
+        let ids_b: [u32; 6] = [3, 5, 29, 30, 7, 9]
+
+        let s_a = llama.blood.model.Session.new(model.config, 16)
+        let h_a = model.extract_hidden_states(file, mut s_a, ids_a, mask, taps)?
+        let s_b = llama.blood.model.Session.new(model.config, 16)
+        let h_b = model.extract_hidden_states(file, mut s_b, ids_b, mask, taps)?
+
+        let stride = taps.len() * model.config.dim
+        // Prefix (0..2) and suffix (4..6) must be bit-identical even though masked tokens 2..4 changed.
+        for tok in [0u64, 1, 4, 5] {
+            for k in 0..stride {
+                let idx = tok * stride + k
+                assert h_a[idx].to_bits() == h_b[idx].to_bits()
+            }
+        }
+        // Unmasked comparison must differ on suffix tokens because unmasked tokens 2..4 affect attention.
+        let s_u = llama.blood.model.Session.new(model.config, 16)
+        let h_u = model.extract_hidden_states(file, mut s_u, ids_a, [], taps)?
+        let diff_seen = false
+        for k in 0..stride {
+            let idx = 4 * stride + k
+            if h_a[idx].to_bits() != h_u[idx].to_bits() { diff_seen = true }
+        }
+        assert diff_seen
+    }
+}
+
+test "extract_hidden_states rejects bad mask lengths and out-of-range layers" {
+    provide { llama.blood.backend.SingleThread } {
+        let file = make_qwen3vl_gguf(4, 16, 32, 2, 1, 8, 32)
+        let model = llama.blood.model.Model.load(file, llama.blood.loader.open(file)?)?
+        let s = llama.blood.model.Session.new(model.config, 16)
+
+        let bad_mask = try {
+            let _ = model.extract_hidden_states(file, mut s, [1u32, 2, 3], [true, false], [1u64])?
+            false
+        } catch {
+            why => why == .BadShape,
+        }
+        assert bad_mask && s.pos == 0
+
+        let bad_layer = try {
+            let _ = model.extract_hidden_states(file, mut s, [1u32, 2], [], [5u64])?
+            false
+        } catch {
+            why => why == .BadShape,
+        }
+        assert bad_layer && s.pos == 0
+
+        assert model.extract_hidden_states(file, mut s, [], [], [0u64])?.is_empty()
+        assert model.extract_hidden_states(file, mut s, [1u32, 2], [], [])?.is_empty()
+    }
+}

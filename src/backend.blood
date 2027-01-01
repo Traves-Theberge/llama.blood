@@ -77,6 +77,10 @@ pub struct Rope {
     pub factors: Vec<f32>,
     /// YaRN: the pairs between which it changes from unscaled to scaled angles, and how much unscaled angles count before them.
     pub yarn: Option<(f32, f32, f32)>,
+    /// M-RoPE axis section counts `[t, y, x, z]`, all 0 when standard 1D RoPE is used.
+    pub sections: [u64; 4],
+    /// True for interleaved M-RoPE (`qwen3*`, `qwen4exp`); false for contiguous M-RoPE (`qwen2vl`).
+    pub woven: bool,
 }
 
 /// The keys and values that one head of a layer keeps, by cell.
@@ -289,6 +293,62 @@ pub fn rotate(mut x: [f32], pos: i64, head_dim: u64, rope: Rope) {
             x[i + far] = std.f32.fma(a, sin, b * cos)
         }
         angle *= step
+    }
+}
+
+/// True when the rope config declares non-zero M-RoPE sections.
+pub fn Rope.has_mrope(r: Rope) -> bool {
+    r.sections[0] + r.sections[1] + r.sections[2] + r.sections[3] > 0
+}
+
+/// Maps a frequency-pair index to its 4-D M-RoPE position axis (`0=t, 1=y, 2=x, 3=z`).
+/// Follows GGML `IMROPE` (interleaved, `woven = true`) and contiguous `MROPE` (`woven = false`).
+pub fn mrope_axis(pair: u64, sections: [u64; 4], woven: bool) -> u64 {
+    let total = sections[0] + sections[1] + sections[2] + sections[3]
+    if total == 0 { return 0 }
+    let sector = pair % total
+    if woven {
+        if sector % 3 == 0 && sector < 3 * sections[0] { 0 }
+        else if sector % 3 == 1 && sector < 3 * sections[1] { 1 }
+        else if sector % 3 == 2 && sector < 3 * sections[2] { 2 }
+        else { 3 }
+    } else {
+        if sector < sections[0] { 0 }
+        else if sector < sections[0] + sections[1] { 1 }
+        else if sector < sections[0] + sections[1] + sections[2] { 2 }
+        else { 3 }
+    }
+}
+
+/// Rotates every `head_dim`-long run of `x` using a 4-D M-RoPE position `[t, y, x, z]`.
+/// Falls back directly to 1D `rotate` for standard RoPE or uniform text positions so existing
+/// models stay bit-identical.
+pub fn rotate_mrope(mut x: [f32], pos: [i64; 4], head_dim: u64, rope: Rope) {
+    if !rope.has_mrope() || (pos[0] == pos[1] && pos[1] == pos[2] && pos[3] == 0) {
+        rotate(mut x, pos[0], head_dim, rope)
+        return
+    }
+    let step = llama.blood.mathf.pow(rope.base, -2.0f32 / rope.dims.to_f32())
+    let (near, far) = if rope.split { (1u64, rope.dims / 2) } else { (2u64, 1u64) }
+    let magnitude = rope.stretch()
+    let inv_freq: f32 = 1.0
+    for pair in 0..rope.dims / 2 {
+        let axis = mrope_axis(pair, rope.sections, rope.woven)
+        let p = pos[axis]
+        let angle = if axis == 3 && p == 0 { 0.0f32 } else { rope.turned(p.to_f32() * inv_freq, pair) }
+        let (sin, cos) = llama.blood.mathf.sin_cos(angle)
+        if magnitude != 1.0 {
+            sin *= magnitude
+            cos *= magnitude
+        }
+        for head in 0..x.len() / head_dim {
+            let i = head * head_dim + rope.first + pair * near
+            let a = x[i]
+            let b = x[i + far]
+            x[i] = std.f32.fma(a, cos, -(b * sin))
+            x[i + far] = std.f32.fma(a, sin, b * cos)
+        }
+        inv_freq *= step
     }
 }
 

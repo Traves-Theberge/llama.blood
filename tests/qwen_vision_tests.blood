@@ -1,0 +1,378 @@
+/// Pure-Blood Qwen-VL / Qwen4 vision encoder (`qwen3vl_merger` and `qwen2vl_merger`) tests.
+namespace llama.blood.qwen_vision_tests
+
+struct TensorSpec {
+    name: str,
+    dims: Vec<u64>,
+    kind: u32,
+    data: Vec<f32>,
+}
+
+fn push_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+fn kv_str(mut b: std.bytes.Bytes, k: str, v: str) {
+    push_str(mut b, k)
+    b.push_u32_le(8)
+    push_str(mut b, v)
+}
+
+fn kv_u32(mut b: std.bytes.Bytes, k: str, v: u32) {
+    push_str(mut b, k)
+    b.push_u32_le(4)
+    b.push_u32_le(v)
+}
+
+fn kv_f32(mut b: std.bytes.Bytes, k: str, v: f32) {
+    push_str(mut b, k)
+    b.push_u32_le(6)
+    b.push_u32_le(v.to_bits())
+}
+
+fn kv_bool(mut b: std.bytes.Bytes, k: str, v: bool) {
+    push_str(mut b, k)
+    b.push_u32_le(7)
+    b.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+fn kv_bool_array(mut b: std.bytes.Bytes, k: str, vals: [bool]) {
+    push_str(mut b, k)
+    b.push_u32_le(9)
+    b.push_u32_le(7)
+    b.push_u64_le(vals.len())
+    for v in vals { b.push_byte(if v { 1u8 } else { 0u8 }) }
+}
+
+fn kv_f32_array(mut b: std.bytes.Bytes, k: str, vals: [f32]) {
+    push_str(mut b, k)
+    b.push_u32_le(9)
+    b.push_u32_le(6)
+    b.push_u64_le(vals.len())
+    for v in vals { b.push_u32_le(v.to_bits()) }
+}
+
+fn kv_str_array(mut b: std.bytes.Bytes, k: str, vals: [str]) {
+    push_str(mut b, k)
+    b.push_u32_le(9)
+    b.push_u32_le(8)
+    b.push_u64_le(vals.len())
+    for v in vals { push_str(mut b, v) }
+}
+
+fn kv_i32_array(mut b: std.bytes.Bytes, k: str, vals: [i32]) {
+    push_str(mut b, k)
+    b.push_u32_le(9)
+    b.push_u32_le(5)
+    b.push_u64_le(vals.len())
+    for v in vals { b.push_u32_le(v.to_u32()) }
+}
+
+fn det_vec(n: u64, mut rng: llama.blood.mt19937.Random, scale: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let u = (rng.next() % 2001).to_f32() / 1000.0f32 - 1.0f32
+        out.push(u * scale)
+    }
+    out
+}
+
+fn f32_to_bf16_bits(v: f32) -> u16 {
+    let bits = v.to_bits()
+    let rounding = 0x7FFFu32 + ((bits >> 16) & 1u32)
+    ((bits + rounding) >> 16).to_u16()
+}
+
+fn round_bf16(v: f32) -> f32 { f32.from_bits(f32_to_bf16_bits(v).to_u32() << 16) }
+
+fn write_tensor_bytes(mut b: std.bytes.Bytes, t: TensorSpec) {
+    for v in t.data {
+        if t.kind == llama.blood.quant.BF16 {
+            b.push_u16_le(f32_to_bf16_bits(v))
+        } else {
+            b.push_u32_le(v.to_bits())
+        }
+    }
+    while b.len() % 32 != 0 { b.push_byte(0) }
+}
+
+fn tensor_byte_len(t: TensorSpec) -> u64 {
+    t.data.len() * (if t.kind == llama.blood.quant.BF16 { 2u64 } else { 4u64 })
+}
+
+fn make_mmproj_gguf(proj: str, w_kind: u32, fused_qkv: bool, deepstack: bool) -> Vec<u8> {
+    let (patch, merge, width, heads, n_ff, out_w, pos_side) = (2u64, 2u64, 8u64, 2u64, 12u64, 6u64, 2u64)
+    let is_qwen3 = proj == "qwen3vl_merger"
+    let rng = llama.blood.mt19937.Random.new(20270103)
+    let tensors: Vec<TensorSpec> = []
+
+    tensors.push(TensorSpec { name: "v.patch_embd.weight", dims: [patch, patch, 3, width], kind: w_kind, data: det_vec(patch * patch * 3 * width, mut rng, 0.25) })
+    if is_qwen3 {
+        tensors.push(TensorSpec { name: "v.patch_embd.weight.1", dims: [patch, patch, 3, width], kind: w_kind, data: det_vec(patch * patch * 3 * width, mut rng, 0.25) })
+        tensors.push(TensorSpec { name: "v.patch_embd.bias", dims: [width], kind: llama.blood.quant.F32, data: det_vec(width, mut rng, 0.1) })
+        tensors.push(TensorSpec { name: "v.position_embd.weight", dims: [width, pos_side * pos_side], kind: w_kind, data: det_vec(width * pos_side * pos_side, mut rng, 0.1) })
+    }
+
+    let p = "v.blk.0."
+    tensors.push(TensorSpec { name: "${p}ln1.weight", dims: [width], kind: llama.blood.quant.F32, data: Vec.filled(width, 1.0f32) })
+    if is_qwen3 { tensors.push(TensorSpec { name: "${p}ln1.bias", dims: [width], kind: llama.blood.quant.F32, data: det_vec(width, mut rng, 0.05) }) }
+    if fused_qkv {
+        tensors.push(TensorSpec { name: "${p}attn_qkv.weight", dims: [width, width * 3], kind: w_kind, data: det_vec(width * width * 3, mut rng, 0.2) })
+        if is_qwen3 { tensors.push(TensorSpec { name: "${p}attn_qkv.bias", dims: [width * 3], kind: llama.blood.quant.F32, data: det_vec(width * 3, mut rng, 0.05) }) }
+    } else {
+        tensors.push(TensorSpec { name: "${p}attn_q.weight", dims: [width, width], kind: w_kind, data: det_vec(width * width, mut rng, 0.2) })
+        tensors.push(TensorSpec { name: "${p}attn_k.weight", dims: [width, width], kind: w_kind, data: det_vec(width * width, mut rng, 0.2) })
+        tensors.push(TensorSpec { name: "${p}attn_v.weight", dims: [width, width], kind: w_kind, data: det_vec(width * width, mut rng, 0.2) })
+        if is_qwen3 {
+            tensors.push(TensorSpec { name: "${p}attn_q.bias", dims: [width], kind: llama.blood.quant.F32, data: det_vec(width, mut rng, 0.05) })
+            tensors.push(TensorSpec { name: "${p}attn_k.bias", dims: [width], kind: llama.blood.quant.F32, data: det_vec(width, mut rng, 0.05) })
+            tensors.push(TensorSpec { name: "${p}attn_v.bias", dims: [width], kind: llama.blood.quant.F32, data: det_vec(width, mut rng, 0.05) })
+        }
+    }
+    tensors.push(TensorSpec { name: "${p}attn_out.weight", dims: [width, width], kind: w_kind, data: det_vec(width * width, mut rng, 0.2) })
+    if is_qwen3 { tensors.push(TensorSpec { name: "${p}attn_out.bias", dims: [width], kind: llama.blood.quant.F32, data: det_vec(width, mut rng, 0.05) }) }
+    tensors.push(TensorSpec { name: "${p}ln2.weight", dims: [width], kind: llama.blood.quant.F32, data: Vec.filled(width, 1.0f32) })
+    if is_qwen3 { tensors.push(TensorSpec { name: "${p}ln2.bias", dims: [width], kind: llama.blood.quant.F32, data: det_vec(width, mut rng, 0.05) }) }
+    tensors.push(TensorSpec { name: "${p}ffn_up.weight", dims: [width, n_ff], kind: w_kind, data: det_vec(width * n_ff, mut rng, 0.2) })
+    if is_qwen3 { tensors.push(TensorSpec { name: "${p}ffn_up.bias", dims: [n_ff], kind: llama.blood.quant.F32, data: det_vec(n_ff, mut rng, 0.05) }) }
+    tensors.push(TensorSpec { name: "${p}ffn_down.weight", dims: [n_ff, width], kind: w_kind, data: det_vec(n_ff * width, mut rng, 0.2) })
+    if is_qwen3 { tensors.push(TensorSpec { name: "${p}ffn_down.bias", dims: [width], kind: llama.blood.quant.F32, data: det_vec(width, mut rng, 0.05) }) }
+
+    let merge_dim = width * merge * merge
+    tensors.push(TensorSpec { name: "v.post_ln.weight", dims: [width], kind: llama.blood.quant.F32, data: Vec.filled(width, 1.0f32) })
+    if is_qwen3 { tensors.push(TensorSpec { name: "v.post_ln.bias", dims: [width], kind: llama.blood.quant.F32, data: det_vec(width, mut rng, 0.05) }) }
+    tensors.push(TensorSpec { name: "mm.0.weight", dims: [merge_dim, merge_dim], kind: w_kind, data: det_vec(merge_dim * merge_dim, mut rng, 0.15) })
+    if is_qwen3 { tensors.push(TensorSpec { name: "mm.0.bias", dims: [merge_dim], kind: llama.blood.quant.F32, data: det_vec(merge_dim, mut rng, 0.05) }) }
+    tensors.push(TensorSpec { name: "mm.2.weight", dims: [merge_dim, out_w], kind: w_kind, data: det_vec(merge_dim * out_w, mut rng, 0.15) })
+    if is_qwen3 { tensors.push(TensorSpec { name: "mm.2.bias", dims: [out_w], kind: llama.blood.quant.F32, data: det_vec(out_w, mut rng, 0.05) }) }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(tensors.len())
+    b.push_u64_le(16)
+
+    kv_str(mut b, "general.architecture", "clip")
+    kv_bool(mut b, "clip.has_vision_encoder", true)
+    kv_str(mut b, "clip.projector_type", proj)
+    kv_bool(mut b, "clip.use_gelu", true)
+    kv_u32(mut b, "clip.vision.patch_size", patch.to_u32())
+    kv_u32(mut b, "clip.vision.image_size", 16)
+    kv_u32(mut b, "clip.vision.embedding_length", width.to_u32())
+    kv_u32(mut b, "clip.vision.feed_forward_length", n_ff.to_u32())
+    kv_u32(mut b, "clip.vision.block_count", 1)
+    kv_u32(mut b, "clip.vision.attention.head_count", heads.to_u32())
+    kv_u32(mut b, "clip.vision.projection_dim", out_w.to_u32())
+    kv_u32(mut b, "clip.vision.spatial_merge_size", merge.to_u32())
+    kv_f32(mut b, "clip.vision.attention.layer_norm_epsilon", 0.000001)
+    kv_f32_array(mut b, "clip.vision.image_mean", [0.5f32, 0.5f32, 0.5f32])
+    kv_f32_array(mut b, "clip.vision.image_std", [0.5f32, 0.5f32, 0.5f32])
+    kv_bool_array(mut b, "clip.vision.is_deepstack_layers", [deepstack])
+
+    let offset: u64 = 0
+    for t in tensors {
+        push_str(mut b, t.name)
+        b.push_u32_le(t.dims.len().to_u32())
+        for d in t.dims { b.push_u64_le(d) }
+        b.push_u32_le(t.kind)
+        b.push_u64_le(offset)
+        let bytes = tensor_byte_len(t)
+        offset += (bytes + 31) / 32 * 32
+    }
+    while b.len() % 32 != 0 { b.push_byte(0) }
+    for t in tensors { write_tensor_bytes(mut b, t) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn make_tokenizer_gguf() -> Vec<u8> {
+    let tokens: Vec<str> = ["<unk>", "<s>", "</s>", "hello", "<|vision_start|>", "<|vision_end|>"]
+    let merges: Vec<str> = []
+    let types: Vec<i32> = [2i32, 3, 3, 1, 3, 3]
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(0)
+    b.push_u64_le(9)
+    kv_str(mut b, "general.architecture", "qwen3vl")
+    kv_str(mut b, "tokenizer.ggml.model", "gpt2")
+    kv_str(mut b, "tokenizer.ggml.pre", "qwen2")
+    kv_str_array(mut b, "tokenizer.ggml.tokens", tokens)
+    kv_str_array(mut b, "tokenizer.ggml.merges", merges)
+    kv_i32_array(mut b, "tokenizer.ggml.token_type", types)
+    kv_u32(mut b, "tokenizer.ggml.bos_token_id", 1)
+    kv_u32(mut b, "tokenizer.ggml.eos_token_id", 2)
+    kv_u32(mut b, "tokenizer.ggml.unknown_token_id", 0)
+    while b.len() % 32 != 0 { b.push_byte(0) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn make_test_png(w: u64, h: u64) -> Vec<u8> {
+    // Minimal valid 24-bit RGB PNG using uncompressed deflate stored block? Simpler: write header + CRC via
+    // raw Picture directly for encode tests, and a tiny valid 8x4 PNG? Let's encode uncompressed zlib stored blocks!
+    let b = std.bytes.Bytes.new()
+    for x in [137u8, 80, 78, 71, 13, 10, 26, 10] { b.push_byte(x) }
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(w.to_u32())
+    ihdr.push_u32_be(h.to_u32())
+    for x in [8u8, 2, 0, 0, 0] { ihdr.push_byte(x) }
+    push_png_chunk(mut b, "IHDR", std.bytes.Bytes.into_vec(move ihdr))
+
+    let raw = std.bytes.Bytes.new()
+    for y in 0..h {
+        raw.push_byte(0) // filter type 0
+        for x in 0..w {
+            raw.push_byte(((x * 37 + y * 13) % 256).to_u8())
+            raw.push_byte(((x * 11 + y * 53) % 256).to_u8())
+            raw.push_byte(((x * 29 + y * 7) % 256).to_u8())
+        }
+    }
+    let raw_bytes = std.bytes.Bytes.into_vec(move raw)
+    let z = std.bytes.Bytes.new()
+    z.push_byte(0x78)
+    z.push_byte(0x01)
+    z.push_byte(0x01) // final stored block
+    let rlen = raw_bytes.len().to_u16()
+    z.push_u16_le(rlen)
+    z.push_u16_le(rlen ^ 0xFFFFu16)
+    z.push_bytes(raw_bytes)
+    let s1: u32 = 1
+    let s2: u32 = 0
+    for byte in raw_bytes {
+        s1 = (s1 + byte.to_u32()) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+    }
+    z.push_u32_be((s2 << 16) | s1)
+    push_png_chunk(mut b, "IDAT", std.bytes.Bytes.into_vec(move z))
+    push_png_chunk(mut b, "IEND", [])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn push_png_chunk(mut b: std.bytes.Bytes, kind: str, data: [u8]) {
+    b.push_u32_be(data.len().to_u32())
+    let kbytes = std.bytes.of_str(kind)
+    b.push_bytes(kbytes)
+    b.push_bytes(data)
+    let crc: u32 = 0xFFFFFFFFu32
+    for byte in kbytes { crc = crc32_step(crc, byte) }
+    for byte in data { crc = crc32_step(crc, byte) }
+    b.push_u32_be(crc ^ 0xFFFFFFFFu32)
+}
+
+fn crc32_step(crc: u32, byte: u8) -> u32 {
+    let c = crc ^ byte.to_u32()
+    for _ in 0..8u32 {
+        if (c & 1u32) != 0u32 { c = (c >> 1) ^ 0xEDB88320u32 } else { c = c >> 1 }
+    }
+    c
+}
+
+fn sample_pic(w: u64, h: u64) -> llama.blood.image.Picture {
+    let rgb: Vec<u8> = Vec.with_capacity(w * h * 3)
+    for y in 0..h {
+        for x in 0..w {
+            rgb.push(((x * 37 + y * 13) % 256).to_u8())
+            rgb.push(((x * 11 + y * 53) % 256).to_u8())
+            rgb.push(((x * 29 + y * 7) % 256).to_u8())
+        }
+    }
+    llama.blood.image.Picture { width: w, height: h, rgb }
+}
+
+test "smart_resize aligns dimensions and clamps pixel budgets" {
+    let (w, h) = llama.blood.image.smart_resize(100, 100, 16, 2, 4, 1280)?
+    assert w == 96 && h == 96
+
+    // Clamping down when area exceeds max_tokens * factor^2 (4 * 32^2 = 4096 pixels).
+    let (w2, h2) = llama.blood.image.smart_resize(400, 200, 16, 2, 1, 4)?
+    assert w2 % 32 == 0 && h2 % 32 == 0
+    assert w2 * h2 <= 4 * 32 * 32
+
+    // Clamping up when area is below min_tokens * factor^2 (16 * 32^2 = 16384 pixels).
+    let (w3, h3) = llama.blood.image.smart_resize(32, 32, 16, 2, 16, 128)?
+    assert w3 % 32 == 0 && h3 % 32 == 0
+    assert w3 * h3 >= 16 * 32 * 32
+
+    assert (try { let _ = llama.blood.image.smart_resize(0, 32, 16, 2, 1, 4)? }) is .Err(_)
+    assert (try { let _ = llama.blood.image.smart_resize(64, 64, 16, 2, 10, 4)? }) is .Err(_)
+}
+
+test "qwen3vl_merger and qwen2vl_merger encode deterministically across threads and weight types" {
+    provide { std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
+        let pic = sample_pic(8, 4) // nx = 2, ny = 1 (patch=2, merge=2 -> factor=4)
+        for proj in ["qwen3vl_merger", "qwen2vl_merger"] {
+            let file_f32 = make_mmproj_gguf(proj, llama.blood.quant.F32, true, false)
+            let info_f32 = llama.blood.loader.open_vision(file_f32)?
+            let e1 = llama.blood.vision.QwenEncoder.load(file_f32, info_f32, 1)?
+            let e2 = llama.blood.vision.QwenEncoder.load(file_f32, info_f32, 2)?
+            let e4 = llama.blood.vision.QwenEncoder.load(file_f32, info_f32, 4)?
+
+            let out1 = e1.encode(file_f32, pic, 2, 1)
+            let out2 = e2.encode(file_f32, pic, 2, 1)
+            let out4 = e4.encode(file_f32, pic, 2, 1)
+            assert out1.len() == 2 * e1.out_width
+            for i in 0..out1.len() {
+                assert std.f32.is_finite(out1[i])
+                assert out1[i].to_bits() == out2[i].to_bits()
+                assert out1[i].to_bits() == out4[i].to_bits()
+            }
+
+            // BF16 weights must load and agree closely with F32.
+            let file_bf16 = make_mmproj_gguf(proj, llama.blood.quant.BF16, true, false)
+            let info_bf16 = llama.blood.loader.open_vision(file_bf16)?
+            let eb = llama.blood.vision.QwenEncoder.load(file_bf16, info_bf16, 2)?
+            let out_bf16 = eb.encode(file_bf16, pic, 2, 1)
+            assert out_bf16.len() == out1.len()
+            let max_diff = 0.0f32
+            for i in 0..out1.len() {
+                let d = std.f32.abs(out1[i] - out_bf16[i])
+                if d > max_diff { max_diff = d }
+            }
+            assert max_diff < 0.05f32
+        }
+    }
+}
+
+test "qwen3vl_merger rejects deepstack and malformed headers cleanly" {
+    provide { std.tasks.PoolTasks } {
+        let deep = make_mmproj_gguf("qwen3vl_merger", llama.blood.quant.F32, true, true)
+        let info_deep = llama.blood.loader.open_vision(deep)?
+        assert (try { let _ = llama.blood.vision.QwenEncoder.load(deep, info_deep, 1)? }) is .Err(_)
+
+        let good = make_mmproj_gguf("qwen3vl_merger", llama.blood.quant.F32, true, false)
+        assert (try { let _ = llama.blood.loader.open_vision(good[0..good.len() / 2])? }) is .Err(_)
+
+        // Zero patch_size must be refused without panic.
+        let at = std.bytes.find(good, 0, good.len(), std.bytes.of_str("clip.vision.patch_size")) + 22 + 4
+        let bad = good.clone()
+        for i in 0..4u64 { bad[at + i] = 0u8 }
+        let info_bad = llama.blood.loader.open_vision(bad)?
+        assert (try { let _ = llama.blood.vision.QwenEncoder.load(bad, info_bad, 1)? }) is .Err(_)
+    }
+}
+
+test "Sense.load and Sense.prompt handle qwen3vl_merger variable-grid images" {
+    provide { std.tasks.PoolTasks, llama.blood.backend.SingleThread } {
+        let mm = make_mmproj_gguf("qwen3vl_merger", llama.blood.quant.F32, false, false)
+        let tok_file = make_tokenizer_gguf()
+        let tok = llama.blood.tokenizer.Tokenizer.load(tok_file)?
+        let sense = llama.blood.vision.Sense.load(mm, tok, 6, 2)?
+        assert !sense.hears()
+        assert sense.vectors() == 0
+
+        let png = make_test_png(16, 8)
+        let p = sense.prompt(tok, "hello<__media__>", "<__media__>", [png])?
+        assert p.media.len() == 1
+        assert p.media[0].grid.0 == 4 && p.media[0].grid.1 == 2
+        assert p.media[0].count == 8
+        // <|vision_start|> (4), 8 image place tokens, <|vision_end|> (5)
+        let at = p.media[0].at
+        assert p.tokens[at - 1] == 4
+        for j in 0..8u64 { assert llama.blood.vision.is_place(p.tokens[at + j]) }
+        assert p.tokens[at + 8] == 5
+
+        let vecs = sense.encode(mm, p.media[0].piece)
+        assert vecs.len() == 8 * 6
+        for v in vecs { assert std.f32.is_finite(v) }
+    }
+}

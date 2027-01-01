@@ -2,6 +2,20 @@
 
 What changed in `llama.blood`, newest first. There are no numbered releases yet, so entries are grouped by date. [`docs/CHECKLIST.md`](docs/CHECKLIST.md) has the test results behind them.
 
+## 2027-01-01
+
+### Added
+
+- Pure-Blood Qwen-VL / Qwen4 vision encoder (`qwen3vl_merger` and `qwen2vl_merger`) with `llama.blood.image.smart_resize`, 2-D Vision RoPE, `F32`/`F16`/`BF16` weights, deepstack rejection, and variable-grid `Sense.QwenSight`, working across Linux, macOS, and WSL without platform-specific image or GPU FFI.
+- 2-D/4-D M-RoPE rotation (`llama.blood.backend.mrope_axis`, `rotate_mrope`) and image-grid APIs (`Model.feed_image_vectors`, `Model.forward_image_vector`, `Session.mrope_position`) with `mrope_pos` synchronization across `take_back`, `truncate`, `shift`, `save`/`restore`, and `bookmark`/`go_to`.
+- DFlash / DFlash 2 layer-tap speculative decoding support on `qwen4exp` targets (`Config.shows_layers` now allows low-rank hyper-connections, tapping post-`mix_low` single-stream `g.x` while keeping `[c.layers]` full-stream tapping for `draft-mtp` scouts).
+- `llama.blood.hf.HfTokenizer` for pure-Blood Hugging Face `tokenizer.json` BPE encoding and token lookup, streaming directly over `std.json.Doc`.
+- `Model.extract_hidden_states(file, mut s, tokens, mask, layers)` and `KREA2_QWEN3VL_LAYERS` for multi-batch, key-padding-masked hidden-state extraction in `[token, layer_idx, dim]` order (supporting text encoders such as Krea 2's Qwen3-VL-4B without overwriting earlier batches or attending to padding tokens).
+
+### Changed
+
+- Updated `workspace.blood` (`Grant` `source: .Blood`), `package.lock` (`v0.0.30`), `package.blood` (`text_tool` in `test_deps`), and exposed `Tokenizer.adds_bos()` so the workspace checks cleanly on Blood `0.0.30`.
+
 ## 2026-12-25
 
 ### Added

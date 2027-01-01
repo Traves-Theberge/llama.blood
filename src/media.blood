@@ -106,11 +106,19 @@ needs { std.tasks.Tasks, llama.blood.backend.ComputeBackend } fails { GenerateEr
         for m in job.media {
             if m.at != at { continue }
             let vectors = senses.sense.encode(senses.file, m.piece)
-            let end = at + senses.sense.vectors()
+            let end = at + m.count
             // llama-server stops working when a prompt ends like this.
-            let last = if end == job.prompt.len() { vectors.len() - e.model.config.dim } else { vectors.len() }
-            e.model.feed_vectors(e.file, mut s.session, vectors[..last]) catch { why => fail unrunnable(why) }
-            if last < vectors.len() { e.model.forward_vector(e.file, mut s.session, vectors[last..]) catch { why => fail unrunnable(why) } }
+            if m.grid.0 > 0 && m.grid.1 > 0 {
+                if end == job.prompt.len() {
+                    e.model.forward_image_vector(e.file, mut s.session, vectors, m.grid.0, m.grid.1) catch { why => fail unrunnable(why) }
+                } else {
+                    e.model.feed_image_vectors(e.file, mut s.session, vectors, m.grid.0, m.grid.1) catch { why => fail unrunnable(why) }
+                }
+            } else {
+                let last = if end == job.prompt.len() { vectors.len() - e.model.config.dim } else { vectors.len() }
+                e.model.feed_vectors(e.file, mut s.session, vectors[..last]) catch { why => fail unrunnable(why) }
+                if last < vectors.len() { e.model.forward_vector(e.file, mut s.session, vectors[last..]) catch { why => fail unrunnable(why) } }
+            }
             for id in job.prompt[at..end] { s.tokens.push(id) }
             return end
         }

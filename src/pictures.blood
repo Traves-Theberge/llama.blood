@@ -14,11 +14,15 @@ pub fn is_place(id: u32) -> bool { id >= PLACE }
 /// Whether this stands for a vector that needs the one before it, as both are made in one go.
 pub fn is_inside(id: u32) -> bool { is_place(id) && id & FIRST == 0 }
 
-/// What a model turns into vectors in one go: a tile of a picture, or up to 30 seconds of sound.
-pub enum Piece { Tile(llama.blood.image.Picture), Sound(Vec<f32>) }
+/// What a model turns into vectors in one go: a tile of a picture, a Qwen-VL image, or up to 30 seconds of sound.
+pub enum Piece {
+    Tile(llama.blood.image.Picture),
+    QwenImage { picture: llama.blood.image.Picture, nx: u64, ny: u64 },
+    Sound(Vec<f32>),
+}
 
-/// A piece, and where its vectors start in the prompt.
-pub struct Media { pub at: u64, pub piece: Piece }
+/// A piece, where its vectors start in the prompt, how many vectors it produces, and its `(nx, ny)` grid (or `(0, 0)` for 1-D).
+pub struct Media { pub at: u64, pub count: u64, pub grid: (u64, u64), pub piece: Piece }
 
 /// A prompt whose pictures and sounds are cut into pieces. Each place holds a part of the file's hash, so two
 /// prompts that start with the same numbers also start with the same files.
@@ -62,7 +66,11 @@ fn find(t: llama.blood.tokenizer.Tokenizer, text: str) -> u32 fails { PromptErro
 }
 
 /// A model that comes beside a text model.
-pub enum Sense { Sight { encoder: Encoder, frame: Frame }, Hearing { listener: Listener } }
+pub enum Sense {
+    Sight { encoder: Encoder, frame: Frame },
+    QwenSight { encoder: QwenEncoder, start: u32, end: u32 },
+    Hearing { listener: Listener },
+}
 
 @derive(Show)
 pub enum SenseError { File { why: llama.blood.loader.LoadError }, Model { why: llama.blood.model.ModelError }, Token { why: PromptError } }
@@ -70,9 +78,15 @@ pub enum SenseError { File { why: llama.blood.loader.LoadError }, Model { why: l
 /// Reads an `mmproj` file for the text model that `t` belongs to, whose vectors have `dim` numbers.
 pub fn Sense.load(file: [u8], t: llama.blood.tokenizer.Tokenizer, dim: u64, threads: u64) -> Sense fails { SenseError } {
     let info = llama.blood.loader.open_vision(file) catch { why => fail .File { why } }
+    let proj = gguf.get_str(file, "clip.vision.projector_type") ?? (gguf.get_str(file, "clip.projector_type") ?? "")
     let sense = if gguf.get_bool(file, "clip.has_audio_encoder") ?? false {
         let listener = Listener.load(file, info, threads) catch { why => fail .Model { why } }
         Sense.Hearing { listener }
+    } else if proj == "qwen3vl_merger" || proj == "qwen2vl_merger" {
+        let encoder = QwenEncoder.load(file, info, threads) catch { why => fail .Model { why } }
+        let start = find(t, "<|vision_start|>") catch { why => fail .Token { why } }
+        let end = find(t, "<|vision_end|>") catch { why => fail .Token { why } }
+        Sense.QwenSight { encoder, start, end }
     } else {
         let encoder = Encoder.load(file, info, threads) catch { why => fail .Model { why } }
         let frame = Frame.find(t) catch { why => fail .Token { why } }
@@ -82,10 +96,22 @@ pub fn Sense.load(file: [u8], t: llama.blood.tokenizer.Tokenizer, dim: u64, thre
     sense
 }
 
-fn Sense.out_width(s: Sense) -> u64 { match s { .Sight { encoder, .. } => encoder.out_width, .Hearing { listener } => listener.out_width } }
+fn Sense.out_width(s: Sense) -> u64 {
+    match s {
+        .Sight { encoder, .. } => encoder.out_width,
+        .QwenSight { encoder, .. } => encoder.out_width,
+        .Hearing { listener } => listener.out_width,
+    }
+}
 
-/// How many vectors each piece turns into.
-pub fn Sense.vectors(s: Sense) -> u64 { match s { .Sight { encoder, .. } => encoder.vectors(), .Hearing { listener } => listener.vectors() } }
+/// How many vectors each piece turns into (0 for variable-resolution encoders; inspect `Media.count`).
+pub fn Sense.vectors(s: Sense) -> u64 {
+    match s {
+        .Sight { encoder, .. } => encoder.vectors(),
+        .QwenSight { .. } => 0,
+        .Hearing { listener } => listener.vectors(),
+    }
+}
 
 pub fn Sense.hears(s: Sense) -> bool { s is .Hearing { .. } }
 
@@ -93,6 +119,7 @@ pub fn Sense.hears(s: Sense) -> bool { s is .Hearing { .. } }
 pub fn Sense.encode(s: Sense, file: [u8], piece: Piece) -> Vec<f32> needs { std.tasks.Tasks, llama.blood.backend.ComputeBackend } {
     match (s, piece) {
         (.Sight { encoder, .. }, .Tile(tile)) => encoder.encode(file, tile),
+        (.QwenSight { encoder, .. }, .QwenImage { picture, nx, ny }) => encoder.encode(file, picture, nx, ny),
         (.Hearing { listener }, .Sound(sound)) => listener.encode(file, sound),
         _ => [],
     }
@@ -109,6 +136,7 @@ pub fn Sense.prompt(s: Sense, t: llama.blood.tokenizer.Tokenizer, text: str, mar
             let file = files[i - 1]
             match s {
                 .Sight { encoder, frame } => encoder.push_picture(mut p, t, frame, file)?,
+                .QwenSight { encoder, start, end } => encoder.push_picture(mut p, start, end, file)?,
                 .Hearing { listener } => listener.push_sound(mut p, file)?,
             }
         }
@@ -125,7 +153,7 @@ fn Listener.push_sound(l: Listener, mut p: Prompt, file: [u8]) fails { PromptErr
     }
     let sound = llama.blood.sound.read(file) catch { why => fail .Unclear { why } }
     let hash = std.crypto.sha256(file)
-    for piece in l.pieces(sound) { push_places(mut p, hash, .Sound(piece.clone()), l.vectors()) }
+    for piece in l.pieces(sound) { push_places(mut p, hash, .Sound(piece.clone()), l.vectors(), (0, 0)) }
 }
 
 fn Encoder.push_picture(e: Encoder, mut p: Prompt, t: llama.blood.tokenizer.Tokenizer, f: Frame, file: [u8]) fails { PromptError } {
@@ -136,15 +164,24 @@ fn Encoder.push_picture(e: Encoder, mut p: Prompt, t: llama.blood.tokenizer.Toke
         let (x, y) = (i % tiles.across, i / tiles.across)
         if x == 0 && y > 0 { p.tokens.push(f.line) }
         for id in t.encode_part("<fake_token_around_image><row_${y + 1}_col_${x + 1}>", true) { p.tokens.push(id) }
-        push_places(mut p, hash, .Tile(tiles.tiles[i].clone()), e.vectors())
+        push_places(mut p, hash, .Tile(tiles.tiles[i].clone()), e.vectors(), (0, 0))
     }
     for id in [f.blank, f.fake, f.whole] { p.tokens.push(id) }
-    push_places(mut p, hash, .Tile(tiles.overview.clone()), e.vectors())
+    push_places(mut p, hash, .Tile(tiles.overview.clone()), e.vectors(), (0, 0))
     p.tokens.push(f.fake)
 }
 
-fn push_places(mut p: Prompt, hash: [u8], move piece: Piece, count: u64) {
-    p.media.push(Media { at: p.tokens.len(), piece })
+fn QwenEncoder.push_picture(e: QwenEncoder, mut p: Prompt, start: u32, end: u32, file: [u8]) fails { PromptError } {
+    let picture = llama.blood.image.read(file) catch { why => fail .Unreadable { why } }
+    let (_, _, nx, ny) = e.grid_for(picture.width, picture.height) catch { why => fail .Unreadable { why } }
+    let hash = std.crypto.sha256(file)
+    p.tokens.push(start)
+    push_places(mut p, hash, .QwenImage { picture, nx, ny }, nx * ny, (nx, ny))
+    p.tokens.push(end)
+}
+
+fn push_places(mut p: Prompt, hash: [u8], move piece: Piece, count: u64, grid: (u64, u64)) {
+    p.media.push(Media { at: p.tokens.len(), count, grid, piece })
     for i in 0..count {
         let word: u32 = 0
         for b in hash[i % 8 * 4..(i % 8 + 1) * 4] { word = word << 8 | b.to_u32() }

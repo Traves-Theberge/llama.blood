@@ -37,7 +37,7 @@ fn Config.state_bytes(c: Config) -> u64 {
 pub fn Bookmark.read(c: Config, bytes: [u8]) -> Option<Bookmark> {
     if bytes.len() != c.bookmark_bytes() || !c.carries() { return .None }
     let tokens = bytes[0].to_u64() | bytes[1].to_u64() << 8 | bytes[2].to_u64() << 16 | bytes[3].to_u64() << 24
-    .Some(Bookmark { tokens, carried: read_carried(c, bytes[4..]) })
+    .Some(Bookmark { tokens, mrope_pos: tokens, carried: read_carried(c, bytes[4..]) })
 }
 
 fn read_carried(c: Config, bytes: [u8]) -> Vec<Carried> {
@@ -95,7 +95,7 @@ pub fn Saved.read(c: Config, tokens: u64, bytes: [u8]) -> Option<Saved> {
         }
     }
     let carried = if c.carries() { read_carried(c, bytes[start..]) } else { [] }
-    .Some(Saved { tokens, cache, carried })
+    .Some(Saved { tokens, mrope_pos: tokens, cache, carried })
 }
 
 fn floats(bytes: [u8]) -> Vec<f32> {
