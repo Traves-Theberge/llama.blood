@@ -6,6 +6,7 @@ What changed in `llama.blood`, newest first. There are no numbered releases yet,
 
 ### Added
 
+- `llama.blood.hf.HfTokenizer` for pure-Blood Hugging Face `tokenizer.json` BPE encoding and token lookup, streaming directly over `std.json.Doc`.
 - `Model.extract_hidden_states(file, mut s, tokens, mask, layers)` and `KREA2_QWEN3VL_LAYERS` for multi-batch, key-padding-masked hidden-state extraction in `[token, layer_idx, dim]` order (supporting text encoders such as Krea 2's Qwen3-VL-4B without overwriting earlier batches or attending to padding tokens).
 
 ### Changed
