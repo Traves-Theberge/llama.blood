@@ -974,11 +974,13 @@ pub fn Config.guesses(c: Config) -> bool { c.inkling.is_none() && !c.sees_all &&
 /// batch must have been one of `weigh`.
 pub fn Session.take_back(mut s: Session, len: u64) {
     if len == s.pos { return }
+    let dropped = s.pos - len
     if !s.window_cells.is_unused() { s.window_cells.take_back(len, s.cells.len()) }
     // The log has what came after each token of the batch.
-    for c in mut s.carried { if c.values() != 0 { c.go_back(c.log.len() / c.noted() - 1 - (s.pos - len), s.pos) } }
+    for c in mut s.carried { if c.values() != 0 { c.go_back(c.log.len() / c.noted() - 1 - dropped, s.pos) } }
     s.cells.truncate(len)
     s.pos = s.cells.len()
+    s.mrope_pos = if dropped <= s.mrope_pos { s.mrope_pos - dropped } else { s.pos }
 }
 
 /// How many of up to `most` tokens `feed` reads in one batch. `taken` only has the last batch.
@@ -1004,10 +1006,11 @@ pub fn Session.shift(mut s: Session, keep: u64, discard: u64) {
     s.window_cells.shift(s.cells.len(), keep, discard)
     s.cells.shift(keep, discard)
     s.pos = s.cells.len()
+    s.mrope_pos = s.pos
 }
 
 /// The first tokens of a session, without the room for more.
-pub struct Saved { priv tokens: u64, priv cache: Vec<llama.blood.backend.HeadCache>, priv carried: Vec<Carried> }
+pub struct Saved { priv tokens: u64, priv mrope_pos: u64, priv cache: Vec<llama.blood.backend.HeadCache>, priv carried: Vec<Carried> }
 
 pub fn Saved.bytes(s: Saved) -> u64 {
     let all: u64 = 0
@@ -1027,7 +1030,7 @@ pub fn Session.saved_bytes(s: Session, tokens: u64) -> u64 {
 /// Copies the first `tokens` tokens. That isn't possible if a context shift or a sliding window has moved them, or if a layer's state has
 /// more tokens in it.
 pub fn Session.save(s: Session, tokens: u64) -> Option<Saved> {
-    if !s.carried.is_empty() && tokens != s.pos { return .None }
+    if (!s.carried.is_empty() || s.mrope_pos != s.pos) && tokens != s.pos { return .None }
     if !s.cells.starts_with(tokens) || !s.window_cells.is_unused() && !s.window_cells.starts_with(tokens) { return .None }
     let cache: Vec<llama.blood.backend.HeadCache> = Vec.with_capacity(s.cache.len())
     for h in s.cache {
@@ -1036,7 +1039,7 @@ pub fn Session.save(s: Session, tokens: u64) -> Option<Saved> {
     }
     let carried: Vec<Carried> = []
     for c in s.carried { carried.push(c.without_log()) }
-    .Some(Saved { tokens, cache, carried })
+    .Some(Saved { tokens, mrope_pos: if tokens == s.pos { s.mrope_pos } else { tokens }, cache, carried })
 }
 
 /// Goes back to what `save` copied from a session of the same model and size.
@@ -1051,11 +1054,13 @@ pub fn Session.restore(mut s: Session, saved: Saved) {
     s.carried.clear()
     for c in saved.carried { s.carried.push(c.without_log()) }
     s.pos = saved.tokens
+    s.mrope_pos = saved.mrope_pos
+    s.cell_pos4.clear()
     s.edits += 1
 }
 
 /// The states of a session's layers after its first `tokens` tokens. The rest of what it knows of them stays in the session.
-pub struct Bookmark { pub tokens: u64, priv carried: Vec<Carried> }
+pub struct Bookmark { pub tokens: u64, priv mrope_pos: u64, priv carried: Vec<Carried> }
 
 pub fn Bookmark.bytes(b: Bookmark) -> u64 {
     let all: u64 = 0
@@ -1069,7 +1074,7 @@ pub fn Session.needs_bookmarks(s: Session) -> bool { !s.carried.is_empty() }
 pub fn Session.bookmark(s: Session) -> Bookmark {
     let carried: Vec<Carried> = []
     for c in s.carried { carried.push(c.without_log()) }
-    Bookmark { tokens: s.pos, carried }
+    Bookmark { tokens: s.pos, mrope_pos: s.mrope_pos, carried }
 }
 
 /// Whether `go_to` works, if the session still starts with the same tokens as when the bookmark was made.
@@ -1084,13 +1089,14 @@ pub fn Session.go_to(mut s: Session, b: Bookmark) {
     s.carried.clear()
     for c in b.carried { s.carried.push(c.without_log()) }
     s.pos = b.tokens
+    s.mrope_pos = b.mrope_pos
     s.edits += 1
 }
 
 /// Whether the first `len` tokens can be continued after `truncate`. With a sliding window, tokens
 /// that had left the window may be gone, and a layer's state can't go back.
 pub fn Session.can_continue(s: Session, len: u64) -> bool {
-    if !s.carried.is_empty() && len != s.pos { return len == 0 }
+    if (!s.carried.is_empty() || s.mrope_pos != s.pos) && len != s.pos { return len == 0 }
     s.window_cells.is_unused() || s.window_cells.can_continue(len)
 }
 
@@ -1586,7 +1592,9 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     let uses_custom_mrope = !pos4.is_empty() || rope_start != start
     // Only this function can tell what a layer read, and GPU PTX uses 1D positions.
     let done = if s.tapped.is_empty() && !s.stays && !uses_custom_mrope { llama.blood.backend.ComputeBackend.layers(m, file, mut s.groups, mut s.cache, s.rope, batch, mut s.logits.slice_mut(0, room)) } else { 0 }
-    s.taken = zeros(count * s.tapped.len() * c.dim * c.shows_streams)
+    let tapping_streams = c.shows_streams != 1 && s.tapped.len() == 1 && s.tapped[0] == c.layers
+    let taken_width = if tapping_streams { c.dim * c.shows_streams } else { c.dim }
+    s.taken = zeros(count * s.tapped.len() * taken_width)
     if done == 0 { s.edits += 1 }
     let batched: Vec<Layer> = []
     if c.sees_all && count > 1 { for w in m.layers { batched.push(w.for_batch()) } }
@@ -1598,11 +1606,13 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
         let w: view Layer = if batched.is_empty() { m.layers[l] } else { batched[l] }
         let kind: u64 = if w.windowed { 1 } else { 0 }
         let sight: view Sight = batch.sights[kind]
-        s.take(l, c.dim)
+        if w.lows.is_none() { s.take(l, c.dim) }
         if c.stacks is .Some(t) && l % t.size == 0 { for g in mut s.groups { g.next_run(t, l / t.size, m.first_low) } }
         if c.links is .Some(links) && w.linked is .Some(linked) { for g in mut s.groups { g.link(file, linked, links, c, l) } }
         if w.recaller is .Some(recaller) && c.recalls is .Some(r) && c.hyper is .Some(h) { recall_batch(mut s.groups, mut s.carried[l], file, recaller, r, tokens, h.count, c) }
         llama.blood.backend.ComputeBackend.project(mut s.groups, file, w, c, if w.windowed { c.window_rope } else { s.rope }, rope_start)
+        // Low-rank hyper-connections (`qwen4exp`) populate `g.x` inside `Group.project` via `mix_low`.
+        if w.lows.is_some() { s.take(l, c.dim) }
         if w.linked is .Some(linked) && m.values is .Some(table) {
             for g in mut s.groups {
                 let values = zeros(g.count * c.kv_heads * c.value_dim)
@@ -1661,8 +1671,8 @@ needs { llama.blood.backend.ComputeBackend } fails { ModelError } {
     if m.last_score is .Some(span) { for g in mut s.groups { if c.banks != 0 { g.mix_bank(file, span, c) } else { g.gather(file, span, c) } } }
     if m.strands is .Some(t) { for g in mut s.groups { g.merge(file, t, c) } }
     if s.tapped.contains(c.layers) {
-        if c.shows_streams != 1 {
-            // Nothing else is tapped then.
+        if tapping_streams {
+            // Only the final full multi-stream state is tapped (for `draft-mtp` scouts).
             let each = c.dim * c.shows_streams
             for g in s.groups { for i in 0..g.count * each { s.taken[g.first * each + i] = g.strands[i] } }
         } else if c.shows == .Some(true) {

@@ -122,7 +122,8 @@ fn read_net(file: [u8], info: gguf.Info, b: str, dim: u64, hidden: u64) -> [llam
 
 /// Whether what `Session.taken` gives means the same as in llama.cpp for all layers.
 fn Config.shows_layers(c: Config) -> bool {
-    !(c.sees_all || c.voices || c.distances != 0 || c.inkling.is_some() || c.press.is_some() || c.hyper.is_some() || c.passes.is_some() || c.stacks.is_some() || c.routes || c.banks != 0)
+    let blocks_hyper = if c.hyper is .Some(h) { h.low == 0 } else { false }
+    !(c.sees_all || c.voices || c.distances != 0 || c.inkling.is_some() || c.press.is_some() || blocks_hyper || c.passes.is_some() || c.stacks.is_some() || c.routes || c.banks != 0)
 }
 
 /// Reads the tokens that logits are for.
