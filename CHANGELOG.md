@@ -2,6 +2,12 @@
 
 What changed in `llama.blood`, newest first. There are no numbered releases yet, so entries are grouped by date. [`docs/CHECKLIST.md`](docs/CHECKLIST.md) has the test results behind them.
 
+## 2027-01-01
+
+### Changed
+
+- Updated `workspace.blood` (`Grant` `source: .Blood`), `package.lock` (`v0.0.30`), `package.blood` (`text_tool` in `test_deps`), and exposed `Tokenizer.adds_bos()` so the workspace checks cleanly on Blood `0.0.30`.
+
 ## 2026-12-25
 
 ### Added
